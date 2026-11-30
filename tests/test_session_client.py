@@ -1557,6 +1557,25 @@ class TestDeferredOpen:
             await attempt.settle(AttemptOutcome(status="rejected"))
         assert not store_lock(method.store, f"channel:{KEY}").locked()
 
+    async def test_paying_the_same_scope_before_a_deferred_open_settles_fails_fast(
+        self,
+    ) -> None:
+        # The task holding a deferred open's scope lock (such as an identity prover's retry
+        # hook, run before the open settles) never waits on itself.
+        method = SessionMethod(account=ACCOUNT)
+        attempt = PaymentAttempt()
+        await pay(method, attempt=attempt)
+        assert attempt.settle is not None
+        with pytest.raises(RuntimeError, match="already held by this task"):
+            await asyncio.wait_for(pay(method), 5)
+        # Another task still waits for the open to settle.
+        waiter = asyncio.ensure_future(pay(method))
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        assert await attempt.settle(AttemptOutcome(status="rejected"))
+        assert (await asyncio.wait_for(waiter, 5))["action"] == "open"
+        assert not store_lock(method.store, f"channel:{KEY}").locked()
+
 
 # ── MCP: an identical Challenge offered again (mppx McpClient, Fetch.ts) ─
 
