@@ -296,6 +296,20 @@ class TestChallengeCreate:
         assert challenge.method == "tempo"
         assert challenge.intent == "charge"
 
+    @pytest.mark.parametrize(
+        "meta", ["abc123", [], 1, True, {"nested": {}}, {"array": []}, {"number": 1}, {1: "value"}]
+    )
+    def test_rejects_non_string_metadata(self, meta: object) -> None:
+        with pytest.raises(ValueError, match="meta must be a dictionary"):
+            Challenge.create(
+                secret_key="test-secret-key-12345",
+                realm="api.example.com",
+                method="tempo",
+                intent="charge",
+                request={"amount": "1"},
+                meta=meta,  # type: ignore[arg-type]
+            )
+
     def test_create_with_optional_fields(self) -> None:
         """Challenge.create() should handle optional fields."""
         challenge = Challenge.create(
