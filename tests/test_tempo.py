@@ -1,6 +1,7 @@
 """Tests for Tempo payment method."""
 
 import asyncio
+import itertools
 import json
 import os
 import re
@@ -16,7 +17,7 @@ import pytest
 import rlp
 from pytest_httpx import HTTPXMock
 
-from mpp import Challenge
+from mpp import Challenge, _b64url_encode
 from mpp.errors import (
     CredentialReplayedError,
     InternalPaymentError,
@@ -61,6 +62,7 @@ from mpp.methods.tempo.intents import (
     TRANSFER_WITH_MEMO_TOPIC,
     VALID_BEFORE_GRACE,
     ChargeIntent,
+    SenderValidation,
     _is_ambiguous_broadcast_error,
     _match_single_transfer_calldata,
     _match_transfer_calldata,
@@ -7926,6 +7928,100 @@ class TestSplitLogMemoStrictness:
                 receipt, self._split_request(), challenge_id="challenge-b", realm="api.example.com"
             )
 
+    def _push(self, logs: list[dict], request: ChargeRequest | None = None, **kwargs: Any):
+        """Match logs as a push payment (hash credential) for challenge-b."""
+        return ChargeIntent(rpc_url="https://rpc.test")._verify_receipt_transfers(
+            {"status": "0x1", "logs": logs},
+            request or self._split_request(),
+            challenge_id="challenge-b",
+            realm="api.example.com",
+            push=True,
+            **kwargs,
+        )
+
+    @pytest.mark.parametrize("primary_memo", [None, "0x" + "ff" * 32])
+    def test_push_requires_attribution_memo_on_primary(self, primary_memo) -> None:
+        """A push payment's attribution memo only on a split doesn't bind it."""
+        bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")
+        logs = [
+            self._make_log(
+                TRANSFER_WITH_MEMO_TOPIC if primary_memo else TRANSFER_TOPIC,
+                self.RECIPIENT,
+                700000,
+                primary_memo,
+            ),
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.SPLIT_RECIPIENT, 300000, bound),
+        ]
+        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+            self._push(logs)
+
+    @pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
+    def test_push_ignores_split_transfers_for_other_challenge(self, order) -> None:
+        """Transfers paying another challenge in the same batch are skipped, in any order."""
+        bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")
+        other = encode_attribution(challenge_id="challenge-a", server_id="api.example.com")
+        logs = [
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, 700000, other),
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.SPLIT_RECIPIENT, 300000, other),
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, 700000, bound),
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.SPLIT_RECIPIENT, 300000, bound),
+        ]
+        matches = self._push([logs[i] for i in order])
+        assert [m.memo for m in matches] == [bound, bound]
+
+    @pytest.mark.parametrize("other_first", [True, False])
+    def test_push_ignores_single_transfer_for_other_challenge(self, other_first) -> None:
+        bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")
+        other = encode_attribution(challenge_id="challenge-a", server_id="api.example.com")
+        request = ChargeRequest(
+            amount=str(self.AMOUNT), currency=self.CURRENCY, recipient=self.RECIPIENT
+        )
+        logs = [
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, self.AMOUNT, other),
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, self.AMOUNT, bound),
+        ]
+        matches = self._push(logs[::-1] if not other_first else logs, request)
+        assert [m.memo for m in matches] == [bound]
+
+    def test_push_split_never_counts_other_challenge_memo(self) -> None:
+        bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")
+        other = encode_attribution(challenge_id="challenge-a", server_id="api.example.com")
+        logs = [
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, 700000, bound),
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.SPLIT_RECIPIENT, 300000, other),
+        ]
+        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+            self._push(logs)
+
+    def test_push_rejects_plain_split_when_batch_pays_another_realm(self) -> None:
+        """A plain split counts only when the transaction pays no other challenge."""
+        bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")
+        other = encode_attribution(challenge_id="challenge-x", server_id="other.example.com")
+        logs = [
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, 700000, bound),
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, 700000, other),
+            self._make_log(TRANSFER_TOPIC, self.SPLIT_RECIPIENT, 300000),
+        ]
+        with pytest.raises(CredentialReplayedError, match="Unbound split leg"):
+            self._push(logs)
+
+    def test_push_checks_sender_of_one_plain_split_only(self) -> None:
+        bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")
+        checked: list[str] = []
+
+        def validate_sender(validation: SenderValidation) -> bool:
+            checked.append(validation.sender)
+            return True
+
+        logs = [
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, 700000, bound),
+            *(self._make_log(TRANSFER_TOPIC, self.SPLIT_RECIPIENT, 300000) for _ in range(3)),
+        ]
+        matches = self._push(logs, source_address="0x" + "cd" * 20, validate_sender=validate_sender)
+        assert [m.kind for m in matches] == ["memo", "transfer"]
+        # The primary and the one split used, never the two unused splits.
+        assert len(checked) == 2
+
     def test_single_transfer_accepts_transfer_with_memo_log(self) -> None:
         """A memo-less single transfer accepts TransferWithMemo logs.
 
@@ -8234,6 +8330,40 @@ class TestHashCredentialSourceValidation:
     @property
     def _bound_memo(self) -> str:
         return encode_attribution(challenge_id="challenge-123", server_id="api.example.com")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("modes", [None, ["pull", "push"], ["push"]])
+    @pytest.mark.parametrize("signed_only", [False, True])
+    async def test_hash_rejected_when_challenge_sets_memo(self, modes, signed_only) -> None:
+        """A server memo can't bind a pushed transfer, whatever supportedModes says."""
+        receipt = {
+            "status": "0x1",
+            "from": self.SOURCE_ADDR,
+            "logs": [self._memo_log(self.SOURCE_ADDR, self._bound_memo)],
+        }
+        intent = self._intent(receipt)
+        request: dict = {
+            "amount": "1000",
+            "currency": self.CURRENCY,
+            "recipient": self.RECIPIENT,
+        }
+        details: dict = {"memo": "0x" + "de" * 32}
+        if modes is not None:
+            details["supportedModes"] = modes
+        signed = {**request, "methodDetails": details}
+        credential = make_credential(
+            payload={"type": "hash", "hash": "0xabc123"},
+            challenge_id="challenge-123",
+            realm="api.example.com",
+            request=_b64url_encode(json.dumps(signed)),
+            expires=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+            source=self._did(self.CHAIN_ID, self.SOURCE_ADDR),
+        )
+        with pytest.raises(
+            VerificationError,
+            match="Hash credentials are not supported for a challenge with a memo",
+        ):
+            await intent.verify(credential, request if signed_only else signed)
 
     # ---- parse unit tests ----
 
