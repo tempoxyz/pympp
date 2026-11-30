@@ -366,6 +366,14 @@ class Challenge:
         """
         if expires:
             _validate_expires(expires)
+        if meta is not None and (
+            not isinstance(meta, dict)
+            or any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in meta.items()
+            )
+        ):
+            raise ValueError("meta must be a dictionary of strings to strings")
         header = _canonical_credential_header(header)
         challenge_id = generate_challenge_id(
             secret_key=secret_key,
