@@ -13,7 +13,7 @@ authors = [
     {name = "Tempo"}
 ]
 license = {text = "MIT OR Apache-2.0"}
-keywords = ["mpp", "machine payments protocol", "http 402", "payments", "ai agents", "stablecoins"]
+keywords = ["mpp", "machine-payments-protocol", "machine-payments", "http", "402", "payments", "agents", "stablecoins"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "License :: OSI Approved :: Apache Software License",
