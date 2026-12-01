@@ -270,7 +270,7 @@ class _ScopeLock(asyncio.Lock):
         self._holder: asyncio.Task[Any] | None = None
 
     async def acquire(self) -> Literal[True]:
-        task = asyncio.current_task()
+        task = _current_task()
         if self.locked() and task is not None and self._holder is task:
             # The task holding the lock (such as across a deferred open, until its outcome
             # settles) would wait on itself forever: a request it makes before releasing it,
@@ -298,6 +298,18 @@ class _ScopeLock(asyncio.Lock):
     def _prune(self) -> None:
         if self._users == 0 and self._owner.get(self._key) is self:
             del self._owner[self._key]
+
+
+def _current_task() -> asyncio.Task[Any] | None:
+    """The running asyncio task, or None under another event loop (such as Trio).
+
+    asyncio.current_task raises without a running asyncio loop, while an uncontended
+    asyncio.Lock acquires without one.
+    """
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
 
 
 def store_lock(store: ChannelStore, key: str) -> asyncio.Lock:

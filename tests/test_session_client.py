@@ -1059,6 +1059,19 @@ class TestSessionMethod:
         )
         assert credential.source == f"did:pkh:eip155:{CHAIN_ID}:{ACCOUNT.address}"
 
+    def test_open_then_voucher_under_trio(self, fake_chain: Calls) -> None:
+        # The scope lock's same-task check needs no asyncio loop for uncontended requests.
+        trio = pytest.importorskip("trio")
+        method = SessionMethod(account=ACCOUNT)
+
+        async def main() -> list[dict[str, Any]]:
+            return [await pay(method, make_challenge(suggested_deposit="1000")), await pay(method)]
+
+        opened, voucher = trio.run(main)
+        assert (opened["action"], voucher["action"]) == ("open", "voucher")
+        assert voucher["cumulativeAmount"] == "200"
+        assert not store_lock(method.store, f"channel:{KEY}").locked()
+
     async def test_fee_payer_challenge_builds_sponsored_open(self, fake_chain: Calls) -> None:
         await pay(session(account=ACCOUNT), make_challenge(fee_payer=True))
         assert fake_chain["open"][0]["fee_payer"] is True
@@ -1566,8 +1579,10 @@ class TestDeferredOpen:
         attempt = PaymentAttempt()
         await pay(method, attempt=attempt)
         assert attempt.settle is not None
+        # asyncio.timeout keeps the request in this task (wait_for runs it in another on 3.11).
         with pytest.raises(RuntimeError, match="already held by this task"):
-            await asyncio.wait_for(pay(method), 5)
+            async with asyncio.timeout(5):
+                await pay(method)
         # Another task still waits for the open to settle.
         waiter = asyncio.ensure_future(pay(method))
         await asyncio.sleep(0)
