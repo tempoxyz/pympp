@@ -13,6 +13,7 @@ authors = [
     {name = "Tempo"}
 ]
 license = {text = "MIT OR Apache-2.0"}
+keywords = ["mpp", "machine payments protocol", "http 402", "payments", "ai agents", "stablecoins"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "License :: OSI Approved :: Apache Software License",
@@ -25,8 +26,10 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/tempoxyz/pympp"
-Documentation = "https://github.com/tempoxyz/pympp#readme"
+Homepage = "https://mpp.dev"
+Documentation = "https://mpp.dev/sdk/python"
+Repository = "https://github.com/tempoxyz/pympp"
+Changelog = "https://github.com/tempoxyz/pympp/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 tempo = [
