@@ -1016,7 +1016,8 @@ class TempoMethod:
         """Pick push or pull from the challenge's ``supportedModes`` (both when absent).
 
         As mppx, an explicit ``mode`` the challenge does not support fails, and a
-        local account prefers pull.
+        local account prefers pull. A challenge that sets ``methodDetails.memo``
+        is always paid by pull: servers refuse a pushed payment for it.
         """
         advertised = method_details.get("supportedModes") if is_dict(method_details) else None
         supported: list[ChargeMode] = (
@@ -1026,10 +1027,15 @@ class TempoMethod:
         )
         if not supported:
             raise ValueError("Challenge supportedModes names no known mode.")
+        server_memo = _has_server_memo(method_details)
         if self.mode is not None:
             if self.mode not in supported:
                 raise ValueError(f"Challenge does not support {self.mode} mode.")
+            if server_memo and self.mode == "push":
+                raise ValueError("Push mode is not supported for a challenge with a memo.")
             return self.mode
+        if server_memo and "pull" not in supported:
+            raise ValueError("Challenge has a memo but does not support pull mode.")
         return "pull" if "pull" in supported else supported[0]
 
     def transaction_hash(self, credential: Credential) -> str | None:
@@ -1457,6 +1463,10 @@ class TempoMethod:
         zone = self.zone
         details = challenge.request.get("methodDetails")
         if zone is None or not is_dict(details) or details.get("zones") is None:
+            return None
+        # A Zone withdrawal is a push payment, which servers refuse for a challenge
+        # with a memo.
+        if _has_server_memo(details):
             return None
         # Parsed with the server's schema: a malformed field (such as an unknown
         # mode) fails the whole request there, so it is refused here rather than
@@ -2914,6 +2924,15 @@ def _challenge_chain_id(request: dict[str, Any]) -> int | None:
         return int(chain_id)
     except (TypeError, ValueError):
         return None
+
+
+def _has_server_memo(method_details: Any) -> bool:
+    """Return whether a challenge's ``methodDetails`` sets a server ``memo``.
+
+    Every payer of the route shares that memo, so it can't bind a pushed transfer
+    to the client that claims it: servers refuse push for such a challenge.
+    """
+    return is_dict(method_details) and method_details.get("memo") is not None
 
 
 def _parse_max_atomic_amount(value: int | str) -> int:

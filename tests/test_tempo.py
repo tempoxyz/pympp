@@ -8005,6 +8005,20 @@ class TestSplitLogMemoStrictness:
         with pytest.raises(CredentialReplayedError, match="Unbound split leg"):
             self._push(logs)
 
+    def test_push_counts_split_matched_by_its_fixed_memo(self) -> None:
+        """A split's configured memo still pays it in a push payment."""
+        bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")
+        fixed = "0x" + "dd" * 32
+        request = self._split_request()
+        assert request.methodDetails.splits is not None
+        request.methodDetails.splits[0].memo = fixed
+        logs = [
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.SPLIT_RECIPIENT, 300000, fixed),
+            self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, 700000, bound),
+        ]
+        matches = self._push(logs, request)
+        assert sorted(m.memo for m in matches) == sorted([bound, fixed])
+
     def test_push_checks_sender_of_one_plain_split_only(self) -> None:
         bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")
         checked: list[str] = []
