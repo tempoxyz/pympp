@@ -809,6 +809,25 @@ def _match_machine_token_route(
     )
 
 
+def _has_server_memo(request: Mapping[str, Any], credential: Credential) -> bool:
+    """Return whether the route's request or the Challenge's sets ``methodDetails.memo``.
+
+    The request the Challenge signed can differ from the route's current one.
+    """
+    from mpp._parsing import ParseError, _b64_decode
+
+    requests: list[Mapping[str, Any]] = [request]
+    try:
+        requests.append(_b64_decode(credential.challenge.request))
+    except ParseError:
+        pass
+    for candidate in requests:
+        details = candidate.get("methodDetails")
+        if is_dict(details) and details.get("memo") is not None:
+            return True
+    return False
+
+
 def _settlement_senders(request: ChargeRequest) -> tuple[str, ...]:
     """Contracts trusted to send a charge's transfer on behalf of the transaction sender."""
     if not request.methodDetails.machineTokenEnabled:
@@ -1185,6 +1204,12 @@ class ChargeIntent:
                 raise VerificationError(
                     "Transaction credentials are not supported for this challenge."
                 )
+        # A server memo is shared by every payer of a route, so it can't bind a pushed
+        # transfer to the client that claims it (mppx), whatever supportedModes says.
+        if isinstance(payload, HashCredentialPayload) and _has_server_memo(request, credential):
+            raise VerificationError(
+                "Hash credentials are not supported for a challenge with a memo."
+            )
         # A Zone withdrawal's sender is encrypted, so nothing binds a claimed payer
         # identity to it: refuse one rather than pass it on unverified.
         if isinstance(payload, ZoneCredentialPayload) and credential.source:
@@ -1795,6 +1820,7 @@ class ChargeIntent:
             source=source,
             source_address=source_address,
             validate_sender=self._validate_sender,
+            push=True,
         )
 
         senders = {matched_log.sender for matched_log in matched_logs}
@@ -1808,6 +1834,7 @@ class ChargeIntent:
         matched_logs: list[MatchedTransferLog],
         challenge_id: str,
         realm: str,
+        is_bound: Callable[[str], bool] | None = None,
     ) -> None:
         """Require a challenge-bound memo and reject conflicting attribution.
 
@@ -1817,18 +1844,17 @@ class ChargeIntent:
         transfers and non-MPP memos remain allowed. A fixed split memo cannot
         exempt a transfer that is attributed to another challenge.
         """
-        from mpp.methods.tempo._attribution import (
-            is_mpp_memo,
-            verify_challenge_binding,
-            verify_server,
-        )
+        from mpp.methods.tempo._attribution import bound_memo_matcher, is_mpp_memo
 
         bound = False
         for matched_log in matched_logs:
             memo = matched_log.memo if matched_log.kind == "memo" else None
             if memo is None or not is_mpp_memo(memo):
                 continue
-            if not verify_server(memo, realm) or not verify_challenge_binding(memo, challenge_id):
+            # Hash the expected realm and challenge ID once, on the first attribution memo.
+            if is_bound is None:
+                is_bound = bound_memo_matcher(challenge_id, realm)
+            if not is_bound(memo):
                 raise CredentialReplayedError("memo is not bound to this challenge")
             bound = True
         if not bound:
@@ -1979,7 +2005,18 @@ class ChargeIntent:
         source: str | None = None,
         source_address: str | None = None,
         validate_sender: ValidateSender | None = None,
+        push: bool = False,
     ) -> list[MatchedTransferLog]:
+        """Match the receipt's transfers to the request and check their attribution.
+
+        With ``push`` (hash credentials), the primary transfer must carry this
+        challenge's attribution memo, and transfers carrying another challenge's
+        attribution memo are skipped rather than matched, as in mppx.
+        """
+        from mpp.methods.tempo._attribution import bound_memo_matcher, is_mpp_memo
+
+        # Hash the expected realm and challenge ID once per verification.
+        bound_memo = bound_memo_matcher(challenge_id, realm)
         if receipt_data.get("status") == "0x0":
             raise _TransactionReverted("Transaction reverted")
         if receipt_data.get("status") != "0x1":
@@ -1994,9 +2031,9 @@ class ChargeIntent:
             expected_sender=expected_sender,
             source=source,
             validate_sender=validate_sender,
-            challenge_id=challenge_id,
-            realm=realm,
+            is_bound=bound_memo,
             settlement_senders=_settlement_senders(request),
+            push=push,
         )
         if not matched_logs:
             raise VerificationError(
@@ -2007,23 +2044,14 @@ class ChargeIntent:
             matched_logs,
             challenge_id=challenge_id,
             realm=realm,
+            is_bound=bound_memo,
         )
 
         # A neutral leg cannot be assigned to one of several challenges in a
         # batched receipt. Require every leg to be bound in that case, so two
         # charges cannot share a single plain or fixed-memo transfer.
-        from mpp.methods.tempo._attribution import (
-            is_mpp_memo,
-            verify_challenge_binding,
-            verify_server,
-        )
-
         def is_bound(memo: str | None) -> bool:
-            return (
-                memo is not None
-                and verify_server(memo, realm)
-                and verify_challenge_binding(memo, challenge_id)
-            )
+            return memo is not None and bound_memo(memo)
 
         if any(not is_bound(log.memo) for log in matched_logs):
             for log in receipt_data.get("logs", []):
@@ -2137,30 +2165,29 @@ class ChargeIntent:
         expected_sender: str | None = None,
         source: str | None = None,
         validate_sender: ValidateSender | None = None,
-        challenge_id: str | None = None,
-        realm: str | None = None,
+        is_bound: Callable[[str], bool] | None = None,
         settlement_senders: tuple[str, ...] = (),
+        push: bool = False,
     ) -> list[MatchedTransferLog]:
         """Check if receipt contains matching Transfer or TransferWithMemo logs.
 
-        Returns the payment legs. Empty list means no match. With
-        ``challenge_id`` and ``realm``, legs bound to this challenge are chosen
-        over interchangeable logs, so unrelated transfers in the same
-        transaction (e.g. a batched payment for another challenge) are not
-        mistaken for this payment.
+        Returns the payment legs. Empty list means no match. With ``is_bound``
+        (this challenge's attribution memo matcher), legs bound to this
+        challenge are chosen over interchangeable logs, so unrelated transfers
+        in the same transaction (e.g. a batched payment for another challenge)
+        are not mistaken for this payment.
+
+        With ``push`` (hash credentials), as in mppx, the primary transfer must
+        carry this challenge's attribution memo, and a split without a fixed memo
+        never counts a transfer carrying another challenge's attribution memo.
         """
+        from mpp.methods.tempo._attribution import is_mpp_memo
 
-        def is_bound(memo: str) -> bool:
-            if challenge_id is None or realm is None:
-                return False
-            from mpp.methods.tempo._attribution import verify_challenge_binding, verify_server
-
-            return verify_server(memo, realm) and verify_challenge_binding(memo, challenge_id)
+        def bound(memo: str) -> bool:
+            return is_bound is not None and is_bound(memo)
 
         def is_foreign(memo: str) -> bool:
-            from mpp.methods.tempo._attribution import is_mpp_memo
-
-            return challenge_id is not None and is_mpp_memo(memo) and not is_bound(memo)
+            return is_bound is not None and is_mpp_memo(memo) and not bound(memo)
 
         expected = get_transfers(
             int(request.amount),
@@ -2187,12 +2214,17 @@ class ChargeIntent:
             bound_matches = [
                 match
                 for match in matches
-                if match.kind == "memo" and match.memo is not None and is_bound(match.memo)
+                if match.kind == "memo" and match.memo is not None and bound(match.memo)
             ]
             return bound_matches or matches
 
-        # Multi-transfer: order-insensitive matching
-        sorted_expected = sorted(expected, key=lambda t: 0 if t.memo else 1)
+        # Multi-transfer: order-insensitive matching. The primary comes first; a
+        # push payment's primary must carry this challenge's memo, so match it, like
+        # fixed-memo splits, before the wildcards that could consume its log.
+        sorted_expected = sorted(
+            enumerate(expected),
+            key=lambda item: 0 if item[1].memo or (push and item[0] == 0) else 1,
+        )
         logs: list[Any] = receipt.get("logs", [])
         indexed_logs = list(enumerate(logs))
         # TIP-20 emits Transfer and TransferWithMemo for one movement. Pair by
@@ -2240,7 +2272,7 @@ class ChargeIntent:
             memo = topics[3]
             if not isinstance(memo, str):
                 return 1
-            if is_bound(memo):
+            if bound(memo):
                 return 0
             if is_foreign(memo):
                 return 3
@@ -2250,8 +2282,12 @@ class ChargeIntent:
         used_logs: set[int] = set()
         all_matches: list[MatchedTransferLog] = []
 
-        for transfer in sorted_expected:
+        for transfer_index, transfer in sorted_expected:
+            require_bound = push and transfer_index == 0
             found = False
+            # A log with this transfer's recipient and amount whose memo is not
+            # bound to this challenge, which a push payment can't count.
+            unbound = False
             for log_idx, log in indexed_logs:
                 if log_idx in used_logs:
                     continue
@@ -2312,7 +2348,18 @@ class ChargeIntent:
                         if len(data) < 66:
                             continue
                         log_amount = int(data[2:66], 16)
-                        if log_amount == transfer.amount and self._sender_authorized(
+                        if log_amount != transfer.amount:
+                            continue
+                        # Another challenge's attribution memo never counts toward
+                        # this push payment, and its primary needs this challenge's.
+                        if (
+                            push
+                            and not bound(topics[3])
+                            and (require_bound or is_mpp_memo(topics[3]))
+                        ):
+                            unbound = True
+                            continue
+                        if self._sender_authorized(
                             from_addr,
                             expected_sender,
                             source,
@@ -2334,7 +2381,12 @@ class ChargeIntent:
                         if len(data) < 66:
                             continue
                         log_amount = int(data, 16)
-                        if log_amount == transfer.amount and self._sender_authorized(
+                        if log_amount != transfer.amount:
+                            continue
+                        if require_bound:
+                            unbound = True
+                            continue
+                        if self._sender_authorized(
                             from_addr,
                             expected_sender,
                             source,
@@ -2353,6 +2405,8 @@ class ChargeIntent:
                             break
 
             if not found:
+                if unbound:
+                    raise CredentialReplayedError("memo is not bound to this challenge")
                 return []
 
         return all_matches

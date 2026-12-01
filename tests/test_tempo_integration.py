@@ -462,7 +462,7 @@ class TestChargeIntegration:
             "currency": currency,
             "recipient": funded_recipient.address,
             "expires": expires,
-            "methodDetails": {"memo": memo, "chainId": chain_id},
+            "methodDetails": {"chainId": chain_id},
         }
         with pytest.raises(VerificationError, match="memo is not bound to this challenge"):
             await charge_intent.verify(credential, server_request)

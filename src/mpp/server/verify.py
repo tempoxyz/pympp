@@ -174,6 +174,9 @@ async def verify_or_challenge(
             f"Invalid payment method name {method_name!r}: use lowercase letters only (a-z)."
         )
     request = transform_units(request)
+    if method_name == "tempo" and intent.name == "charge":
+        # Issued and matched alike, so a Challenge never offers push for a server memo.
+        request = dict(_offer_pull_for_server_memo(request))
 
     # A direct intent left to fall back to an in-memory replay store would only fail
     # once a Credential arrives, after a payer may have paid on-chain. Refuse before
@@ -518,6 +521,42 @@ def _create_challenge(
         meta=issued_meta,
         header=header,
     )
+
+
+def _offer_pull_for_server_memo(request: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return a charge request that offers no push when it sets ``methodDetails.memo``.
+
+    Every payer of the route shares a server memo, so it can't bind a pushed
+    transfer to the client that claims it: the charge spec has servers leave push
+    out of ``supportedModes`` for such a request and reject hash credentials.
+    Absent modes become ``["pull"]``. Zero amounts (paid with a proof) and
+    requests without a memo are returned unchanged.
+
+    Raises:
+        ValueError: If the request sets a memo and offers no pull mode.
+    """
+    details = request.get("methodDetails")
+    if not is_dict(details) or details.get("memo") is None:
+        return request
+    try:
+        if int(request.get("amount", 0)) <= 0:
+            return request
+    except (TypeError, ValueError):
+        return request
+    modes = details.get("supportedModes")
+    if modes is None:
+        offered: list[Any] = ["pull"]
+    elif is_list(modes):
+        offered = [mode for mode in modes if mode != "push"]
+    else:
+        return request
+    if "pull" not in offered:
+        raise ValueError(
+            "A Tempo charge with a memo can't be paid by push: include pull in supportedModes"
+        )
+    if offered == modes:
+        return request
+    return {**request, "methodDetails": {**details, "supportedModes": offered}}
 
 
 def _assert_sponsored_challenge_lifetime(request: dict[str, Any], expires: str) -> None:

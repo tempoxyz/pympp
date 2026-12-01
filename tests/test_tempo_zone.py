@@ -1831,6 +1831,16 @@ class TestClientZoneCoverage:
         assert await method._zone_payment(bare, MODERATO) is None  # pyright: ignore[reportPrivateUsage]
 
     @pytest.mark.asyncio
+    async def test_pays_on_tempo_when_the_challenge_sets_a_memo(self) -> None:
+        """A Zone withdrawal is a push payment, which a server memo rules out."""
+        method = payer_method(used_zone())
+        issued = await zone_challenge([3])
+        details = {**issued.request["methodDetails"], "memo": "0x" + "ab" * 32}
+        with_memo = replace(issued, request={**issued.request, "methodDetails": details})
+        assert await method._zone_payment(with_memo, MODERATO) is None  # pyright: ignore[reportPrivateUsage]
+        assert await method._zone_payment(issued, MODERATO) == 3  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.asyncio
     async def test_requires_an_account(self) -> None:
         method = payer_method(scripted_zone([]))
         method.account = None

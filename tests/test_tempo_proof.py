@@ -665,6 +665,118 @@ class TestPushSafety:
         # A zero amount pays with a proof, whatever the modes.
         assert method.can_handle_challenge(_challenge("0", **details))
 
+    @pytest.mark.parametrize(
+        ("mode", "details", "resolved"),
+        [
+            (None, {}, "pull"),
+            (None, {"supportedModes": ["push", "pull"]}, "pull"),
+            (None, {"supportedModes": ["push"]}, None),
+            ("pull", {}, "pull"),
+            ("push", {}, None),
+            ("push", {"supportedModes": ["push", "pull"]}, None),
+        ],
+    )
+    def test_challenge_with_memo_is_paid_by_pull(
+        self, mode: Any, details: dict, resolved: str | None
+    ) -> None:
+        """Servers refuse a pushed payment for a server memo, so the client never pushes one."""
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, mode=mode)
+        memo_details = {**details, "memo": "0x" + "ab" * 32}
+        offer = _challenge("1000", **memo_details)
+        assert method.can_handle_challenge(offer) is (resolved is not None)
+        if resolved is None:
+            with pytest.raises(ValueError, match="memo"):
+                method._resolve_mode(offer.request["methodDetails"])  # pyright: ignore[reportPrivateUsage]
+        else:
+            assert method._resolve_mode(offer.request["methodDetails"]) == resolved  # pyright: ignore[reportPrivateUsage]
+        # A zero amount pays with a proof, whatever the memo.
+        assert method.can_handle_challenge(_challenge("0", **memo_details))
+
+    @pytest.mark.parametrize(
+        ("modes", "offered"),
+        [(None, ["pull"]), (["pull", "push"], ["pull"]), (["pull"], ["pull"])],
+    )
+    async def test_server_never_offers_push_for_a_memo(
+        self, modes: list[str] | None, offered: list[str]
+    ) -> None:
+        """A Challenge with a server memo is issued, and matched, without push."""
+        from mpp import Credential, Receipt
+        from mpp.server.verify import verify_or_challenge
+
+        seen: list[dict[str, Any]] = []
+
+        class Paid:
+            name = "charge"
+
+            async def verify(self, credential: Credential, request: dict[str, Any]) -> Receipt:
+                seen.append(request)
+                return Receipt.success("0x" + "cd" * 32)
+
+        details: dict[str, Any] = {"chainId": CHAIN, "memo": "0x" + "ab" * 32}
+        if modes is not None:
+            details["supportedModes"] = modes
+        options: dict[str, Any] = {
+            "intent": Paid(),
+            "request": {**_request("1000"), "methodDetails": details},
+            "realm": REALM,
+            "secret_key": "test-secret",
+        }
+        issued = await verify_or_challenge(authorization=None, **options)
+        assert isinstance(issued, Challenge)
+        assert issued.request["methodDetails"]["supportedModes"] == offered
+        credential = Credential(
+            challenge=issued.to_echo(), payload={"type": "transaction", "signature": "0x00"}
+        )
+        paid = await verify_or_challenge(authorization=credential.to_authorization(), **options)
+        assert isinstance(paid, tuple)
+        assert seen[0]["methodDetails"]["supportedModes"] == offered
+
+    @pytest.mark.parametrize(
+        ("amount", "details"),
+        [("1000", {}), ("0", {"memo": "0x" + "ab" * 32})],
+    )
+    async def test_server_keeps_modes_without_a_memo_or_amount(
+        self, amount: str, details: dict
+    ) -> None:
+        from mpp.server.verify import verify_or_challenge
+
+        request = _request(amount, supportedModes=["push"], **details)
+        issued = await verify_or_challenge(
+            authorization=None,
+            intent=ChargeIntent(rpc_url="https://rpc.test", store=MemoryStore()),
+            request=request,
+            realm=REALM,
+            secret_key="test-secret",
+        )
+        assert isinstance(issued, Challenge)
+        assert issued.request == request
+
+    async def test_server_refuses_a_push_only_memo_charge(self) -> None:
+        from mpp.server.verify import verify_or_challenge
+
+        with pytest.raises(ValueError, match="memo can't be paid by push"):
+            await verify_or_challenge(
+                authorization=None,
+                intent=ChargeIntent(rpc_url="https://rpc.test", store=MemoryStore()),
+                request=_request("1000", memo="0x" + "ab" * 32, supportedModes=["push"]),
+                realm=REALM,
+                secret_key="test-secret",
+            )
+
+    async def test_explicit_push_refuses_challenge_with_memo_before_broadcast(self) -> None:
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, mode="push")
+        offer = _challenge("1000", memo="0x" + "ab" * 32)
+        with (
+            patch.object(method, "_build_tempo_transfer", new=AsyncMock()) as build,
+            patch("mpp.methods.tempo.client._send_raw_transaction_sync", new=AsyncMock()) as send,
+            pytest.raises(
+                ValueError, match="Push mode is not supported for a challenge with a memo"
+            ),
+        ):
+            await method.create_credential(offer)
+        build.assert_not_called()
+        send.assert_not_called()
+
 
 class TestZeroAmountSplits:
     def test_routes_reject_splits_that_leave_nothing(self) -> None:
