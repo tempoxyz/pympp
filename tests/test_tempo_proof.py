@@ -763,9 +763,12 @@ class TestPushSafety:
                 secret_key="test-secret",
             )
 
-    async def test_explicit_push_refuses_challenge_with_memo_before_broadcast(self) -> None:
+    @pytest.mark.parametrize("details", [{}, {"supportedModes": ["pull"]}])
+    async def test_explicit_push_refuses_challenge_with_memo_before_broadcast(
+        self, details: dict
+    ) -> None:
         method = _tempo_method(account=ROOT, chain_id=CHAIN, mode="push")
-        offer = _challenge("1000", memo="0x" + "ab" * 32)
+        offer = _challenge("1000", memo="0x" + "ab" * 32, **details)
         with (
             patch.object(method, "_build_tempo_transfer", new=AsyncMock()) as build,
             patch("mpp.methods.tempo.client._send_raw_transaction_sync", new=AsyncMock()) as send,
