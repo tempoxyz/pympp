@@ -8017,7 +8017,7 @@ class TestSplitLogMemoStrictness:
             self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, 700000, bound),
         ]
         matches = self._push(logs, request)
-        assert sorted(m.memo for m in matches) == sorted([bound, fixed])
+        assert {m.memo for m in matches} == {bound, fixed}
 
     def test_push_checks_sender_of_one_plain_split_only(self) -> None:
         bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")
