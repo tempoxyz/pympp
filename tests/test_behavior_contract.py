@@ -548,6 +548,22 @@ class TestFailureResponses:
 
 
 class TestComposedOffers:
+    @pytest.mark.parametrize(
+        ("accept", "expected"),
+        [
+            ("first/charge;q=0.5, second/charge", ["second", "first"]),
+            ("second/charge, first/charge;q=0", ["second"]),
+            ("first/charge;q=0, second/charge;q=0", ["first", "second"]),
+        ],
+    )
+    async def test_offers_follow_accept_payment(self, accept: str, expected: list[str]) -> None:
+        server = make_server(ContractMethod("first"), ContractMethod("second"))
+        application = app({"/paid": server.charge(amount="1")})
+        async with http(application) as c:
+            response = await c.get("/paid", headers={"Accept-Payment": accept})
+        assert response.status_code == 402
+        assert [offer.method for offer in offers(response)] == expected
+
     async def test_offers_follow_entry_order_and_server_preference_wins(self) -> None:
         first, second = ContractMethod("first"), ContractMethod("second")
         server = make_server(first, second)

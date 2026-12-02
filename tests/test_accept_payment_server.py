@@ -1,0 +1,33 @@
+"""Server Accept-Payment negotiation of composed routes (mppx AcceptPayment.rank)."""
+
+from __future__ import annotations
+
+import pytest
+
+from mpp.server._accept_payment import negotiate  # pyright: ignore[reportPrivateUsage]
+
+OFFERS = [("conformance", "charge"), ("tempo", "charge"), ("tempo", "session")]
+
+
+def keys(header: str | None) -> list[tuple[str, str]]:
+    return negotiate(header, OFFERS, lambda offer: offer)
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        (None, OFFERS),
+        ("", OFFERS),
+        ("conformance/charge;q=0.5, tempo/charge", [OFFERS[1], OFFERS[0]]),
+        ("tempo/charge, conformance/charge;q=0", [OFFERS[1]]),
+        ("tempo/*, tempo/session;q=0", [OFFERS[1]]),
+        ("*/*;q=0.1, tempo/session", [OFFERS[2], OFFERS[0], OFFERS[1]]),
+        ("other/charge", OFFERS),
+        ("tempo/charge;q=0, */*;q=0", OFFERS),
+        ("not a header", OFFERS),
+        ("tempo/charge;q=2", OFFERS),
+        ("Tempo/charge", OFFERS),
+    ],
+)
+def test_negotiate(header: str | None, expected: list[tuple[str, str]]) -> None:
+    assert keys(header) == expected

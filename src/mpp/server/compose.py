@@ -29,6 +29,7 @@ from mpp.errors import (
 from mpp.events import PAYMENT_FAILED
 from mpp.identity import _EMPTY_ROUTE, PaymentCheck, PaymentCheckInput, Rejected, Results, Route
 from mpp.identity import _requirements as identity_requirements
+from mpp.server._accept_payment import negotiate
 from mpp.server._identity import (
     PAYER_MISMATCH,
     PAYER_UNKNOWN,
@@ -774,6 +775,13 @@ class ComposedHandler:
                 call.settled = prepared_offer
                 return result
             challenges.append(result)
+        if self._composed:
+            # Like mppx's compose, offers follow the client's Accept-Payment preferences.
+            challenges = negotiate(
+                request.headers.get("Accept-Payment"),
+                challenges,
+                lambda challenge: (challenge.method, challenge.intent),
+            )
         if siwx_error is not None and challenges:
             # Report the rejected proof like a rejected Payment credential, as mppx does.
             reporter = next(offer for offer in advertised if _siwx_offer(offer) is not None)
