@@ -7,7 +7,7 @@ import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 import rfc8785
 
@@ -185,6 +185,25 @@ async def verify_or_challenge(
     )
 
 
+_E = TypeVar("_E", bound=BaseException)
+
+
+def _without_tracebacks(error: _E) -> _E:
+    """Drop the tracebacks of an error and the errors it chains, and return it.
+
+    A traceback holds the frames that raised it, including the verifier's, which hold the
+    request body and the list the error is recorded in. Kept past the request, that cycle
+    would hold the body until the cyclic garbage collector runs.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current.__traceback__ = None
+        current = current.__cause__ or current.__context__
+    return error
+
+
 async def _verify_or_challenge(
     *,
     authorization: str | None,
@@ -257,9 +276,9 @@ async def _verify_or_challenge(
         # Preserve the existing challenge-on-failure flow while giving hooks a
         # typed reason for why the submitted credential was rejected.
         challenge = await new_challenge()
-        if rejections is not None:
-            rejections.append(error)
         await emit_failure(error, challenge, credential)
+        if rejections is not None:
+            rejections.append(_without_tracebacks(error))
         return challenge
 
     async def emit_failure(
