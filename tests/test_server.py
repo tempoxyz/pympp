@@ -194,7 +194,7 @@ class TestVerifyOrChallenge:
         )
 
         assert isinstance(result, Challenge)
-        assert result.digest == BodyDigest.compute(body)
+        assert result.digest == BodyDigest.compute_byte_sequence(body)
 
     @pytest.mark.asyncio
     async def test_verifies_matching_body_digest(self) -> None:
@@ -1234,7 +1234,7 @@ class TestPay:
             else challenge_result.headers
         )
         challenge = Challenge.from_www_authenticate(headers["WWW-Authenticate"])
-        assert challenge.digest == BodyDigest.compute(original_body)
+        assert challenge.digest == BodyDigest.compute_byte_sequence(original_body)
 
         credential = Credential(challenge=challenge.to_echo(), payload={"hash": "0xabc"})
 
@@ -1253,7 +1253,7 @@ class TestPay:
             assert isinstance(result, dict)
             assert result["status"] == 402
         replacement = challenge_from_402(result)
-        assert replacement.digest == BodyDigest.compute(b'{"query":"tampered"}')
+        assert replacement.digest == BodyDigest.compute_byte_sequence(b'{"query":"tampered"}')
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1276,7 +1276,7 @@ class TestPay:
 
         challenge_result = await handler(MockRequest())
         challenge = challenge_from_402(challenge_result)
-        assert challenge.digest == BodyDigest.compute(body_value)
+        assert challenge.digest == BodyDigest.compute_byte_sequence(body_value)
 
         credential = Credential(challenge=challenge.to_echo(), payload={"hash": "0xabc"})
 
@@ -1642,7 +1642,7 @@ class TestMppPay:
             else challenge_result.headers
         )
         challenge = Challenge.from_www_authenticate(headers["WWW-Authenticate"])
-        assert challenge.digest == BodyDigest.compute(original_body)
+        assert challenge.digest == BodyDigest.compute_byte_sequence(original_body)
 
         credential = Credential(challenge=challenge.to_echo(), payload={"hash": "0xabc"})
 
@@ -1667,7 +1667,7 @@ class TestMppPay:
         body = b'{"query":"paid"}'
 
         issued = challenge(await server.charge(amount="0.50", body=body)(http_request()))
-        assert issued.digest == BodyDigest.compute(body)
+        assert issued.digest == BodyDigest.compute_byte_sequence(body)
 
         credential = Credential(challenge=issued.to_echo(), payload={"hash": "0xabc"})
 
@@ -1703,7 +1703,7 @@ class TestMppPay:
 
         challenge_result = await handler(MockRequest())
         challenge = challenge_from_402(challenge_result)
-        assert challenge.digest == BodyDigest.compute(body_value)
+        assert challenge.digest == BodyDigest.compute_byte_sequence(body_value)
 
         credential = Credential(challenge=challenge.to_echo(), payload={"hash": "0xabc"})
 

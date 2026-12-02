@@ -89,11 +89,14 @@ class HandlerFactory:
         """Configure the offers of this factory's methods for a route.
 
         Engine options: ``description``, ``meta`` (opaque challenge metadata),
-        ``expires`` or ``expires_in``, and ``body`` (bytes, string or JSON-like dict, or a
-        callable receiving the :class:`~mpp.server.Request`, bound as a digest). Every
-        other option is method input, merged over the method's ``defaults``.
+        ``expires`` or ``expires_in``, ``body`` (bytes, string or JSON-like dict, or a
+        callable receiving the :class:`~mpp.server.Request`, bound as a digest), and
+        ``digest=True``, which binds each Challenge to the request's own body and accepts a
+        Credential only with that body (requests without a body get no digest), like mppx's
+        ``digest`` route option. Every other option, including a non-boolean ``digest``, is
+        method input, merged over the method's ``defaults``.
         """
-        options = _validate_options(options)
+        options = _validate_options(_digest_option(options))
         identity = Route.of(options.pop("identity", None))
         methods = _select(self.methods, options)
         for method in methods:
@@ -108,6 +111,25 @@ class HandlerFactory:
             ],
             composed=composed,
         )
+
+
+def _request_body(request: Request) -> bytes | None:
+    """The request's own body, bound by a route's ``digest=True`` option."""
+    return request.body or None
+
+
+def _digest_option(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Turn a boolean ``digest`` route option into the ``body`` it binds."""
+    options = dict(options)
+    digest = options.get("digest")
+    if not isinstance(digest, bool):
+        return options
+    del options["digest"]
+    if digest:
+        if options.get("body") is not None:
+            raise ValueError("digest=True and body cannot both be set")
+        options["body"] = _request_body
+    return options
 
 
 def _check_identity(server: Mpp, methods: Sequence[ServerMethod], identity: Route) -> None:
