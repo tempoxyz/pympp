@@ -522,6 +522,24 @@ async def test_the_account_that_paid_must_be_the_one_the_check_vetted(
         code, rejected, body, _ = rejection(result)
         assert (code, body) == (403, rejected_with)
         assert rejected is not None and rejected.stage == "payment"
+        # The method settled before the payer check, so the 403 must not say it did not.
+        assert recorder.settled == 1
+        assert isinstance(result, PaymentRequired)
+        assert json.loads(result.challenge.body or b"")["detail"] == rejected_with
+
+
+async def test_a_forbidden_identity_drops_headers_describing_the_replaced_reason() -> None:
+    from mpp.identity import forbidden
+    from mpp.server._identity import IdentityRejectedError
+
+    rejected = forbidden(
+        "blocked key",
+        headers=[("Content-Length", "11"), ("Content-Digest", "sha-256=:x:"), ("X-Trace", "1")],
+    )
+    response = IdentityRejectedError("request", rejected).response
+    assert response.headers.get("content-length") is None
+    assert response.headers.get("content-digest") is None
+    assert response.headers.get("x-trace") == "1"
 
 
 def test_a_payment_check_reading_authorization_needs_requires_auth() -> None:
