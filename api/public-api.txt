@@ -187,6 +187,7 @@ module mpp.errors
         details: dict[str, Any] | None = None
         retry_challenge: Any | None = None
         type: str = 'https://paymentauth.org/problems/payment-error'
+        property retry_after: int | None
         def to_problem_details(self, challenge_id: str | None = None) -> dict[str, Any]
     class PaymentOutcomeUnknownError(mpp.errors.PaymentError, RuntimeError)
         def __init__(self, challenge: Any, cause: BaseException, *, credential: Any = None, request: Any = None, transaction_hash: str | None = None) -> None
@@ -223,7 +224,7 @@ module mpp.errors
         title = 'Invalid Challenge'
         type = 'https://paymentauth.org/problems/invalid-challenge'
     class VerificationFailedError(mpp.errors.PaymentError)
-        def __init__(self, reason: str | None = None, *, details: dict[str, Any] | None = None) -> None
+        def __init__(self, reason: str | None = None, *, details: dict[str, Any] | None = None, retry_after: float | None = None) -> None
         title = 'Verification Failed'
         type = 'https://paymentauth.org/problems/verification-failed'
     class InternalPaymentError(mpp.errors.PaymentError)
@@ -259,7 +260,7 @@ module mpp.errors
         title = 'Payment Action Required'
         type = 'https://paymentauth.org/problems/payment-action-required'
     class VerificationError(mpp.errors.VerificationFailedError)
-        def __init__(self, message: str = 'Payment verification failed.', *, details: dict[str, Any] | None = None) -> None
+        def __init__(self, message: str = 'Payment verification failed.', *, details: dict[str, Any] | None = None, retry_after: float | None = None) -> None
         title = 'Verification Failed'
         type = 'https://paymentauth.org/problems/verification-failed'
     class PaymentSimulationError(mpp.errors.VerificationError)

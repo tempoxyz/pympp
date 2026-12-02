@@ -6,6 +6,7 @@ for structured error responses.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from typing import Any, Literal
@@ -63,6 +64,25 @@ class PaymentError(Exception):
             cls.title = _to_title(cls.__name__)
 
     type: str = f"{_BASE_URI}/payment-error"
+
+    _retry_after: int | None = None
+
+    @property
+    def retry_after(self) -> int | None:
+        """Seconds after which the client may retry, sent as the HTTP ``Retry-After`` header
+        on the response that carries this error, as mppx's ``retryAfter`` is. ``None`` sends
+        no header. It is never a problem details member.
+
+        Setting it rounds up to whole, non-negative seconds (RFC 9110); ``None``, NaN or
+        infinity clear it.
+        """
+        return self._retry_after
+
+    @retry_after.setter
+    def retry_after(self, value: float | None) -> None:
+        self._retry_after = (
+            max(0, math.ceil(value)) if value is not None and math.isfinite(value) else None
+        )
 
     def to_problem_details(self, challenge_id: str | None = None) -> dict[str, Any]:
         """Convert to RFC 9457 Problem Details format."""
@@ -293,12 +313,16 @@ class VerificationFailedError(PaymentError):
         reason: str | None = None,
         *,
         details: dict[str, Any] | None = None,
+        retry_after: float | None = None,
     ) -> None:
+        """``retry_after`` is the seconds after which the client may retry when the failure is
+        temporary (such as a settlement still in progress), sent as ``Retry-After``."""
         msg = (
             f"Payment verification failed: {reason}." if reason else "Payment verification failed."
         )
         super().__init__(msg)
         self.details = details
+        self.retry_after = retry_after
 
 
 class InternalPaymentError(PaymentError):
@@ -401,9 +425,12 @@ class VerificationError(VerificationFailedError):
         message: str = "Payment verification failed.",
         *,
         details: dict[str, Any] | None = None,
+        retry_after: float | None = None,
     ) -> None:
+        """``retry_after`` is as for :class:`VerificationFailedError`."""
         PaymentError.__init__(self, message)
         self.details = details
+        self.retry_after = retry_after
 
 
 class PaymentSimulationError(VerificationError):

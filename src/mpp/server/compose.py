@@ -573,13 +573,16 @@ class ComposedHandler:
                     self._challenge_response(request, (error.retry_challenge,), error, call)
                 )
             if error.status == 403:
+                headers = {
+                    "Cache-Control": "no-store",
+                    "Content-Type": "application/problem+json",
+                }
+                if error.retry_after is not None:
+                    headers["Retry-After"] = str(error.retry_after)
                 return PaymentRequired(
                     Response(
                         status=error.status,
-                        headers={
-                            "Cache-Control": "no-store",
-                            "Content-Type": "application/problem+json",
-                        },
+                        headers=headers,
                         body=json.dumps(error.to_problem_details()),
                     )
                 )
@@ -679,6 +682,9 @@ class ComposedHandler:
             for challenge in challenges
         ]
         headers += [("Cache-Control", "no-store"), ("Content-Type", "application/problem+json")]
+        # Tells the client when it may retry a temporary failure (core spec, Retry Behavior).
+        if problem.retry_after is not None:
+            headers.append(("Retry-After", str(problem.retry_after)))
         # Matched by terms, not request: a retained session Challenge may carry an older
         # request, and offers with the same terms share their payment check.
         requirements = identity_requirements.merge(
