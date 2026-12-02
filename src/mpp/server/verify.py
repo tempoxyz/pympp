@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -81,7 +81,7 @@ async def verify_or_challenge(
     intent: Intent,
     request: dict[str, Any],
     realm: str,
-    secret_key: str,
+    secret_key: str | Sequence[str],
     method: str | None = None,
     description: str | None = None,
     meta: dict[str, str] | None = None,
@@ -114,7 +114,9 @@ async def verify_or_challenge(
         realm: The realm for the WWW-Authenticate header.
         secret_key: Server secret for HMAC-bound challenge IDs. Required.
             Enables stateless challenge verification by computing challenge IDs
-            as HMAC-SHA256 over the challenge parameters.
+            as HMAC-SHA256 over the challenge parameters. A sequence
+            ``[current, *previous]`` rotates the secret: challenges are issued with the
+            first and verified with any, as in mppx.
         method: The payment method name (defaults to "tempo").
         description: Optional human-readable description for newly issued challenges.
         meta: Optional opaque challenge metadata.
@@ -166,6 +168,8 @@ async def verify_or_challenge(
             headers={"Payment-Receipt": receipt.to_payment_receipt()},
         )
     """
+    secret_keys = _secret_keys(secret_key)
+    secret_key = secret_keys[0]
     method_name = method or "tempo"
     # The x402 path builds its Credential from this name rather than parsing one, so check
     # it here: a name the grammar rejects would only fail once the payment had settled.
@@ -321,7 +325,7 @@ async def verify_or_challenge(
     # echoed parameters and compare to the credential's challenge ID.
     echo = credential.challenge
     try:
-        echo_request, echo_opaque = _authenticate_echo(credential, secret_key=secret_key)
+        echo_request, echo_opaque = _authenticate_echo(credential, secret_key=secret_keys)
     except (MalformedCredentialError, InvalidChallengeError) as error:
         return await fail(error, credential)
 
@@ -423,10 +427,18 @@ def _requests_match(
         return False
 
 
+def _secret_keys(secret_key: str | Sequence[str]) -> tuple[str, ...]:
+    """The challenge-binding secrets, current first; refuses an empty sequence."""
+    keys = (secret_key,) if isinstance(secret_key, str) else tuple(secret_key)
+    if not keys or any(not isinstance(key, str) for key in keys):
+        raise ValueError("secret_key must be a string or a non-empty sequence of strings")
+    return keys
+
+
 def _authenticate_echo(
     credential: Credential,
     *,
-    secret_key: str,
+    secret_key: str | Sequence[str],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Authenticate a credential's echoed challenge against the server secret.
 
@@ -449,22 +461,26 @@ def _authenticate_echo(
     except ParseError as error:
         raise MalformedCredentialError(str(error)) from error
 
-    try:
-        expected_id = generate_challenge_id(
-            secret_key=secret_key,
-            realm=echo.realm,
-            method=echo.method,
-            intent=echo.intent,
-            request=echo_request,
-            expires=echo.expires,
-            digest=echo.digest,
-            opaque=echo_opaque,
-            header=echo.header,
-        )
-    except (rfc8785.CanonicalizationError, RecursionError) as error:
-        # json.loads accepts deeper nesting than rfc8785.dumps can recurse into.
-        raise MalformedCredentialError("Challenge contains non-canonical JSON") from error
-    if not _constant_time_equal(echo.id, expected_id):
+    matched = False
+    # Every key is tried, so the comparison time doesn't reveal which one matched.
+    for key in _secret_keys(secret_key):
+        try:
+            expected_id = generate_challenge_id(
+                secret_key=key,
+                realm=echo.realm,
+                method=echo.method,
+                intent=echo.intent,
+                request=echo_request,
+                expires=echo.expires,
+                digest=echo.digest,
+                opaque=echo_opaque,
+                header=echo.header,
+            )
+        except (rfc8785.CanonicalizationError, RecursionError) as error:
+            # json.loads accepts deeper nesting than rfc8785.dumps can recurse into.
+            raise MalformedCredentialError("Challenge contains non-canonical JSON") from error
+        matched = _constant_time_equal(echo.id, expected_id) or matched
+    if not matched:
         raise InvalidChallengeError(echo.id, "challenge was not issued by this server")
     return echo_request, echo_opaque
 

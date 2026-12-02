@@ -238,7 +238,7 @@ class _Offer:
         if credential.challenge.realm != self.server.realm:
             return False
         try:
-            _authenticate_echo(credential, secret_key=self.server.secret_key)
+            _authenticate_echo(credential, secret_key=self.server.secret_keys)
         except (InvalidChallengeError, MalformedCredentialError):
             return False
         return True
@@ -290,7 +290,7 @@ class _PreparedOffer:
             intent=self.intent,
             request=self.request,
             realm=server.realm,
-            secret_key=server.secret_key,
+            secret_key=server.secret_keys,
             method=self.offer.method.name,
             description=self.offer.options.get("description"),
             meta=self.offer.meta,

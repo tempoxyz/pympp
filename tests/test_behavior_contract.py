@@ -425,6 +425,36 @@ class TestChallengeBinding:
         assert method.settled == []
 
 
+class TestSecretRotation:
+    async def test_a_rotated_server_accepts_challenges_issued_under_the_previous_secret(
+        self,
+    ) -> None:
+        method = ContractMethod()
+        before = Mpp(methods=method.server[0], realm=REALM, secret_key="old-secret")
+        issued = await issue(before.charge(amount="1"))
+        after = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret", "old-secret"])
+        assert after.secret_key == "new-secret"
+        assert after.secret_keys == ("new-secret", "old-secret")
+        result = await after.charge(amount="1")(engine_request(authorization(issued)))
+        assert isinstance(result, PaymentVerified)
+        fresh = await issue(after.charge(amount="1"))
+        assert fresh.verify("new-secret", REALM)
+        assert not fresh.verify("old-secret", REALM)
+
+    async def test_a_secret_dropped_from_the_rotation_no_longer_verifies(self) -> None:
+        method = ContractMethod()
+        before = Mpp(methods=method.server[0], realm=REALM, secret_key="old-secret")
+        issued = await issue(before.charge(amount="1"))
+        after = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret"])
+        result = await after.charge(amount="1")(engine_request(authorization(issued)))
+        assert not isinstance(result, PaymentVerified)
+        assert method.settled == []
+
+    def test_an_empty_rotation_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="secret_key"):
+            Mpp(methods=ContractMethod().server[0], realm=REALM, secret_key=[])
+
+
 class TestFailureResponses:
     """Status codes, problem types and challenges for rejected credentials over HTTP."""
 

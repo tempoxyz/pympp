@@ -49,6 +49,7 @@ from mpp.server.verify import (
     _authenticate_echo,
     _body_digest_error,
     _challenge_from_echo,
+    _secret_keys,
 )
 from mpp.store import Store
 
@@ -220,7 +221,7 @@ class Mpp:
         methods: ServerMethod | Sequence[ServerMethod | Sequence[ServerMethod]],
         *,
         realm: str | None = None,
-        secret_key: str | None = None,
+        secret_key: str | Sequence[str] | None = None,
         store: Store | None = None,
         requires_auth: bool = False,
         unique_challenges: bool = True,
@@ -234,7 +235,9 @@ class Mpp:
                 each method's ``can_offer`` applies; a single method's handler offers it
                 directly.
             realm: Server realm. Auto-detected from the environment if omitted.
-            secret_key: HMAC secret. Required unless ``MPP_SECRET_KEY`` is set.
+            secret_key: HMAC secret. Required unless ``MPP_SECRET_KEY`` is set. Pass
+                ``[current, *previous]`` to rotate it: challenges are issued with the first
+                key and verified with any, so those issued before the rotation still verify.
             store: Replay store shared by every method configured without its own, such
                 as a Tempo or EVM charge built without ``store=``. Without either, such a
                 method falls back to an in-memory store, logging a warning; in production
@@ -282,7 +285,12 @@ class Mpp:
                 f"Invalid realm {self.realm!r}: use Latin-1 characters only (up to U+00FF), "
                 "such as the ASCII hostname."
             )
-        self.secret_key = detect_secret_key() if secret_key is None else secret_key
+        self.secret_keys: tuple[str, ...] = _secret_keys(
+            detect_secret_key() if secret_key is None else secret_key
+        )
+        """Challenge-binding secrets, current first."""
+        self.secret_key = self.secret_keys[0]
+        """The current challenge-binding secret, which issues challenges."""
         self.unique_challenges = unique_challenges
         if select_offers is not None and not callable(select_offers):
             raise ValueError("select_offers must be callable")
@@ -422,7 +430,7 @@ class Mpp:
         echo = credential.challenge
         echoed_request, echoed_opaque = _authenticate_echo(
             credential,
-            secret_key=self.secret_key,
+            secret_key=self.secret_keys,
         )
 
         if echo.realm != self.realm:
