@@ -726,6 +726,13 @@ def test_payment_credential_count_ignores_quoted_commas_and_bare_payment() -> No
     assert _count_payment_credentials("Payment a, Payment b") == 2
 
 
+def test_payment_credential_count_handles_unterminated_and_escaped_quotes() -> None:
+    assert _count_payment_credentials('Payment a, Other realm="x, Payment b') == 1
+    assert _count_payment_credentials('Other realm="x\\", Payment b", Payment c') == 1
+    assert _count_payment_credentials('Payment "' + '\\"' * 20_000) == 0
+    assert _count_payment_credentials("Payment a, " + '"' * 60_000) == 1
+
+
 @pytest.mark.asyncio
 async def test_one_payment_credential_beside_other_schemes_is_verified() -> None:
     first = MockMethod("first")

@@ -386,8 +386,8 @@ class _AmbiguousOffersError(Exception):
         super().__init__("credential matches multiple configured offers")
 
 
-# A complete quoted string; a backslash inside one escapes the next character.
-_QUOTED_STRING_RE = re.compile(r'"(?:[^"\\]++|\\[\s\S])*+"')
+# The run of characters inside a quoted string up to its next quote or backslash.
+_QUOTED_TEXT_RE = re.compile(r'[^"\\]*')
 # A member of a comma-joined credential field value (quoted strings removed) that is a
 # ``Payment <token>`` credential.
 _PAYMENT_CREDENTIAL_RE = re.compile(r"(?:^|(?<=,))\s*payment\s+[^\s,]", re.IGNORECASE)
@@ -415,13 +415,40 @@ def _count_payment_credentials(value: str) -> int:
     """
     if "payment" not in value.lower():
         return 0
-    # Each quoted string becomes one character, so only commas outside quotes remain.
-    value = _QUOTED_STRING_RE.sub("q", value)
-    unterminated = value.find('"')
-    if unterminated != -1:
+    value, unterminated = _strip_quoted_strings(value)
+    if unterminated:
         # The rest of the value is quoted: the member it starts in is unfinished.
-        value = value[: value.rfind(",", 0, unterminated) + 1]
+        value = value[: value.rfind(",") + 1]
     return len(_PAYMENT_CREDENTIAL_RE.findall(value))
+
+
+def _strip_quoted_strings(value: str) -> tuple[str, bool]:
+    """Replace each complete quoted string with one character, in one left-to-right pass.
+
+    Returns the text before any unterminated quoted string, and whether one was found.
+    Every character is read once, so the cost stays linear whatever the quotes are.
+    """
+    parts: list[str] = []
+    start = 0
+    end = len(value)
+    while True:
+        quote = value.find('"', start)
+        if quote == -1:
+            parts.append(value[start:])
+            return "".join(parts), False
+        parts.append(value[start:quote])
+        pos = quote + 1
+        while True:
+            match = _QUOTED_TEXT_RE.match(value, pos)
+            pos = match.end() if match else pos
+            if pos >= end:
+                return "".join(parts), True
+            if value[pos] == "\\":
+                pos += 2
+                continue
+            break
+        parts.append("q")
+        start = pos + 1
 
 
 def _parse_credential(authorization: str | None) -> Credential | None:
