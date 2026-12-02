@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added a `retry_after` property to `PaymentError` and a `retry_after` parameter to `VerificationFailedError` and `VerificationError` constructors to support specifying how long clients should wait before retrying. The server now sends a `Retry-After` HTTP header on 402/403 responses when the error has this value set.
+Added `retry_after` to `PaymentError`, `VerificationFailedError` and `VerificationError`, which servers send as a `Retry-After` header when a payment fails.
