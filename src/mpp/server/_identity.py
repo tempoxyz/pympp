@@ -29,7 +29,7 @@ PAYER_UNKNOWN = forbidden("The payment method did not report which account paid.
 X402_REJECTED = invalid("This route's identity payment check does not accept x402 credentials.")
 
 ACCESS_DENIED_TYPE = "https://paymentauth.org/problems/access-denied"
-"""RFC 9457 Problem Details type of a 403 identity rejection: access denied, no payment settled.
+"""RFC 9457 Problem Details type of a 403 identity rejection: identity denied access.
 
 mppx's ``Identity.Server.accessDeniedType``.
 """
@@ -39,9 +39,9 @@ class IdentityRejectedError(Exception):
     """A route rejected the request's identity; ``response`` is sent as is, never a fresh 402.
 
     Raised from the paid retry's payment check, so it reaches ``payment.failed`` handlers.
-    ``settled`` marks a rejection raised after the payment method settled (a method that only
-    verifies is held to the vetted payer after settlement), whose response must not say that no
-    payment was settled.
+    ``credential`` marks a rejected request that carried a Payment Credential: its client may
+    have pushed the payment before sending it, so the response must not say that no payment was
+    settled. It defaults to True for the payment stage, which only runs on a paid retry.
     """
 
     def __init__(
@@ -49,21 +49,21 @@ class IdentityRejectedError(Exception):
         stage: Literal["request", "payment"],
         rejected: Rejected,
         *,
-        settled: bool = False,
+        credential: bool | None = None,
     ) -> None:
         super().__init__(rejected.reason)
         self.rejected = rejected
-        self.settled = settled
+        self.credential = stage == "payment" if credential is None else credential
         self.rejection = Rejection(stage=stage, status=rejected.status, reason=rejected.reason)
 
     @property
     def response(self) -> Response:
         """The rejection response: the fixed status code, the reason and the headers.
 
-        A 403 can follow a paid request, so its body is an RFC 9457 Problem Details object
-        (``ACCESS_DENIED_TYPE``) that says identity denied access and no payment was settled,
-        as mppx does. Other codes, and a 403 raised after settlement, keep the reason as plain
-        text: mppx runs every identity check before settlement, so it never sends that 403.
+        A 403's body is an RFC 9457 Problem Details object (``ACCESS_DENIED_TYPE``) that says
+        identity denied access, as mppx's ``Identity.Server.toResponse`` does. Its ``detail`` adds
+        that no payment was settled only when the request carried no Payment Credential. Other
+        codes keep the reason as plain text.
         """
         headers = [
             (name, value)
@@ -71,7 +71,7 @@ class IdentityRejectedError(Exception):
             if name.lower() not in ("cache-control", "content-type")
         ]
         code, reason = self.rejected.code, self.rejected.reason
-        if code != 403 or self.settled:
+        if code != 403:
             headers += [
                 ("Cache-Control", "no-store"),
                 ("Content-Type", "text/plain; charset=utf-8"),
@@ -83,7 +83,7 @@ class IdentityRejectedError(Exception):
             "type": ACCESS_DENIED_TYPE,
             "title": "Access Denied",
             "status": code,
-            "detail": f"{sentence} No payment was settled.",
+            "detail": sentence if self.credential else f"{sentence} No payment was settled.",
         }
         return Response(status=code, headers=headers, body=json.dumps(problem))
 

@@ -66,6 +66,8 @@ from mpp.x402._types import (
 )
 
 if TYPE_CHECKING:
+    import httpx
+
     from mpp.server.mpp import Mpp
     from mpp.x402.siwx import SiwxOptions
 
@@ -315,19 +317,19 @@ class _PayerMatch:
     vetted: str | None = None
 
     def before_broadcast(self, validation: Validation) -> None:
-        self._match(validation.payer, settled=False)
+        self._match(validation.payer)
 
     def after_settle(self, receipt: Receipt) -> None:
-        self._match(receipt.payer, settled=True)
+        self._match(receipt.payer)
 
-    def _match(self, payer: str | None, *, settled: bool) -> None:
+    def _match(self, payer: str | None) -> None:
         # A method that cannot say who paid cannot prove it was the vetted account.
         if not self.vetted:
             return
         if not payer:
-            raise IdentityRejectedError("payment", PAYER_UNKNOWN, settled=settled)
+            raise IdentityRejectedError("payment", PAYER_UNKNOWN)
         if payer.lower() != self.vetted.lower():
-            raise IdentityRejectedError("payment", PAYER_MISMATCH, settled=settled)
+            raise IdentityRejectedError("payment", PAYER_MISMATCH)
 
 
 _PaymentGate: TypeAlias = Callable[[Credential, Challenge], Awaitable[_PayerMatch]]
@@ -380,6 +382,19 @@ class _AmbiguousOffersError(Exception):
     def __init__(self, offers: Sequence[_PreparedOffer]) -> None:
         self.offers = tuple(offers)
         super().__init__("credential matches multiple configured offers")
+
+
+def _carries_payment_credential(headers: httpx.Headers) -> bool:
+    """Whether ``Authorization`` or ``Payment-Authorization`` carries a Payment credential.
+
+    As mppx's ``paymentCredentialCount(headers) > 0``: an identity 403 for such a request must
+    not say that no payment was settled.
+    """
+    return any(
+        _extract_payment_scheme(value) is not None
+        for name in ("Authorization", PAYMENT_AUTHORIZATION_HEADER)
+        for value in headers.get_list(name)
+    )
 
 
 def _parse_credential(authorization: str | None) -> Credential | None:
@@ -546,6 +561,8 @@ class ComposedHandler:
         try:
             return await self._call(request, call)
         except IdentityRejectedError as rejected:
+            if rejected.rejection.stage == "request":
+                rejected.credential = _carries_payment_credential(request.headers)
             return PaymentRequired(rejected.response, rejection=rejected.rejection)
 
     async def _call(self, request: Request, call: _Call) -> PaymentResult:
