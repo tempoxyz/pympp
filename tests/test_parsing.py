@@ -1697,3 +1697,22 @@ class TestFormattedDescription:
     )
     def test_unescape_text_edge_cases(self, raw: str, expected: str) -> None:
         assert _unescape_quoted_text(raw) == expected
+
+
+@pytest.mark.parametrize("expires", ["15 January 2025", "2025-01-15T00:00:00", "1736899200"])
+def test_format_refuses_a_non_rfc3339_expires(expires: str) -> None:
+    challenge = Challenge(id="ch", method="tempo", intent="charge", request={}, expires=expires)
+    with pytest.raises(ValueError, match="expires"):
+        challenge.to_www_authenticate("api.example.com")
+
+
+@pytest.mark.parametrize("status", ["failed", "pending", ""])
+def test_format_refuses_a_receipt_that_is_not_success(status: str) -> None:
+    receipt = Receipt(
+        status=status,  # pyright: ignore[reportArgumentType]
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        reference="0xabc",
+        method="tempo",
+    )
+    with pytest.raises(ValueError, match="status"):
+        receipt.to_payment_receipt()

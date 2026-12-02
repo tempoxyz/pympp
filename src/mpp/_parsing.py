@@ -528,6 +528,9 @@ def format_www_authenticate(challenge: Challenge, realm: str) -> str:
     request_b64 = canonical_b64url(challenge.request)
 
     validate_payment_method_id(challenge.method)
+    # Like mppx, never format an expires the challenge parser would refuse.
+    if challenge.expires:
+        _validate_expires(challenge.expires)
 
     # Build auth-params
     parts = [
@@ -799,6 +802,9 @@ def format_payment_receipt(receipt: Receipt) -> str:
         <base64-receipt>
     """
     validate_payment_method_id(receipt.method)
+    # A Payment-Receipt reports a successful payment only (draft-httpauth-payment, req-core-043).
+    if receipt.status != "success":
+        raise ValueError(f"Invalid receipt status: {receipt.status!r}; receipts must be 'success'")
 
     timestamp = receipt.timestamp
     # Always UTC with a Z suffix, as mppx's Date.toISOString writes it: other offsets
