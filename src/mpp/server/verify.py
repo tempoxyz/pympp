@@ -7,7 +7,7 @@ import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import rfc8785
 
@@ -16,10 +16,12 @@ from mpp import (
     Credential,
     Receipt,
     _body_digest,
+    _challenge_input,
+    _challenge_mac,
     _constant_time_equal,
     _credential_expiry,
-    generate_challenge_id,
 )
+from mpp._canonical import canonical_b64url
 from mpp._parsing import (
     MAX_AUTHORIZATION_SIZE,
     ParseError,
@@ -428,11 +430,25 @@ def _requests_match(
 
 
 def _secret_keys(secret_key: str | Sequence[str]) -> tuple[str, ...]:
-    """The challenge-binding secrets, current first; refuses an empty sequence."""
-    keys = (secret_key,) if isinstance(secret_key, str) else tuple(secret_key)
-    if not keys or any(not isinstance(key, str) for key in keys):
-        raise ValueError("secret_key must be a string or a non-empty sequence of strings")
-    return keys
+    """The challenge-binding secrets, current first.
+
+    Refuses an empty sequence, a mapping, and any key that is blank or can't be encoded as
+    UTF-8: a blank key would let anyone mint challenge IDs the server accepts.
+    """
+    if isinstance(secret_key, str):
+        keys: tuple[object, ...] = (secret_key,)
+    elif isinstance(secret_key, Sequence) and not isinstance(secret_key, (bytes, bytearray)):
+        keys = tuple(cast("Sequence[object]", secret_key))
+    else:
+        keys = ()
+    if not keys or any(not isinstance(key, str) or not key.strip() for key in keys):
+        raise ValueError("secret_key must be a non-empty string or sequence of non-empty strings")
+    for key in keys:
+        try:
+            cast("str", key).encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError("secret_key must be encodable as UTF-8") from error
+    return cast("tuple[str, ...]", keys)
 
 
 def _authenticate_echo(
@@ -461,24 +477,25 @@ def _authenticate_echo(
     except ParseError as error:
         raise MalformedCredentialError(str(error)) from error
 
+    try:
+        hmac_input = _challenge_input(
+            realm=echo.realm,
+            method=echo.method,
+            intent=echo.intent,
+            request=echo_request,
+            expires=echo.expires,
+            digest=echo.digest,
+            opaque_b64=canonical_b64url(echo_opaque) if echo_opaque is not None else "",
+            header=echo.header,
+        )
+    except (rfc8785.CanonicalizationError, RecursionError) as error:
+        # json.loads accepts deeper nesting than rfc8785.dumps can recurse into.
+        raise MalformedCredentialError("Challenge contains non-canonical JSON") from error
+
     matched = False
     # Every key is tried, so the comparison time doesn't reveal which one matched.
     for key in _secret_keys(secret_key):
-        try:
-            expected_id = generate_challenge_id(
-                secret_key=key,
-                realm=echo.realm,
-                method=echo.method,
-                intent=echo.intent,
-                request=echo_request,
-                expires=echo.expires,
-                digest=echo.digest,
-                opaque=echo_opaque,
-                header=echo.header,
-            )
-        except (rfc8785.CanonicalizationError, RecursionError) as error:
-            # json.loads accepts deeper nesting than rfc8785.dumps can recurse into.
-            raise MalformedCredentialError("Challenge contains non-canonical JSON") from error
+        expected_id = _challenge_mac(key.encode("utf-8"), hmac_input)
         matched = _constant_time_equal(echo.id, expected_id) or matched
     if not matched:
         raise InvalidChallengeError(echo.id, "challenge was not issued by this server")

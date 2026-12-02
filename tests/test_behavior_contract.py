@@ -450,9 +450,33 @@ class TestSecretRotation:
         assert not isinstance(result, PaymentVerified)
         assert method.settled == []
 
-    def test_an_empty_rotation_is_refused(self) -> None:
+    @pytest.mark.parametrize(
+        "secret_key",
+        [
+            [],
+            ["new-secret", ""],
+            ["new-secret", "  "],
+            ["new-secret", "\ud800"],
+            {"current": "new-secret", "previous": "old-secret"},
+        ],
+        ids=["empty", "empty-key", "blank-key", "non-utf8-key", "mapping"],
+    )
+    def test_an_unusable_rotation_is_refused(self, secret_key: Any) -> None:
         with pytest.raises(ValueError, match="secret_key"):
-            Mpp(methods=ContractMethod().server[0], realm=REALM, secret_key=[])
+            Mpp(methods=ContractMethod().server[0], realm=REALM, secret_key=secret_key)
+
+    async def test_assigning_the_secret_key_replaces_the_rotation(self) -> None:
+        method = ContractMethod()
+        server = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret", "old"])
+        issued = await issue(
+            Mpp(methods=method.server[0], realm=REALM, secret_key="old").charge(amount="1")
+        )
+        server.secret_key = "newest-secret"
+        assert server.secret_keys == ("newest-secret",)
+        result = await server.charge(amount="1")(engine_request(authorization(issued)))
+        assert not isinstance(result, PaymentVerified)
+        fresh = await issue(server.charge(amount="1"))
+        assert fresh.verify("newest-secret", REALM)
 
 
 class TestFailureResponses:

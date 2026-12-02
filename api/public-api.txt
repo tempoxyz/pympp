@@ -1632,6 +1632,7 @@ module mpp.server.method
         field kw_only secret_key: str
         field kw_only expires: str | None = None
         field kw_only header: str | None = None
+        field kw_only secret_keys: tuple[str, ...] = ()
     VerifyFn = collections.abc.Callable[[mpp.server.method.VerifyContext], collections.abc.Awaitable['Receipt']]
     ValidateFn = collections.abc.Callable[[mpp.server.method.ValidateContext], collections.abc.Awaitable[mpp._validation.Validation]]
     RespondFn = collections.abc.Callable[[mpp.server.method.RespondContext], 'Response | None | Awaitable[Response | None]']
@@ -1671,6 +1672,8 @@ module mpp.server.mpp
         def on_challenge_created(self, handler: EventHandler) -> Unsubscribe
         def on_payment_failed(self, handler: EventHandler) -> Unsubscribe
         def on_payment_success(self, handler: EventHandler) -> Unsubscribe
+        property secret_key: str
+        property secret_keys: tuple[str, ...]
         async def validate_credential(self, credential: Credential | str, *, intent: str | None = None, request: dict[str, Any] | None = None, meta: dict[str, str] | None = <unset>, body: str | bytes | dict[str, Any] | None = <unset>, http_request: Request | None = None, **method_options: Any) -> Validation
 
 module mpp.server.verify

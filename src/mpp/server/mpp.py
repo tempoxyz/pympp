@@ -285,12 +285,7 @@ class Mpp:
                 f"Invalid realm {self.realm!r}: use Latin-1 characters only (up to U+00FF), "
                 "such as the ASCII hostname."
             )
-        self.secret_keys: tuple[str, ...] = _secret_keys(
-            detect_secret_key() if secret_key is None else secret_key
-        )
-        """Challenge-binding secrets, current first."""
-        self.secret_key = self.secret_keys[0]
-        """The current challenge-binding secret, which issues challenges."""
+        self._secret_keys = _secret_keys(detect_secret_key() if secret_key is None else secret_key)
         self.unique_challenges = unique_challenges
         if select_offers is not None and not callable(select_offers):
             raise ValueError("select_offers must be callable")
@@ -319,6 +314,28 @@ class Mpp:
             self._handlers.setdefault(intent, HandlerFactory(self, group))
         for name, entries in names.items():
             self._handlers.setdefault(name, _Namespace(entries))
+
+    @property
+    def secret_keys(self) -> tuple[str, ...]:
+        """Challenge-binding secrets, current first: the first issues, any verifies."""
+        return self._secret_keys
+
+    @secret_keys.setter
+    def secret_keys(self, value: str | Sequence[str]) -> None:
+        self._secret_keys = _secret_keys(value)
+
+    @property
+    def secret_key(self) -> str:
+        """The current challenge-binding secret, which issues challenges.
+
+        Assigning a string replaces every key, so challenges bound to earlier keys stop
+        verifying; assign ``[current, *previous]`` to keep them.
+        """
+        return self._secret_keys[0]
+
+    @secret_key.setter
+    def secret_key(self, value: str | Sequence[str]) -> None:
+        self._secret_keys = _secret_keys(value)
 
     def __getitem__(self, key: str) -> Any:
         """Return the handler factory for ``"name/intent"`` or an intent, or a method namespace."""

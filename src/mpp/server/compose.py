@@ -649,6 +649,7 @@ class ComposedHandler:
                         credential=credential,
                         realm=offer.server.realm,
                         secret_key=offer.server.secret_key,
+                        secret_keys=offer.server.secret_keys,
                         expires=_offer_expires(offer),
                         header=offer.server.credential_header,
                     )
