@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -94,10 +95,21 @@ def paid(
 def rejection(result: Any) -> tuple[int, Rejection | None, str, str | None]:
     assert isinstance(result, PaymentRequired)
     response = result.challenge
+    body = (response.body or b"").decode()
+    if response.status == 403:
+        # A 403 is an access-denied Problem Details object; return the reason its detail names.
+        assert response.headers.get("content-type") == "application/problem+json"
+        problem = json.loads(body)
+        assert problem["type"] == "https://paymentauth.org/problems/access-denied"
+        assert problem["title"] == "Access Denied"
+        assert problem["status"] == 403
+        detail = problem["detail"].removesuffix(" No payment was settled.")
+        reason = result.rejection.reason if result.rejection is not None else ""
+        body = detail if reason.endswith(".") else detail.removesuffix(".")
     return (
         response.status,
         result.rejection,
-        (response.body or b"").decode(),
+        body,
         response.headers.get("cache-control"),
     )
 
@@ -125,6 +137,22 @@ async def test_a_rejected_identity_gets_its_fixed_status_and_no_challenge(
     )
     assert result.challenge.headers.get("www-authenticate") == 'ApiKey realm="test"'
     assert recorder.settled == 0
+
+
+async def test_a_forbidden_identity_answers_with_an_access_denied_problem() -> None:
+    recorder = Recorder()
+    handler = server(recorder).charge(identity=[api_key(recorder)])
+    result = await handler(http_request(headers={"X-Api-Key": "blocked"}))
+    assert isinstance(result, PaymentRequired)
+    response = result.challenge
+    assert response.status == 403
+    assert response.headers.get("content-type") == "application/problem+json"
+    assert json.loads(response.body or b"") == {
+        "type": "https://paymentauth.org/problems/access-denied",
+        "title": "Access Denied",
+        "status": 403,
+        "detail": "blocked key. No payment was settled.",
+    }
 
 
 async def test_a_verified_identity_gets_the_402_then_its_value_on_the_paid_retry() -> None:

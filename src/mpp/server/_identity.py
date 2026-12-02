@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Literal
 
 from mpp.identity import (
@@ -23,6 +25,9 @@ from mpp.identity import (
 )
 from mpp.server.http import Response
 
+ACCESS_DENIED_TYPE = "https://paymentauth.org/problems/access-denied"
+"""RFC 9457 Problem Details type of a 403 identity rejection: access denied, no payment settled."""
+
 PAYER_MISMATCH = forbidden("The account that paid is not the one the identity check vetted.")
 PAYER_UNKNOWN = forbidden("The payment method did not report which account paid.")
 X402_REJECTED = invalid("This route's identity payment check does not accept x402 credentials.")
@@ -41,14 +46,34 @@ class IdentityRejectedError(Exception):
 
     @property
     def response(self) -> Response:
-        """The rejection response: the fixed status code, the reason and the headers."""
+        """The rejection response: the fixed status code, the reason and the headers.
+
+        A 403 answers with an ``application/problem+json`` access-denied body; other codes
+        keep the reason as plain text.
+        """
         headers = [
             (name, value)
             for name, value in self.rejected.headers
             if name.lower() not in ("cache-control", "content-type")
         ]
-        headers += [("Cache-Control", "no-store"), ("Content-Type", "text/plain; charset=utf-8")]
-        return Response(status=self.rejected.code, headers=headers, body=self.rejected.reason)
+        reason = self.rejected.reason
+        if self.rejected.code != 403:
+            headers += [
+                ("Cache-Control", "no-store"),
+                ("Content-Type", "text/plain; charset=utf-8"),
+            ]
+            return Response(status=self.rejected.code, headers=headers, body=reason)
+        # A 403 can follow a paid request, so, like mppx, its body is an access-denied
+        # Problem Details object saying identity denied access and no payment settled.
+        headers += [("Cache-Control", "no-store"), ("Content-Type", "application/problem+json")]
+        sentence = reason if re.search(r"[.!?]$", reason) else f"{reason}."
+        problem = {
+            "type": ACCESS_DENIED_TYPE,
+            "title": "Access Denied",
+            "status": 403,
+            "detail": f"{sentence} No payment was settled.",
+        }
+        return Response(status=403, headers=headers, body=json.dumps(problem))
 
 
 class IdentityContext:
@@ -113,6 +138,7 @@ class IdentityContext:
 
 
 __all__ = [
+    "ACCESS_DENIED_TYPE",
     "PAYER_MISMATCH",
     "PAYER_UNKNOWN",
     "X402_REJECTED",
