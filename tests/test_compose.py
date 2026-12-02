@@ -708,6 +708,12 @@ async def test_more_than_one_payment_credential_gets_400_without_a_challenge() -
             "https://test.example.com/resource",
             headers=[("Authorization", paid), ("Authorization", paid)],
         ),
+        # A quoted string opened on one line and closed on the next.
+        Request(
+            "GET",
+            "https://test.example.com/resource",
+            headers=[("Authorization", 'Other realm="x'), ("Authorization", f'y", {paid}, {paid}')],
+        ),
     ):
         result = await configured(request)
         assert isinstance(result, PaymentRequired)

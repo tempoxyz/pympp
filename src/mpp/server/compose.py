@@ -389,15 +389,16 @@ class _AmbiguousOffersError(Exception):
 def _payment_credential_count(headers: httpx.Headers) -> int:
     """Count the Payment credentials across ``Authorization`` and ``Payment-Authorization``.
 
-    Every value of both fields counts, as in mppx's HTTP transport. Values over 64 KiB count
-    as none.
+    Each field is counted as the server reads it: its lines joined with ", ", as in mppx's HTTP
+    transport, so a quoted string spanning two lines is read the same way by both. Fields over
+    64 KiB count as none.
     """
-    return sum(
-        _count_payment_credentials(value)
-        for name in ("Authorization", PAYMENT_AUTHORIZATION_HEADER)
-        for value in headers.get_list(name)
-        if len(value) <= MAX_AUTHORIZATION_SIZE
-    )
+    total = 0
+    for name in ("Authorization", PAYMENT_AUTHORIZATION_HEADER):
+        value = headers.get(name)
+        if value and len(value) <= MAX_AUTHORIZATION_SIZE:
+            total += _count_payment_credentials(value)
+    return total
 
 
 def _count_payment_credentials(value: str) -> int:
