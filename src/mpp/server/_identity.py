@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from mpp.identity import (
@@ -27,6 +28,12 @@ PAYER_MISMATCH = forbidden("The account that paid is not the one the identity ch
 PAYER_UNKNOWN = forbidden("The payment method did not report which account paid.")
 X402_REJECTED = invalid("This route's identity payment check does not accept x402 credentials.")
 
+ACCESS_DENIED_TYPE = "https://paymentauth.org/problems/access-denied"
+"""RFC 9457 Problem Details type of a 403 identity rejection: access denied, no payment settled.
+
+mppx's ``Identity.Server.accessDeniedType``.
+"""
+
 
 class IdentityRejectedError(Exception):
     """A route rejected the request's identity; ``response`` is sent as is, never a fresh 402.
@@ -41,14 +48,33 @@ class IdentityRejectedError(Exception):
 
     @property
     def response(self) -> Response:
-        """The rejection response: the fixed status code, the reason and the headers."""
+        """The rejection response: the fixed status code, the reason and the headers.
+
+        A 403 can follow a paid request, so its body is an RFC 9457 Problem Details object
+        (``ACCESS_DENIED_TYPE``) that says identity denied access and no payment was settled,
+        as mppx does. Other codes keep the reason as plain text.
+        """
         headers = [
             (name, value)
             for name, value in self.rejected.headers
             if name.lower() not in ("cache-control", "content-type")
         ]
-        headers += [("Cache-Control", "no-store"), ("Content-Type", "text/plain; charset=utf-8")]
-        return Response(status=self.rejected.code, headers=headers, body=self.rejected.reason)
+        code, reason = self.rejected.code, self.rejected.reason
+        if code != 403:
+            headers += [
+                ("Cache-Control", "no-store"),
+                ("Content-Type", "text/plain; charset=utf-8"),
+            ]
+            return Response(status=code, headers=headers, body=reason)
+        headers += [("Cache-Control", "no-store"), ("Content-Type", "application/problem+json")]
+        sentence = reason if reason.endswith((".", "!", "?")) else f"{reason}."
+        problem = {
+            "type": ACCESS_DENIED_TYPE,
+            "title": "Access Denied",
+            "status": code,
+            "detail": f"{sentence} No payment was settled.",
+        }
+        return Response(status=code, headers=headers, body=json.dumps(problem))
 
 
 class IdentityContext:
@@ -117,5 +143,6 @@ __all__ = [
     "PAYER_UNKNOWN",
     "X402_REJECTED",
     "IdentityContext",
+    "ACCESS_DENIED_TYPE",
     "IdentityRejectedError",
 ]
