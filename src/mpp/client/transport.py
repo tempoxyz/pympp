@@ -677,7 +677,11 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                             response=response,
                         ),
                     )
-                    if isinstance(error, (InvalidChallengeError, PaymentExpiredError)):
+                    # The unpaid request's expired or invalid challenge raises, as in mppx;
+                    # a later round's 402 is the server's answer to a credential it took.
+                    if retry > 0 and isinstance(
+                        error, (InvalidChallengeError, PaymentExpiredError)
+                    ):
                         if response.is_stream_consumed:
                             return response
                         # The matched challenge body was discarded before credential work.
