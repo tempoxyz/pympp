@@ -34,7 +34,9 @@ from mpp._defaults import DEFAULT_PAID_RETRY_TIMEOUT
 from mpp._parsing import MAX_AUTHORIZATION_SIZE, ParseError, _b64_decode
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict
+from mpp.client import spend
 from mpp.client._identity import IdentityClient
+from mpp.client.spend import AssetLimit, Authorize
 from mpp.errors import (
     InvalidChallengeError,
     NoMethodFoundError,
@@ -294,6 +296,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         paid_retry_timeout: float | None = _PAID_RETRY_TIMEOUT_UNSET,
         order_challenges: OrderChallenges | None = None,
         identity: Sequence[Prover] | None = None,
+        max_payment: Sequence[AssetLimit] | None = None,
+        authorize: Authorize | None = None,
     ) -> None:
         """Initialize the transport.
 
@@ -320,6 +324,14 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             identity: Identity provers (:class:`mpp.identity.Prover`) applied, in order,
                 to every request to their scope. They prepare proofs from a ``402``
                 before the paid retry, and may resend a rejected unpaid request once.
+            max_payment: Most a single payment may cost, per network and asset
+                (:class:`~mpp.client.spend.AssetLimit`), checked for any payment method
+                before a credential is created (mppx ``maxPayment``). A payment in an asset no
+                limit names is refused, and so are intents other than ``charge``.
+            authorize: Approves each payment after ``max_payment`` and before its credential
+                is created, given a :class:`~mpp.client.spend.Plan` and
+                :class:`~mpp.client.spend.Context`; raise to refuse it (mppx ``authorize``).
+                Neither option reads a challenge's description.
         """
         if (methods is None) == (runtime is None):
             raise TypeError("Provide exactly one of methods or runtime")
@@ -342,6 +354,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             self._runtime.create_credential, ("request", "fetch", "attempt", "check_expiry")
         )
         self._identity = IdentityClient(identity) if identity else None
+        self._max_payment = tuple(max_payment) if max_payment is not None else None
+        self._authorize = authorize
 
     async def _send(
         self,
@@ -541,6 +555,27 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                             ),
                         )
                         raise error from None
+
+                if self._max_payment is not None or self._authorize is not None:
+                    try:
+                        # Spending limits read the request and expiry, never the description.
+                        await spend.check(
+                            challenge, max_payment=self._max_payment, authorize=self._authorize
+                        )
+                    except Exception as error:
+                        await self._events.emit(
+                            PAYMENT_FAILED,
+                            _client_payment_failed_payload(
+                                challenge=challenge,
+                                challenges=challenges,
+                                credential=None,
+                                error=error,
+                                method=matched_method,
+                                request=request,
+                                response=response,
+                            ),
+                        )
+                        raise
 
                 if not replayable:
                     raise PaymentError(
@@ -942,6 +977,8 @@ class Mpp:
         paid_retry_timeout: float | None = _PAID_RETRY_TIMEOUT_UNSET,
         order_challenges: OrderChallenges | None = None,
         identity: Sequence[Prover] | None = None,
+        max_payment: Sequence[AssetLimit] | None = None,
+        authorize: Authorize | None = None,
     ) -> None:
         self.payment_transport = PaymentTransport(
             methods,
@@ -952,6 +989,8 @@ class Mpp:
             paid_retry_timeout=paid_retry_timeout,
             order_challenges=order_challenges,
             identity=identity,
+            max_payment=max_payment,
+            authorize=authorize,
         )
         self._client: httpx.AsyncClient | None = None
 

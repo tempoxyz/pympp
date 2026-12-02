@@ -504,6 +504,42 @@ class InsufficientBalanceError(PaymentError):
         super().__init__(f"Insufficient balance: {reason}." if reason else "Insufficient balance.")
 
 
+class PaymentLimitExceededError(Exception):
+    """The client's spending options refused a payment, so no credential was created.
+
+    ``reason`` is ``amount`` (over ``max_payment``), ``asset`` (no limit names the payment's
+    network and asset, or the challenge names no amount and currency) or ``intent`` (spending
+    options accept only charges). An ``authorize`` hook raises its own error instead. Matches
+    mppx's ``PaymentLimitExceededError``.
+    """
+
+    reason: str
+    """Why the payment was refused: ``amount``, ``asset`` or ``intent``."""
+    limit: str
+    """The option that refused it: ``max_payment`` or ``authorize``."""
+
+    def __init__(self, reason: str, *, limit: str = "max_payment") -> None:
+        messages = {
+            "amount": f"Payment exceeds {limit}, so no credential was created.",
+            "intent": (
+                f"Payment intent cannot be checked against {limit}: spending options accept "
+                "only charges, so no credential was created."
+            ),
+        }
+        super().__init__(
+            messages.get(
+                reason,
+                f"Payment asset cannot be checked against {limit}: no limit names it. "
+                "No credential was created.",
+            )
+        )
+        self.reason = reason
+        self.limit = limit
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (type(self), (self.reason,), self.__dict__)
+
+
 class SpendingLimitExceededError(Exception):
     """The access key that signs a Tempo payment has less spending limit left than it needs.
 
