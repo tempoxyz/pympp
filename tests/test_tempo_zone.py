@@ -2705,11 +2705,13 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert calls == before
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("settles_later", [False, True])
     async def test_never_withdraws_again_past_the_redemption_grace(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, settles_later: bool
     ) -> None:
         calls: list[str] = []
-        method = self.stalled(calls, lambda: False)
+        settled = False
+        method = self.stalled(calls, lambda: settled)
         server = setup(zones=[3])
         first, _ = await issue(server)
         retried, _ = await issue(server)
@@ -2717,6 +2719,7 @@ class TestClientZoneOneWithdrawalPerIntent:
             await error_of(method.create_credential(first, origin=ORIGIN)),
             ZoneSettlementPendingError,
         )
+        settled = settles_later
         # As if the first Challenge expired more than five minutes ago.
         monkeypatch.setattr(zone_lib, "REDEMPTION_GRACE", -3600.0)
         # Its own Challenge fails closed: the withdrawal may have paid it.
@@ -2724,12 +2727,11 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert isinstance(error, ZoneSettlementPendingError)
         assert error.challenge_id == first.id
         assert calls.count("eth_sendRawTransactionSync") == 1
-        # No server redeems it any more, so it no longer pays another Challenge and is
-        # dropped: a new Challenge with the same terms is a new payment (mppx).
+        # Expiry does not prove that the first withdrawal failed to pay.
         error = await error_of(method.create_credential(retried, origin=ORIGIN))
         assert isinstance(error, ZoneSettlementPendingError)
-        assert error.challenge_id == retried.id
-        assert calls.count("eth_sendRawTransactionSync") == 2
+        assert error.challenge_id == first.id
+        assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
     async def test_a_late_credential_is_returned_only_for_its_own_challenge(

@@ -1518,15 +1518,13 @@ class TempoMethod:
         payment intent. One that another caller still waits on belongs to that caller's
         request, so a concurrent request with the same terms pays its own (mppx). An entry
         stays until a caller takes its credential, so a late retry fails closed instead of
-        paying again. It stops paying other Challenges once its own can no longer be
-        redeemed, and is then dropped.
+        paying again. Expiry does not prove payment failure, so unresolved withdrawals
+        remain blocked even after their credentials can no longer be redeemed.
 
         Raises:
-            ZoneSettlementPendingError: If a withdrawal for these terms returned its
-                credential after its Challenge expired and that Challenge can still be
-                redeemed: the server may have accepted or refused it, so neither sending it
-                again nor withdrawing again is safe. The error names the Challenge the
-                withdrawal paid, whose retry gets its credential.
+            ZoneSettlementPendingError: If an earlier withdrawal has an unresolved
+                outcome past redemption, or returned its credential after expiry.
+                The error identifies the original payment for reconciliation.
         """
         key = _zone_withdrawal_key(challenge)
         if key in self._zone_withdrawals:
@@ -1538,17 +1536,16 @@ class TempoMethod:
             if state.terms != terms:
                 continue
             earlier = state.challenge
-            # No server accepts its credential any more, so it can't pay this Challenge.
-            if earlier is None or _zone_past_redemption(earlier.expires):
-                del self._zone_withdrawals[earlier_key]
-                continue
-            if state.redeemed_late:
+            if earlier is None:
+                raise RuntimeError("Zone withdrawal has no challenge; payment outcome unknown")
+            # Credential expiry does not establish whether the withdrawal paid the merchant.
+            if state.redeemed_late or _zone_past_redemption(earlier.expires):
                 raise ZoneSettlementPendingError(
                     challenge_id=earlier.id,
                     sender_tags=_zone_sender_tags(task, state),
                     zone_id=zone_id,
                     challenge=earlier,
-                    redeemed_late=True,
+                    redeemed_late=state.redeemed_late,
                 )
             # A Challenge that resumed it before retries it again: its own attempt
             # counts as a waiter, so ``wanted`` can't tell it apart.
