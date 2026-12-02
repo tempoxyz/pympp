@@ -28,6 +28,7 @@ from mpp import (
     Challenge,
     ChallengeEcho,
     Credential,
+    _https,
 )
 from mpp._challenge_identity import same_challenge
 from mpp._defaults import DEFAULT_PAID_RETRY_TIMEOUT
@@ -294,6 +295,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         paid_retry_timeout: float | None = _PAID_RETRY_TIMEOUT_UNSET,
         order_challenges: OrderChallenges | None = None,
         identity: Sequence[Prover] | None = None,
+        require_https: bool | None = None,
     ) -> None:
         """Initialize the transport.
 
@@ -320,6 +322,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             identity: Identity provers (:class:`mpp.identity.Prover`) applied, in order,
                 to every request to their scope. They prepare proofs from a ``402``
                 before the paid retry, and may resend a rejected unpaid request once.
+            require_https: HTTPS-only mode, like mppx's ``requireHttps``: refuse, before any
+                credential is created, to pay a challenge from an ``http:`` URL on a host other
+                than loopback. Defaults to the ``MPP_REQUIRE_HTTPS`` environment variable.
         """
         if (methods is None) == (runtime is None):
             raise TypeError("Provide exactly one of methods or runtime")
@@ -342,6 +347,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             self._runtime.create_credential, ("request", "fetch", "attempt", "check_expiry")
         )
         self._identity = IdentityClient(identity) if identity else None
+        self._require_https = _https.required() if require_https is None else require_https
 
     async def _send(
         self,
@@ -488,6 +494,25 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     )
                     raise error from parse_error
                 challenge, matched_method = candidates[0].challenge, candidates[0].method
+
+                if self._require_https and not _https.is_secure_url(str(request.url)):
+                    origin = f"{request.url.scheme}://{request.url.netloc.decode('ascii')}"
+                    error = PaymentError(
+                        f"Refusing to send a payment credential to {origin}: HTTPS is required."
+                    )
+                    await self._events.emit(
+                        PAYMENT_FAILED,
+                        _client_payment_failed_payload(
+                            challenge=challenge,
+                            challenges=challenges,
+                            credential=None,
+                            error=error,
+                            method=matched_method,
+                            request=request,
+                            response=response,
+                        ),
+                    )
+                    raise error
 
                 if (
                     self._allowed_origins is not None
@@ -942,6 +967,7 @@ class Mpp:
         paid_retry_timeout: float | None = _PAID_RETRY_TIMEOUT_UNSET,
         order_challenges: OrderChallenges | None = None,
         identity: Sequence[Prover] | None = None,
+        require_https: bool | None = None,
     ) -> None:
         self.payment_transport = PaymentTransport(
             methods,
@@ -952,6 +978,7 @@ class Mpp:
             paid_retry_timeout=paid_retry_timeout,
             order_challenges=order_challenges,
             identity=identity,
+            require_https=require_https,
         )
         self._client: httpx.AsyncClient | None = None
 

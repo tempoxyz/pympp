@@ -41,6 +41,7 @@ from mpp.errors import (
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
+    PaymentError,
     PaymentMethodUnsupportedError,
     VerificationFailedError,
 )
@@ -423,6 +424,58 @@ class TestChallengeBinding:
         assert offers(result)
         assert isinstance(failures(events)[0], InvalidChallengeError)
         assert method.settled == []
+
+
+class TestHttpsOnly:
+    @pytest.mark.parametrize(
+        ("url", "headers", "allowed"),
+        [
+            ("http://api.example.com/paid", {}, False),
+            ("https://api.example.com/paid", {}, True),
+            ("http://127.0.0.1:8000/paid", {}, True),
+            ("http://localhost/paid", {}, True),
+            ("http://api.example.com/paid", {"X-Forwarded-Proto": "https"}, True),
+            ("https://api.example.com/paid", {"X-Forwarded-Proto": "http"}, False),
+        ],
+    )
+    async def test_server_refuses_plain_http(
+        self, url: str, headers: dict[str, str], allowed: bool
+    ) -> None:
+        method = ContractMethod()
+        server = make_server(method, require_https=True)
+        result = await server.charge(amount="1")(Request("GET", url, headers=headers))
+        assert isinstance(result, PaymentRequired)
+        response = result.challenge
+        if allowed:
+            assert response.status == 402
+            return
+        assert response.status == 400
+        assert response.headers.get("www-authenticate") is None
+        assert json.loads(response.body or b"")["type"] == f"{PROBLEMS}/bad-request"
+
+    async def test_server_mode_follows_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MPP_REQUIRE_HTTPS", "1")
+        assert make_server(ContractMethod()).require_https is True
+        monkeypatch.setenv("MPP_REQUIRE_HTTPS", "0")
+        assert make_server(ContractMethod()).require_https is False
+        assert make_server(ContractMethod(), require_https=True).require_https is True
+
+    async def test_client_refuses_to_pay_over_plain_http(self) -> None:
+        method = ContractMethod()
+        server = make_server(method)
+        transport = PaymentTransport(
+            methods=[method.client],
+            inner=httpx.ASGITransport(app=app({"/paid": server.charge(amount="1")})),
+            require_https=True,
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            with pytest.raises(PaymentError, match="HTTPS is required"):
+                await client.get("http://api.example.com/paid")
+            loopback = await client.get("http://127.0.0.1/paid")
+        assert loopback.status_code == 200
+        assert len(method.settled) == 1
 
 
 class TestFailureResponses:

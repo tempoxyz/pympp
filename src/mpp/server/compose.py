@@ -14,11 +14,12 @@ from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from pydantic import ValidationError
 
-from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest
+from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest, _https
 from mpp._parsing import ParseError, _b64_decode, _validate_expires
 from mpp._typing import is_dict, is_mapping
 from mpp._validation import Validation
 from mpp.errors import (
+    BadRequestError,
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
@@ -550,6 +551,23 @@ class ComposedHandler:
 
     async def _call(self, request: Request, call: _Call) -> PaymentResult:
         server = self._offers[0].server
+        if (
+            server.require_https
+            and request.url.startswith(("http://", "https://"))
+            and not _https.allows_request(request.url, request.headers)
+        ):
+            # Challenges and Credentials don't cross plain HTTP in HTTPS-only mode (mppx).
+            error = BadRequestError("Payment requires HTTPS")
+            return PaymentRequired(
+                Response(
+                    status=error.status,
+                    headers={
+                        "Cache-Control": "no-store",
+                        "Content-Type": "application/problem+json",
+                    },
+                    body=json.dumps(error.to_problem_details()),
+                )
+            )
         authorization = request.headers.get(
             PAYMENT_AUTHORIZATION_HEADER if server.requires_auth else "Authorization"
         )

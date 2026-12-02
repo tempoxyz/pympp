@@ -10,7 +10,14 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
-from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _credential_expiry
+from mpp import (
+    PAYMENT_AUTHORIZATION_HEADER,
+    Challenge,
+    Credential,
+    Receipt,
+    _credential_expiry,
+    _https,
+)
 from mpp._parsing import _PAYMENT_METHOD_ID_RE, ParseError, _b64_decode, _parse_timestamp
 from mpp._replay_store import check_fallback_allowed
 from mpp._typing import is_mapping
@@ -225,6 +232,7 @@ class Mpp:
         requires_auth: bool = False,
         unique_challenges: bool = True,
         select_offers: SelectOffers | None = None,
+        require_https: bool | None = None,
     ) -> None:
         """Initialize the payment engine.
 
@@ -249,6 +257,11 @@ class Mpp:
                 values and an :class:`~mpp.server.OfferSelectionContext`. It returns a
                 non-empty, ordered subset of them. Credentials addressing an offer
                 bypass it; x402 payments must pay a selected offer.
+            require_https: HTTPS-only mode, like mppx's ``requireHttps``: answer 400 instead of
+                a Challenge, and verify no Credential, unless an HTTP request's URL is
+                ``https:``, its host is loopback, or its first ``X-Forwarded-Proto`` is
+                ``https``. Defaults to the ``MPP_REQUIRE_HTTPS`` environment variable (``1`` or
+                ``true``).
 
         Raises:
             RuntimeError: If a method has no store in a production runtime.
@@ -288,6 +301,8 @@ class Mpp:
             raise ValueError("select_offers must be callable")
         self.select_offers = select_offers
         self.requires_auth = requires_auth
+        self.require_https = _https.required() if require_https is None else require_https
+        """Whether HTTP requests must use HTTPS to get a Challenge or pay."""
         self.credential_header = PAYMENT_AUTHORIZATION_HEADER if requires_auth else None
         # Like mppx, listeners get snapshots they can't use to alter the payment.
         self._events: EventDispatcher = _SnapshotEventDispatcher()
