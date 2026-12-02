@@ -2734,6 +2734,23 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
+    async def test_refuses_to_replace_a_withdrawal_with_missing_challenge(self) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        retried, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
+        state.challenge = None
+        with pytest.raises(RuntimeError, match="payment outcome unknown"):
+            await method.create_credential(retried, origin=ORIGIN)
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
     async def test_a_late_credential_is_returned_only_for_its_own_challenge(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2755,7 +2772,7 @@ class TestClientZoneOneWithdrawalPerIntent:
         late = await method.create_credential(first, origin=ORIGIN)
         assert late.challenge.id == first.id
         # Its server may have redeemed or refused it, so another Challenge with the same
-        # terms neither gets it nor withdraws again until its window ends (mppx).
+        # terms neither gets it nor withdraws again while its outcome is unresolved.
         error = await error_of(method.create_credential(retried, origin=ORIGIN))
         assert isinstance(error, ZoneSettlementPendingError)
         assert error.challenge_id == first.id
