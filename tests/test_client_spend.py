@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from pydantic import BaseModel, ConfigDict
 
 from mpp import Challenge, Credential
 from mpp.client.spend import AssetLimit, Context, Plan, Split, check, requirement
@@ -166,6 +167,12 @@ async def test_an_expired_challenge_is_never_authorized() -> None:
         await check(expired, max_payment=None, authorize=lambda plan, context: None)
 
 
+class Model(BaseModel):
+    """Accepts any request or payload."""
+
+    model_config = ConfigDict(extra="allow")
+
+
 class Server(httpx.AsyncBaseTransport):
     """Answers with the given responses in order."""
 
@@ -192,7 +199,7 @@ def tempo_client() -> tuple[ClientMethod, AsyncMock]:
         await paid(params.challenge)
         return Credential(challenge=params.challenge.to_echo(), payload={}).to_authorization()
 
-    method = Method(name="tempo", intent="charge", request_model=dict, payload_model=dict)
+    method = Method(name="tempo", intent="charge", request_model=Model, payload_model=Model)
     return ClientMethod(method=method, create_credential=create), paid
 
 
