@@ -731,6 +731,9 @@ def test_payment_credential_count_handles_unterminated_and_escaped_quotes() -> N
     assert _count_payment_credentials('Other realm="x\\", Payment b", Payment c') == 1
     assert _count_payment_credentials('Payment "' + '\\"' * 20_000) == 0
     assert _count_payment_credentials("Payment a, " + '"' * 60_000) == 1
+    escapes = "\\x" * 30_000
+    assert _count_payment_credentials(f'Payment a, Other realm="{escapes}", Payment b') == 2
+    assert _count_payment_credentials('Payment a, Other realm="x\\') == 1
 
 
 @pytest.mark.asyncio
