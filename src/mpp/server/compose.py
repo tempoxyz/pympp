@@ -315,19 +315,19 @@ class _PayerMatch:
     vetted: str | None = None
 
     def before_broadcast(self, validation: Validation) -> None:
-        self._match(validation.payer)
+        self._match(validation.payer, settled=False)
 
     def after_settle(self, receipt: Receipt) -> None:
-        self._match(receipt.payer)
+        self._match(receipt.payer, settled=True)
 
-    def _match(self, payer: str | None) -> None:
+    def _match(self, payer: str | None, *, settled: bool) -> None:
         # A method that cannot say who paid cannot prove it was the vetted account.
         if not self.vetted:
             return
         if not payer:
-            raise IdentityRejectedError("payment", PAYER_UNKNOWN)
+            raise IdentityRejectedError("payment", PAYER_UNKNOWN, settled=settled)
         if payer.lower() != self.vetted.lower():
-            raise IdentityRejectedError("payment", PAYER_MISMATCH)
+            raise IdentityRejectedError("payment", PAYER_MISMATCH, settled=settled)
 
 
 _PaymentGate: TypeAlias = Callable[[Credential, Challenge], Awaitable[_PayerMatch]]

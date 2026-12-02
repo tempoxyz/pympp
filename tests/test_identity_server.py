@@ -93,12 +93,17 @@ def paid(
     return http_request(credential.to_authorization(), headers=headers)
 
 
-def rejection(result: Any) -> tuple[int, Rejection | None, str, str | None]:
-    """The rejection's status, result, body (a 403's Problem Details detail) and caching."""
+def rejection(
+    result: Any, *, settled: bool = False
+) -> tuple[int, Rejection | None, str, str | None]:
+    """The rejection's status, result, body (a 403's Problem Details detail) and caching.
+
+    ``settled``: the 403 follows a settled payment, so it keeps the plain-text reason.
+    """
     assert isinstance(result, PaymentRequired)
     response = result.challenge
     body = (response.body or b"").decode()
-    if response.status == 403:
+    if response.status == 403 and not settled:
         assert response.headers.get("content-type") == "application/problem+json"
         problem = json.loads(body)
         assert {key: problem[key] for key in ("type", "title", "status")} == {
@@ -516,8 +521,12 @@ async def test_the_account_that_paid_must_be_the_one_the_check_vetted(
     if rejected_with is None:
         assert isinstance(result, PaymentVerified)
     else:
-        code, rejected, body, _ = rejection(result)
-        assert (code, body) == (403, denied(rejected_with))
+        # The method settled before the payer was compared, so the 403 must not claim that no
+        # payment was settled.
+        assert recorder.settled == 1
+        code, rejected, body, _ = rejection(result, settled=True)
+        assert (code, body) == (403, rejected_with)
+        assert "No payment was settled" not in body
         assert rejected is not None and rejected.stage == "payment"
 
 

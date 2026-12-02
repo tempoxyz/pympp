@@ -39,11 +39,21 @@ class IdentityRejectedError(Exception):
     """A route rejected the request's identity; ``response`` is sent as is, never a fresh 402.
 
     Raised from the paid retry's payment check, so it reaches ``payment.failed`` handlers.
+    ``settled`` marks a rejection raised after the payment method settled (a method that only
+    verifies is held to the vetted payer after settlement), whose response must not say that no
+    payment was settled.
     """
 
-    def __init__(self, stage: Literal["request", "payment"], rejected: Rejected) -> None:
+    def __init__(
+        self,
+        stage: Literal["request", "payment"],
+        rejected: Rejected,
+        *,
+        settled: bool = False,
+    ) -> None:
         super().__init__(rejected.reason)
         self.rejected = rejected
+        self.settled = settled
         self.rejection = Rejection(stage=stage, status=rejected.status, reason=rejected.reason)
 
     @property
@@ -52,7 +62,8 @@ class IdentityRejectedError(Exception):
 
         A 403 can follow a paid request, so its body is an RFC 9457 Problem Details object
         (``ACCESS_DENIED_TYPE``) that says identity denied access and no payment was settled,
-        as mppx does. Other codes keep the reason as plain text.
+        as mppx does. Other codes, and a 403 raised after settlement, keep the reason as plain
+        text: mppx runs every identity check before settlement, so it never sends that 403.
         """
         headers = [
             (name, value)
@@ -60,7 +71,7 @@ class IdentityRejectedError(Exception):
             if name.lower() not in ("cache-control", "content-type")
         ]
         code, reason = self.rejected.code, self.rejected.reason
-        if code != 403:
+        if code != 403 or self.settled:
             headers += [
                 ("Cache-Control", "no-store"),
                 ("Content-Type", "text/plain; charset=utf-8"),
