@@ -476,6 +476,11 @@ class TestFailureResponses:
             ({"Authorization": "payment abc, Payment def"}, 2),
             ({"Authorization": "Payment abc", "Payment-Authorization": "Payment def"}, 2),
             ({"Authorization": "Payment " + "A" * 70_000}, 0),
+            ({"Authorization": "Bearer x, Payment abc"}, 1),
+            ({"Authorization": 'Example realm="app", Payment = "extension"'}, 0),
+            ({"Authorization": "Example realm=app, Payment=extension"}, 0),
+            ({"Authorization": 'Payment abc, Payment def"'}, 2),
+            ({"Authorization": 'Payment abc, x="\\'}, 1),
         ],
     )
     def test_payment_credential_count(self, headers: dict[str, str], count: int) -> None:

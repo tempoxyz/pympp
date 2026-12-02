@@ -655,32 +655,30 @@ def _payment_credential_count(headers: Any) -> int:  # pyright: ignore[reportUnu
     """Count the Payment credentials across ``Authorization`` and ``Payment-Authorization``.
 
     Commas inside quoted strings (another scheme's auth-params) don't separate credentials,
-    and an oversized field is not counted, as in mppx.
+    an auth-param named ``Payment`` is not a credential, and an oversized field is not
+    counted, as in mppx.
     """
-    total = 0
-    for name in ("Authorization", "Payment-Authorization"):
-        value = headers.get(name)
-        if not isinstance(value, str) or len(value) > MAX_AUTHORIZATION_SIZE:
-            continue
-        start, quoted, i = 0, False, 0
-        while i <= len(value):
-            char = value[i] if i < len(value) else ","
-            if quoted:
-                if char == "\\":
-                    i += 1
-                elif char == '"':
-                    quoted = False
-            elif char == '"':
-                quoted = True
-            elif char == ",":
-                if _PAYMENT_CREDENTIAL_RE.match(value[start:i]):
-                    total += 1
-                start = i + 1
-            i += 1
-    return total
+    values = [
+        value
+        for name in ("Authorization", "Payment-Authorization")
+        if isinstance(value := headers.get(name), str) and len(value) <= MAX_AUTHORIZATION_SIZE
+    ]
+    # Most requests carry no Payment scheme at all: skip the split.
+    if not any("payment" in value.lower() for value in values):
+        return 0
+    return sum(
+        1
+        for value in values
+        for segment in _CREDENTIAL_SEGMENT_RE.findall(value)
+        if _PAYMENT_CREDENTIAL_RE.match(segment)
+    )
 
 
-_PAYMENT_CREDENTIAL_RE = re.compile(r"\s*payment\s+\S", re.IGNORECASE)
+# A Payment credential: the scheme, whitespace, then a token68 or auth-param, never "=".
+_PAYMENT_CREDENTIAL_RE = re.compile(r"\s*payment\s+[^\s=,]", re.IGNORECASE)
+# One comma-separated list member; a quoted string (unterminated ones run to the end) keeps
+# its commas.
+_CREDENTIAL_SEGMENT_RE = re.compile(r'(?:[^",]+|"(?:[^"\\]|\\[\s\S])*(?:"|\\?$))+')
 
 
 def _application_meta(meta: dict[str, str] | None) -> dict[str, str] | None:
