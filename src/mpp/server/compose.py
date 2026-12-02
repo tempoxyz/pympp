@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
-import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -53,6 +52,7 @@ from mpp.server.verify import (
     _authenticate_echo,
     _challenge_from_echo,
     _extract_payment_scheme,
+    _payment_schemes,
     _requests_match,
     verify_or_challenge,
 )
@@ -386,15 +386,6 @@ class _AmbiguousOffersError(Exception):
         super().__init__("credential matches multiple configured offers")
 
 
-# A quoted string, from its opening quote to its closing one (group 1), or to the end of the
-# value when it is unterminated. Possessive matching never backtracks, so one match reads each
-# character once.
-_QUOTED_STRING_RE = re.compile(r'"(?:[^"\\]++|\\[\s\S]?)*+(")?')
-# A member of a comma-joined credential field value (quoted strings removed) that is a
-# ``Payment <token>`` credential.
-_PAYMENT_CREDENTIAL_RE = re.compile(r"(?:^|(?<=,))\s*payment\s+[^\s,]", re.IGNORECASE)
-
-
 def _payment_credential_count(headers: httpx.Headers) -> int:
     """Count the Payment credentials across ``Authorization`` and ``Payment-Authorization``.
 
@@ -412,36 +403,12 @@ def _payment_credential_count(headers: httpx.Headers) -> int:
 def _count_payment_credentials(value: str) -> int:
     """Count the ``Payment <token>`` credentials in a comma-joined credential field value.
 
-    Commas inside quoted strings (another scheme's auth-params) don't separate credentials,
-    and a member left inside an unterminated quoted string isn't counted.
+    It splits the value as ``_extract_payment_scheme`` does, so the count and the Credential
+    the server reads always agree.
     """
     if "payment" not in value.lower():
         return 0
-    value, unterminated = _strip_quoted_strings(value)
-    if unterminated:
-        # The rest of the value is quoted: the member it starts in is unfinished.
-        value = value[: value.rfind(",") + 1]
-    return len(_PAYMENT_CREDENTIAL_RE.findall(value))
-
-
-def _strip_quoted_strings(value: str) -> tuple[str, bool]:
-    """Replace each complete quoted string with one character, in one left-to-right pass.
-
-    Returns the text before any unterminated quoted string, and whether one was found.
-    One regex pass with no backtracking reads every character once, so the cost stays linear
-    whatever the quotes and escapes are.
-    """
-    unterminated = False
-
-    def replace(match: re.Match[str]) -> str:
-        nonlocal unterminated
-        if match.group(1) is None:
-            # It runs to the end of the value, so it is the last match.
-            unterminated = True
-            return ""
-        return "q"
-
-    return _QUOTED_STRING_RE.sub(replace, value), unterminated
+    return len(_payment_schemes(value))
 
 
 def _parse_credential(authorization: str | None) -> Credential | None:

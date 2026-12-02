@@ -639,16 +639,45 @@ def _extract_payment_scheme(header: str) -> str | None:
     """Extract the Payment scheme from an Authorization header.
 
     Supports comma-separated multiple schemes per RFC 9110.
-    Returns the full ``Payment ...`` string, or None if not found.
+    Returns the first full ``Payment ...`` string, or None if not found.
     Headers longer than 64 KiB are rejected before splitting.
     """
     if len(header) > MAX_AUTHORIZATION_SIZE:
         return None
-    for scheme in header.split(","):
-        scheme = scheme.strip()
-        if scheme.lower().startswith("payment "):
-            return scheme
-    return None
+    schemes = _payment_schemes(header)
+    return schemes[0] if schemes else None
+
+
+# A quoted string, to its closing quote (group 1) or to the end of the value when it is
+# unterminated. Possessive matching never backtracks, so one pass reads each character once.
+_QUOTED_STRING_RE = re.compile(r'"(?:[^"\\]++|\\[\s\S]?)*+(")?')
+# A ``Payment <token>`` member of a comma-joined credential field value whose quoted strings
+# are masked.
+_PAYMENT_MEMBER_RE = re.compile(r"(?:^|(?<=,))\s*+(payment\s+[^\s,][^,]*)", re.IGNORECASE)
+
+
+def _payment_schemes(value: str) -> list[str]:
+    """Return the ``Payment <token>`` members of a comma-joined credential field value, trimmed.
+
+    Commas inside quoted strings (another scheme's auth-params) don't separate members, and the
+    member an unterminated quoted string starts in is unfinished, so it is dropped, as in mppx's
+    ``Credential.paymentSchemes``. Complete quoted strings are masked with characters of the same
+    length, so the members' offsets in the masked value are their offsets in ``value``.
+    """
+    unterminated = False
+
+    def mask(match: re.Match[str]) -> str:
+        nonlocal unterminated
+        if match.group(1) is None:
+            # It runs to the end of the value, so it is the last match.
+            unterminated = True
+            return ""
+        return "q" * len(match.group())
+
+    masked = _QUOTED_STRING_RE.sub(mask, value)
+    if unterminated:
+        masked = masked[: masked.rfind(",") + 1]
+    return [value[m.start(1) : m.end(1)].strip() for m in _PAYMENT_MEMBER_RE.finditer(masked)]
 
 
 def _application_meta(meta: dict[str, str] | None) -> dict[str, str] | None:

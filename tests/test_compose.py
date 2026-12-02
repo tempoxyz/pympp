@@ -24,6 +24,7 @@ from mpp.server import (
     pay,
 )
 from mpp.server.compose import _count_payment_credentials  # pyright: ignore[reportPrivateUsage]
+from mpp.server.verify import _extract_payment_scheme  # pyright: ignore[reportPrivateUsage]
 from tests import MockRequest, challenge, challenges, http_request
 
 
@@ -734,6 +735,22 @@ def test_payment_credential_count_handles_unterminated_and_escaped_quotes() -> N
     escapes = "\\x" * 30_000
     assert _count_payment_credentials(f'Payment a, Other realm="{escapes}", Payment b') == 2
     assert _count_payment_credentials('Payment a, Other realm="x\\') == 1
+
+
+@pytest.mark.parametrize(
+    ("header", "scheme"),
+    [
+        ('Digest realm="a, Payment bogus", Payment abc', "Payment abc"),
+        ('Digest realm="a\\", Payment b", Payment c', "Payment c"),
+        ("Bearer x,\tpayment abc", "payment abc"),
+        ("Payment, Payment abc", "Payment abc"),
+        ('Payment a"b, Payment c', None),
+        ('Digest realm="x, Payment b', None),
+    ],
+)
+def test_the_credential_read_is_the_one_counted(header: str, scheme: str | None) -> None:
+    assert _extract_payment_scheme(header) == scheme
+    assert _count_payment_credentials(header) == (scheme is not None)
 
 
 @pytest.mark.asyncio
