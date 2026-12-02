@@ -93,10 +93,11 @@ class HandlerFactory:
         callable receiving the :class:`~mpp.server.Request`, bound as a digest), and
         ``digest=True``, which binds each Challenge to the request's own body and accepts a
         Credential only with that body (requests without a body get no digest), like mppx's
-        ``digest`` route option. Every other option, including a non-boolean ``digest``, is
-        method input, merged over the method's ``defaults``.
+        ``digest`` route option. Every other option, including a non-boolean ``digest`` (or
+        any ``digest`` when a method's ``defaults`` name one), is method input, merged over
+        the method's ``defaults``.
         """
-        options = _validate_options(_digest_option(options))
+        options = _validate_options(_digest_option(options, self.methods))
         identity = Route.of(options.pop("identity", None))
         methods = _select(self.methods, options)
         for method in methods:
@@ -118,11 +119,14 @@ def _request_body(request: Request) -> bytes | None:
     return request.body or None
 
 
-def _digest_option(options: Mapping[str, Any]) -> dict[str, Any]:
-    """Turn a boolean ``digest`` route option into the ``body`` it binds."""
+def _digest_option(options: Mapping[str, Any], methods: Sequence[ServerMethod]) -> dict[str, Any]:
+    """Turn a boolean ``digest`` route option into the ``body`` it binds.
+
+    A method whose ``defaults`` name ``digest`` takes it as method input instead.
+    """
     options = dict(options)
     digest = options.get("digest")
-    if not isinstance(digest, bool):
+    if not isinstance(digest, bool) or any("digest" in (m.defaults or {}) for m in methods):
         return options
     del options["digest"]
     if digest:

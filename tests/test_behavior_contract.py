@@ -24,7 +24,7 @@ import hashlib
 import json
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any, cast
 
@@ -463,6 +463,16 @@ class TestDigestRouteOption:
         ):
             assert _body_digest.verify(form, b"hello")
         assert not _body_digest.verify(f"sha-256=:{encoded}:", b"tampered")
+
+    def test_a_method_that_takes_digest_input_keeps_it(self) -> None:
+        from mpp.server.mpp import _digest_option  # pyright: ignore[reportPrivateUsage]
+
+        [plain] = ContractMethod().server
+        takes_digest = replace(plain, defaults={**(plain.defaults or {}), "digest": True})
+        assert _digest_option({"digest": False}, [takes_digest]) == {"digest": False}
+        assert "body" not in _digest_option({"digest": True}, [takes_digest])
+        assert _digest_option({"digest": False}, [plain]) == {}
+        assert callable(_digest_option({"digest": True}, [plain])["body"])
 
     def test_digest_and_body_cannot_both_be_set(self) -> None:
         server = make_server(ContractMethod())

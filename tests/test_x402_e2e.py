@@ -27,7 +27,13 @@ from x402 import x402Client
 from x402.http.clients import x402HttpxClient
 from x402.mechanisms.evm.exact import register_exact_evm_client
 
-from mpp import Challenge, Credential, NoMethodFoundError, Receipt
+from mpp import (
+    Challenge,
+    Credential,
+    NoMethodFoundError,
+    Receipt,
+    _body_digest,  # pyright: ignore[reportPrivateUsage]
+)
 from mpp.client import Mpp as MppClient
 from mpp.events import PAYMENT_FAILED, PAYMENT_SUCCESS
 from mpp.methods.evm import BASE_SEPOLIA_USDC, CELO_USDT, evm
@@ -267,7 +273,10 @@ class TestCoinbaseClient:
         challenge = Challenge.from_www_authenticate(unpaid.headers["WWW-Authenticate"])
         info = required.get("extensions", {})["mppx"]["info"]
         assert challenge.digest
-        assert info["digest"] == challenge.digest
+        # x402 bindings carry the colonless form of the Challenge's digest.
+        assert challenge.digest.startswith("sha-256=:")
+        assert info["digest"] == _body_digest.canonical(challenge.digest)
+        assert ":" not in info["digest"]
 
         async with coinbase_client() as client:
             response = await client.get(f"{live.url}/body-bound?order=1")
