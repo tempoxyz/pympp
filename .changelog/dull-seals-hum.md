@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added `mpp.client.spend` module with `AssetLimit`, `Authorize`, `Context`, `Plan`, and `Requirement` types for client-side spending controls independent of payment method. Added `max_payment` and `authorize` parameters to `PaymentTransport` and `Mpp`, and introduced `PaymentLimitExceededError` to signal when a payment is refused before a credential is created.
+Added `max_payment` and `authorize` spending options to `PaymentTransport` and `Mpp`, which check any payment method's charge before a credential is created and raise `PaymentLimitExceededError` when they refuse it.

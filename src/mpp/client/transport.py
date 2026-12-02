@@ -42,6 +42,7 @@ from mpp.errors import (
     NoMethodFoundError,
     PaymentError,
     PaymentExpiredError,
+    PaymentLimitExceededError,
     PaymentOutcomeUnknownError,
 )
 from mpp.events import (
@@ -56,6 +57,7 @@ from mpp.events import (
 )
 from mpp.runtime import (
     AttemptOutcome,
+    ChallengeCandidate,
     ClientMethod,
     OrderChallenges,
     PaymentAttempt,
@@ -501,6 +503,40 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         ),
                     )
                     raise error from parse_error
+                if self._max_payment is not None or self._authorize is not None:
+                    # Offers max_payment refuses are skipped, as the realm check below does;
+                    # it reads the request and expiry, never the description.
+                    refusal: PaymentLimitExceededError | None = None
+                    allowed: list[ChallengeCandidate] = []
+                    for candidate in candidates:
+                        try:
+                            spend.limit(
+                                candidate.challenge,
+                                max_payment=self._max_payment,
+                                authorize=self._authorize,
+                            )
+                        except PaymentLimitExceededError as error:
+                            refusal = refusal or error
+                            continue
+                        allowed.append(candidate)
+                    if refusal is not None and not allowed:
+                        # After a paid retry, this 402 is the server's final answer.
+                        if retry > 0:
+                            return response
+                        await self._events.emit(
+                            PAYMENT_FAILED,
+                            _client_payment_failed_payload(
+                                challenge=candidates[0].challenge,
+                                challenges=challenges,
+                                credential=None,
+                                error=refusal,
+                                method=candidates[0].method,
+                                request=request,
+                                response=response,
+                            ),
+                        )
+                        raise refusal
+                    candidates = allowed
                 challenge, matched_method = candidates[0].challenge, candidates[0].method
 
                 if (
@@ -556,27 +592,6 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         )
                         raise error from None
 
-                if self._max_payment is not None or self._authorize is not None:
-                    try:
-                        # Spending limits read the request and expiry, never the description.
-                        await spend.check(
-                            challenge, max_payment=self._max_payment, authorize=self._authorize
-                        )
-                    except Exception as error:
-                        await self._events.emit(
-                            PAYMENT_FAILED,
-                            _client_payment_failed_payload(
-                                challenge=challenge,
-                                challenges=challenges,
-                                credential=None,
-                                error=error,
-                                method=matched_method,
-                                request=request,
-                                response=response,
-                            ),
-                        )
-                        raise
-
                 if not replayable:
                     raise PaymentError(
                         "Streaming request bodies cannot be replayed after a payment challenge. "
@@ -627,6 +642,12 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     if reused is not None:
                         credential = reused
                     else:
+                        if self._max_payment is not None or self._authorize is not None:
+                            # Only for a credential about to be created, after the 402's
+                            # connection is released so the hook can make requests.
+                            await spend.check(
+                                challenge, max_payment=self._max_payment, authorize=self._authorize
+                            )
                         attempt = PaymentAttempt()
                         arguments: dict[str, Any] = {
                             "request": request,

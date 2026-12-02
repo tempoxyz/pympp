@@ -537,7 +537,14 @@ class PaymentLimitExceededError(Exception):
         self.limit = limit
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (type(self), (self.reason,), self.__dict__)
+        # Rebuild with ``limit`` too, so the message keeps naming the option that refused.
+        return (_payment_limit_exceeded, (type(self), self.reason, self.limit), self.__dict__)
+
+
+def _payment_limit_exceeded(
+    cls: type[PaymentLimitExceededError], reason: str, limit: str
+) -> PaymentLimitExceededError:
+    return cls(reason, limit=limit)
 
 
 class SpendingLimitExceededError(Exception):

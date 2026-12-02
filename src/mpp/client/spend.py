@@ -9,16 +9,24 @@ session or subscription keeps paying after one check.
 from __future__ import annotations
 
 import inspect
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from mpp import Challenge
-from mpp._typing import is_dict
+from mpp._typing import is_dict, is_list
 from mpp.errors import InvalidChallengeError, PaymentExpiredError, PaymentLimitExceededError
+from mpp.x402._client import is_x402_challenge
 
-__all__ = ["AssetLimit", "Authorize", "Context", "Plan", "Requirement"]
+__all__ = ["AssetLimit", "Authorize", "Context", "Plan", "Requirement", "Split"]
+
+_ATOMIC = re.compile(r"[0-9]+")
+_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
+
+SpendingOption = Literal["max_payment", "authorize"]
+"""The spending option a refusal names."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,12 +34,23 @@ class AssetLimit:
     """Most a single payment may cost in one asset on one network, in atomic units."""
 
     network: str
-    """Network the asset is paid on: ``eip155:<chainId>`` when the challenge names a chain,
-    otherwise the method name (such as ``stripe``)."""
+    """Network the asset is paid on: ``eip155:<chainId>`` when the challenge names the chain
+    the method signs on, otherwise the method name (such as ``stripe``)."""
     asset: str
-    """Asset on ``network``: a token address (any case) or a currency such as ``usd``."""
+    """Asset on ``network``: a token address (any case) or a Stripe currency such as ``usd``
+    (any case). Other assets match exactly."""
     amount: int
     """Atomic amount."""
+
+
+@dataclass(frozen=True, slots=True)
+class Split:
+    """A payee a credential pays out of the requirement's amount."""
+
+    recipient: str
+    """The split's recipient."""
+    amount: int
+    """Atomic share of the requirement's amount."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,13 +62,17 @@ class Requirement:
     intent: str
     """Payment intent: ``charge``."""
     network: str
-    """``eip155:<chainId>`` when ``methodDetails.chainId`` names the chain, else the method."""
+    """``eip155:<chainId>`` when ``methodDetails.chainId`` (or an x402 offer's ``network``)
+    names the chain, else the method."""
     asset: str
-    """The challenge request's ``currency``."""
+    """The challenge request's ``currency`` (an x402 offer's ``asset``)."""
     amount: int
-    """Atomic amount the credential pays in all."""
+    """Atomic amount the credential pays in all, ``splits`` included."""
     recipient: str | None = None
-    """The challenge request's ``recipient``, when it names one."""
+    """Payee the credential pays: the request's ``recipient`` (an x402 offer's ``payTo``), or for
+    Stripe the Business Network profile (``methodDetails.networkId``) its token is created for."""
+    splits: tuple[Split, ...] = ()
+    """Other payees and their shares, paid out of ``amount``; ``recipient`` gets the rest."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,31 +95,114 @@ Authorize = Callable[[Plan, Context], Awaitable[None] | None]
 refuse it."""
 
 
-def requirement(challenge: Challenge) -> Requirement:
+def _atomic(value: object, limit: SpendingOption) -> int:
+    # ASCII digits only, as the signers parse them: str.isdigit() also accepts other digits.
+    if not isinstance(value, str) or not _ATOMIC.fullmatch(value):
+        raise PaymentLimitExceededError("asset", limit=limit)
+    return int(value)
+
+
+def _splits(value: object, amount: int, limit: SpendingOption) -> tuple[Split, ...]:
+    if value is None:
+        return ()
+    if not is_list(value) or not value:
+        raise PaymentLimitExceededError("asset", limit=limit)
+    splits: list[Split] = []
+    for entry in value:
+        recipient = entry.get("recipient") if is_dict(entry) else None
+        if not isinstance(recipient, str) or not recipient:
+            raise PaymentLimitExceededError("asset", limit=limit)
+        splits.append(Split(recipient=recipient, amount=_atomic(entry.get("amount"), limit)))
+    # The signer refuses splits that leave the primary recipient nothing.
+    if sum(split.amount for split in splits) >= amount:
+        raise PaymentLimitExceededError("asset", limit=limit)
+    return tuple(splits)
+
+
+def requirement(challenge: Challenge, *, limit: SpendingOption = "max_payment") -> Requirement:
     """Normalize a ``charge`` challenge, or raise :class:`PaymentLimitExceededError` when its
-    request names no checkable amount and asset."""
+    request names no checkable amount, asset, chain or payee."""
     request: Any = challenge.request
     if not is_dict(request):
-        raise PaymentLimitExceededError("asset")
-    amount, asset = request.get("amount"), request.get("currency")
-    if not isinstance(amount, str) or not amount.isdigit() or not isinstance(asset, str):
-        raise PaymentLimitExceededError("asset")
-    details = request.get("methodDetails")
-    chain_id = details.get("chainId") if is_dict(details) else None
-    network = (
-        f"eip155:{chain_id}"
-        if isinstance(chain_id, int) and not isinstance(chain_id, bool)
-        else challenge.method
-    )
-    recipient = request.get("recipient")
+        raise PaymentLimitExceededError("asset", limit=limit)
+    if is_x402_challenge(challenge):
+        asset, pay_to = request.get("asset"), request.get("payTo")
+        if not isinstance(asset, str) or not asset:
+            raise PaymentLimitExceededError("asset", limit=limit)
+        return Requirement(
+            method=challenge.method,
+            intent=challenge.intent,
+            network=request["network"],
+            asset=asset,
+            amount=_atomic(request.get("amount"), limit),
+            recipient=pay_to if isinstance(pay_to, str) else None,
+        )
+    asset = request.get("currency")
+    if not isinstance(asset, str) or not asset:
+        raise PaymentLimitExceededError("asset", limit=limit)
+    amount = _atomic(request.get("amount"), limit)
+    details: Any = request.get("methodDetails")
+    if details is None:
+        details = {}
+    if not is_dict(details):
+        raise PaymentLimitExceededError("asset", limit=limit)
+    if challenge.method == "stripe":
+        # Stripe pays no chain and creates its token for ``networkId``, ignoring ``recipient``.
+        network_id = details.get("networkId")
+        if not isinstance(network_id, str) or not network_id:
+            raise PaymentLimitExceededError("asset", limit=limit)
+        network, recipient = challenge.method, network_id
+    else:
+        chain_id = details.get("chainId")
+        # Only a positive integer names one chain: any other form could be read as another.
+        if chain_id is not None and (
+            not isinstance(chain_id, int) or isinstance(chain_id, bool) or chain_id <= 0
+        ):
+            raise PaymentLimitExceededError("asset", limit=limit)
+        if "chainId" in request and request.get("chainId") != chain_id:
+            raise PaymentLimitExceededError("asset", limit=limit)
+        network = challenge.method if chain_id is None else f"eip155:{chain_id}"
+        payee = request.get("recipient")
+        recipient = payee if isinstance(payee, str) else None
     return Requirement(
         method=challenge.method,
         intent=challenge.intent,
         network=network,
         asset=asset,
-        amount=int(amount),
-        recipient=recipient if isinstance(recipient, str) else None,
+        amount=amount,
+        recipient=recipient,
+        splits=_splits(details.get("splits"), amount, limit),
     )
+
+
+def _asset_key(network: str, asset: str) -> tuple[str, str]:
+    # Token addresses and Stripe currencies are case-insensitive; other asset ids may not be.
+    canonical = asset.lower() if _ADDRESS.fullmatch(asset) or network == "stripe" else asset
+    return network, canonical
+
+
+def limit(
+    challenge: Challenge,
+    *,
+    max_payment: Sequence[AssetLimit] | None,
+    authorize: Authorize | None,
+) -> Requirement | None:
+    """Return the challenge's requirement when ``max_payment`` allows it, or raise
+    :class:`PaymentLimitExceededError`. Runs no hook, so the transport can try each offer."""
+    if max_payment is None and authorize is None:
+        return None
+    option: SpendingOption = "max_payment" if max_payment is not None else "authorize"
+    if challenge.intent != "charge":
+        raise PaymentLimitExceededError("intent", limit=option)
+    needed = requirement(challenge, limit=option)
+    if max_payment is not None:
+        key = _asset_key(needed.network, needed.asset)
+        limits = [entry for entry in max_payment if _asset_key(entry.network, entry.asset) == key]
+        if not limits:
+            raise PaymentLimitExceededError("asset", limit=option)
+        if needed.amount > min(entry.amount for entry in limits):
+            raise PaymentLimitExceededError("amount", limit=option)
+    return needed
 
 
 async def check(
@@ -108,11 +214,8 @@ async def check(
     """Refuse a payment the spending options don't allow, before a credential is created."""
     if max_payment is None and authorize is None:
         return
-    limit: Literal["max_payment", "authorize"] = (
-        "max_payment" if max_payment is not None else "authorize"
-    )
     if challenge.intent != "charge":
-        raise PaymentLimitExceededError("intent", limit=limit)
+        limit(challenge, max_payment=max_payment, authorize=authorize)
     if challenge.expires:
         # An expired challenge cannot be paid, so nothing is authorized for it.
         try:
@@ -123,18 +226,8 @@ async def check(
             raise InvalidChallengeError(challenge.id, "invalid expires")
         if expires <= datetime.now(UTC):
             raise PaymentExpiredError(challenge.expires)
-    needed = requirement(challenge)
-    if max_payment is not None:
-        limits = [
-            entry
-            for entry in max_payment
-            if entry.network == needed.network and entry.asset.lower() == needed.asset.lower()
-        ]
-        if not limits:
-            raise PaymentLimitExceededError("asset", limit=limit)
-        if needed.amount > min(entry.amount for entry in limits):
-            raise PaymentLimitExceededError("amount", limit=limit)
-    if authorize is not None:
+    needed = limit(challenge, max_payment=max_payment, authorize=authorize)
+    if authorize is not None and needed is not None:
         result = authorize(Plan(needed), Context(challenge))
         if inspect.isawaitable(result):
             await result

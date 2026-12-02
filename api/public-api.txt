@@ -142,6 +142,11 @@ module mpp.client.spend
         field asset: str
         field amount: int
         field recipient: str | None = None
+        field splits: tuple[Split, ...] = ()
+    class Split
+        @dataclass(frozen=True, slots=True)
+        field recipient: str
+        field amount: int
 
 module mpp.client.transport
     class PaymentTransport(httpx.AsyncBaseTransport)
