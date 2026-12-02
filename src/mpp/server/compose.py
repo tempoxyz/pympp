@@ -386,7 +386,11 @@ class _AmbiguousOffersError(Exception):
         super().__init__("credential matches multiple configured offers")
 
 
-_PAYMENT_CREDENTIAL_RE = re.compile(r"\s*payment\s+\S", re.IGNORECASE)
+# A complete quoted string; a backslash inside one escapes the next character.
+_QUOTED_STRING_RE = re.compile(r'"(?:[^"\\]++|\\[\s\S])*+"')
+# A member of a comma-joined credential field value (quoted strings removed) that is a
+# ``Payment <token>`` credential.
+_PAYMENT_CREDENTIAL_RE = re.compile(r"(?:^|(?<=,))\s*payment\s+[^\s,]", re.IGNORECASE)
 
 
 def _payment_credential_count(headers: httpx.Headers) -> int:
@@ -406,27 +410,18 @@ def _payment_credential_count(headers: httpx.Headers) -> int:
 def _count_payment_credentials(value: str) -> int:
     """Count the ``Payment <token>`` credentials in a comma-joined credential field value.
 
-    Commas inside quoted strings (another scheme's auth-params) don't separate credentials.
+    Commas inside quoted strings (another scheme's auth-params) don't separate credentials,
+    and a member left inside an unterminated quoted string isn't counted.
     """
-    count = 0
-    start = 0
-    quoted = False
-    index = 0
-    while index <= len(value):
-        char = value[index] if index < len(value) else None
-        if quoted:
-            if char == "\\":
-                index += 1
-            elif char == '"':
-                quoted = False
-        elif char == '"':
-            quoted = True
-        elif char in (",", None):
-            if _PAYMENT_CREDENTIAL_RE.match(value, start, index):
-                count += 1
-            start = index + 1
-        index += 1
-    return count
+    if "payment" not in value.lower():
+        return 0
+    # Each quoted string becomes one character, so only commas outside quotes remain.
+    value = _QUOTED_STRING_RE.sub("q", value)
+    unterminated = value.find('"')
+    if unterminated != -1:
+        # The rest of the value is quoted: the member it starts in is unfinished.
+        value = value[: value.rfind(",", 0, unterminated) + 1]
+    return len(_PAYMENT_CREDENTIAL_RE.findall(value))
 
 
 def _parse_credential(authorization: str | None) -> Credential | None:
