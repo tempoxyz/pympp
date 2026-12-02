@@ -2,6 +2,7 @@
 
 import asyncio
 import gzip
+import json
 import random
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -1043,6 +1044,81 @@ class TestPaymentTransport:
         assert await response.aread() == b"payment refused"
         assert method.create_credential.await_count == 1
         assert len(inner.requests) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("problem_type", "payments"),
+        [
+            # A replayed credential may already have paid: the 402 is final (mppx Fetch).
+            ("https://paymentauth.org/problems/invalid-challenge", 1),
+            # Any other refusal of a pull credential still pays the fresh challenge.
+            ("https://paymentauth.org/problems/verification-failed", 2),
+        ],
+    )
+    async def test_never_pays_again_after_an_invalid_challenge_answer(
+        self, problem_type: str, payments: int
+    ) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        body = json.dumps({"type": problem_type, "status": 402}).encode()
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers={
+                        "www-authenticate": fresh.to_www_authenticate("example.com"),
+                        "content-type": "application/problem+json",
+                    },
+                    content=body,
+                ),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        method.create_credential.side_effect = [
+            make_credential(payload={"type": "transaction", "signature": "0x01"}),
+            make_credential(payload={"type": "transaction", "signature": "0x02"}),
+        ]
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert method.create_credential.await_count == payments
+        if payments == 1:
+            assert response.status_code == 402
+            assert await response.aread() == body
+            assert len(inner.requests) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Authorization": "Bearer token, Payment abc"},
+            {"Authorization": "Bearer token,Payment abc"},
+            {"Payment-Authorization": "abc"},
+        ],
+    )
+    async def test_request_carrying_a_payment_credential_is_never_paid(
+        self, headers: dict[str, str]
+    ) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        refused = httpx.Response(
+            402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+        )
+        inner = MockTransport([refused])
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(
+            httpx.Request("GET", "https://example.com", headers=headers)
+        )
+
+        assert response is refused
+        method.create_credential.assert_not_awaited()
+        assert len(inner.requests) == 1
 
     @pytest.mark.asyncio
     async def test_order_challenges_selects_the_paid_challenge(self) -> None:

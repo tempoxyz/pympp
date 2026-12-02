@@ -2,4 +2,4 @@
 pympp: patch
 ---
 
-Fixed `CredentialReplayedError` to respond with 402 `invalid-challenge` and a fresh challenge instead of 403 `verification-failed` with no challenge, aligning with mppx behavior and draft-httpauth-payment replay protection. Clients treat a 402 after a signed authorization as final and will not pay again, preventing double payment.
+Changed `CredentialReplayedError` to respond with 402 `invalid-challenge` and a fresh challenge instead of 403 `verification-failed`, as mppx does. The HTTP and MCP clients now treat an `invalid-challenge` answer to a credential they sent as final and never pay again, and a request whose `Authorization` header carries a payment credential beside another scheme is never paid again either.

@@ -36,7 +36,6 @@ from starlette.routing import Route
 from mpp import Challenge, Credential, Receipt
 from mpp._units import parse_units
 from mpp.client import PaymentTransport
-from mpp.client.transport import _DEFAULT_MAX_PAYMENT_RETRIES  # pyright: ignore[reportPrivateUsage]
 from mpp.errors import (
     CredentialReplayedError,
     InvalidChallengeError,
@@ -510,12 +509,14 @@ class TestFailureResponses:
         client_events = record(transport)
         async with client:
             response = await client.get("/paid")
-        # The client pays each fresh challenge, up to its retry limit, then returns the 402.
+        # A replayed credential may already have paid: the client tries once and
+        # returns the server's invalid-challenge 402 as final (mppx Fetch).
         assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/invalid-challenge"
         assert [name for name, _ in client_events] == [
             "challenge.received",
             "credential.created",
-        ] * _DEFAULT_MAX_PAYMENT_RETRIES
+        ]
 
     async def test_responses_without_starlette(self, monkeypatch: pytest.MonkeyPatch) -> None:
         server = make_server(ContractMethod("first"), ContractMethod("second"))
