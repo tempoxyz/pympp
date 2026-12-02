@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -15,10 +16,11 @@ from typing import TYPE_CHECKING, Any, TypeAlias, cast
 from pydantic import ValidationError
 
 from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest
-from mpp._parsing import ParseError, _b64_decode, _validate_expires
+from mpp._parsing import MAX_AUTHORIZATION_SIZE, ParseError, _b64_decode, _validate_expires
 from mpp._typing import is_dict, is_mapping
 from mpp._validation import Validation
 from mpp.errors import (
+    BadRequestError,
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
@@ -66,6 +68,8 @@ from mpp.x402._types import (
 )
 
 if TYPE_CHECKING:
+    import httpx
+
     from mpp.server.mpp import Mpp
     from mpp.x402.siwx import SiwxOptions
 
@@ -382,6 +386,49 @@ class _AmbiguousOffersError(Exception):
         super().__init__("credential matches multiple configured offers")
 
 
+_PAYMENT_CREDENTIAL_RE = re.compile(r"\s*payment\s+\S", re.IGNORECASE)
+
+
+def _payment_credential_count(headers: httpx.Headers) -> int:
+    """Count the Payment credentials across ``Authorization`` and ``Payment-Authorization``.
+
+    Every value of both fields counts, as in mppx's HTTP transport. Values over 64 KiB count
+    as none.
+    """
+    return sum(
+        _count_payment_credentials(value)
+        for name in ("Authorization", PAYMENT_AUTHORIZATION_HEADER)
+        for value in headers.get_list(name)
+        if len(value) <= MAX_AUTHORIZATION_SIZE
+    )
+
+
+def _count_payment_credentials(value: str) -> int:
+    """Count the ``Payment <token>`` credentials in a comma-joined credential field value.
+
+    Commas inside quoted strings (another scheme's auth-params) don't separate credentials.
+    """
+    count = 0
+    start = 0
+    quoted = False
+    index = 0
+    while index <= len(value):
+        char = value[index] if index < len(value) else None
+        if quoted:
+            if char == "\\":
+                index += 1
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in (",", None):
+            if _PAYMENT_CREDENTIAL_RE.match(value, start, index):
+                count += 1
+            start = index + 1
+        index += 1
+    return count
+
+
 def _parse_credential(authorization: str | None) -> Credential | None:
     """Parse a Payment authorization header for offer routing."""
     payment_scheme = _extract_payment_scheme(authorization) if authorization else None
@@ -550,6 +597,27 @@ class ComposedHandler:
 
     async def _call(self, request: Request, call: _Call) -> PaymentResult:
         server = self._offers[0].server
+        # A client sends one Payment credential; an HTTP request with several is a bad request,
+        # answered without a challenge and before any offer verifies or settles either. MCP
+        # requests carry their one credential in both fields, so they are not counted.
+        if (
+            not request.url.startswith(MCP_URL_PREFIX)
+            and _payment_credential_count(request.headers) > 1
+        ):
+            return PaymentRequired(
+                Response(
+                    status=400,
+                    headers={
+                        "Cache-Control": "no-store",
+                        "Content-Type": "application/problem+json",
+                    },
+                    body=json.dumps(
+                        BadRequestError(
+                            "more than one Payment credential in the request"
+                        ).to_problem_details()
+                    ),
+                )
+            )
         authorization = request.headers.get(
             PAYMENT_AUTHORIZATION_HEADER if server.requires_auth else "Authorization"
         )
