@@ -36,6 +36,7 @@ from starlette.routing import Route
 from mpp import Challenge, Credential, Receipt
 from mpp._units import parse_units
 from mpp.client import PaymentTransport
+from mpp.client.transport import _DEFAULT_MAX_PAYMENT_RETRIES  # pyright: ignore[reportPrivateUsage]
 from mpp.errors import (
     CredentialReplayedError,
     InvalidChallengeError,
@@ -474,7 +475,7 @@ class TestFailureResponses:
             ("verification-failed", 402, "verification-failed", True),
             ("invalid-payload", 402, "invalid-payload", False),
             ("unsupported", 402, "method-unsupported", True),
-            ("replayed", 403, "verification-failed", None),
+            ("replayed", 402, "invalid-challenge", False),
         ],
     )
     async def test_intent_rejections(
@@ -509,12 +510,12 @@ class TestFailureResponses:
         client_events = record(transport)
         async with client:
             response = await client.get("/paid")
-        # The client tries once and returns the server's final answer.
-        assert response.status_code == 403
+        # The client pays each fresh challenge, up to its retry limit, then returns the 402.
+        assert response.status_code == 402
         assert [name for name, _ in client_events] == [
             "challenge.received",
             "credential.created",
-        ]
+        ] * _DEFAULT_MAX_PAYMENT_RETRIES
 
     async def test_responses_without_starlette(self, monkeypatch: pytest.MonkeyPatch) -> None:
         server = make_server(ContractMethod("first"), ContractMethod("second"))
@@ -538,13 +539,9 @@ class TestFailureResponses:
 
         issued = Challenge.from_www_authenticate(values[0])
         replay = await decorated(PlainRequest(authorization(issued, "replayed")))
-        assert replay == {
-            "_mpp_error": True,
-            "status": 403,
-            "headers": {"Cache-Control": "no-store", "Content-Type": "application/problem+json"},
-            "body": replay["body"],
-        }
-        assert json.loads(replay["body"])["status"] == 403
+        assert replay["_mpp_challenge"] is True
+        assert replay["status"] == 402
+        assert json.loads(replay["body"])["type"] == f"{PROBLEMS}/invalid-challenge"
 
 
 class TestComposedOffers:
