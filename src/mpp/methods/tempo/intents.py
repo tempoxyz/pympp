@@ -40,6 +40,7 @@ from mpp.methods.tempo._rpc import RpcError, _rpc_call, _tip20_balance
 from mpp.methods.tempo.fee_payer_policy import MIN_REMAINING_VALIDITY_SECONDS, get_policy
 from mpp.methods.tempo.remote_fee_payer import RemoteFeePayer
 from mpp.methods.tempo.schemas import (
+    MAX_SPLITS,
     ChargeRequest,
     CredentialPayload,
     HashCredentialPayload,
@@ -128,7 +129,6 @@ ACCOUNT_KEYCHAIN = "0xaAAAaaAA00000000000000000000000000000000"
 GET_KEY_SELECTOR = "bc298553"
 STABLECOIN_DEX = "0xdec0000000000000000000000000000000000000"
 
-MAX_SPLITS = 10
 MAX_TRANSFERS = MAX_SPLITS + 1
 # Broadcast errors meaning the node already holds this transaction.
 ALREADY_KNOWN_TRANSACTION_RE = re.compile(r"\b(?:already ?known|known transaction)\b", re.I)
@@ -1190,6 +1190,16 @@ class ChargeIntent:
             raise VerificationError("Zero-amount challenges require a proof credential.")
         if is_proof and not is_zero_amount:
             raise VerificationError("Proof credentials are only valid for zero-amount challenges.")
+        splits = req.methodDetails.splits
+        # As mppx's charge request schema: one to ten splits (req-tempo-charge-010/042).
+        if splits is not None and not 1 <= len(splits) <= MAX_SPLITS:
+            raise VerificationError("Invalid splits")
+        # A sponsored charge is paid by pull: the fee payer co-signs a transaction, which a
+        # pushed hash never offers (req-tempo-charge-031).
+        if isinstance(payload, HashCredentialPayload) and req.methodDetails.feePayer:
+            raise VerificationError(
+                "Hash credentials are not supported for a sponsored (feePayer) challenge."
+            )
         if is_proof and req.methodDetails.splits:
             # mppx never issues these (splits must total less than the amount); a
             # proof pays no one, so it can't satisfy the splits either.

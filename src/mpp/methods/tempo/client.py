@@ -1028,6 +1028,13 @@ class TempoMethod:
         if not supported:
             raise ValueError("Challenge supportedModes names no known mode.")
         server_memo = _has_server_memo(method_details)
+        # A sponsored charge can't be paid with a pushed hash credential (req-tempo-charge-031).
+        if is_dict(method_details) and method_details.get("feePayer") is True:
+            if "pull" not in supported:
+                raise ValueError("A sponsored (feePayer) challenge must support pull mode.")
+            if self.mode == "push":
+                raise ValueError("Push mode is not supported for a sponsored (feePayer) challenge.")
+            return "pull"
         if self.mode is not None:
             if self.mode not in supported:
                 raise ValueError(f"Challenge does not support {self.mode} mode.")
