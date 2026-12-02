@@ -22,6 +22,7 @@ from mpp.errors import (
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
+    MultipleCredentialsError,
     PaymentError,
     PaymentRequiredError,
     VerificationFailedError,
@@ -51,6 +52,7 @@ from mpp.server.verify import (
     _authenticate_echo,
     _challenge_from_echo,
     _extract_payment_scheme,
+    _payment_credential_count,
     _requests_match,
     verify_or_challenge,
 )
@@ -550,6 +552,23 @@ class ComposedHandler:
 
     async def _call(self, request: Request, call: _Call) -> PaymentResult:
         server = self._offers[0].server
+        if (
+            not request.url.startswith(MCP_URL_PREFIX)
+            and _payment_credential_count(request.headers) > 1
+        ):
+            # More than one Payment credential is a bad request: 400 and no challenge, before
+            # any preflight hook could answer with its own (mppx MultipleCredentialsError).
+            error = MultipleCredentialsError()
+            return PaymentRequired(
+                Response(
+                    status=error.status,
+                    headers={
+                        "Cache-Control": "no-store",
+                        "Content-Type": "application/problem+json",
+                    },
+                    body=json.dumps(error.to_problem_details()),
+                )
+            )
         authorization = request.headers.get(
             PAYMENT_AUTHORIZATION_HEADER if server.requires_auth else "Authorization"
         )

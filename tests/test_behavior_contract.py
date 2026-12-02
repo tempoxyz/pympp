@@ -449,6 +449,42 @@ class TestFailureResponses:
         assert isinstance(error, MalformedCredentialError)
         assert method.settled == []
 
+    @pytest.mark.parametrize("fields", ["both_fields", "comma_joined"])
+    async def test_more_than_one_payment_credential_is_a_bad_request(self, fields: str) -> None:
+        server, method, events, application = await self._paid_route()
+        async with http(application) as c:
+            [issued] = offers(await c.get("/paid"))
+            credential = authorization(issued)["Authorization"]
+            if fields == "both_fields":
+                headers = {"Authorization": credential, "Payment-Authorization": credential}
+            else:
+                headers = {"Authorization": f"{credential}, {credential}"}
+            response = await c.get("/paid", headers=headers)
+        assert response.status_code == 400
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["type"] == f"{PROBLEMS}/bad-request"
+        assert "www-authenticate" not in response.headers
+        assert method.settled == []
+
+    @pytest.mark.parametrize(
+        ("headers", "count"),
+        [
+            ({}, 0),
+            ({"Authorization": "Bearer token"}, 0),
+            ({"Authorization": "Payment abc"}, 1),
+            ({"Authorization": 'Digest realm="a, Payment x", Payment abc'}, 1),
+            ({"Authorization": "payment abc, Payment def"}, 2),
+            ({"Authorization": "Payment abc", "Payment-Authorization": "Payment def"}, 2),
+            ({"Authorization": "Payment " + "A" * 70_000}, 0),
+        ],
+    )
+    def test_payment_credential_count(self, headers: dict[str, str], count: int) -> None:
+        from mpp.server.verify import (
+            _payment_credential_count,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        assert _payment_credential_count(engine_request(headers).headers) == count
+
     async def test_non_payment_authorization_is_a_silent_challenge(self) -> None:
         server, _, events, application = await self._paid_route()
         async with http(application) as c:

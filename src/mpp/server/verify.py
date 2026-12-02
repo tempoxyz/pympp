@@ -651,6 +651,38 @@ def _extract_payment_scheme(header: str) -> str | None:
     return None
 
 
+def _payment_credential_count(headers: Any) -> int:  # pyright: ignore[reportUnusedFunction]
+    """Count the Payment credentials across ``Authorization`` and ``Payment-Authorization``.
+
+    Commas inside quoted strings (another scheme's auth-params) don't separate credentials,
+    and an oversized field is not counted, as in mppx.
+    """
+    total = 0
+    for name in ("Authorization", "Payment-Authorization"):
+        value = headers.get(name)
+        if not isinstance(value, str) or len(value) > MAX_AUTHORIZATION_SIZE:
+            continue
+        start, quoted, i = 0, False, 0
+        while i <= len(value):
+            char = value[i] if i < len(value) else ","
+            if quoted:
+                if char == "\\":
+                    i += 1
+                elif char == '"':
+                    quoted = False
+            elif char == '"':
+                quoted = True
+            elif char == ",":
+                if _PAYMENT_CREDENTIAL_RE.match(value[start:i]):
+                    total += 1
+                start = i + 1
+            i += 1
+    return total
+
+
+_PAYMENT_CREDENTIAL_RE = re.compile(r"\s*payment\s+\S", re.IGNORECASE)
+
+
 def _application_meta(meta: dict[str, str] | None) -> dict[str, str] | None:
     """Remove the HMAC-authenticated issuance nonce and expiry grace marker for route
     comparison."""
