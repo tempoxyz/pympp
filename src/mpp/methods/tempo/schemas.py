@@ -78,6 +78,47 @@ def reject_fixed_attribution_memos(request: Mapping[str, Any]) -> None:
             raise ValueError(FIXED_ATTRIBUTION_MEMO_ERROR)
 
 
+def issuable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a charge request a server can verify every credential for, before issuing it.
+
+    An empty ``splits`` list is dropped (an unsplit charge, as :class:`ChargeInput` issues
+    it), more than :data:`MAX_SPLITS` splits raise, and ``feePayer`` is dropped from a
+    route that offers no pull mode: a sponsored charge is paid by pull, so a push-only one
+    could never be paid.
+    """
+    details = request.get("methodDetails")
+    if not is_mapping(details):
+        return dict(request)
+    details = dict(details)
+    splits = details.get("splits")
+    if is_list(splits):
+        if not splits:
+            del details["splits"]
+        elif len(splits) > MAX_SPLITS:
+            raise ValueError(f"Invalid splits: name at most {MAX_SPLITS}")
+    modes = details.get("supportedModes")
+    if details.get("feePayer") and is_list(modes) and "pull" not in modes:
+        del details["feePayer"]
+    return {**request, "methodDetails": details}
+
+
+def reject_unpayable_charge_details(request: Mapping[str, Any]) -> None:
+    """Refuse, before paying, a charge request whose details the server refuses to verify.
+
+    ``splits`` must name one to :data:`MAX_SPLITS` splits, and ``feePayer`` must be a
+    boolean (a server would read another value as sponsored, then refuse a pushed payment).
+    """
+    details = request.get("methodDetails")
+    if not is_mapping(details):
+        return
+    splits = details.get("splits")
+    if is_list(splits) and not 1 <= len(splits) <= MAX_SPLITS:
+        raise ValueError(f"Invalid splits: name one to {MAX_SPLITS}")
+    fee_payer = details.get("feePayer")
+    if fee_payer is not None and not isinstance(fee_payer, bool):
+        raise ValueError("Challenge feePayer must be a boolean.")
+
+
 def _zone_id(zone_id: int) -> int:
     from mpp.methods.tempo._zone import is_id
 
@@ -221,7 +262,8 @@ class ChargeInput(BaseModel):
         details: dict[str, Any] = {}
         if self.splits:
             details["splits"] = [split.model_dump(exclude_none=True) for split in self.splits]
-        if self.fee_payer:
+        # A sponsored charge is paid by pull, so a push-only route offers no fee payer.
+        if self.fee_payer and (self.supported_modes is None or "pull" in self.supported_modes):
             details["feePayer"] = True
         if self.machine_token_enabled:
             details["machineTokenEnabled"] = True

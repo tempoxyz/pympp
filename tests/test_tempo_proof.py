@@ -485,6 +485,93 @@ class TestSupportedModes:
             await method.create_credential(_challenge("1000", supportedModes=modes, feePayer=True))
         build.assert_not_awaited()
 
+    @pytest.mark.parametrize("amount", ["0", "00"])
+    def test_client_selects_a_zero_amount_sponsored_charge(self, amount: str) -> None:
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, mode="push")
+        assert method.can_handle_challenge(
+            _challenge(amount, supportedModes=["push"], feePayer=True)
+        )
+        assert not method.can_handle_challenge(
+            _challenge("1000", supportedModes=["push"], feePayer=True)
+        )
+
+    def test_client_selects_a_sponsored_push_only_charge_its_zone_may_pay(self) -> None:
+        from mpp.methods.tempo.client import Zone
+
+        zone = Zone(rpc_url="https://zone.test", chain_id=1_424_310_003)
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, zone=zone)
+        sponsored = {"supportedModes": ["push"], "feePayer": True}
+        assert method.can_handle_challenge(_challenge("1000", zones=True, **sponsored))
+        assert not method.can_handle_challenge(_challenge("1000", **sponsored))
+
+    @pytest.mark.parametrize(
+        "details",
+        [
+            {"splits": []},
+            {"splits": [{"amount": "1", "recipient": RECIPIENT}] * 11},
+            {"feePayer": "true"},
+            {"feePayer": 1},
+        ],
+        ids=["no-splits", "eleven-splits", "string-fee-payer", "int-fee-payer"],
+    )
+    async def test_client_refuses_details_the_server_refuses(self, details: dict) -> None:
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, mode="push")
+        challenge = _challenge("1000", **details)
+        assert not method.can_handle_challenge(challenge)
+        build = AsyncMock(return_value=("0x76signed", CHAIN))
+        with patch.object(method, "_build_tempo_transfer", build), pytest.raises(ValueError):
+            await method.create_credential(challenge)
+        build.assert_not_awaited()
+
+    def test_a_push_only_route_offers_no_fee_payer(self) -> None:
+        wire = ChargeInput(
+            amount="1",
+            currency=PATH_USD,
+            recipient=RECIPIENT,
+            supportedModes=["push"],
+            feePayer=True,
+        ).model_dump()
+        assert wire["methodDetails"] == {"supportedModes": ["push"]}
+        sponsored = ChargeInput(
+            amount="1", currency=PATH_USD, recipient=RECIPIENT, feePayer=True
+        ).model_dump()
+        assert sponsored["methodDetails"] == {"feePayer": True}
+
+    async def test_a_push_only_route_with_a_remote_fee_payer_is_issued_unsponsored(self) -> None:
+        server = Mpp(
+            methods=tempo_server.charge(
+                recipient=RECIPIENT,
+                chain_id=CHAIN,
+                rpc_url="https://rpc.test",
+                currencies=[PATH_USD],
+                supported_modes=["push"],
+                fee_payer="https://fee-payer.test",
+            ),
+            realm=REALM,
+            secret_key="test-secret",
+        )
+        issued = challenge(await server.charge(amount="1")(http_request()))
+        assert "feePayer" not in issued.request["methodDetails"]
+        assert _tempo_method(account=ROOT, chain_id=CHAIN).can_handle_challenge(issued)
+
+    def test_issuable_charge_request(self) -> None:
+        from mpp.methods.tempo.schemas import issuable_charge_request
+
+        assert issuable_charge_request(_request("1000", splits=[]))["methodDetails"] == {
+            "chainId": CHAIN
+        }
+        push_only = _request("1000", supportedModes=["push"], feePayer=True)
+        assert issuable_charge_request(push_only)["methodDetails"] == {
+            "chainId": CHAIN,
+            "supportedModes": ["push"],
+        }
+        sponsored = _request("1000", supportedModes=["pull"], feePayer=True)
+        assert issuable_charge_request(sponsored) == sponsored
+        with pytest.raises(ValueError, match="splits"):
+            issuable_charge_request(
+                _request("1000", splits=[{"amount": "1", "recipient": RECIPIENT}] * 11)
+            )
+
     async def test_server_rejects_a_hash_credential_for_a_sponsored_charge(self) -> None:
         credential = make_credential(
             {"type": "hash", "hash": "0x" + "ab" * 32}, CHALLENGE_ID, REALM, expires=_expires()

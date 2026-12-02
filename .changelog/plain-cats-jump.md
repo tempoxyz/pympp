@@ -2,4 +2,4 @@
 pympp: patch
 ---
 
-Fixed handling of sponsored charges and bound splits in the Tempo method: push mode is now refused for `feePayer` challenges on the client side, hash credentials are rejected for sponsored charges on the server side, and splits count is validated to be between 1 and 10. Also moved `MAX_SPLITS` from `intents.py` to `schemas.py` for shared use.
+Sponsored (`feePayer`) Tempo charges are now paid only by pull: servers reject `hash` credentials for them and offer no fee payer on push-only routes, clients refuse to push them, and a charge request must name one to ten splits. After upgrading, a server refuses `hash` credentials for sponsored challenges an earlier release issued, so let sponsored push payments in flight finish before deploying.

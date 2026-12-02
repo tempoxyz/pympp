@@ -177,6 +177,10 @@ async def verify_or_challenge(
     if method_name == "tempo" and intent.name == "charge":
         # Issued and matched alike, so a Challenge never offers push for a server memo.
         request = dict(_offer_pull_for_server_memo(request))
+        # Issued and matched alike too: never a Challenge whose credentials all fail.
+        from mpp.methods.tempo.schemas import issuable_charge_request
+
+        request = issuable_charge_request(request)
 
     # A direct intent left to fall back to an in-memory replay store would only fail
     # once a Credential arrives, after a payer may have paid on-chain. Refuse before

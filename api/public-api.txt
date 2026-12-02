@@ -1005,7 +1005,6 @@ module mpp.methods.tempo.intents
     ACCOUNT_KEYCHAIN = '0xaAAAaaAA00000000000000000000000000000000'
     GET_KEY_SELECTOR = 'bc298553'
     STABLECOIN_DEX = '0xdec0000000000000000000000000000000000000'
-    MAX_SPLITS = 10
     MAX_TRANSFERS = 11
     ALREADY_KNOWN_TRANSACTION_RE: re.Pattern
     EXPIRING_NONCE_REPLAY_RE: re.Pattern
@@ -1062,6 +1061,7 @@ module mpp.methods.tempo.remote_fee_payer
 
 module mpp.methods.tempo.schemas
     ChargeMode = typing.Literal['push', 'pull']
+    MAX_SPLITS = 10
     class Split(pydantic.main.BaseModel)
         field amount: str
         field recipient: str
@@ -1070,6 +1070,8 @@ module mpp.methods.tempo.schemas
     FIXED_ATTRIBUTION_MEMO_ERROR = 'Fixed split memos must not use MPP attribution; omit the memo'
     def is_fixed_attribution_memo(memo: object) -> bool
     def reject_fixed_attribution_memos(request: Mapping[str, Any]) -> None
+    def issuable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]
+    def reject_unpayable_charge_details(request: Mapping[str, Any]) -> None
     ZoneId = typing.Annotated[int, Strict(strict=True), AfterValidator(func=<function _zone_id>)]
     Zones = typing.Union[typing.Literal[True], typing.Annotated[list[typing.Annotated[int, Strict(strict=True), AfterValidator(func=<function _zone_id>)]], FieldInfo(annotation=NoneType, required=True, metadata=[MinLen(min_length=1)])]]
     class MethodDetails(pydantic.main.BaseModel)

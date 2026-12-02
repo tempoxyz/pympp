@@ -719,9 +719,13 @@ class TempoMethod:
         _check_recipient_addresses(request)
         self._check_expected_recipients(request)
         self._check_amount_caps(request)
-        from mpp.methods.tempo.schemas import reject_fixed_attribution_memos
+        from mpp.methods.tempo.schemas import (
+            reject_fixed_attribution_memos,
+            reject_unpayable_charge_details,
+        )
 
         reject_fixed_attribution_memos(request)
+        reject_unpayable_charge_details(request)
 
     def _check_allowed_chain_id(self, chain_id: int | None) -> None:
         """Reject a payment chain outside ``allowed_chain_ids``.
@@ -794,12 +798,34 @@ class TempoMethod:
             self._check_charge_policy(challenge.request, self._known_expected_chain_id())
             self._rpc_url_for(challenge.request)
             # A zero amount pays with a proof, whatever the modes; otherwise an
-            # offer whose supportedModes exclude this client's mode is skipped.
-            if str(challenge.request.get("amount")) != "0":
-                self._resolve_mode(challenge.request.get("methodDetails"))
+            # offer whose supportedModes exclude this client's mode is skipped,
+            # unless a Zone may pay it (create_credential tries the Zone first).
+            if not _zero_amount(challenge.request.get("amount")):
+                details = challenge.request.get("methodDetails")
+                try:
+                    self._resolve_mode(details)
+                except ValueError:
+                    if not self._zone_may_pay(details):
+                        raise
         except ValueError:
             return False
         return True
+
+    def _zone_may_pay(self, method_details: Any) -> bool:
+        """Whether the configured Zone may pay a challenge, read without I/O.
+
+        The conditions :meth:`_zone_payment` checks before it asks the Zone's RPC: a
+        challenge that fails any of them is paid on Tempo.
+        """
+        if self.zone is None or not is_dict(method_details):
+            return False
+        if method_details.get("zones") is None or _has_server_memo(method_details):
+            return False
+        modes = method_details.get("supportedModes")
+        supported = modes if is_list(modes) else ["pull", "push"]
+        return (
+            "push" in supported and self.mode in (None, "push") and not method_details.get("splits")
+        )
 
     def _pinned(self) -> bool:
         return not self._follow_challenge_chain
@@ -2874,6 +2900,14 @@ def _client_method(method: TempoMethod) -> ClientMethod:
         can_handle_challenge=can_handle_challenge,
         transaction_hash=method.transaction_hash,
     )
+
+
+def _zero_amount(amount: Any) -> bool:
+    """Whether a charge amount is zero (such as ``"0"`` or ``"00"``), paid with a proof."""
+    try:
+        return int(str(amount)) == 0
+    except ValueError:
+        return False
 
 
 def _request_origin(request: Any) -> str | None:
