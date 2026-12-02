@@ -552,7 +552,8 @@ class ComposedHandler:
     async def _call(self, request: Request, call: _Call) -> PaymentResult:
         server = self._offers[0].server
         if (
-            server.require_https
+            # Any composed server's HTTPS-only mode covers the route, whatever the offer order.
+            any(offer.server.require_https for offer in self._offers)
             and request.url.startswith(("http://", "https://"))
             and not _https.allows_request(request.url, request.headers)
         ):

@@ -462,6 +462,29 @@ class TestHttpsOnly:
         assert make_server(ContractMethod()).require_https is False
         assert make_server(ContractMethod(), require_https=True).require_https is True
 
+    @pytest.mark.parametrize("strict_first", [True, False])
+    async def test_composed_route_honors_any_server_requiring_https(
+        self, strict_first: bool
+    ) -> None:
+        first, second = ContractMethod("first"), ContractMethod("second")
+        lax = Mpp(methods=first.server[0], realm="one.example.com", secret_key="one")
+        strict = Mpp(
+            methods=second.server[0],
+            realm="two.example.com",
+            secret_key="two",
+            require_https=True,
+        )
+        handlers = [
+            lax.compose((first.server[0], {"amount": "1"})),
+            strict.compose((second.server[0], {"amount": "2"})),
+        ]
+        if strict_first:
+            handlers.reverse()
+        result = await compose(*handlers)(Request("GET", "http://api.example.com/paid"))
+        assert isinstance(result, PaymentRequired)
+        assert result.challenge.status == 400
+        assert result.challenge.headers.get("www-authenticate") is None
+
     async def test_client_refuses_to_pay_over_plain_http(self) -> None:
         method = ContractMethod()
         server = make_server(method)
