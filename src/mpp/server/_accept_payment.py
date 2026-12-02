@@ -19,7 +19,7 @@ _ENTRY_RE = re.compile(
 )
 _PARAM_RE = re.compile(r"^(?P<name>[A-Za-z0-9_-]+)\s*=\s*(?P<value>\S+)$")
 _Q_RE = re.compile(r"^0(?:\.\d{0,3})?$|^1(?:\.0{0,3})?$")
-_TOKEN_RE = re.compile(r"^[a-z0-9-]+$")
+_TOKEN_RE = re.compile(r"^[a-z0-9_-]+$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +39,8 @@ class _Entry:
 
 def _parse(header: str) -> list[_Entry]:
     """Parse an Accept-Payment value; raises ValueError when it is invalid."""
-    parts = [part.strip() for part in re.split(r"\s*,\s*", header) if part.strip()]
+    # str.split rather than a regex split: whitespace runs cost linear time, not quadratic.
+    parts = [part.strip() for part in header.split(",") if part.strip()]
     if not parts:
         raise ValueError("Accept-Payment header is empty")
     entries: list[_Entry] = []
@@ -52,7 +53,7 @@ def _parse(header: str) -> list[_Entry]:
             if value != "*" and not _TOKEN_RE.match(value):
                 raise ValueError(f"Invalid Accept-Payment entry: {part}")
         q = 1.0
-        for param in re.split(r"\s*;\s*", match.group("params") or ""):
+        for param in (param.strip() for param in (match.group("params") or "").split(";")):
             if not param:
                 continue
             parameter = _PARAM_RE.match(param)
@@ -67,19 +68,27 @@ def _parse(header: str) -> list[_Entry]:
     return entries
 
 
-def _best(method: str, intent: str, entries: Sequence[_Entry]) -> _Entry | None:
-    """The most specific matching entry, then the highest q, then the first declared."""
-    best: _Entry | None = None
+def _index(entries: Sequence[_Entry]) -> dict[tuple[str, str], _Entry]:
+    """The highest-q, then first-declared, entry for each (method, intent) pattern."""
+    best: dict[tuple[str, str], _Entry] = {}
     for entry in entries:
-        if not entry.matches(method, intent):
-            continue
-        if best is None or (entry.specificity, entry.q, -entry.index) > (
-            best.specificity,
-            best.q,
-            -best.index,
-        ):
-            best = entry
+        current = best.get((entry.method, entry.intent))
+        if current is None or entry.q > current.q:
+            best[(entry.method, entry.intent)] = entry
     return best
+
+
+def _best(method: str, intent: str, index: dict[tuple[str, str], _Entry]) -> _Entry | None:
+    """The most specific matching entry, then the highest q, then the first declared."""
+    exact = index.get((method, intent))
+    if exact is not None:
+        return exact
+    partial = [
+        entry for entry in (index.get((method, "*")), index.get(("*", intent))) if entry is not None
+    ]
+    if partial:
+        return max(partial, key=lambda entry: (entry.q, -entry.index))
+    return index.get(("*", "*"))
 
 
 def negotiate(
@@ -93,7 +102,7 @@ def negotiate(
     if not header:
         return list(offers)
     try:
-        entries = _parse(header)
+        entries = _index(_parse(header))
     except ValueError:
         return list(offers)
     ranked: list[tuple[float, int, _T]] = []

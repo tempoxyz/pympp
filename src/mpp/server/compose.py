@@ -88,6 +88,13 @@ class ComposedChallenges:
 
     challenges: tuple[Challenge, ...]
     error: Exception | None = None
+    x402: tuple[Challenge, ...] | None = None
+    """The Challenges, in server order, that x402's ``PAYMENT-REQUIRED`` header describes.
+
+    Accept-Payment orders and filters only the Payment Challenges: the x402 retry pays the
+    first offer in server order whose requirements match, and SIWX rides on its offer.
+    Defaults to ``challenges``.
+    """
 
 
 ComposedResult: TypeAlias = ComposedChallenges | tuple[Credential, Receipt]
@@ -587,7 +594,9 @@ class ComposedHandler:
             raise
         if isinstance(result, ComposedChallenges):
             return PaymentRequired(
-                self._challenge_response(request, result.challenges, result.error, call)
+                self._challenge_response(
+                    request, result.challenges, result.error, call, result.x402
+                )
             )
         credential, receipt = result
         identity = Results()
@@ -667,6 +676,7 @@ class ComposedHandler:
         challenges: Sequence[Challenge],
         error: Exception | None,
         call: _Call,
+        x402_challenges: Sequence[Challenge] | None = None,
     ) -> Response:
         """Build a 402 (or 410) challenge response with RFC 9457 problem details."""
         realm = self._offers[0].server.realm
@@ -692,7 +702,7 @@ class ComposedHandler:
             )
         if request.url.startswith(("http://", "https://")):
             x402 = challenges_payment_required_header(
-                challenges,
+                challenges if x402_challenges is None else x402_challenges,
                 lambda challenge: _x402_accepts(call, challenge),
                 request.url,
                 request.method,
@@ -775,6 +785,7 @@ class ComposedHandler:
                 call.settled = prepared_offer
                 return result
             challenges.append(result)
+        issued = tuple(challenges)
         if self._composed:
             # Like mppx's compose, offers follow the client's Accept-Payment preferences.
             challenges = negotiate(
@@ -788,7 +799,7 @@ class ComposedHandler:
             await reporter.offer.server._events.emit(
                 PAYMENT_FAILED,
                 {
-                    "challenge": challenges[0],
+                    "challenge": issued[0],
                     "credential": None,
                     "error": siwx_error,
                     "intent": reporter.intent.name,
@@ -796,7 +807,7 @@ class ComposedHandler:
                     "request": reporter.request,
                 },
             )
-        return ComposedChallenges(tuple(challenges), error=siwx_error)
+        return ComposedChallenges(tuple(challenges), error=siwx_error, x402=issued)
 
     @staticmethod
     async def _sign_in(
