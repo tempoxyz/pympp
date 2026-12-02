@@ -166,6 +166,46 @@ async def verify_or_challenge(
             headers={"Payment-Receipt": receipt.to_payment_receipt()},
         )
     """
+    return await _verify_or_challenge(
+        authorization=authorization,
+        intent=intent,
+        request=request,
+        realm=realm,
+        secret_key=secret_key,
+        method=method,
+        description=description,
+        meta=meta,
+        expires=expires,
+        body=body,
+        events=events,
+        header=header,
+        unique_challenges=unique_challenges,
+        x402=x402,
+        stable_binding=stable_binding,
+    )
+
+
+async def _verify_or_challenge(
+    *,
+    authorization: str | None,
+    intent: Intent,
+    request: dict[str, Any],
+    realm: str,
+    secret_key: str,
+    method: str | None = None,
+    description: str | None = None,
+    meta: dict[str, str] | None = None,
+    expires: str | None = None,
+    body: str | bytes | dict[str, Any] | None = None,
+    events: EventDispatcher | None = None,
+    header: str | None = None,
+    unique_challenges: bool = True,
+    x402: X402Input | None = None,
+    stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    rejections: list[Exception] | None = None,
+) -> Challenge | tuple[Credential, Receipt]:
+    """:func:`verify_or_challenge`, recording in ``rejections`` why a credential was
+    rejected when a fresh Challenge answers it, so a route can name that problem type."""
     method_name = method or "tempo"
     # The x402 path builds its Credential from this name rather than parsing one, so check
     # it here: a name the grammar rejects would only fail once the payment had settled.
@@ -217,6 +257,8 @@ async def verify_or_challenge(
         # Preserve the existing challenge-on-failure flow while giving hooks a
         # typed reason for why the submitted credential was rejected.
         challenge = await new_challenge()
+        if rejections is not None:
+            rejections.append(error)
         await emit_failure(error, challenge, credential)
         return challenge
 
