@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 from mpp import Challenge, Credential
+from mpp._keywords import accepted_keywords
 from mpp._parsing import (
     is_legacy_unicode_escaped,
     is_valid_payment_method_id,
@@ -85,8 +86,10 @@ class ClientMethod:
             such as those in a configured currency.
         can_handle_request: Optional predicate like ``can_handle_challenge`` that also takes
             the request that received the challenge (an ``httpx.Request`` over HTTP), or
-            ``None`` when unknown. When set, the runtime calls it instead, so a method can
-            select by the server's origin as its credential creation does.
+            ``None`` when unknown, so a method can select by the server's origin as its
+            credential creation does. When set, the runtime calls it, and calls
+            ``can_handle_challenge`` too unless that is
+            ``functools.partial(can_handle_request, request=None)``.
         transaction_hash: Optional derivation of the on-chain hash a credential settles with,
             reported on :class:`~mpp.errors.PaymentOutcomeUnknownError`.
         prepare_selection: Optional hook awaited with the offered challenges before
@@ -236,7 +239,11 @@ class PaymentRuntime:
             # event loop (trio too); the hooks are cheap and cache what they read.
             if method.prepare_selection is not None and (method.name, method.intent) in offered:
                 await method.prepare_selection(challenges)
-        candidates = self.challenge_candidates(challenges, request=request)
+        # A subclass overriding challenge_candidates with its older signature keeps working.
+        if "request" in accepted_keywords(self.challenge_candidates, ("request",)):
+            candidates = self.challenge_candidates(challenges, request=request)
+        else:
+            candidates = self.challenge_candidates(challenges)
         if order is None:
             return candidates
         ordered = order(candidates)
@@ -364,6 +371,12 @@ def _flatten(methods: Sequence[Any]) -> tuple[ClientMethod, ...]:
 
 def _handles(method: ClientMethod, challenge: Challenge, request: Any) -> bool:
     """Whether ``method`` pays ``challenge``, received by ``request`` (``None`` when unknown)."""
-    if method.can_handle_request is not None:
-        return method.can_handle_request(challenge, request)
-    return method.can_handle_challenge is None or method.can_handle_challenge(challenge)
+    by_request, by_challenge = method.can_handle_request, method.can_handle_challenge
+    if by_request is not None:
+        if not by_request(challenge, request):
+            return False
+        # can_handle_request stands in only for the can_handle_challenge derived from it;
+        # any other one, such as one set with dataclasses.replace, still narrows selection.
+        if getattr(by_challenge, "func", None) is by_request:
+            return True
+    return by_challenge is None or by_challenge(challenge)

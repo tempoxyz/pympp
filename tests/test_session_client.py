@@ -21,10 +21,10 @@ import httpx
 import pytest
 
 from mpp import Challenge, Credential
+from mpp._keywords import accepted_keywords
 from mpp.client import Mpp
 from mpp.client.transport import (
     PaymentTransport,
-    _accepted_keywords,  # pyright: ignore[reportPrivateUsage]
     _response_challenges,  # pyright: ignore[reportPrivateUsage]
 )
 from mpp.errors import PaymentOutcomeUnknownError
@@ -1779,17 +1779,17 @@ class TestTransportCompatibility:
         # Without an attempt the open is stored as soon as it is signed.
         assert stored(method) is not None
 
-    def test_accepted_keywords(self) -> None:
+    def testaccepted_keywords(self) -> None:
         names = ("request", "fetch", "attempt")
-        assert _accepted_keywords(object(), names) == frozenset(names)
+        assert accepted_keywords(object(), names) == frozenset(names)
 
         def positional(challenge: Any, method: Any, request: Any = None) -> None: ...
 
-        assert _accepted_keywords(positional, names) == frozenset({"request"})
+        assert accepted_keywords(positional, names) == frozenset({"request"})
 
         def keywords(challenge: Any, method: Any, **kwargs: Any) -> None: ...
 
-        assert _accepted_keywords(keywords, names) == frozenset(names)
+        assert accepted_keywords(keywords, names) == frozenset(names)
 
     def test_response_challenges(self) -> None:
         assert _response_challenges(httpx.Response(200)) == ()

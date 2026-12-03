@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import functools
 import gzip
 import random
 from collections.abc import Callable, Sequence
@@ -34,7 +35,13 @@ from mpp.events import (
     PaymentEventName,
 )
 from mpp.methods import Method
-from mpp.runtime import ChallengeCandidate, ClientMethod, CredentialParams, PaymentRuntime
+from mpp.runtime import (
+    ChallengeCandidate,
+    ClientMethod,
+    CredentialParams,
+    OrderChallenges,
+    PaymentRuntime,
+)
 from tests import make_credential
 
 _NOISE_GZIP = gzip.compress(random.Random(0).randbytes(100_000))
@@ -2606,3 +2613,91 @@ async def test_disallowed_origin_skips_selection_hooks():
         assert prepared == []
         assert (await client.get("https://api.test/")).status_code == 200
     assert len(prepared) == 1
+
+
+class TestSelectionHookCompatibility:
+    """Selection keeps working with overrides written against the earlier signatures."""
+
+    @staticmethod
+    def offer() -> Challenge:
+        return Challenge(
+            id="offer", realm="api.test", method="tempo", intent="charge", request={"amount": "1"}
+        )
+
+    async def test_runtime_with_old_order_challenges_signature(self) -> None:
+        class OldRuntime(PaymentRuntime):
+            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge], order: OrderChallenges | None = None
+            ) -> list[ChallengeCandidate]:
+                return await super().order_challenges(challenges, order)
+
+        challenge = self.offer()
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"WWW-Authenticate": challenge.to_www_authenticate("api.test")}
+                ),
+                httpx.Response(200),
+            ]
+        )
+        transport = PaymentTransport(runtime=OldRuntime([MockMethod().client]), inner=inner)
+        async with httpx.AsyncClient(transport=transport) as client:
+            assert (await client.get("https://api.test/")).status_code == 200
+
+    async def test_runtime_with_old_challenge_candidates_signature(self) -> None:
+        class OldRuntime(PaymentRuntime):
+            def challenge_candidates(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge]
+            ) -> list[ChallengeCandidate]:
+                return super().challenge_candidates(challenges)
+
+        runtime = OldRuntime([MockMethod().client])
+        request = httpx.Request("GET", "https://api.test/")
+        candidates = await runtime.order_challenges([self.offer()], request=request)
+        assert [candidate.challenge.id for candidate in candidates] == ["offer"]
+
+    async def test_replaced_can_handle_challenge_still_narrows_selection(self) -> None:
+        seen: list[object] = []
+
+        def by_request(challenge: Challenge, request: object) -> bool:
+            seen.append(request)
+            return True
+
+        derived = dataclasses.replace(
+            MockMethod().client,
+            can_handle_request=by_request,
+            can_handle_challenge=functools.partial(by_request, request=None),
+        )
+        request = httpx.Request("GET", "https://api.test/")
+        assert await PaymentRuntime([derived]).order_challenges([self.offer()], request=request)
+        # Only can_handle_request runs for the can_handle_challenge derived from it.
+        assert seen == [request]
+
+        narrowed = dataclasses.replace(derived, can_handle_challenge=lambda challenge: False)
+        runtime = PaymentRuntime([narrowed])
+        assert await runtime.order_challenges([self.offer()], request=request) == []
+        with pytest.raises(ValueError, match="does not accept this challenge"):
+            await runtime.create_credential(self.offer(), narrowed, request=request)
+
+    async def test_tempo_client_honors_overridden_can_handle_challenge(self) -> None:
+        from mpp.methods.tempo import client as tempo_client
+
+        checked: list[Challenge] = []
+
+        class OldSignature(tempo_client.TempoMethod):
+            def can_handle_challenge(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenge: Challenge
+            ) -> bool:
+                checked.append(challenge)
+                return True
+
+        method = tempo_client._tempo_method()  # pyright: ignore[reportPrivateUsage]
+        method.__class__ = OldSignature
+        client_method = tempo_client._client_method(method)  # pyright: ignore[reportPrivateUsage]
+        request = httpx.Request("GET", "https://api.test/")
+        runtime = PaymentRuntime([client_method])
+        assert await runtime.order_challenges([self.offer()], request=request)
+        assert checked == [self.offer()]
+
+        narrowed = dataclasses.replace(client_method, can_handle_challenge=lambda challenge: False)
+        assert await PaymentRuntime([narrowed]).order_challenges([self.offer()]) == []

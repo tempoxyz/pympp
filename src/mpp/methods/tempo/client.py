@@ -7,6 +7,7 @@ charge challenges; :class:`TempoMethod` implements its credential creation.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import math
 import re
@@ -21,6 +22,7 @@ import anyio  # httpx depends on it
 import rfc8785
 
 from mpp import Challenge, Credential
+from mpp._keywords import accepted_keywords
 from mpp._parsing import assert_not_legacy_unicode_escaped
 from mpp._typing import is_dict, is_list
 from mpp.errors import (
@@ -3036,14 +3038,19 @@ def _client_method(method: TempoMethod) -> ClientMethod:
             attempt.settle = settle
         return credential.to_authorization()
 
-    def can_handle_challenge(challenge: Challenge) -> bool:
-        return can_handle_request(challenge, None)
+    # A subclass overriding can_handle_challenge with its older signature keeps working.
+    takes_origin = "origin" in accepted_keywords(method.can_handle_challenge, ("origin",))
 
     def can_handle_request(challenge: Challenge, request: Any) -> bool:
         currency = challenge.request.get("currency")
         if pinned and not (isinstance(currency, str) and currency.lower() in pinned):
             return False
+        if not takes_origin:
+            return method.can_handle_challenge(challenge)
         return method.can_handle_challenge(challenge, origin=_request_origin(request))
+
+    # Derived from can_handle_request, so the runtime calls only that one.
+    can_handle_challenge = functools.partial(can_handle_request, request=None)
 
     async def prepare_selection(challenges: Sequence[Challenge]) -> None:
         await method._read_rpc_chain(challenges)  # pyright: ignore[reportPrivateUsage]

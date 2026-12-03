@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import inspect
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
@@ -31,6 +30,7 @@ from mpp import (
 )
 from mpp._challenge_identity import same_challenge
 from mpp._defaults import DEFAULT_PAID_RETRY_TIMEOUT
+from mpp._keywords import accepted_keywords
 from mpp._parsing import MAX_AUTHORIZATION_SIZE, ParseError, _b64_decode
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict
@@ -338,8 +338,12 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         self._max_payment_retries = max_payment_retries
         self._paid_retry_timeout = paid_retry_timeout
         self._order_challenges = order_challenges
-        self._credential_keywords = _accepted_keywords(
+        # Runtimes overriding these methods with an older signature keep working.
+        self._credential_keywords = accepted_keywords(
             self._runtime.create_credential, ("request", "fetch", "attempt", "check_expiry")
+        )
+        self._order_keywords = accepted_keywords(
+            self._runtime.order_challenges, ("prepare", "request")
         )
         self._identity = IdentityClient(identity) if identity else None
 
@@ -468,8 +472,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 origin_allowed = (
                     self._allowed_origins is None or current_origin in self._allowed_origins
                 )
+                order_options: dict[str, Any] = {}
+                if "prepare" in self._order_keywords:
+                    order_options["prepare"] = origin_allowed
+                if "request" in self._order_keywords:
+                    order_options["request"] = request
                 candidates = await self._runtime.order_challenges(
-                    challenges, self._order_challenges, prepare=origin_allowed, request=request
+                    challenges, self._order_challenges, **order_options
                 )
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
@@ -895,26 +904,6 @@ def _response_challenges(response: httpx.Response) -> tuple[Challenge, ...]:
             with suppress(ParseError):
                 challenges.append(Challenge.from_www_authenticate(field))
     return tuple(challenges)
-
-
-def _accepted_keywords(function: Any, names: tuple[str, ...]) -> frozenset[str]:
-    """The keyword arguments among ``names`` that ``function`` accepts.
-
-    Runtimes overriding ``create_credential`` with an older signature keep working.
-    """
-    try:
-        parameters = inspect.signature(function).parameters.values()
-    except (TypeError, ValueError):
-        return frozenset(names)
-    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters):
-        return frozenset(names)
-    accepted = {
-        parameter.name
-        for parameter in parameters
-        if parameter.kind
-        in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    }
-    return frozenset(name for name in names if name in accepted)
 
 
 class Mpp:
