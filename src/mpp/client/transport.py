@@ -507,7 +507,11 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 origin_allowed = (
                     self._allowed_origins is None or current_origin in self._allowed_origins
                 )
-                if not origin_allowed and "prepare" not in self._order_keywords:
+                # Plain HTTP the transport refuses below runs no selection hook either.
+                may_prepare: bool = origin_allowed and not (
+                    self._require_https and not _https.is_secure_url(str(request.url))
+                )
+                if not may_prepare and "prepare" not in self._order_keywords:
                     # An override written before prepare existed would run the hooks; the
                     # challenge chosen here only names what the refusal below reports, so
                     # the application's ordering callback, which the override may withhold,
@@ -522,7 +526,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 else:
                     order_options: dict[str, Any] = {}
                     if "prepare" in self._order_keywords:
-                        order_options["prepare"] = origin_allowed
+                        order_options["prepare"] = may_prepare
                     if "request" in self._order_keywords:
                         order_options["request"] = request
                     candidates = await self._runtime.order_challenges(

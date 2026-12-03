@@ -1032,6 +1032,27 @@ class TestClientZoneSelection:
             await method.create_credential(zone_offer)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("splits", [5, True])
+    async def test_selection_skips_a_zone_offer_with_malformed_splits(self, splits: Any) -> None:
+        from mpp.runtime import PaymentRuntime
+
+        l1_calls: list[str] = []
+        offer = await self.chainless_zone_offer()
+        method = _tempo_method(
+            account=PAYER,
+            currency=CURRENCY,
+            rpc_url="https://tempo.test",
+            zone=used_zone(421_700_003),
+            expected_recipients=[offer.request["recipient"]],
+            http_client=rpc_client(lambda name, params: hex(MODERATO), l1_calls),
+        )
+        details = {**offer.request["methodDetails"], "splits": splits}
+        zone_offer = replace(offer, request={**offer.request, "methodDetails": details})
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+        assert await runtime.order_challenges([zone_offer]) == []
+        assert l1_calls == []
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "method_options",
         [

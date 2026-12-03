@@ -2670,6 +2670,27 @@ async def test_disallowed_origin_skips_selection_hooks():
     assert len(prepared) == 1
 
 
+async def test_plain_http_skips_selection_hooks_when_https_is_required():
+    """A 402 over plain HTTP that the transport refuses runs no method's selection hook."""
+    method = MockMethod()
+    prepared: list[Sequence[Challenge]] = []
+
+    async def prepare_selection(challenges: Sequence[Challenge]) -> None:
+        prepared.append(challenges)
+
+    client_method = dataclasses.replace(method.client, prepare_selection=prepare_selection)
+    challenge = Challenge(
+        id="offer", realm="api.test", method="tempo", intent="charge", request={"amount": "1"}
+    )
+    header = {"WWW-Authenticate": challenge.to_www_authenticate("api.test")}
+    inner = MockTransport([httpx.Response(402, headers=header)])
+    transport = PaymentTransport(methods=[client_method], inner=inner, require_https=True)
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(PaymentError, match="HTTPS is required"):
+            await client.get("http://api.test/")
+    assert prepared == []
+
+
 class TestSelectionHookCompatibility:
     """Selection keeps working with overrides written against the earlier signatures."""
 

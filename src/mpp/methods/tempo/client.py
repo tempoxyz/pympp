@@ -899,9 +899,11 @@ class TempoMethod:
             return False
         try:
             # An offer the chain-independent checks refuse is never selected: no read.
+            _check_recipient_addresses(challenge.request)
             self._check_expected_recipients(challenge.request)
             self._check_amount_caps(challenge.request)
-        except ValueError:
+        except Exception:
+            # Selection hooks must not raise: a malformed offer is skipped, not fatal.
             return False
         zone_chain_id = zone.chain_id if zone.chain_id is not None else self._zone_chain_id
         return zone.parent_chain_id is not None or zone_chain_id is not None
