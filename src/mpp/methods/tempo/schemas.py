@@ -130,7 +130,7 @@ def _positive(request: Mapping[str, Any]) -> bool:
     """Whether a charge amount is above zero (a zero amount is paid with a proof)."""
     try:
         return int(request.get("amount", 0)) > 0
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return False
 
 
