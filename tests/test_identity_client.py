@@ -471,6 +471,26 @@ async def test_auxiliary_requests_are_proved_too() -> None:
     assert [request.headers["X-Api-Key"] for request in seen] == ["alice"]
 
 
+async def test_a_supplied_credential_is_never_resent_by_a_prover() -> None:
+    from mpp.client import PaymentTransport
+
+    seen: list[httpx.Request] = []
+
+    async def record(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(401)
+
+    transport = PaymentTransport(
+        [paying_method()],
+        identity=[header_prover("X-Proof", retry=resend_with({"X-Fresh": "1"}))],
+    )
+    transport._inner = httpx.MockTransport(record)
+    request = httpx.Request("POST", API, headers={"Payment-Authorization": "abc"}, content=b"x")
+    response = await transport.handle_async_request(request)
+    assert response.status_code == 401
+    assert len(seen) == 1
+
+
 @pytest.mark.parametrize(
     ("header", "challenge_header"),
     [("Authorization", None), ("Payment-Authorization", "Payment-Authorization")],

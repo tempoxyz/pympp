@@ -409,8 +409,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 raise PaymentError("Refusing to send payment credential across redirect")
             request.extensions[_PAYMENT_ATTEMPTED_EXTENSION] = True
         if supplied_payment or request.extensions.get(_PAYMENT_ATTEMPTED_EXTENSION):
-            # A request already carrying a credential is a paid attempt: never resent.
-            response, _ = await self._send(request)
+            # A request already carrying a credential is a paid attempt: never resent, even
+            # by a prover that would resend a rejection it doesn't see as paid.
+            response, _ = await self._send(request, replayable=False)
             return response
 
         accept_payment = _accept_payment(self._runtime.methods)
