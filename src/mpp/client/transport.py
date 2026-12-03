@@ -410,8 +410,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             request.extensions[_PAYMENT_ATTEMPTED_EXTENSION] = True
         if supplied_payment or request.extensions.get(_PAYMENT_ATTEMPTED_EXTENSION):
             # A request already carrying a credential is a paid attempt: never resent, even
-            # by a prover that would resend a rejection it doesn't see as paid.
-            response, _ = await self._send(request, replayable=False)
+            # by a prover that would resend a rejection it doesn't see as paid. A redirect of
+            # a paid request carries no credential, so its provers may still resend it.
+            response, _ = await self._send(request, replayable=not supplied_payment)
             return response
 
         accept_payment = _accept_payment(self._runtime.methods)
