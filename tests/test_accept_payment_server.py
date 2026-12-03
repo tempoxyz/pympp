@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from mpp.server._accept_payment import negotiate  # pyright: ignore[reportPrivateUsage]
+from mpp.server._accept_payment import (  # pyright: ignore[reportPrivateUsage]
+    _SPACE,  # pyright: ignore[reportPrivateUsage]
+    _trim,  # pyright: ignore[reportPrivateUsage]
+    negotiate,
+)
 
 OFFERS = [("conformance", "charge"), ("tempo", "charge"), ("tempo", "session")]
 
@@ -57,3 +61,37 @@ def test_a_whitespace_run_before_a_newline_parses_in_linear_time() -> None:
     started = time.perf_counter()
     assert keys(header) == OFFERS
     assert time.perf_counter() - started < 1
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        " ",
+        "tempo/charge",
+        " tempo/charge ",
+        "\u3000\ufefftempo/charge\xa0\u2028",
+        "\x1c tempo/charge \x85",
+        " \x85 ",
+        "a b",
+        "\t\n\x0b\x0c\r",
+    ],
+)
+def test_trim_matches_javascript_trim(value: str) -> None:
+    assert _trim(value) == value.strip(_SPACE)
+
+
+def test_padded_entries_trim_faster_than_an_explicit_set_strip() -> None:
+    import time
+
+    padding = "\u3000" * 200_000
+    header = padding + "tempo/charge;q=0" + padding + "," + padding + "conformance/charge"
+    started = time.perf_counter()
+    for _ in range(5):
+        assert keys(header) == [OFFERS[0]]
+    elapsed = time.perf_counter() - started
+    started = time.perf_counter()
+    for _ in range(5):
+        for part in header.split(","):
+            part.strip(_SPACE)
+    assert elapsed < time.perf_counter() - started

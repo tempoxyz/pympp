@@ -22,6 +22,8 @@ _SPACE = (
     + "\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
 _S = "".join(re.escape(character) for character in _SPACE)
+_SPACES = frozenset(_SPACE)
+_LEADING_SPACE = re.compile(rf"[{_S}]*")
 # The parameters run to the end in one pass (DOTALL): a whitespace run beside a ".+" that
 # stops at a newline would try every split of it before failing. A line break in them is
 # refused afterwards, as mppx's ".+" refuses it.
@@ -50,10 +52,27 @@ class _Entry:
         return int(self.method != "*") + int(self.intent != "*")
 
 
+def _trim(value: str) -> str:
+    """``value`` without JavaScript's leading and trailing whitespace (mppx's ``trim``).
+
+    A regex runs over the padding: ``str.strip`` with an explicit character set costs
+    about ten times as much per character.
+    """
+    if not value or (value[0] not in _SPACES and value[-1] not in _SPACES):
+        return value
+    start = _LEADING_SPACE.match(value).end()  # pyright: ignore[reportOptionalMemberAccess]
+    if start == len(value):
+        return ""
+    end = len(value)
+    if value[-1] in _SPACES:
+        end -= _LEADING_SPACE.match(value[::-1]).end()  # pyright: ignore[reportOptionalMemberAccess]
+    return value[start:end]
+
+
 def _parse(header: str) -> list[_Entry]:
     """Parse an Accept-Payment value; raises ValueError when it is invalid."""
     # str.split rather than a regex split: whitespace runs cost linear time, not quadratic.
-    parts = [part.strip(_SPACE) for part in header.split(",") if part.strip(_SPACE)]
+    parts = [trimmed for part in header.split(",") if (trimmed := _trim(part))]
     if not parts:
         raise ValueError("Accept-Payment header is empty")
     entries: list[_Entry] = []
@@ -70,7 +89,7 @@ def _parse(header: str) -> list[_Entry]:
         if "\n" in params or "\r" in params or "\u2028" in params or "\u2029" in params:
             raise ValueError(f"Invalid Accept-Payment entry: {part}")
         q = 1.0
-        for param in (param.strip(_SPACE) for param in params.split(";")):
+        for param in map(_trim, params.split(";")):
             if not param:
                 continue
             parameter = _PARAM_RE.match(param)
