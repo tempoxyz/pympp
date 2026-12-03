@@ -168,10 +168,13 @@ def _input_keys(name: str, field: FieldInfo, by_name: bool) -> set[str]:
         keys = {field.alias or name}
     else:
         choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+        # Only a direct alias reads the scalar option; a longer path (digest.tag) can't
+        # read a key from a boolean, so it leaves body binding on.
         keys = {
             choice if isinstance(choice, str) else str(choice.path[0])
             for choice in choices
-            if isinstance(choice, str) or (choice.path and isinstance(choice.path[0], str))
+            if isinstance(choice, str)
+            or (len(choice.path) == 1 and isinstance(choice.path[0], str))
         }
     if by_name:
         keys.add(name)

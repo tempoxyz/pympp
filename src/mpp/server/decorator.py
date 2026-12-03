@@ -304,7 +304,7 @@ def pay(
             read_body = getattr(handler, "needs_request_body", True)
             # An offer that reads the body (digest=True, a body callable) never sees a body
             # it failed to read as an empty one: the read error propagates.
-            strict = getattr(handler, "needs_request_body", None) is True
+            strict = getattr(handler, "_binds_request_body", None) is True
             result = await handler(
                 await _to_request(request_obj, read_body=read_body, strict=strict)
             )

@@ -528,6 +528,12 @@ class ComposedHandler:
         return handler
 
     @property
+    def _binds_request_body(self) -> bool:
+        """Whether an offer binds the Challenge to the request body (``digest=True`` or a
+        ``body`` callable), so a body that can't be read must not read as no body."""
+        return any(callable(offer.options.get("body")) for offer in self._offers)
+
+    @property
     def needs_request_body(self) -> bool:
         """Whether an offer reads the request body.
 
