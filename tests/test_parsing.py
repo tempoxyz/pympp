@@ -1716,3 +1716,20 @@ def test_format_refuses_a_receipt_that_is_not_success(status: str) -> None:
     )
     with pytest.raises(ValueError, match="status"):
         receipt.to_payment_receipt()
+
+
+@pytest.mark.parametrize("method", ["tempo", "not a method id"])
+def test_a_settled_receipt_that_is_not_success_is_still_sent(method: str) -> None:
+    """After settlement the header carries the method's receipt as returned, as in mppx."""
+    from mpp._parsing import payment_receipt_header
+
+    receipt = Receipt(
+        status="pending",  # pyright: ignore[reportArgumentType]
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        reference="0xabc",
+        method=method,
+    )
+    header = payment_receipt_header(receipt, "tempo")
+    decoded = json.loads(base64.urlsafe_b64decode(header + "=" * (-len(header) % 4)))
+    assert decoded["status"] == "pending"
+    assert decoded["method"] == "tempo"
