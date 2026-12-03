@@ -88,10 +88,11 @@ def comparable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]:
       issues it);
     - ``feePayer`` is dropped from a request that offers no pull mode: a sponsored charge
       is paid by pull, so a push-only one is never sponsored;
-    - ``push`` is dropped from a positive sponsored charge that accepts no Zones: its
-      hash credentials are refused (req-tempo-charge-031), and a server lists the modes
-      it supports unless it supports both (req-tempo-charge-005). A Zone withdrawal
-      travels under push, so a charge that accepts Zones keeps it.
+    - ``push`` is dropped from a positive sponsored charge that accepts no Zones or has
+      splits: its hash credentials are refused (req-tempo-charge-031), and a server lists
+      the modes it supports unless it supports both (req-tempo-charge-005). A Zone
+      withdrawal travels under push, so an unsplit charge that accepts Zones keeps it
+      (Zone credentials are refused for a split charge).
     """
     details = request.get("methodDetails")
     if not is_mapping(details):
@@ -102,7 +103,8 @@ def comparable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]:
     modes = details.get("supportedModes")
     if details.get("feePayer") and is_list(modes) and "pull" not in modes:
         del details["feePayer"]
-    if details.get("feePayer") is True and details.get("zones") is None and _positive(request):
+    zone_payable = details.get("zones") is not None and not details.get("splits")
+    if details.get("feePayer") is True and not zone_payable and _positive(request):
         if modes is None:
             details["supportedModes"] = ["pull"]
         elif is_list(modes) and "push" in modes:
