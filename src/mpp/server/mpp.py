@@ -98,18 +98,20 @@ class HandlerFactory:
         any ``digest`` when a method's ``defaults`` name one), is method input, merged over
         the method's ``defaults``.
         """
-        options = _validate_options(_digest_option(options, self.methods))
+        options = _validate_options(options)
         identity = Route.of(options.pop("identity", None))
         methods = _select(self.methods, options)
-        for method in methods:
-            _check_input(method, options)
+        # Decided per offered method: one _select dropped never changes what digest means.
+        offer_options = [_digest_option(options, [method]) for method in methods]
+        for method, input in zip(methods, offer_options, strict=True):
+            _check_input(method, input)
         _check_identity(self._server, methods, identity)
         composed = self._server._compose_implicit or len(methods) > 1
         selection = object() if composed and self._server.select_offers is not None else None
         return ComposedHandler._from_offers(
             [
-                _Offer(self._server, method, dict(options), selection, identity)
-                for method in methods
+                _Offer(self._server, method, input, selection, identity)
+                for method, input in zip(methods, offer_options, strict=True)
             ],
             composed=composed,
         )

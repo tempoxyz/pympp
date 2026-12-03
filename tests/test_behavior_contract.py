@@ -474,6 +474,21 @@ class TestDigestRouteOption:
         assert _digest_option({"digest": False}, [plain]) == {}
         assert callable(_digest_option({"digest": True}, [plain])["body"])
 
+    async def test_a_dropped_method_that_takes_digest_input_keeps_body_binding(self) -> None:
+        from mpp.server.mpp import HandlerFactory
+
+        method = ContractMethod()
+        server = make_server(method)
+        [plain] = method.server
+        takes_digest = replace(
+            plain, defaults={**(plain.defaults or {}), "amount": "2", "digest": True}
+        )
+        handler = HandlerFactory(server, [plain, takes_digest])(amount="1", digest=True)
+        async with http(app({"/upload": handler})) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+        expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        assert issued.digest == f"sha-256=:{expected}:"
+
     def test_digest_and_body_cannot_both_be_set(self) -> None:
         server = make_server(ContractMethod())
         with pytest.raises(ValueError, match="digest"):
