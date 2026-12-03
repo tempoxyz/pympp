@@ -225,9 +225,16 @@ def _has_payment_credential(headers: httpx.Headers) -> bool:
     return _PAYMENT_SCHEME.search(headers.get(AUTHORIZATION_HEADER, "")) is not None
 
 
-async def _is_invalid_challenge(response: httpx.Response) -> bool:
+async def _is_invalid_challenge(response: httpx.Response, method: str) -> bool:
     """Whether a 402 carries an ``invalid-challenge`` problem, such as a replayed
-    credential's. Its body is buffered and stays readable for the caller."""
+    credential's. Its body is buffered and stays readable for the caller.
+
+    A 402 to a HEAD request has no body, and a problem body that can't be read can't rule a
+    replay out: both count as invalid-challenge, so a credential that may have settled is
+    never paid again.
+    """
+    if method.upper() == "HEAD":
+        return True
     content_type = response.headers.get("content-type", "").lower()
     if "application/problem+json" not in content_type:
         return False
@@ -235,8 +242,8 @@ async def _is_invalid_challenge(response: httpx.Response) -> bool:
         await _buffer_error_body(response)
         problem = json.loads(await response.aread())
     except Exception:
-        return False
-    return is_dict(problem) and problem.get("type") == InvalidChallengeError.type
+        return True
+    return not is_dict(problem) or problem.get("type") == InvalidChallengeError.type
 
 
 def _is_pushed(credential: Credential) -> bool:
@@ -485,7 +492,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     except X402FormatError as error:
                         parse_error = parse_error or error
 
-                if sent is not None and await _is_invalid_challenge(response):
+                if sent is not None and await _is_invalid_challenge(response, request.method):
                     # invalid-challenge answering a sent credential can mean it was already
                     # settled (a replay): paying a fresh Challenge could pay twice, so the
                     # 402 is final (mppx Fetch).

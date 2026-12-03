@@ -1094,6 +1094,46 @@ class TestPaymentTransport:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("verb", "headers", "content"),
+        [
+            # A 402 to HEAD has no body to tell a replay apart.
+            ("HEAD", {}, b""),
+            # A problem body that can't be read can't rule a replay out.
+            ("GET", {"content-type": "application/problem+json"}, b"{not json"),
+        ],
+    )
+    async def test_an_unreadable_refusal_of_a_sent_credential_is_final(
+        self, verb: str, headers: dict[str, str], content: bytes
+    ) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers={
+                        "www-authenticate": fresh.to_www_authenticate("example.com"),
+                        **headers,
+                    },
+                    content=content,
+                ),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request(verb, "https://example.com"))
+
+        assert response.status_code == 402
+        assert method.create_credential.await_count == 1
+        assert len(inner.requests) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         "headers",
         [
             {"Authorization": "Bearer token, Payment abc"},
