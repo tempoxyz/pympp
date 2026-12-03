@@ -1530,6 +1530,7 @@ module mpp.server.compose
         @dataclass(frozen=False, slots=False)
         field challenges: tuple[Challenge, ...]
         field error: Exception | None = None
+        field x402: tuple[Challenge, ...] | None = None
     ComposedResult = mpp.server.compose.ComposedChallenges | tuple[mpp.Credential, mpp.Receipt]
     class ServerOffer
         @dataclass(frozen=True, slots=True)
