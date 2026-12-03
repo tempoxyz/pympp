@@ -63,10 +63,16 @@ def _trim(value: str) -> str:
     start = _LEADING_SPACE.match(value).end()  # pyright: ignore[reportOptionalMemberAccess]
     if start == len(value):
         return ""
-    end = len(value)
-    if value[-1] in _SPACES:
-        end -= _LEADING_SPACE.match(value[::-1]).end()  # pyright: ignore[reportOptionalMemberAccess]
-    return value[start:end]
+    if value[-1] not in _SPACES:
+        return value[start:]
+    # Reverse only a growing tail, so the cost follows the padding, not the interior.
+    size = 64
+    while True:
+        tail = value[max(start, len(value) - size) :]
+        trailing = _LEADING_SPACE.match(tail[::-1]).end()  # pyright: ignore[reportOptionalMemberAccess]
+        if trailing < len(tail):
+            return value[start : len(value) - trailing]
+        size *= 4
 
 
 def _parse(header: str) -> list[_Entry]:

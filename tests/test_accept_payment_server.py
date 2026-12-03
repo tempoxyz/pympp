@@ -81,6 +81,19 @@ def test_trim_matches_javascript_trim(value: str) -> None:
     assert _trim(value) == value.strip(_SPACE)
 
 
+def test_trim_scans_only_the_trailing_padding() -> None:
+    import time
+
+    interior = "\xe9" * 2_000_000
+    padded = " " + interior + "\u3000" * 300
+    assert _trim(padded) == interior
+    value = interior + " "
+    started = time.perf_counter()
+    for _ in range(200):
+        assert len(_trim(value)) == len(interior)
+    assert time.perf_counter() - started < 0.1
+
+
 def test_padded_entries_trim_faster_than_an_explicit_set_strip() -> None:
     import time
 
