@@ -769,7 +769,8 @@ async def test_close_supervisor_closes_a_requested_channel(
             entry = manager.channel
             assert channel_id is not None and entry is not None
 
-        await chain.request_close_on_chain(rpc_url, payer, entry.descriptor)
+        tx_hash = await chain.request_close_on_chain(rpc_url, payer, entry.descriptor)
+        await chain.wait_for_successful_receipt(rpc_url, tx_hash)
         requested = await chain.get_channel_state(rpc_url, channel_id)
         assert requested.close_requested_at != 0 and requested.deposit == 1000
 
