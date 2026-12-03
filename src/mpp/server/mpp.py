@@ -48,9 +48,8 @@ from mpp.server.verify import (
     _application_meta,
     _authenticate_echo,
     _body_digest_error,
-    _canonical_request,
     _challenge_from_echo,
-    _without_empty_splits,
+    _secret_keys,
 )
 from mpp.store import Store
 
@@ -222,7 +221,7 @@ class Mpp:
         methods: ServerMethod | Sequence[ServerMethod | Sequence[ServerMethod]],
         *,
         realm: str | None = None,
-        secret_key: str | None = None,
+        secret_key: str | Sequence[str] | None = None,
         store: Store | None = None,
         requires_auth: bool = False,
         unique_challenges: bool = True,
@@ -236,7 +235,9 @@ class Mpp:
                 each method's ``can_offer`` applies; a single method's handler offers it
                 directly.
             realm: Server realm. Auto-detected from the environment if omitted.
-            secret_key: HMAC secret. Required unless ``MPP_SECRET_KEY`` is set.
+            secret_key: HMAC secret. Required unless ``MPP_SECRET_KEY`` is set. Pass
+                ``[current, *previous]`` to rotate it: challenges are issued with the first
+                key and verified with any, so those issued before the rotation still verify.
             store: Replay store shared by every method configured without its own, such
                 as a Tempo or EVM charge built without ``store=``. Without either, such a
                 method falls back to an in-memory store, logging a warning; in production
@@ -284,7 +285,7 @@ class Mpp:
                 f"Invalid realm {self.realm!r}: use Latin-1 characters only (up to U+00FF), "
                 "such as the ASCII hostname."
             )
-        self.secret_key = detect_secret_key() if secret_key is None else secret_key
+        self._secret_keys = _secret_keys(detect_secret_key() if secret_key is None else secret_key)
         self.unique_challenges = unique_challenges
         if select_offers is not None and not callable(select_offers):
             raise ValueError("select_offers must be callable")
@@ -313,6 +314,28 @@ class Mpp:
             self._handlers.setdefault(intent, HandlerFactory(self, group))
         for name, entries in names.items():
             self._handlers.setdefault(name, _Namespace(entries))
+
+    @property
+    def secret_keys(self) -> tuple[str, ...]:
+        """Challenge-binding secrets, current first: the first issues, any verifies."""
+        return self._secret_keys
+
+    @secret_keys.setter
+    def secret_keys(self, value: str | Sequence[str]) -> None:
+        self._secret_keys = _secret_keys(value)
+
+    @property
+    def secret_key(self) -> str:
+        """The current challenge-binding secret, which issues challenges.
+
+        Assigning a string replaces every key, so challenges bound to earlier keys stop
+        verifying; assign ``[current, *previous]`` to keep them.
+        """
+        return self._secret_keys[0]
+
+    @secret_key.setter
+    def secret_key(self, value: str | Sequence[str]) -> None:
+        self._secret_keys = _secret_keys(value)
 
     def __getitem__(self, key: str) -> Any:
         """Return the handler factory for ``"name/intent"`` or an intent, or a method namespace."""
@@ -424,7 +447,7 @@ class Mpp:
         echo = credential.challenge
         echoed_request, echoed_opaque = _authenticate_echo(
             credential,
-            secret_key=self.secret_key,
+            secret_key=self.secret_keys,
         )
 
         if echo.realm != self.realm:
@@ -531,7 +554,7 @@ class Mpp:
             payload = method.method.parse_payload(credential.payload)
         except ValidationError as error:
             raise InvalidPayloadError(str(error)) from error
-        input = {**_without_empty_splits(echoed_request), **(method_options or {})}
+        input = {**echoed_request, **(method_options or {})}
         return replace(credential, payload=payload), method, input, challenge
 
     @staticmethod
@@ -739,8 +762,7 @@ async def _expected_request(
         input = await resolve(
             method.resolve_request(RequestContext(request=input, credential=parsed))
         )
-    # As issued, so a credential's echo matches the request it was issued with.
-    return _canonical_request(method.name, method.intent, method.method.normalize_request(input))
+    return method.method.normalize_request(input)
 
 
 def _binding_matches(
@@ -774,10 +796,8 @@ def _route_scope_matches(http_request: Request, echoed: Mapping[str, Any]) -> bo
 
 
 def _comparable(request: Mapping[str, Any]) -> dict[str, Any]:
-    """A wire request without the route scope the engine binds into it, or an empty split list."""
-    return {
-        key: value for key, value in _without_empty_splits(request).items() if key != "_mppx_scope"
-    }
+    """A wire request without the route scope the engine binds into it."""
+    return {key: value for key, value in request.items() if key != "_mppx_scope"}
 
 
 def _custom_scope_matches(expected: Any, echoed: Any, *, wire: bool) -> bool:
