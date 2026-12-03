@@ -1341,7 +1341,7 @@ class TestPay:
     async def test_payment_error_response(
         self, error: PaymentError, status: int, challenged: bool
     ) -> None:
-        """Verification failures get a fresh challenge; spent payments get a final 403."""
+        """Verification failures and replayed payments get a 402 with a fresh challenge."""
 
         @intent(name="charge")
         async def failing_intent(credential: Credential, request: dict) -> Receipt:

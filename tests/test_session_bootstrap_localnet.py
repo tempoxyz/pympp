@@ -226,7 +226,8 @@ async def test_bootstrap_snapshot_header_matches_the_server_channel(
             )
             # A proof is accepted once.
             replayed = await client.head(url, headers={"Authorization": credential})
-            assert replayed.status_code == 403
+            # A replayed proof is an invalid challenge (mppx), answered with a 402.
+            assert replayed.status_code == 402
 
 
 def _key(account: TempoAccount) -> str:

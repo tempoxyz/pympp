@@ -1,4 +1,4 @@
-"""Spent Tempo payments get a final 403, not a payable challenge."""
+"""Spent Tempo payments get a 402 invalid-challenge, and clients never pay it again."""
 
 import asyncio
 import json
