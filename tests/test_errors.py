@@ -217,6 +217,31 @@ class TestSubclassInstantiation:
         assert "requires action" in str(err)
 
 
+class TestRetryAfter:
+    def test_retry_after(self) -> None:
+        assert VerificationFailedError().retry_after is None
+        assert VerificationFailedError(retry_after=5).retry_after == 5
+        # Retry-After carries whole, non-negative seconds.
+        assert VerificationFailedError(retry_after=1.2).retry_after == 2
+        assert VerificationFailedError(retry_after=-3).retry_after == 0
+        assert VerificationFailedError(retry_after=float("nan")).retry_after is None
+        assert VerificationError("settlement pending", retry_after=30).retry_after == 30
+        # Retry-After is a header, never a Problem Details member.
+        assert (
+            VerificationFailedError(retry_after=5).to_problem_details()
+            == VerificationFailedError().to_problem_details()
+        )
+
+    def test_custom_error_sets_retry_after(self) -> None:
+        class SettlementPendingError(PaymentError):
+            pass
+
+        error = SettlementPendingError("pending")
+        assert error.retry_after is None
+        error.retry_after = 2.5
+        assert error.retry_after == 3
+
+
 class TestHintDefaults:
     def test_payment_required_has_wallet_hint(self) -> None:
         err = PaymentRequiredError()
