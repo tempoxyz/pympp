@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import re
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import rfc8785
 
@@ -16,10 +16,12 @@ from mpp import (
     Credential,
     Receipt,
     _body_digest,
+    _challenge_input,
+    _challenge_mac,
     _constant_time_equal,
     _credential_expiry,
-    generate_challenge_id,
 )
+from mpp._canonical import canonical_b64url
 from mpp._parsing import (
     MAX_AUTHORIZATION_SIZE,
     ParseError,
@@ -81,7 +83,7 @@ async def verify_or_challenge(
     intent: Intent,
     request: dict[str, Any],
     realm: str,
-    secret_key: str,
+    secret_key: str | Sequence[str],
     method: str | None = None,
     description: str | None = None,
     meta: dict[str, str] | None = None,
@@ -114,7 +116,9 @@ async def verify_or_challenge(
         realm: The realm for the WWW-Authenticate header.
         secret_key: Server secret for HMAC-bound challenge IDs. Required.
             Enables stateless challenge verification by computing challenge IDs
-            as HMAC-SHA256 over the challenge parameters.
+            as HMAC-SHA256 over the challenge parameters. A sequence
+            ``[current, *previous]`` rotates the secret: challenges are issued with the
+            first and verified with any, as in mppx.
         method: The payment method name (defaults to "tempo").
         description: Optional human-readable description for newly issued challenges.
         meta: Optional opaque challenge metadata.
@@ -166,6 +170,8 @@ async def verify_or_challenge(
             headers={"Payment-Receipt": receipt.to_payment_receipt()},
         )
     """
+    secret_keys = _secret_keys(secret_key)
+    secret_key = secret_keys[0]
     method_name = method or "tempo"
     # The x402 path builds its Credential from this name rather than parsing one, so check
     # it here: a name the grammar rejects would only fail once the payment had settled.
@@ -321,7 +327,7 @@ async def verify_or_challenge(
     # echoed parameters and compare to the credential's challenge ID.
     echo = credential.challenge
     try:
-        echo_request, echo_opaque = _authenticate_echo(credential, secret_key=secret_key)
+        echo_request, echo_opaque = _authenticate_echo(credential, secret_key=secret_keys)
     except (MalformedCredentialError, InvalidChallengeError) as error:
         return await fail(error, credential)
 
@@ -423,10 +429,32 @@ def _requests_match(
         return False
 
 
+def _secret_keys(secret_key: str | Sequence[str]) -> tuple[str, ...]:
+    """The challenge-binding secrets, current first.
+
+    Refuses an empty sequence, a mapping, and any key that is blank or can't be encoded as
+    UTF-8: a blank key would let anyone mint challenge IDs the server accepts.
+    """
+    if isinstance(secret_key, str):
+        keys: tuple[object, ...] = (secret_key,)
+    elif isinstance(secret_key, Sequence) and not isinstance(secret_key, (bytes, bytearray)):
+        keys = tuple(cast("Sequence[object]", secret_key))
+    else:
+        keys = ()
+    if not keys or any(not isinstance(key, str) or not key.strip() for key in keys):
+        raise ValueError("secret_key must be a non-empty string or sequence of non-empty strings")
+    for key in keys:
+        try:
+            cast("str", key).encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError("secret_key must be encodable as UTF-8") from error
+    return cast("tuple[str, ...]", keys)
+
+
 def _authenticate_echo(
     credential: Credential,
     *,
-    secret_key: str,
+    secret_key: str | Sequence[str],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Authenticate a credential's echoed challenge against the server secret.
 
@@ -450,21 +478,26 @@ def _authenticate_echo(
         raise MalformedCredentialError(str(error)) from error
 
     try:
-        expected_id = generate_challenge_id(
-            secret_key=secret_key,
+        hmac_input = _challenge_input(
             realm=echo.realm,
             method=echo.method,
             intent=echo.intent,
             request=echo_request,
             expires=echo.expires,
             digest=echo.digest,
-            opaque=echo_opaque,
+            opaque_b64=canonical_b64url(echo_opaque) if echo_opaque is not None else "",
             header=echo.header,
         )
     except (rfc8785.CanonicalizationError, RecursionError) as error:
         # json.loads accepts deeper nesting than rfc8785.dumps can recurse into.
         raise MalformedCredentialError("Challenge contains non-canonical JSON") from error
-    if not _constant_time_equal(echo.id, expected_id):
+
+    matched = False
+    # Every key is tried, so the comparison time doesn't reveal which one matched.
+    for key in _secret_keys(secret_key):
+        expected_id = _challenge_mac(key.encode("utf-8"), hmac_input)
+        matched = _constant_time_equal(echo.id, expected_id) or matched
+    if not matched:
         raise InvalidChallengeError(echo.id, "challenge was not issued by this server")
     return echo_request, echo_opaque
 
