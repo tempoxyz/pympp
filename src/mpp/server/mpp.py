@@ -156,15 +156,22 @@ def _takes_digest(method: ServerMethod) -> bool:
     by_name = bool(
         model.model_config.get("validate_by_name") or model.model_config.get("populate_by_name")
     )
+    # A model with validate_by_alias=False validates no field from its alias.
+    by_alias = model.model_config.get("validate_by_alias") is not False
     return any(
-        "digest" in _input_keys(name, field, by_name) for name, field in model.model_fields.items()
+        "digest" in _input_keys(name, field, by_name, by_alias)
+        for name, field in model.model_fields.items()
     )
 
 
-def _input_keys(name: str, field: FieldInfo, by_name: bool) -> set[str]:
+def _input_keys(name: str, field: FieldInfo, by_name: bool, by_alias: bool = True) -> set[str]:
     """The input keys a request model field validates from (not the name it serializes to)."""
     alias = field.validation_alias
-    if alias is None:
+    if alias is None and field.alias is None:
+        keys = {name}
+    elif not by_alias:
+        keys: set[str] = set()
+    elif alias is None:
         keys = {field.alias or name}
     else:
         choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
