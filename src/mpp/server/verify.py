@@ -410,6 +410,7 @@ def _requests_match(
     stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None,
 ) -> bool:
     """Whether an echoed wire request pays for the route's current one."""
+    echoed, expected = _without_empty_splits(echoed), _without_empty_splits(expected)
     if stable_binding is None:
         return echoed == expected
     if echoed.get("_mppx_scope") != expected.get("_mppx_scope"):
@@ -418,6 +419,21 @@ def _requests_match(
         return dict(stable_binding(echoed)) == dict(stable_binding(expected))
     except Exception:
         return False
+
+
+def _without_empty_splits(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a wire request without an empty ``methodDetails.splits`` list, for matching.
+
+    Charges are issued without an empty list, but a Challenge an earlier release issued
+    still echoes it; both name an unsplit charge, so either matches the other.
+    """
+    details = request.get("methodDetails")
+    if not is_dict(details) or details.get("splits") != []:
+        return dict(request)
+    return {
+        **request,
+        "methodDetails": {key: value for key, value in details.items() if key != "splits"},
+    }
 
 
 def _authenticate_echo(

@@ -760,6 +760,52 @@ class TestSupportedModes:
                 _request("1000", splits=[{"amount": "1", "recipient": RECIPIENT}] * 11)
             )
 
+    async def test_a_challenge_issued_with_empty_splits_still_matches(self) -> None:
+        from mpp import Credential, Receipt
+        from mpp.server.verify import (
+            _requests_match,  # pyright: ignore[reportPrivateUsage]
+            verify_or_challenge,
+        )
+        from tests import make_bound_credential
+
+        settled: list[dict[str, Any]] = []
+
+        class Charge:
+            name = "charge"
+
+            async def verify(self, credential: Credential, request: dict[str, Any]) -> Receipt:
+                settled.append(request)
+                return Receipt.success("0x123")
+
+        # An earlier release issued the empty list; issuance now drops it.
+        echoed = _request("1000", splits=[])
+        credential = make_bound_credential(
+            {"type": "hash", "hash": "0x" + "ab" * 32},
+            echoed,
+            secret_key="test-secret",
+            realm=REALM,
+            expires=_expires(),
+        )
+        result = await verify_or_challenge(
+            authorization=credential.to_authorization(),
+            intent=Charge(),
+            request=_request("1000", splits=[]),
+            realm=REALM,
+            secret_key="test-secret",
+        )
+        assert isinstance(result, tuple)
+        assert settled == [_request("1000")]
+        assert _requests_match(_request("1000"), echoed, None)
+        split = [{"amount": "1", "recipient": RECIPIENT}]
+        assert not _requests_match(_request("1000", splits=split), _request("1000"), None)
+
+    def test_mpp_matches_a_challenge_issued_with_empty_splits(self) -> None:
+        from mpp.server.mpp import _comparable  # pyright: ignore[reportPrivateUsage]
+
+        assert _comparable(_request("1000", splits=[])) == _request("1000")
+        split = [{"amount": "1", "recipient": RECIPIENT}]
+        assert _comparable(_request("1000", splits=split)) == _request("1000", splits=split)
+
     async def test_server_rejects_a_hash_credential_for_a_sponsored_charge(self) -> None:
         credential = make_credential(
             {"type": "hash", "hash": "0x" + "ab" * 32}, CHALLENGE_ID, REALM, expires=_expires()

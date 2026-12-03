@@ -50,6 +50,7 @@ from mpp.server.verify import (
     _body_digest_error,
     _canonical_request,
     _challenge_from_echo,
+    _without_empty_splits,
 )
 from mpp.store import Store
 
@@ -773,8 +774,10 @@ def _route_scope_matches(http_request: Request, echoed: Mapping[str, Any]) -> bo
 
 
 def _comparable(request: Mapping[str, Any]) -> dict[str, Any]:
-    """A wire request without the route scope the engine binds into it."""
-    return {key: value for key, value in request.items() if key != "_mppx_scope"}
+    """A wire request without the route scope the engine binds into it, or an empty split list."""
+    return {
+        key: value for key, value in _without_empty_splits(request).items() if key != "_mppx_scope"
+    }
 
 
 def _custom_scope_matches(expected: Any, echoed: Any, *, wire: bool) -> bool:
