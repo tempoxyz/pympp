@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -94,10 +95,21 @@ def paid(
 def rejection(result: Any) -> tuple[int, Rejection | None, str, str | None]:
     assert isinstance(result, PaymentRequired)
     response = result.challenge
+    body = (response.body or b"").decode()
+    if response.status == 403:
+        # A 403 is an access-denied Problem Details object; return the reason its detail names.
+        assert response.headers.get("content-type") == "application/problem+json"
+        problem = json.loads(body)
+        assert problem["type"] == "https://paymentauth.org/problems/access-denied"
+        assert problem["title"] == "Access Denied"
+        assert problem["status"] == 403
+        detail = problem["detail"].removesuffix(" No payment was settled.")
+        reason = result.rejection.reason if result.rejection is not None else ""
+        body = detail if reason.endswith(".") else detail.removesuffix(".")
     return (
         response.status,
         result.rejection,
-        (response.body or b"").decode(),
+        body,
         response.headers.get("cache-control"),
     )
 
@@ -125,6 +137,22 @@ async def test_a_rejected_identity_gets_its_fixed_status_and_no_challenge(
     )
     assert result.challenge.headers.get("www-authenticate") == 'ApiKey realm="test"'
     assert recorder.settled == 0
+
+
+async def test_a_forbidden_identity_answers_with_an_access_denied_problem() -> None:
+    recorder = Recorder()
+    handler = server(recorder).charge(identity=[api_key(recorder)])
+    result = await handler(http_request(headers={"X-Api-Key": "blocked"}))
+    assert isinstance(result, PaymentRequired)
+    response = result.challenge
+    assert response.status == 403
+    assert response.headers.get("content-type") == "application/problem+json"
+    assert json.loads(response.body or b"") == {
+        "type": "https://paymentauth.org/problems/access-denied",
+        "title": "Access Denied",
+        "status": 403,
+        "detail": "blocked key. No payment was settled.",
+    }
 
 
 async def test_a_verified_identity_gets_the_402_then_its_value_on_the_paid_retry() -> None:
@@ -494,6 +522,24 @@ async def test_the_account_that_paid_must_be_the_one_the_check_vetted(
         code, rejected, body, _ = rejection(result)
         assert (code, body) == (403, rejected_with)
         assert rejected is not None and rejected.stage == "payment"
+        # The method settled before the payer check, so the 403 must not say it did not.
+        assert recorder.settled == 1
+        assert isinstance(result, PaymentRequired)
+        assert json.loads(result.challenge.body or b"")["detail"] == rejected_with
+
+
+async def test_a_forbidden_identity_drops_headers_describing_the_replaced_reason() -> None:
+    from mpp.identity import forbidden
+    from mpp.server._identity import IdentityRejectedError
+
+    rejected = forbidden(
+        "blocked key",
+        headers=[("Content-Length", "11"), ("Content-Digest", "sha-256=:x:"), ("X-Trace", "1")],
+    )
+    response = IdentityRejectedError("request", rejected).response
+    assert response.headers.get("content-length") is None
+    assert response.headers.get("content-digest") is None
+    assert response.headers.get("x-trace") == "1"
 
 
 def test_a_payment_check_reading_authorization_needs_requires_auth() -> None:
