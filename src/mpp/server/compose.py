@@ -407,8 +407,6 @@ def _count_payment_credentials(value: str) -> int:
     It splits the value as ``_extract_payment_scheme`` does, so the count and the Credential
     the server reads always agree.
     """
-    if "payment" not in value.lower():
-        return 0
     return len(_payment_schemes(value))
 
 
