@@ -13,6 +13,7 @@ Format per IETF draft-ietf-httpauth-payment:
 from __future__ import annotations
 
 import base64
+import bisect
 import json
 import re
 import string
@@ -829,3 +830,46 @@ def format_payment_receipt(receipt: Receipt) -> str:
             if key not in _RECEIPT_BASE_FIELDS:
                 payload[key] = value
     return _b64_encode(payload)
+
+
+# A list member that is a Payment credential: the scheme, whitespace, then a token68 or
+# auth-param, never "=". No nested repetition, so matching keeps no per-character state.
+_PAYMENT_MEMBER_RE = re.compile(r"(?:^|,)\s*payment\s+[^\s=,]", re.IGNORECASE)
+# The rest of a quoted string through its closing quote; a backslash escapes the next
+# character. Possessive repeats never backtrack, so CPython keeps no per-iteration state.
+_QUOTED_CONTENT_RE = re.compile(r'[^"\\]*+(?:\\[\s\S][^"\\]*+)*+"')
+
+
+def count_payment_credentials(value: str) -> int:
+    """Count the comma-separated members of a header value that are Payment credentials.
+
+    A quoted string keeps its commas (a backslash escapes the next character), and an
+    unterminated one runs to the end, so a match that starts inside one is not a member.
+    """
+    matches = [match.start() for match in _PAYMENT_MEMBER_RE.finditer(value)]
+    if not matches or '"' not in value:
+        return len(matches)
+    spans = _quoted_spans(value)
+    openings = [opening for opening, _ in spans]
+    return sum(1 for start in matches if not _inside(openings, spans, start))
+
+
+def _quoted_spans(value: str) -> list[tuple[int, int]]:
+    """Return the (open, close) indexes of each quoted string; an unterminated one closes at
+    the end. Every step runs in C, so the scan stays linear."""
+    spans: list[tuple[int, int]] = []
+    index = 0
+    while (opening := value.find('"', index)) != -1:
+        match = _QUOTED_CONTENT_RE.match(value, opening + 1)
+        if match is None:
+            spans.append((opening, len(value)))
+            break
+        spans.append((opening, match.end() - 1))
+        index = match.end()
+    return spans
+
+
+def _inside(openings: list[int], spans: list[tuple[int, int]], position: int) -> bool:
+    """Whether a position falls strictly inside one of the sorted quoted spans."""
+    found = bisect.bisect_right(openings, position) - 1
+    return found >= 0 and position < spans[found][1]

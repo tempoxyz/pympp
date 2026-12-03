@@ -1073,6 +1073,31 @@ class TestPaymentTransport:
         assert len(inner.requests) == 1
 
     @pytest.mark.asyncio
+    async def test_a_quoted_payment_auth_param_is_not_a_payment_credential(self) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(200),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(
+            httpx.Request(
+                "GET",
+                "https://example.com",
+                headers={"Authorization": 'Digest realm="a, Payment x"'},
+            )
+        )
+
+        assert response.status_code == 200
+        assert method.create_credential.await_count == 1
+
+    @pytest.mark.asyncio
     async def test_order_challenges_selects_the_paid_challenge(self) -> None:
         """order_challenges filters and sorts candidates before signing (mppx)."""
         first = Challenge(id="first", method="tempo", intent="charge", request={"n": 1})

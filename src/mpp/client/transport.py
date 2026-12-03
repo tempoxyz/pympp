@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
-import re
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
@@ -32,7 +31,12 @@ from mpp import (
 )
 from mpp._challenge_identity import same_challenge
 from mpp._defaults import DEFAULT_PAID_RETRY_TIMEOUT
-from mpp._parsing import MAX_AUTHORIZATION_SIZE, ParseError, _b64_decode
+from mpp._parsing import (
+    MAX_AUTHORIZATION_SIZE,
+    ParseError,
+    _b64_decode,
+    count_payment_credentials,
+)
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict
 from mpp.client._identity import IdentityClient
@@ -80,7 +84,6 @@ _DEFAULT_MAX_PAYMENT_RETRIES = 3
 _ORIGINAL_ORIGIN_EXTENSION = "mpp.original_origin"
 _PAYMENT_ATTEMPTED_EXTENSION = "mpp.payment_attempted"
 _CREDENTIAL_HEADERS = (AUTHORIZATION_HEADER, PAYMENT_AUTHORIZATION_HEADER)
-_PAYMENT_SCHEME = re.compile(r"(?:^|,)\s*payment\s+\S", re.IGNORECASE)
 _MAX_BUFFERED_ERROR_BODY = 64 * 1024
 _ERROR_BODY_TIMEOUT = 2.0
 _BODY_TRUNCATED_EXTENSION = "mpp.body_truncated"
@@ -221,7 +224,8 @@ def _has_payment_credential(headers: httpx.Headers) -> bool:
     authorization schemes such as ``Bearer t, Payment <credential>`` (mppx Fetch)."""
     if PAYMENT_SIGNATURE_HEADER in headers or headers.get(PAYMENT_AUTHORIZATION_HEADER):
         return True
-    return _PAYMENT_SCHEME.search(headers.get(AUTHORIZATION_HEADER, "")) is not None
+    # Quote-aware, as the server counts them: a quoted auth-param mentioning Payment is not one.
+    return count_payment_credentials(headers.get(AUTHORIZATION_HEADER, "")) > 0
 
 
 def _is_pushed(credential: Credential) -> bool:
