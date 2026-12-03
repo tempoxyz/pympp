@@ -267,13 +267,13 @@ async def test_transport_refuses_when_no_offer_is_allowed() -> None:
     paid.assert_not_awaited()
 
 
-async def test_transport_returns_the_402_of_an_expired_challenge() -> None:
+async def test_transport_raises_for_an_expired_challenge() -> None:
     method, paid = tempo_client()
     authorize = AsyncMock()
     server = Server(offer(challenge(expires="2020-01-01T00:00:00Z")))
     transport = PaymentTransport(methods=[method], inner=server, authorize=authorize)
-    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
-    assert response.status_code == 402
+    with pytest.raises(PaymentExpiredError):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     authorize.assert_not_awaited()
     paid.assert_not_awaited()
 
