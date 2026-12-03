@@ -481,6 +481,8 @@ class TestFailureResponses:
             ({"Authorization": "Example realm=app, Payment=extension"}, 0),
             ({"Authorization": 'Payment abc, Payment def"'}, 2),
             ({"Authorization": 'Payment abc, x="\\'}, 1),
+            ({"Authorization": 'x="a\\", Payment b", Payment c'}, 1),
+            ({"Authorization": 'x="a\\\\", Payment b, Payment c'}, 2),
         ],
     )
     def test_payment_credential_count(self, headers: dict[str, str], count: int) -> None:
@@ -489,6 +491,30 @@ class TestFailureResponses:
         )
 
         assert _payment_credential_count(engine_request(headers).headers) == count
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            'x="' + '\\"' * 30_000 + '", Payment a',
+            'Basic a="' + ", payment x" * 6_000 + '"',
+            ", payment" * 7_000,
+        ],
+    )
+    def test_payment_credential_count_stays_small_on_a_large_field(self, value: str) -> None:
+        import tracemalloc
+
+        from mpp.server.verify import (
+            _payment_credential_count,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        headers = engine_request({"Authorization": value}).headers
+        tracemalloc.start()
+        try:
+            _payment_credential_count(headers)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 1_000_000
 
     async def test_non_payment_authorization_is_a_silent_challenge(self) -> None:
         server, _, events, application = await self._paid_route()
