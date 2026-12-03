@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import json
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
@@ -230,6 +231,27 @@ def _has_payment_credential(headers: httpx.Headers) -> bool:
         return True
     # Quote-aware, as the server counts them: a quoted auth-param mentioning Payment is not one.
     return count_payment_credentials(headers.get(AUTHORIZATION_HEADER, "")) > 0
+
+
+async def _is_invalid_challenge(response: httpx.Response, method: str) -> bool:
+    """Whether a 402 carries an ``invalid-challenge`` problem, such as a replayed
+    credential's. Its body is buffered and stays readable for the caller.
+
+    A 402 to a HEAD request has no body, and a problem body that can't be read can't rule a
+    replay out: both count as invalid-challenge, so a credential that may have settled is
+    never paid again.
+    """
+    if method.upper() == "HEAD":
+        return True
+    content_type = response.headers.get("content-type", "").lower()
+    if "application/problem+json" not in content_type:
+        return False
+    try:
+        await _buffer_error_body(response)
+        problem = json.loads(await response.aread())
+    except Exception:
+        return True
+    return not is_dict(problem) or problem.get("type") == InvalidChallengeError.type
 
 
 def _is_pushed(credential: Credential) -> bool:
@@ -492,6 +514,19 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     except X402FormatError as error:
                         parse_error = parse_error or error
 
+                if sent is not None and await _is_invalid_challenge(response, request.method):
+                    # invalid-challenge answering a sent credential can mean it was already
+                    # settled (a replay): paying a fresh Challenge could pay twice, so the
+                    # 402 is final (mppx Fetch).
+                    attempt, sent = sent.attempt, None
+                    await _settle_attempt(
+                        attempt,
+                        AttemptOutcome(
+                            status="rejected", response=response, challenges=tuple(challenges)
+                        ),
+                    )
+                    return response
+
                 candidates = await self._runtime.order_challenges(
                     challenges, self._order_challenges
                 )
@@ -753,12 +788,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                             response=response,
                         ),
                     )
-                    # The unpaid request's expired or invalid challenge raises, as in mppx;
-                    # a later round's 402 is the server's answer to a credential it took.
-                    if (
-                        retry > 0
-                        and not authorizing
-                        and isinstance(error, (InvalidChallengeError, PaymentExpiredError))
+                    if not authorizing and isinstance(
+                        error, (InvalidChallengeError, PaymentExpiredError)
                     ):
                         if response.is_stream_consumed:
                             return response
