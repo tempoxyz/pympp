@@ -14,15 +14,23 @@ from typing import TypeVar
 
 _T = TypeVar("_T")
 
-# The parameters run to the end in one pass (DOTALL): a "\s*" beside a ".+" that stops at a
-# newline would try every split of a whitespace run before failing. A line break in them is
+# JavaScript's whitespace (its \s and String.prototype.trim), which mppx's patterns use.
+# Python's \s and str.strip also take U+001C-U+001F and U+0085, which mppx refuses.
+_SPACE = (
+    "\t\n\x0b\x0c\r \xa0\u1680"
+    + "".join(map(chr, range(0x2000, 0x200B)))
+    + "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_S = "".join(re.escape(character) for character in _SPACE)
+# The parameters run to the end in one pass (DOTALL): a whitespace run beside a ".+" that
+# stops at a newline would try every split of it before failing. A line break in them is
 # refused afterwards, as mppx's ".+" refuses it.
 _ENTRY_RE = re.compile(
-    r"^(?P<method>[^/;\s]+|\*)\s*/\s*(?P<intent>[^/;\s]+|\*)(?P<params>(?:\s*;.+)?)$",
+    rf"^(?P<method>[^/;{_S}]+|\*)[{_S}]*/[{_S}]*(?P<intent>[^/;{_S}]+|\*)"
+    rf"(?P<params>(?:[{_S}]*;.+)?)$",
     re.DOTALL,
 )
-_LINE_BREAKS = frozenset("\n\r\u2028\u2029")
-_PARAM_RE = re.compile(r"^(?P<name>[A-Za-z0-9_-]+)\s*=\s*(?P<value>\S+)$")
+_PARAM_RE = re.compile(rf"^(?P<name>[A-Za-z0-9_-]+)[{_S}]*=[{_S}]*(?P<value>[^{_S}]+)$")
 _Q_RE = re.compile(r"^0(?:\.\d{0,3})?$|^1(?:\.0{0,3})?$")
 _TOKEN_RE = re.compile(r"^[a-z0-9_-]+$")
 
@@ -45,7 +53,7 @@ class _Entry:
 def _parse(header: str) -> list[_Entry]:
     """Parse an Accept-Payment value; raises ValueError when it is invalid."""
     # str.split rather than a regex split: whitespace runs cost linear time, not quadratic.
-    parts = [part.strip() for part in header.split(",") if part.strip()]
+    parts = [part.strip(_SPACE) for part in header.split(",") if part.strip(_SPACE)]
     if not parts:
         raise ValueError("Accept-Payment header is empty")
     entries: list[_Entry] = []
@@ -58,10 +66,11 @@ def _parse(header: str) -> list[_Entry]:
             if value != "*" and not _TOKEN_RE.match(value):
                 raise ValueError(f"Invalid Accept-Payment entry: {part}")
         params = match.group("params") or ""
-        if not _LINE_BREAKS.isdisjoint(params):
+        # Native substring searches: a per-character walk costs far more on a long tail.
+        if "\n" in params or "\r" in params or "\u2028" in params or "\u2029" in params:
             raise ValueError(f"Invalid Accept-Payment entry: {part}")
         q = 1.0
-        for param in (param.strip() for param in params.split(";")):
+        for param in (param.strip(_SPACE) for param in params.split(";")):
             if not param:
                 continue
             parameter = _PARAM_RE.match(param)
