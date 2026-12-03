@@ -835,3 +835,27 @@ def format_payment_receipt(receipt: Receipt) -> str:
             if key not in _RECEIPT_BASE_FIELDS:
                 payload[key] = value
     return _b64_encode(payload)
+
+
+# A list member that is a Payment credential: the scheme, whitespace, then a token68 or
+# auth-param, never "=". No nested repetition, so matching keeps no per-character state.
+_PAYMENT_MEMBER_RE = re.compile(r"(?:^|,)\s*payment\s+[^\s=,]", re.IGNORECASE)
+# A quoted string through its closing quote, or to the end when it has none; a backslash
+# escapes the next character. Possessive repeats never backtrack, so CPython keeps no
+# per-iteration state.
+_QUOTED_STRING_RE = re.compile(r'"[^"\\]*+(?:\\[\s\S]?[^"\\]*+)*+(?:"|\Z)')
+
+
+def count_payment_credentials(value: str) -> int:
+    """Count the comma-separated members of a header value that are Payment credentials.
+
+    A quoted string keeps its commas (a backslash escapes the next character), and an
+    unterminated one runs to the end, so a match that starts inside one is not a member.
+    Each quoted string is replaced by one quote in a single C-level pass, so the work and
+    memory stay linear in the value, whatever the number of quoted strings.
+    """
+    if _PAYMENT_MEMBER_RE.search(value) is None:
+        return 0
+    if '"' in value:
+        value = _QUOTED_STRING_RE.sub('"', value)
+    return sum(1 for _ in _PAYMENT_MEMBER_RE.finditer(value))

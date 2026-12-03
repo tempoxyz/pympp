@@ -22,6 +22,7 @@ from mpp import (
     PaymentOutcomeUnknownError,
 )
 from mpp.client import Mpp, PaymentTransport
+from mpp.errors import PaymentExpiredError
 from mpp.events import (
     CHALLENGE_RECEIVED,
     CREDENTIAL_CREATED,
@@ -752,19 +753,20 @@ class TestPaymentTransport:
             methods=[method.client], inner=MockTransport([original, httpx.Response(200)])
         )
         request = httpx.Request("GET", "https://example.com")
-        if mode in ("error", "cancel"):
+        if mode in ("error", "cancel", "invalid"):
             with pytest.raises(
-                RuntimeError if mode == "error" else asyncio.CancelledError
+                {
+                    "error": RuntimeError,
+                    "cancel": asyncio.CancelledError,
+                    "invalid": InvalidChallengeError,
+                }[mode]
             ) as raised:
                 await transport.handle_async_request(request)
             assert raised.value is method.create_credential.side_effect
         else:
             response = await transport.handle_async_request(request)
-            assert response.status_code == (200 if mode == "retry" else 402)
+            assert response.status_code == 200
             assert await response.aread() == b""
-            if mode == "invalid":
-                assert response.headers["www-authenticate"] == original.headers["www-authenticate"]
-                assert "content-length" not in response.headers
         assert stream.closed
         assert stream.reads == 0
 
@@ -1045,6 +1047,59 @@ class TestPaymentTransport:
         assert len(inner.requests) == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Authorization": "Bearer token, Payment abc"},
+            {"Authorization": "Bearer token,Payment abc"},
+            {"Payment-Authorization": "abc"},
+        ],
+    )
+    async def test_request_carrying_a_payment_credential_is_never_paid(
+        self, headers: dict[str, str]
+    ) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        refused = httpx.Response(
+            402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+        )
+        inner = MockTransport([refused])
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(
+            httpx.Request("GET", "https://example.com", headers=headers)
+        )
+
+        assert response is refused
+        method.create_credential.assert_not_awaited()
+        assert len(inner.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_quoted_payment_auth_param_is_not_a_payment_credential(self) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(200),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(
+            httpx.Request(
+                "GET",
+                "https://example.com",
+                headers={"Authorization": 'Digest realm="a, Payment x"'},
+            )
+        )
+
+        assert response.status_code == 200
+        assert method.create_credential.await_count == 1
+
+    @pytest.mark.asyncio
     async def test_order_challenges_selects_the_paid_challenge(self) -> None:
         """order_challenges filters and sorts candidates before signing (mppx)."""
         first = Challenge(id="first", method="tempo", intent="charge", request={"n": 1})
@@ -1104,7 +1159,7 @@ class TestPaymentTransport:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("expires", ["2020-01-01T00:00:00Z"])
     async def test_skips_invalid_or_expired_challenge(self, expires: str) -> None:
-        """Should return 402 without paying if challenge expiry is unsafe."""
+        """An expired challenge raises without paying, as in mppx."""
         challenge = Challenge(
             id="test-id",
             method="tempo",
@@ -1124,9 +1179,9 @@ class TestPaymentTransport:
         transport = PaymentTransport(methods=[method.client], inner=inner)
 
         request = httpx.Request("GET", "https://example.com")
-        response = await transport.handle_async_request(request)
+        with pytest.raises(PaymentExpiredError):
+            await transport.handle_async_request(request)
 
-        assert response.status_code == 402
         assert len(inner.requests) == 1
         method.create_credential.assert_not_called()
 
