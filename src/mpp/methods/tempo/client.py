@@ -706,6 +706,10 @@ class TempoMethod:
         Runs during challenge selection and again before signing.
         """
         challenge_chain_id = _challenge_chain_id(request)
+        if _fractional_chain_id(request):
+            # A numeric chain ID that isn't an integer (such as 1.5) is refused, not read
+            # as no chain and paid on the client's.
+            raise ValueError("Challenge requests an invalid chain ID")
         if (
             expected_chain_id is not None
             and challenge_chain_id is not None
@@ -889,7 +893,15 @@ class TempoMethod:
         details = challenge.request.get("methodDetails")
         if not is_dict(details) or details.get("zones") is None:
             return False
-        if _challenge_chain_id(challenge.request) is not None:
+        if _challenge_chain_id(challenge.request) is not None or _fractional_chain_id(
+            challenge.request
+        ):
+            return False
+        try:
+            # An offer the chain-independent checks refuse is never selected: no read.
+            self._check_expected_recipients(challenge.request)
+            self._check_amount_caps(challenge.request)
+        except ValueError:
             return False
         zone_chain_id = zone.chain_id if zone.chain_id is not None else self._zone_chain_id
         return zone.parent_chain_id is not None or zone_chain_id is not None
@@ -3053,7 +3065,17 @@ def _client_method(method: TempoMethod) -> ClientMethod:
     can_handle_challenge = functools.partial(can_handle_request, request=None)
 
     async def prepare_selection(challenges: Sequence[Challenge]) -> None:
-        await method._read_rpc_chain(challenges)  # pyright: ignore[reportPrivateUsage]
+        # Offers outside the pinned currencies are never selected: they need no RPC read.
+        selectable = [
+            challenge
+            for challenge in challenges
+            if not pinned
+            or (
+                isinstance(currency := challenge.request.get("currency"), str)
+                and currency.lower() in pinned
+            )
+        ]
+        await method._read_rpc_chain(selectable)  # pyright: ignore[reportPrivateUsage]
 
     return ClientMethod(
         method=definition,
@@ -3148,6 +3170,14 @@ def _challenge_chain_id(request: dict[str, Any]) -> int | None:
         return int(chain_id)
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _fractional_chain_id(request: dict[str, Any]) -> bool:
+    """Whether the challenge's ``methodDetails.chainId`` is a number but not an integer
+    (such as ``1.5``, or infinity), which the client refuses rather than ignores."""
+    method_details = request.get("methodDetails")
+    chain_id = method_details.get("chainId") if is_dict(method_details) else None
+    return isinstance(chain_id, float) and not chain_id.is_integer()
 
 
 def _has_server_memo(method_details: Any) -> bool:

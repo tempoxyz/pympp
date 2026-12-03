@@ -1002,8 +1002,8 @@ class TestClientZoneSelection:
         assert l1_calls == ["eth_chainId"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("chain_id", [float("inf"), float("nan"), 1.5, "1e309"])
-    async def test_selection_ignores_a_chain_id_that_is_not_a_finite_integer(
+    @pytest.mark.parametrize("chain_id", [float("inf"), float("nan"), 1.5])
+    async def test_selection_refuses_a_chain_id_that_is_not_a_finite_integer(
         self, chain_id: Any
     ) -> None:
         from mpp.runtime import PaymentRuntime
@@ -1023,11 +1023,43 @@ class TestClientZoneSelection:
         zone_offer = replace(offer, request={**offer.request, "methodDetails": details})
         payable, _ = await issue(setup(), amount="0")
         runtime = PaymentRuntime([tempo_client._client_method(method)])
-        # The chainId is ignored, as a non-numeric one is: selection reads the RPC pin,
-        # finds the Zone settles on another chain, and picks the payable sibling.
+        # A numeric chainId that isn't an integer is refused without an RPC
+        # read, not paid on the client's chain: selection picks the payable sibling.
         candidates = await runtime.order_challenges([zone_offer, payable])
         assert [candidate.challenge for candidate in candidates] == [payable]
-        assert l1_calls == ["eth_chainId"]
+        assert l1_calls == []
+        with pytest.raises(ValueError, match="invalid chain ID"):
+            await method.create_credential(zone_offer)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method_options",
+        [
+            {"currencies": ["0x20c0000000000000000000000000000000000002"]},
+            {"expected_recipients": ["0x00000000000000000000000000000000000000aa"]},
+        ],
+        ids=["unpinned-currency", "unexpected-recipient"],
+    )
+    async def test_selection_reads_no_rpc_pin_for_an_offer_the_policy_refuses(
+        self, method_options: dict[str, Any]
+    ) -> None:
+        from mpp.runtime import PaymentRuntime
+
+        l1_calls: list[str] = []
+        options = {"currency": CURRENCY, **method_options}
+        if "currencies" in options:
+            del options["currency"]
+        method = _tempo_method(
+            account=PAYER,
+            rpc_url="https://tempo.test",
+            zone=used_zone(421_700_003),
+            http_client=rpc_client(lambda name, params: hex(MODERATO), l1_calls),
+            **options,
+        )
+        zone_offer = await self.chainless_zone_offer()
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+        assert await runtime.order_challenges([zone_offer]) == []
+        assert l1_calls == []
 
     @staticmethod
     def stalled_rpc_method(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> Any:

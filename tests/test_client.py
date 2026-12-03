@@ -2778,6 +2778,35 @@ class TestSelectionHookCompatibility:
         with pytest.raises(ValueError, match="does not accept this challenge"):
             await runtime.create_credential(self.offer(), capped, request=request)
 
+    async def test_disallowed_origin_skips_the_order_callback_with_old_order_challenges(
+        self,
+    ) -> None:
+        ordered: list[Sequence[ChallengeCandidate]] = []
+
+        def order(candidates: Sequence[ChallengeCandidate]) -> Sequence[ChallengeCandidate]:
+            ordered.append(candidates)
+            return candidates
+
+        class OldRuntime(PaymentRuntime):
+            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge], order: OrderChallenges | None = None
+            ) -> list[ChallengeCandidate]:
+                # Withholds the application's ordering callback.
+                return await super().order_challenges(challenges, None)
+
+        header = {"WWW-Authenticate": self.offer().to_www_authenticate("api.test")}
+        inner = MockTransport([httpx.Response(402, headers=header)])
+        transport = PaymentTransport(
+            runtime=OldRuntime([MockMethod().client]),
+            inner=inner,
+            allowed_origins=["https://api.test"],
+            order_challenges=order,
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            with pytest.raises(PaymentError, match="origin is not allowed"):
+                await client.get("https://other.test/")
+        assert ordered == []
+
     async def test_disallowed_origin_skips_hooks_with_old_order_challenges(self) -> None:
         prepared: list[Sequence[Challenge]] = []
 
