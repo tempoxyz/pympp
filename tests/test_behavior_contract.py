@@ -41,6 +41,7 @@ from mpp.errors import (
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
+    PaymentError,
     PaymentMethodUnsupportedError,
     VerificationFailedError,
 )
@@ -425,6 +426,81 @@ class TestChallengeBinding:
         assert method.settled == []
 
 
+class TestHttpsOnly:
+    @pytest.mark.parametrize(
+        ("url", "headers", "allowed"),
+        [
+            ("http://api.example.com/paid", {}, False),
+            ("https://api.example.com/paid", {}, True),
+            ("http://127.0.0.1:8000/paid", {}, True),
+            ("http://localhost/paid", {}, True),
+            ("http://api.example.com/paid", {"X-Forwarded-Proto": "https"}, True),
+            ("https://api.example.com/paid", {"X-Forwarded-Proto": "http"}, False),
+        ],
+    )
+    async def test_server_refuses_plain_http(
+        self, url: str, headers: dict[str, str], allowed: bool
+    ) -> None:
+        method = ContractMethod()
+        server = make_server(method, require_https=True)
+        result = await server.charge(amount="1")(Request("GET", url, headers=headers))
+        assert isinstance(result, PaymentRequired)
+        response = result.challenge
+        if allowed:
+            assert response.status == 402
+            return
+        assert response.status == 400
+        assert response.headers.get("www-authenticate") is None
+        assert json.loads(response.body or b"")["type"] == f"{PROBLEMS}/bad-request"
+
+    async def test_server_mode_follows_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MPP_REQUIRE_HTTPS", "1")
+        assert make_server(ContractMethod()).require_https is True
+        monkeypatch.setenv("MPP_REQUIRE_HTTPS", "0")
+        assert make_server(ContractMethod()).require_https is False
+        assert make_server(ContractMethod(), require_https=True).require_https is True
+
+    @pytest.mark.parametrize("strict_first", [True, False])
+    async def test_composed_route_honors_any_server_requiring_https(
+        self, strict_first: bool
+    ) -> None:
+        first, second = ContractMethod("first"), ContractMethod("second")
+        lax = Mpp(methods=first.server[0], realm="one.example.com", secret_key="one")
+        strict = Mpp(
+            methods=second.server[0],
+            realm="two.example.com",
+            secret_key="two",
+            require_https=True,
+        )
+        handlers = [
+            lax.compose((first.server[0], {"amount": "1"})),
+            strict.compose((second.server[0], {"amount": "2"})),
+        ]
+        if strict_first:
+            handlers.reverse()
+        result = await compose(*handlers)(Request("GET", "http://api.example.com/paid"))
+        assert isinstance(result, PaymentRequired)
+        assert result.challenge.status == 400
+        assert result.challenge.headers.get("www-authenticate") is None
+
+    async def test_client_refuses_to_pay_over_plain_http(self) -> None:
+        method = ContractMethod()
+        server = make_server(method)
+        transport = PaymentTransport(
+            methods=[method.client],
+            inner=httpx.ASGITransport(app=app({"/paid": server.charge(amount="1")})),
+            require_https=True,
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            with pytest.raises(PaymentError, match="HTTPS is required"):
+                await client.get("http://api.example.com/paid")
+            loopback = await client.get("http://127.0.0.1/paid")
+        assert loopback.status_code == 200
+        assert len(method.settled) == 1
+
+
 class TestClientSpendingOptions:
     @pytest.mark.parametrize("headroom", [0, -1])
     async def test_max_payment_bounds_any_method(self, headroom: int) -> None:
@@ -725,6 +801,22 @@ class TestFailureResponses:
 
 
 class TestComposedOffers:
+    @pytest.mark.parametrize(
+        ("accept", "expected"),
+        [
+            ("first/charge;q=0.5, second/charge", ["second", "first"]),
+            ("second/charge, first/charge;q=0", ["second"]),
+            ("first/charge;q=0, second/charge;q=0", ["first", "second"]),
+        ],
+    )
+    async def test_offers_follow_accept_payment(self, accept: str, expected: list[str]) -> None:
+        server = make_server(ContractMethod("first"), ContractMethod("second"))
+        application = app({"/paid": server.charge(amount="1")})
+        async with http(application) as c:
+            response = await c.get("/paid", headers={"Accept-Payment": accept})
+        assert response.status_code == 402
+        assert [offer.method for offer in offers(response)] == expected
+
     async def test_offers_follow_entry_order_and_server_preference_wins(self) -> None:
         first, second = ContractMethod("first"), ContractMethod("second")
         server = make_server(first, second)

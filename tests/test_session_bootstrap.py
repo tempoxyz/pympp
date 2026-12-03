@@ -953,6 +953,16 @@ class TestManagerBootstrap:
             await client.fetch(URL)
             assert heads(server) == [False, True]
 
+    async def test_https_only_mode_sends_no_proof_over_plain_http(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        server = FakeServer()
+        async with manager(server, monkeypatch, require_https=True) as client:
+            response = await client.fetch(URL.replace("https://", "http://"))
+            assert response.status_code == 200
+            assert client.channel_id is None
+            assert heads(server) == []
+
     async def test_probes_keep_cookies_and_query_parameters(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

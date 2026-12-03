@@ -223,6 +223,17 @@ class TestUnpaid:
         required = decode_payment_required(response.headers[PAYMENT_REQUIRED_HEADER])
         assert [accepted["amount"] for accepted in required["accepts"]] == ["10000", "20000"]
 
+    async def test_accept_payment_leaves_x402_requirements_in_server_order(
+        self, live: Live
+    ) -> None:
+        # Accept-Payment orders the Payment Challenges only: the x402 retry pays the first
+        # matching offer in server order, so PAYMENT-REQUIRED keeps every offer in that order.
+        response = await live.get("/composed", **{"Accept-Payment": "tempo/charge, evm/charge;q=0"})
+
+        assert len(response.headers.get_list("WWW-Authenticate")) == 2
+        required = decode_payment_required(response.headers[PAYMENT_REQUIRED_HEADER])
+        assert [accepted["amount"] for accepted in required["accepts"]] == ["10000", "20000"]
+
 
 class TestCoinbaseClient:
     async def test_pays_with_payment_signature(self, live: Live) -> None:

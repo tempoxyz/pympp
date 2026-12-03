@@ -26,6 +26,7 @@ from mpp.identity import (
     from_fn,
 )
 from mpp.server import Mpp, PaymentRequired, PaymentVerified, Request, Response, VerifyContext
+from mpp.server._identity import ACCESS_DENIED_TYPE
 from tests import challenges, http_request, server_method
 
 REALM = "test.example.com"
@@ -93,25 +94,33 @@ def paid(
 
 
 def rejection(result: Any) -> tuple[int, Rejection | None, str, str | None]:
+    """The rejection's status, result, body (a 403's Problem Details detail) and caching."""
     assert isinstance(result, PaymentRequired)
     response = result.challenge
     body = (response.body or b"").decode()
     if response.status == 403:
-        # A 403 is an access-denied Problem Details object; return the reason its detail names.
         assert response.headers.get("content-type") == "application/problem+json"
         problem = json.loads(body)
-        assert problem["type"] == "https://paymentauth.org/problems/access-denied"
-        assert problem["title"] == "Access Denied"
-        assert problem["status"] == 403
-        detail = problem["detail"].removesuffix(" No payment was settled.")
-        reason = result.rejection.reason if result.rejection is not None else ""
-        body = detail if reason.endswith(".") else detail.removesuffix(".")
+        assert {key: problem[key] for key in ("type", "title", "status")} == {
+            "type": ACCESS_DENIED_TYPE,
+            "title": "Access Denied",
+            "status": 403,
+        }
+        assert set(problem) == {"type", "title", "status", "detail"}
+        body = problem["detail"]
+    else:
+        assert response.headers.get("content-type") == "text/plain; charset=utf-8"
     return (
         response.status,
         result.rejection,
         body,
         response.headers.get("cache-control"),
     )
+
+
+def denied(reason: str) -> str:
+    """The Problem Details detail of a 403 identity rejection of a request without a Credential."""
+    return f"{reason} No payment was settled."
 
 
 # --- Request verifiers ----------------------------------------------------------------------------
@@ -131,11 +140,27 @@ async def test_a_rejected_identity_gets_its_fixed_status_and_no_challenge(
     handler = server(recorder).charge(identity=[api_key(recorder)])
     result = await handler(http_request(headers=headers))
     code, rejected, body, cache = rejection(result)
-    assert (code, body, cache) == (status, reason, "no-store")
+    assert (code, body, cache) == (
+        status,
+        denied(f"{reason}.") if status == 403 else reason,
+        "no-store",
+    )
     assert rejected == Rejection(
         stage="request", status="missing" if status == 401 else "forbidden", reason=reason
     )
     assert result.challenge.headers.get("www-authenticate") == 'ApiKey realm="test"'
+    assert recorder.settled == 0
+
+
+async def test_a_request_stage_403_for_a_paid_retry_claims_nothing_about_settlement() -> None:
+    recorder = Recorder()
+    handler = server(recorder).charge(identity=[api_key(recorder)])
+    [issued] = challenges(await handler(http_request(headers={"X-Api-Key": "alice"})))
+    # The client may have pushed this Credential's payment before it was rejected.
+    result = await handler(paid(issued, {"X-Api-Key": "blocked"}))
+    code, rejected, body, _ = rejection(result)
+    assert (code, body) == (403, "blocked key.")
+    assert rejected is not None and rejected.stage == "request"
     assert recorder.settled == 0
 
 
@@ -227,6 +252,7 @@ async def test_a_failing_payment_check_rejects_without_a_fresh_402(
     code, rejected, body, cache = rejection(result)
     assert (code, cache) == (status, "no-store")
     assert rejected == Rejection(stage="payment", status=outcome.status, reason=outcome.reason)
+    # The paid retry carried a Credential, so a 403 claims nothing about settlement.
     assert body == outcome.reason
     assert "www-authenticate" not in result.challenge.headers
     assert recorder.settled == 0
@@ -519,8 +545,12 @@ async def test_the_account_that_paid_must_be_the_one_the_check_vetted(
     if rejected_with is None:
         assert isinstance(result, PaymentVerified)
     else:
+        # The method settled before the payer was compared, so the 403 must not claim that no
+        # payment was settled.
+        assert recorder.settled == 1
         code, rejected, body, _ = rejection(result)
         assert (code, body) == (403, rejected_with)
+        assert "No payment was settled" not in body
         assert rejected is not None and rejected.stage == "payment"
         # The method settled before the payer check, so the 403 must not say it did not.
         assert recorder.settled == 1
@@ -595,6 +625,7 @@ async def test_a_method_that_validates_is_held_to_the_vetted_payer_before_it_bro
         assert recorder.settled == 1
     else:
         code, rejected, body, _ = rejection(result)
+        # The client may have pushed the payment itself, so the 403 claims nothing about it.
         assert (code, body) == (403, rejected_with)
         assert rejected is not None and rejected.stage == "payment"
         assert recorder.settled == 0, "rejected before any funds move"
