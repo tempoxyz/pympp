@@ -505,6 +505,32 @@ class TestSupportedModes:
         assert method.can_handle_challenge(_challenge("1000", zones=True, **sponsored))
         assert not method.can_handle_challenge(_challenge("1000", **sponsored))
 
+    def test_client_waives_zone_settlement_window_only_for_a_matching_withdrawal(self) -> None:
+        from mpp.methods.tempo import _zone as _zones
+        from mpp.methods.tempo.client import (
+            Zone,
+            _zone_terms,
+            _zone_withdrawal_key,
+            _ZoneSend,
+        )
+
+        zone = Zone(rpc_url="https://zone.test", chain_id=1_424_310_003)
+        zone_id = _zones.id_from_chain_id(1_424_310_003)
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, zone=zone)
+        sponsored = {"zones": True, "supportedModes": ["push"], "feePayer": True}
+        soon = dataclasses.replace(_challenge("1000", **sponsored), expires=_expires(1))
+        other = _challenge("2000", **sponsored)
+        task: Any = object()
+        method._zone_withdrawals[_zone_withdrawal_key(other)] = (
+            task,
+            _ZoneSend(challenge=other, terms=_zone_terms(other, zone_id)),
+        )
+        # A withdrawal for other terms doesn't let a short-lived offer through.
+        assert not method.can_handle_challenge(soon)
+        # One for this Challenge does: creation resumes it instead of withdrawing again.
+        method._zone_withdrawals[_zone_withdrawal_key(soon)] = (task, _ZoneSend(challenge=soon))
+        assert method.can_handle_challenge(soon)
+
     @pytest.mark.parametrize(
         ("zone_chain_id", "zones", "expires"),
         [

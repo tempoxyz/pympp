@@ -852,9 +852,31 @@ class TempoMethod:
             return False
         if not challenge.expires:
             return False
-        # Unless a withdrawal is under way, one starts only when it settles before expiry.
-        return bool(self._zone_withdrawals) or _zone_settles_before_expiry(
+        # Unless a withdrawal for this Challenge is under way, one starts only when it
+        # settles before expiry.
+        return self._holds_zone_withdrawal(challenge, zone_id) or _zone_settles_before_expiry(
             challenge.expires, zone.settlement_timeout
+        )
+
+    def _holds_zone_withdrawal(self, challenge: Challenge, zone_id: int | None) -> bool:
+        """Whether a kept withdrawal may pay a challenge, read without changing any entry.
+
+        The entries :meth:`_find_zone_withdrawal` may resume: the one for this very
+        Challenge, or, with the Zone ID known, one for a Challenge with the same terms that
+        can still be redeemed. A withdrawal for other terms never pays this Challenge.
+        """
+        if _zone_withdrawal_key(challenge) in self._zone_withdrawals:
+            return True
+        if zone_id is None:
+            return False
+        terms = _zone_terms(challenge, zone_id)
+        if terms is None:
+            return False
+        return any(
+            state.terms == terms
+            and state.challenge is not None
+            and not _zone_past_redemption(state.challenge.expires)
+            for _, state in self._zone_withdrawals.values()
         )
 
     def _pinned(self) -> bool:
