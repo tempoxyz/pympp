@@ -1005,7 +1005,13 @@ class ComposedHandler:
         request_matches = [
             offer
             for offer in offers
-            if _requests_match(echoed_request, offer.request, offer.offer.method.stable_binding)
+            if _requests_match(
+                echoed_request,
+                offer.request,
+                offer.offer.method.stable_binding,
+                method=offer.offer.method.name,
+                intent=offer.offer.method.intent,
+            )
         ]
         digest = credential.challenge.digest
         binding_matches = [
@@ -1030,7 +1036,13 @@ class ComposedHandler:
                 exact = [
                     offer
                     for offer in authenticated_matches
-                    if _requests_match(echoed_request, offer.request, None)
+                    if _requests_match(
+                        echoed_request,
+                        offer.request,
+                        None,
+                        method=offer.offer.method.name,
+                        intent=offer.offer.method.intent,
+                    )
                 ]
                 return (exact or authenticated_matches)[0]
             raise _AmbiguousOffersError(authenticated_matches)

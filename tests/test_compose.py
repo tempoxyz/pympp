@@ -21,6 +21,7 @@ from mpp.server import (
     compose,
     pay,
 )
+from mpp.server.verify import _requests_match  # pyright: ignore[reportPrivateUsage]
 from tests import MockRequest, challenge, challenges, http_request
 
 
@@ -741,3 +742,16 @@ async def test_requires_auth_compose_advertises_and_accepts_payment_authorizatio
     assert isinstance(paid, PaymentVerified)
     assert paid.receipt.reference == "second"
     assert second.settlements == 1
+
+
+@pytest.mark.parametrize(
+    ("method", "intent", "matches"),
+    [("tempo", "charge", True), ("tempo", "session", False), ("stripe", "charge", False)],
+)
+def test_only_tempo_charges_treat_an_empty_split_list_as_unsplit(
+    method: str, intent: str, matches: bool
+) -> None:
+    echoed = {"amount": "100", "methodDetails": {"splits": []}}
+    expected = {"amount": "100", "methodDetails": {}}
+    assert _requests_match(echoed, expected, None, method=method, intent=intent) is matches
+    assert _requests_match(expected, echoed, None, method=method, intent=intent) is matches

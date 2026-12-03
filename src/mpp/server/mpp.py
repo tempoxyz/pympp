@@ -477,7 +477,7 @@ class Mpp:
         if http_request is not None and not _route_scope_matches(http_request, echoed_request):
             raise InvalidChallengeError(echo.id, "credential route does not match")
 
-        echoed = _comparable(echoed_request)
+        echoed = _comparable(echoed_request, echo.method, echo.intent)
         if request is None:
             # Methods sharing a name and intent may settle through different replay
             # stores: without the route's request, never guess which one issued it,
@@ -506,9 +506,9 @@ class Mpp:
                 if _binding_matches(candidate, expected, echoed):
                     matching.append(candidate)
                     scopes[id(candidate)] = expected.get("_mppx_scope")
-                    if _comparable(expected) == echoed:
+                    if _comparable(expected, echo.method, echo.intent) == echoed:
                         exact.append(candidate)
-            if not normalized and _comparable(request) == echoed:
+            if not normalized and _comparable(request, echo.method, echo.intent) == echoed:
                 # The wire form matches every candidate alike.
                 matching = list(candidates)
                 expected_scope = request.get("_mppx_scope")
@@ -556,7 +556,10 @@ class Mpp:
             payload = method.method.parse_payload(credential.payload)
         except ValidationError as error:
             raise InvalidPayloadError(str(error)) from error
-        input = {**_without_empty_splits(echoed_request), **(method_options or {})}
+        echoed_input = _without_empty_splits(
+            echoed_request, method=method.name, intent=method.intent
+        )
+        input = {**echoed_input, **(method_options or {})}
         return replace(credential, payload=payload), method, input, challenge
 
     @staticmethod
@@ -776,7 +779,7 @@ def _binding_matches(
     Like mppx's route validation, a method with a stable binding (such as a session whose
     challenges carry a per-request snapshot) compares only the fields that binding keeps.
     """
-    expected = _comparable(expected)
+    expected = _comparable(expected, method.name, method.intent)
     if method.stable_binding is None:
         return expected == echoed
     try:
@@ -798,11 +801,13 @@ def _route_scope_matches(http_request: Request, echoed: Mapping[str, Any]) -> bo
     return engine == http_request.scope()
 
 
-def _comparable(request: Mapping[str, Any]) -> dict[str, Any]:
-    """A wire request without the route scope the engine binds into it, or an empty split list."""
-    return {
-        key: value for key, value in _without_empty_splits(request).items() if key != "_mppx_scope"
-    }
+def _comparable(request: Mapping[str, Any], method: str, intent: str) -> dict[str, Any]:
+    """A wire request without the route scope the engine binds into it.
+
+    A Tempo charge's empty split list is dropped too, as Tempo charge issuance drops it.
+    """
+    request = _without_empty_splits(request, method=method, intent=intent)
+    return {key: value for key, value in request.items() if key != "_mppx_scope"}
 
 
 def _custom_scope_matches(expected: Any, echoed: Any, *, wire: bool) -> bool:

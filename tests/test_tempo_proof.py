@@ -795,16 +795,20 @@ class TestSupportedModes:
         )
         assert isinstance(result, tuple)
         assert settled == [_request("1000")]
-        assert _requests_match(_request("1000"), echoed, None)
+        assert _requests_match(_request("1000"), echoed, None, method="tempo", intent="charge")
         split = [{"amount": "1", "recipient": RECIPIENT}]
-        assert not _requests_match(_request("1000", splits=split), _request("1000"), None)
+        assert not _requests_match(
+            _request("1000", splits=split), _request("1000"), None, method="tempo", intent="charge"
+        )
 
     def test_mpp_matches_a_challenge_issued_with_empty_splits(self) -> None:
         from mpp.server.mpp import _comparable  # pyright: ignore[reportPrivateUsage]
 
-        assert _comparable(_request("1000", splits=[])) == _request("1000")
+        assert _comparable(_request("1000", splits=[]), "tempo", "charge") == _request("1000")
         split = [{"amount": "1", "recipient": RECIPIENT}]
-        assert _comparable(_request("1000", splits=split)) == _request("1000", splits=split)
+        assert _comparable(_request("1000", splits=split), "tempo", "charge") == _request(
+            "1000", splits=split
+        )
 
     async def test_server_rejects_a_hash_credential_for_a_sponsored_charge(self) -> None:
         credential = make_credential(

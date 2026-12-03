@@ -384,7 +384,9 @@ class TestChallengeSnapshot:
         reissued = Challenge.from_www_authenticate(second.challenge.headers["www-authenticate"])
         assert reissued.request != issued.request
         binding = handler.methods[0].stable_binding
-        assert _requests_match(dict(issued.request), dict(reissued.request), binding)
+        assert _requests_match(
+            dict(issued.request), dict(reissued.request), binding, method="tempo", intent="session"
+        )
 
     async def test_no_snapshot_without_a_resolved_channel(self) -> None:
         handler = Mpp(

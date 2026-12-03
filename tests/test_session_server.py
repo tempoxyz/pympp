@@ -1646,10 +1646,18 @@ class TestEngineHooks:
             return {"recipient": request["recipient"]}
 
         echoed = {"_mppx_scope": "/paid", "recipient": "a", "amount": "1"}
-        assert _requests_match(echoed, {**echoed, "amount": "2"}, binding)
-        assert not _requests_match(echoed, {**echoed, "_mppx_scope": "/other"}, binding)
-        assert not _requests_match(echoed, {"_mppx_scope": "/paid"}, binding)
-        assert not _requests_match(echoed, {**echoed, "amount": "2"}, None)
+        assert _requests_match(
+            echoed, {**echoed, "amount": "2"}, binding, method="tempo", intent="session"
+        )
+        assert not _requests_match(
+            echoed, {**echoed, "_mppx_scope": "/other"}, binding, method="tempo", intent="session"
+        )
+        assert not _requests_match(
+            echoed, {"_mppx_scope": "/paid"}, binding, method="tempo", intent="session"
+        )
+        assert not _requests_match(
+            echoed, {**echoed, "amount": "2"}, None, method="tempo", intent="session"
+        )
 
 
 # --------------------------------------------------------------------------------------------

@@ -339,7 +339,9 @@ async def verify_or_challenge(
 
     # Assert echoed request matches server's current request.
     # expires is a challenge-level auth-param, not in the request body.
-    if not _requests_match(echo_request, request, stable_binding):
+    if not _requests_match(
+        echo_request, request, stable_binding, method=method_name, intent=intent.name
+    ):
         return await fail(
             InvalidChallengeError(echo.id, "credential request does not match this route"),
             credential,
@@ -414,9 +416,13 @@ def _requests_match(
     echoed: dict[str, Any],
     expected: dict[str, Any],
     stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None,
+    *,
+    method: str,
+    intent: str,
 ) -> bool:
     """Whether an echoed wire request pays for the route's current one."""
-    echoed, expected = _without_empty_splits(echoed), _without_empty_splits(expected)
+    echoed = _without_empty_splits(echoed, method=method, intent=intent)
+    expected = _without_empty_splits(expected, method=method, intent=intent)
     if stable_binding is None:
         return echoed == expected
     if echoed.get("_mppx_scope") != expected.get("_mppx_scope"):
@@ -427,14 +433,22 @@ def _requests_match(
         return False
 
 
-def _without_empty_splits(request: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a wire request without an empty ``methodDetails.splits`` list, for matching.
+def _without_empty_splits(
+    request: Mapping[str, Any], *, method: str, intent: str
+) -> dict[str, Any]:
+    """Return a Tempo charge's wire request without an empty ``methodDetails.splits`` list.
 
-    Charges are issued without an empty list, but a Challenge an earlier release issued
-    still echoes it; both name an unsplit charge, so either matches the other.
+    Tempo charges are issued without an empty list, but a Challenge an earlier release
+    issued still echoes it; both name an unsplit charge, so either matches the other.
+    Other methods' requests are returned unchanged: only Tempo charge issuance drops it.
     """
     details = request.get("methodDetails")
-    if not is_dict(details) or details.get("splits") != []:
+    if (
+        method != "tempo"
+        or intent != "charge"
+        or not is_dict(details)
+        or details.get("splits") != []
+    ):
         return dict(request)
     return {
         **request,

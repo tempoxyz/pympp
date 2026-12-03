@@ -222,7 +222,7 @@ def charge(
     def echoed(context: VerifyContext) -> dict[str, Any]:
         # An earlier release issued unsplit charges with an empty splits list: settle
         # them as the unsplit charge they name, as route verification does.
-        return _without_empty_splits(context.challenge.request)
+        return _without_empty_splits(context.challenge.request, method="tempo", intent="charge")
 
     async def validate(context: ValidateContext) -> Validation:
         return await verifier.validate(credential(context), echoed(context))
