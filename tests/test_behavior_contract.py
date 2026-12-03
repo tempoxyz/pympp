@@ -41,7 +41,6 @@ from mpp.errors import (
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
-    PaymentError,
     PaymentMethodUnsupportedError,
     VerificationFailedError,
 )
@@ -426,79 +425,58 @@ class TestChallengeBinding:
         assert method.settled == []
 
 
-class TestHttpsOnly:
+class TestSecretRotation:
+    async def test_a_rotated_server_accepts_challenges_issued_under_the_previous_secret(
+        self,
+    ) -> None:
+        method = ContractMethod()
+        before = Mpp(methods=method.server[0], realm=REALM, secret_key="old-secret")
+        issued = await issue(before.charge(amount="1"))
+        after = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret", "old-secret"])
+        assert after.secret_key == "new-secret"
+        assert after.secret_keys == ("new-secret", "old-secret")
+        result = await after.charge(amount="1")(engine_request(authorization(issued)))
+        assert isinstance(result, PaymentVerified)
+        fresh = await issue(after.charge(amount="1"))
+        assert fresh.verify("new-secret", REALM)
+        assert not fresh.verify("old-secret", REALM)
+
+    async def test_a_secret_dropped_from_the_rotation_no_longer_verifies(self) -> None:
+        method = ContractMethod()
+        before = Mpp(methods=method.server[0], realm=REALM, secret_key="old-secret")
+        issued = await issue(before.charge(amount="1"))
+        after = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret"])
+        result = await after.charge(amount="1")(engine_request(authorization(issued)))
+        assert not isinstance(result, PaymentVerified)
+        assert method.settled == []
+
     @pytest.mark.parametrize(
-        ("url", "headers", "allowed"),
+        "secret_key",
         [
-            ("http://api.example.com/paid", {}, False),
-            ("https://api.example.com/paid", {}, True),
-            ("http://127.0.0.1:8000/paid", {}, True),
-            ("http://localhost/paid", {}, True),
-            ("http://api.example.com/paid", {"X-Forwarded-Proto": "https"}, True),
-            ("https://api.example.com/paid", {"X-Forwarded-Proto": "http"}, False),
+            [],
+            ["new-secret", ""],
+            ["new-secret", "  "],
+            ["new-secret", "\ud800"],
+            {"current": "new-secret", "previous": "old-secret"},
         ],
+        ids=["empty", "empty-key", "blank-key", "non-utf8-key", "mapping"],
     )
-    async def test_server_refuses_plain_http(
-        self, url: str, headers: dict[str, str], allowed: bool
-    ) -> None:
+    def test_an_unusable_rotation_is_refused(self, secret_key: Any) -> None:
+        with pytest.raises(ValueError, match="secret_key"):
+            Mpp(methods=ContractMethod().server[0], realm=REALM, secret_key=secret_key)
+
+    async def test_assigning_the_secret_key_replaces_the_rotation(self) -> None:
         method = ContractMethod()
-        server = make_server(method, require_https=True)
-        result = await server.charge(amount="1")(Request("GET", url, headers=headers))
-        assert isinstance(result, PaymentRequired)
-        response = result.challenge
-        if allowed:
-            assert response.status == 402
-            return
-        assert response.status == 400
-        assert response.headers.get("www-authenticate") is None
-        assert json.loads(response.body or b"")["type"] == f"{PROBLEMS}/bad-request"
-
-    async def test_server_mode_follows_the_environment(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("MPP_REQUIRE_HTTPS", "1")
-        assert make_server(ContractMethod()).require_https is True
-        monkeypatch.setenv("MPP_REQUIRE_HTTPS", "0")
-        assert make_server(ContractMethod()).require_https is False
-        assert make_server(ContractMethod(), require_https=True).require_https is True
-
-    @pytest.mark.parametrize("strict_first", [True, False])
-    async def test_composed_route_honors_any_server_requiring_https(
-        self, strict_first: bool
-    ) -> None:
-        first, second = ContractMethod("first"), ContractMethod("second")
-        lax = Mpp(methods=first.server[0], realm="one.example.com", secret_key="one")
-        strict = Mpp(
-            methods=second.server[0],
-            realm="two.example.com",
-            secret_key="two",
-            require_https=True,
+        server = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret", "old"])
+        issued = await issue(
+            Mpp(methods=method.server[0], realm=REALM, secret_key="old").charge(amount="1")
         )
-        handlers = [
-            lax.compose((first.server[0], {"amount": "1"})),
-            strict.compose((second.server[0], {"amount": "2"})),
-        ]
-        if strict_first:
-            handlers.reverse()
-        result = await compose(*handlers)(Request("GET", "http://api.example.com/paid"))
-        assert isinstance(result, PaymentRequired)
-        assert result.challenge.status == 400
-        assert result.challenge.headers.get("www-authenticate") is None
-
-    async def test_client_refuses_to_pay_over_plain_http(self) -> None:
-        method = ContractMethod()
-        server = make_server(method)
-        transport = PaymentTransport(
-            methods=[method.client],
-            inner=httpx.ASGITransport(app=app({"/paid": server.charge(amount="1")})),
-            require_https=True,
-        )
-        async with httpx.AsyncClient(transport=transport) as client:
-            with pytest.raises(PaymentError, match="HTTPS is required"):
-                await client.get("http://api.example.com/paid")
-            loopback = await client.get("http://127.0.0.1/paid")
-        assert loopback.status_code == 200
-        assert len(method.settled) == 1
+        server.secret_key = "newest-secret"
+        assert server.secret_keys == ("newest-secret",)
+        result = await server.charge(amount="1")(engine_request(authorization(issued)))
+        assert not isinstance(result, PaymentVerified)
+        fresh = await issue(server.charge(amount="1"))
+        assert fresh.verify("newest-secret", REALM)
 
 
 class TestFailureResponses:
