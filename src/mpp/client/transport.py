@@ -233,16 +233,19 @@ def _has_payment_credential(headers: httpx.Headers) -> bool:
     return count_payment_credentials(headers.get(AUTHORIZATION_HEADER, "")) > 0
 
 
-async def _is_invalid_challenge(response: httpx.Response, method: str) -> bool:
+async def _is_invalid_challenge(
+    response: httpx.Response, method: str, sent_challenge: Challenge
+) -> bool:
     """Whether a 402 carries an ``invalid-challenge`` problem, such as a replayed
     credential's. Its body is buffered and stays readable for the caller.
 
     A 402 to a HEAD request has no body, and a problem body that can't be read can't rule a
     replay out: both count as invalid-challenge, so a credential that may have settled is
-    never paid again.
+    never paid again. A zero-amount Tempo proof settles nothing, so a HEAD 402 answering one
+    is paid as the next round.
     """
     if method.upper() == "HEAD":
-        return True
+        return not _is_zero_tempo_charge(sent_challenge)
     content_type = response.headers.get("content-type", "").lower()
     if "application/problem+json" not in content_type:
         return False
@@ -514,7 +517,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     except X402FormatError as error:
                         parse_error = parse_error or error
 
-                if sent is not None and await _is_invalid_challenge(response, request.method):
+                if sent is not None and await _is_invalid_challenge(
+                    response, request.method, sent.challenge
+                ):
                     # invalid-challenge answering a sent credential can mean it was already
                     # settled (a replay): paying a fresh Challenge could pay twice, so the
                     # 402 is final (mppx Fetch).
