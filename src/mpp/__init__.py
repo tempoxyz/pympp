@@ -199,6 +199,31 @@ def _challenge_id(
     header: str | None,
 ) -> str:
     """Compute the challenge ID over an already-encoded opaque parameter."""
+    hmac_input = _challenge_input(
+        realm=realm,
+        method=method,
+        intent=intent,
+        request=request,
+        expires=expires,
+        digest=digest,
+        opaque_b64=opaque_b64,
+        header=header,
+    )
+    return _challenge_mac(secret_key.encode("utf-8"), hmac_input)
+
+
+def _challenge_input(
+    *,
+    realm: str,
+    method: str,
+    intent: str,
+    request: dict[str, Any],
+    expires: str | None,
+    digest: str | None,
+    opaque_b64: str,
+    header: str | None,
+) -> bytes:
+    """The HMAC input that binds a challenge ID, independent of the secret."""
     request_b64 = canonical_b64url(request)
 
     hmac_parts = [
@@ -213,15 +238,12 @@ def _challenge_id(
     if advertised:
         hmac_parts.append(advertised)
     hmac_parts.append(opaque_b64)
-    hmac_input = "|".join(hmac_parts)
+    return "|".join(hmac_parts).encode("utf-8")
 
-    mac = hmac.new(
-        secret_key.encode("utf-8"),
-        hmac_input.encode("utf-8"),
-        hashlib.sha256,
-    ).digest()
 
-    return _b64url_encode_bytes(mac)
+def _challenge_mac(secret_key: bytes, hmac_input: bytes) -> str:
+    """The base64url HMAC-SHA256 challenge ID of an encoded HMAC input."""
+    return _b64url_encode_bytes(hmac.new(secret_key, hmac_input, hashlib.sha256).digest())
 
 
 def _json_equal(a: object, b: object) -> bool:

@@ -399,7 +399,7 @@ class TestChallengeSnapshot:
 
 
 class Bootstrap:
-    def __init__(self, resolve: Any = None, **server: Any) -> None:
+    def __init__(self, resolve: Any = None, *, secret_key: Any = SECRET, **server: Any) -> None:
         self.raw = MemoryStore()
         self.sources: list[str | None] = []
 
@@ -412,7 +412,7 @@ class Bootstrap:
                 method(store=self.raw, bootstrap=True, resolve_channel_id=resolve or resolver)
             ],
             realm=REALM,
-            secret_key=SECRET,
+            secret_key=secret_key,
             **server,
         ).session(amount="1", unit_type="request")
 
@@ -483,6 +483,17 @@ class TestBootstrapPreflight:
         assert response.headers["payment-session"] == CHANNEL_ID
         assert deserialize_snapshot(response.headers["payment-session-snapshot"]) == snapshot()
         assert boot.sources == [SOURCE]
+
+    async def test_accepts_proofs_for_challenges_issued_before_a_rotation(self) -> None:
+        issued = await Bootstrap().challenge()
+        boot = Bootstrap(secret_key=["new-secret", SECRET])
+        await boot.seed()
+        assert (await boot.prove(issued)).status == 204
+        fresh = await boot.challenge()
+        assert fresh.verify("new-secret", REALM)
+        assert not fresh.verify(SECRET, REALM)
+        dropped = Bootstrap(secret_key=["new-secret"])
+        assert (await dropped.prove(await Bootstrap().challenge())).status == 402
 
     async def test_a_proof_is_accepted_once(self) -> None:
         boot = Bootstrap()
