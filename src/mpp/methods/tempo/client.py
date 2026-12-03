@@ -341,6 +341,11 @@ _ZONE_LATE_TAG_LOOKUP = 5.0
 # Seconds a retry's lookup of a withdrawal's Zone receipt may take before the sender
 # tag derivation falls back to the last known block (at most half its own deadline).
 _ZONE_RECEIPT_REFRESH_TIMEOUT = 2.0
+# Seconds the read of an RPC pin's chain before selecting a Zone offer may take: an
+# unreachable RPC then holds up a 402 briefly, and paying reads the chain again.
+_SELECTION_CHAIN_READ_TIMEOUT = 3.0
+# Seconds after a failed selection read during which selection does not read again.
+_SELECTION_CHAIN_RETRY = 30.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,6 +476,9 @@ class TempoMethod:
         repr=False,
     )
     _zone_chain_id: int | None = field(default=None, init=False, repr=False)
+    # When the selection read of an RPC pin's chain last failed (time.monotonic), so
+    # later selections skip it for a while instead of each waiting on the RPC again.
+    _rpc_chain_read_failed_at: float | None = field(default=None, init=False, repr=False)
     _cached_chain_ids: dict[str, int] = field(
         default_factory=dict[str, int], init=False, repr=False
     )
@@ -813,12 +821,18 @@ class TempoMethod:
             return False
         return True
 
-    async def _read_rpc_chain(self) -> None:
+    async def _read_rpc_chain(self, challenges: Sequence[Challenge]) -> None:
         """Read and keep the chain of a custom ``rpc_url`` pinned without a chain ID.
 
-        Awaited before challenge selection, so :meth:`can_handle_challenge` checks the
-        offers against the pinned chain rather than an unread one. A failed read leaves
-        it unread: selection then counts it as unknown, and paying reads it again.
+        Awaited before challenge selection, so :meth:`can_handle_challenge` checks a Zone
+        offer against the pinned chain rather than an unread one. It reads only when that
+        can change the selection: a Zone is configured, the chain is not known yet, and a
+        Zone offer names no chain while the Zone's parent chain is known. Otherwise
+        selection makes no RPC call, as mppx does.
+
+        The read is bounded by a short timeout. A failed read leaves the chain unread:
+        selection then counts it as unknown, paying reads it again, and selections within
+        the next ``_SELECTION_CHAIN_RETRY`` seconds don't read it.
 
         It reads without the asyncio lock :meth:`_get_chain_id` holds, so selection runs
         on any event loop (trio too); concurrent selections may read the chain twice.
@@ -828,11 +842,45 @@ class TempoMethod:
         rpc_url = self.rpc_url
         if rpc_url in self._cached_chain_ids:
             return
-        try:
-            chain_id = int(await _rpc_call(rpc_url, "eth_chainId", [], **self._rpc), 16)
-        except Exception:
+        if not any(self._zone_offer_needs_chain(challenge) for challenge in challenges):
             return
+        failed_at = self._rpc_chain_read_failed_at
+        if failed_at is not None and time.monotonic() - failed_at < _SELECTION_CHAIN_RETRY:
+            return
+        try:
+            chain_id = int(
+                await _rpc_call(
+                    rpc_url,
+                    "eth_chainId",
+                    [],
+                    timeout=_SELECTION_CHAIN_READ_TIMEOUT,
+                    **self._rpc,
+                ),
+                16,
+            )
+        except Exception:
+            self._rpc_chain_read_failed_at = time.monotonic()
+            return
+        self._rpc_chain_read_failed_at = None
         self._cached_chain_ids.setdefault(rpc_url, chain_id)
+
+    def _zone_offer_needs_chain(self, challenge: Challenge) -> bool:
+        """Whether selecting a challenge as a Zone offer depends on the unread RPC chain.
+
+        A ``tempo/charge`` offer accepting Zones and naming no chain, for a configured
+        Zone whose parent chain is known: :meth:`_zone_may_pay` compares that parent
+        chain with the client's, which only the RPC reports.
+        """
+        zone = self.zone
+        if zone is None or challenge.method != "tempo" or challenge.intent != "charge":
+            return False
+        details = challenge.request.get("methodDetails")
+        if not is_dict(details) or details.get("zones") is None:
+            return False
+        if _challenge_chain_id(challenge.request) is not None:
+            return False
+        zone_chain_id = zone.chain_id if zone.chain_id is not None else self._zone_chain_id
+        return zone.parent_chain_id is not None or zone_chain_id is not None
 
     def _zone_may_pay(self, challenge: Challenge) -> bool:
         """Whether the configured Zone may pay a challenge, read without I/O.
@@ -1567,7 +1615,9 @@ class TempoMethod:
         if zone.chain_id is not None:
             return zone.chain_id
         if self._zone_chain_id is None:
-            kwargs = {} if zone.http_client is None else {"client": zone.http_client}
+            kwargs: dict[str, Any] = (
+                {} if zone.http_client is None else {"client": zone.http_client}
+            )
             chain_id = int(await _rpc_call(zone.rpc_url, "eth_chainId", [], **kwargs), 16)
             _assert_zone_chain(zone.zone_id, chain_id)
             self._zone_chain_id = chain_id
@@ -2982,7 +3032,7 @@ def _client_method(method: TempoMethod) -> ClientMethod:
         return method.can_handle_challenge(challenge)
 
     async def prepare_selection(challenges: Sequence[Challenge]) -> None:
-        await method._read_rpc_chain()  # pyright: ignore[reportPrivateUsage]
+        await method._read_rpc_chain(challenges)  # pyright: ignore[reportPrivateUsage]
 
     return ClientMethod(
         method=definition,

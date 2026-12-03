@@ -942,6 +942,66 @@ class TestClientZoneSelection:
         assert method._known_expected_chain_id() is None
 
     @pytest.mark.asyncio
+    async def test_selection_makes_no_rpc_call_without_a_zone(self) -> None:
+        from mpp.runtime import PaymentRuntime
+
+        l1_calls: list[str] = []
+        method = _tempo_method(
+            account=PAYER,
+            currency=CURRENCY,
+            rpc_url="https://tempo.test",
+            http_client=rpc_client(lambda name, params: hex(MODERATO), l1_calls),
+        )
+        zone_offer = await self.chainless_zone_offer()
+        payable, _ = await issue(setup(), amount="0")
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+        await runtime.order_challenges([zone_offer, payable])
+        assert l1_calls == []
+
+    @pytest.mark.asyncio
+    async def test_selection_makes_no_rpc_call_without_a_chainless_zone_offer(self) -> None:
+        from mpp.runtime import PaymentRuntime
+
+        l1_calls: list[str] = []
+        method = _tempo_method(
+            account=PAYER,
+            currency=CURRENCY,
+            rpc_url="https://tempo.test",
+            zone=used_zone(421_700_003),
+            http_client=rpc_client(lambda name, params: hex(MODERATO), l1_calls),
+        )
+        # A Zone offer naming its chain, and an offer accepting no Zone.
+        zone_offer = await zone_challenge([3])
+        assert zone_offer.request["methodDetails"].get("chainId") is not None
+        payable, _ = await issue(setup(), amount="0")
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+        await runtime.order_challenges([zone_offer, payable])
+        assert l1_calls == []
+
+    @pytest.mark.asyncio
+    async def test_selection_does_not_read_again_right_after_a_failed_read(self) -> None:
+        from mpp.runtime import PaymentRuntime
+
+        l1_calls: list[str] = []
+
+        def unreachable(name: str, params: list[Any]) -> Any:
+            raise RuntimeError("rpc down")
+
+        method = _tempo_method(
+            account=PAYER,
+            currency=CURRENCY,
+            rpc_url="https://tempo.test",
+            zone=used_zone(421_700_003),
+            http_client=rpc_client(unreachable, l1_calls),
+        )
+        zone_offer = await self.chainless_zone_offer()
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+        for _ in range(2):
+            candidates = await runtime.order_challenges([zone_offer])
+            assert [candidate.challenge for candidate in candidates] == [zone_offer]
+        assert l1_calls == ["eth_chainId"]
+
+    @pytest.mark.asyncio
     async def test_refuses_a_tempo_rpc_on_another_chain_before_withdrawing(self) -> None:
         zone_calls: list[str] = []
         l1_calls: list[str] = []
