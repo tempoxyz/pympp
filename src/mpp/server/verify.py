@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import re
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar, cast
 
 import rfc8785
 
@@ -16,14 +16,17 @@ from mpp import (
     Credential,
     Receipt,
     _body_digest,
+    _challenge_input,
+    _challenge_mac,
     _constant_time_equal,
     _credential_expiry,
-    generate_challenge_id,
 )
+from mpp._canonical import canonical_b64url
 from mpp._parsing import (
     MAX_AUTHORIZATION_SIZE,
     ParseError,
     _b64_decode,
+    count_payment_credentials,
     is_valid_payment_method_id,
     with_received_credential_header,
 )
@@ -82,7 +85,7 @@ async def verify_or_challenge(
     intent: Intent,
     request: dict[str, Any],
     realm: str,
-    secret_key: str,
+    secret_key: str | Sequence[str],
     method: str | None = None,
     description: str | None = None,
     meta: dict[str, str] | None = None,
@@ -115,7 +118,9 @@ async def verify_or_challenge(
         realm: The realm for the WWW-Authenticate header.
         secret_key: Server secret for HMAC-bound challenge IDs. Required.
             Enables stateless challenge verification by computing challenge IDs
-            as HMAC-SHA256 over the challenge parameters.
+            as HMAC-SHA256 over the challenge parameters. A sequence
+            ``[current, *previous]`` rotates the secret: challenges are issued with the
+            first and verified with any, as in mppx.
         method: The payment method name (defaults to "tempo").
         description: Optional human-readable description for newly issued challenges.
         meta: Optional opaque challenge metadata.
@@ -167,6 +172,67 @@ async def verify_or_challenge(
             headers={"Payment-Receipt": receipt.to_payment_receipt()},
         )
     """
+    return await _verify_or_challenge(
+        authorization=authorization,
+        intent=intent,
+        request=request,
+        realm=realm,
+        secret_key=secret_key,
+        method=method,
+        description=description,
+        meta=meta,
+        expires=expires,
+        body=body,
+        events=events,
+        header=header,
+        unique_challenges=unique_challenges,
+        x402=x402,
+        stable_binding=stable_binding,
+    )
+
+
+_E = TypeVar("_E", bound=BaseException)
+
+
+def _without_tracebacks(error: _E) -> _E:
+    """Drop the tracebacks of an error and the errors it chains, and return it.
+
+    A traceback holds the frames that raised it, including the verifier's, which hold the
+    request body and the list the error is recorded in. Kept past the request, that cycle
+    would hold the body until the cyclic garbage collector runs.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current.__traceback__ = None
+        current = current.__cause__ or current.__context__
+    return error
+
+
+async def _verify_or_challenge(
+    *,
+    authorization: str | None,
+    intent: Intent,
+    request: dict[str, Any],
+    realm: str,
+    secret_key: str | Sequence[str],
+    method: str | None = None,
+    description: str | None = None,
+    meta: dict[str, str] | None = None,
+    expires: str | None = None,
+    body: str | bytes | dict[str, Any] | None = None,
+    events: EventDispatcher | None = None,
+    header: str | None = None,
+    unique_challenges: bool = True,
+    x402: X402Input | None = None,
+    stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    rejections: list[Exception] | None = None,
+) -> Challenge | tuple[Credential, Receipt]:
+    """:func:`verify_or_challenge`, recording in ``rejections`` why a credential was
+    rejected when a fresh Challenge answers it, so a route can name that problem type."""
+    secret_keys = _secret_keys(secret_key)
+    secret_key = secret_keys[0]
     method_name = method or "tempo"
     # The x402 path builds its Credential from this name rather than parsing one, so check
     # it here: a name the grammar rejects would only fail once the payment had settled.
@@ -219,6 +285,8 @@ async def verify_or_challenge(
         # typed reason for why the submitted credential was rejected.
         challenge = await new_challenge()
         await emit_failure(error, challenge, credential)
+        if rejections is not None:
+            rejections.append(_without_tracebacks(error))
         return challenge
 
     async def emit_failure(
@@ -322,7 +390,7 @@ async def verify_or_challenge(
     # echoed parameters and compare to the credential's challenge ID.
     echo = credential.challenge
     try:
-        echo_request, echo_opaque = _authenticate_echo(credential, secret_key=secret_key)
+        echo_request, echo_opaque = _authenticate_echo(credential, secret_key=secret_keys)
     except (MalformedCredentialError, InvalidChallengeError) as error:
         return await fail(error, credential)
 
@@ -427,10 +495,32 @@ def _requests_match(
         return False
 
 
+def _secret_keys(secret_key: str | Sequence[str]) -> tuple[str, ...]:
+    """The challenge-binding secrets, current first.
+
+    Refuses an empty sequence, a mapping, and any key that is blank or can't be encoded as
+    UTF-8: a blank key would let anyone mint challenge IDs the server accepts.
+    """
+    if isinstance(secret_key, str):
+        keys: tuple[object, ...] = (secret_key,)
+    elif isinstance(secret_key, Sequence) and not isinstance(secret_key, (bytes, bytearray)):
+        keys = tuple(cast("Sequence[object]", secret_key))
+    else:
+        keys = ()
+    if not keys or any(not isinstance(key, str) or not key.strip() for key in keys):
+        raise ValueError("secret_key must be a non-empty string or sequence of non-empty strings")
+    for key in keys:
+        try:
+            cast("str", key).encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError("secret_key must be encodable as UTF-8") from error
+    return cast("tuple[str, ...]", keys)
+
+
 def _authenticate_echo(
     credential: Credential,
     *,
-    secret_key: str,
+    secret_key: str | Sequence[str],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Authenticate a credential's echoed challenge against the server secret.
 
@@ -454,21 +544,26 @@ def _authenticate_echo(
         raise MalformedCredentialError(str(error)) from error
 
     try:
-        expected_id = generate_challenge_id(
-            secret_key=secret_key,
+        hmac_input = _challenge_input(
             realm=echo.realm,
             method=echo.method,
             intent=echo.intent,
             request=echo_request,
             expires=echo.expires,
             digest=echo.digest,
-            opaque=echo_opaque,
+            opaque_b64=canonical_b64url(echo_opaque) if echo_opaque is not None else "",
             header=echo.header,
         )
     except (rfc8785.CanonicalizationError, RecursionError) as error:
         # json.loads accepts deeper nesting than rfc8785.dumps can recurse into.
         raise MalformedCredentialError("Challenge contains non-canonical JSON") from error
-    if not _constant_time_equal(echo.id, expected_id):
+
+    matched = False
+    # Every key is tried, so the comparison time doesn't reveal which one matched.
+    for key in _secret_keys(secret_key):
+        expected_id = _challenge_mac(key.encode("utf-8"), hmac_input)
+        matched = _constant_time_equal(echo.id, expected_id) or matched
+    if not matched:
         raise InvalidChallengeError(echo.id, "challenge was not issued by this server")
     return echo_request, echo_opaque
 
@@ -653,6 +748,24 @@ def _extract_payment_scheme(header: str) -> str | None:
         if scheme.lower().startswith("payment "):
             return scheme
     return None
+
+
+def _payment_credential_count(headers: Any) -> int:  # pyright: ignore[reportUnusedFunction]
+    """Count the Payment credentials across ``Authorization`` and ``Payment-Authorization``.
+
+    Commas inside quoted strings (another scheme's auth-params) don't separate credentials,
+    an auth-param named ``Payment`` is not a credential, and an oversized field is not
+    counted, as in mppx.
+    """
+    values = [
+        value
+        for name in ("Authorization", "Payment-Authorization")
+        if isinstance(value := headers.get(name), str) and len(value) <= MAX_AUTHORIZATION_SIZE
+    ]
+    # Most requests carry no Payment scheme at all: skip the split.
+    if not any("payment" in value.lower() for value in values):
+        return 0
+    return sum(count_payment_credentials(value) for value in values)
 
 
 def _application_meta(meta: dict[str, str] | None) -> dict[str, str] | None:

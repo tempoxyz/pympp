@@ -425,6 +425,86 @@ class TestChallengeBinding:
         assert method.settled == []
 
 
+class TestClientSpendingOptions:
+    @pytest.mark.parametrize("headroom", [0, -1])
+    async def test_max_payment_bounds_any_method(self, headroom: int) -> None:
+        from mpp.client.spend import AssetLimit
+        from mpp.errors import PaymentLimitExceededError
+
+        method = ContractMethod()
+        server = make_server(method)
+        application = app({"/paid": server.charge(amount="1")})
+        async with http(application) as c:
+            [issued] = offers(await c.get("/paid"))
+        limit = AssetLimit(
+            network="contract",
+            asset=issued.request["currency"],
+            amount=int(issued.request["amount"]) + headroom,
+        )
+        client, _ = paying(application, ContractMethod(), max_payment=[limit])
+        async with client:
+            if headroom == 0:
+                assert (await client.get("/paid")).status_code == 200
+            else:
+                with pytest.raises(PaymentLimitExceededError):
+                    await client.get("/paid")
+        assert len(method.settled) == (1 if headroom == 0 else 0)
+
+
+class TestSecretRotation:
+    async def test_a_rotated_server_accepts_challenges_issued_under_the_previous_secret(
+        self,
+    ) -> None:
+        method = ContractMethod()
+        before = Mpp(methods=method.server[0], realm=REALM, secret_key="old-secret")
+        issued = await issue(before.charge(amount="1"))
+        after = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret", "old-secret"])
+        assert after.secret_key == "new-secret"
+        assert after.secret_keys == ("new-secret", "old-secret")
+        result = await after.charge(amount="1")(engine_request(authorization(issued)))
+        assert isinstance(result, PaymentVerified)
+        fresh = await issue(after.charge(amount="1"))
+        assert fresh.verify("new-secret", REALM)
+        assert not fresh.verify("old-secret", REALM)
+
+    async def test_a_secret_dropped_from_the_rotation_no_longer_verifies(self) -> None:
+        method = ContractMethod()
+        before = Mpp(methods=method.server[0], realm=REALM, secret_key="old-secret")
+        issued = await issue(before.charge(amount="1"))
+        after = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret"])
+        result = await after.charge(amount="1")(engine_request(authorization(issued)))
+        assert not isinstance(result, PaymentVerified)
+        assert method.settled == []
+
+    @pytest.mark.parametrize(
+        "secret_key",
+        [
+            [],
+            ["new-secret", ""],
+            ["new-secret", "  "],
+            ["new-secret", "\ud800"],
+            {"current": "new-secret", "previous": "old-secret"},
+        ],
+        ids=["empty", "empty-key", "blank-key", "non-utf8-key", "mapping"],
+    )
+    def test_an_unusable_rotation_is_refused(self, secret_key: Any) -> None:
+        with pytest.raises(ValueError, match="secret_key"):
+            Mpp(methods=ContractMethod().server[0], realm=REALM, secret_key=secret_key)
+
+    async def test_assigning_the_secret_key_replaces_the_rotation(self) -> None:
+        method = ContractMethod()
+        server = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret", "old"])
+        issued = await issue(
+            Mpp(methods=method.server[0], realm=REALM, secret_key="old").charge(amount="1")
+        )
+        server.secret_key = "newest-secret"
+        assert server.secret_keys == ("newest-secret",)
+        result = await server.charge(amount="1")(engine_request(authorization(issued)))
+        assert not isinstance(result, PaymentVerified)
+        fresh = await issue(server.charge(amount="1"))
+        assert fresh.verify("newest-secret", REALM)
+
+
 class TestFailureResponses:
     """Status codes, problem types and challenges for rejected credentials over HTTP."""
 
@@ -443,11 +523,83 @@ class TestFailureResponses:
         async with http(application) as c:
             response = await c.get("/paid", headers={"Authorization": header})
         assert response.status_code == 402
-        assert response.json()["type"] == f"{PROBLEMS}/payment-required"
+        assert response.json()["type"] == f"{PROBLEMS}/malformed-credential"
         assert len(offers(response)) == 1
         [error] = failures(events)
         assert isinstance(error, MalformedCredentialError)
         assert method.settled == []
+
+    @pytest.mark.parametrize("fields", ["both_fields", "comma_joined"])
+    async def test_more_than_one_payment_credential_is_a_bad_request(self, fields: str) -> None:
+        server, method, events, application = await self._paid_route()
+        async with http(application) as c:
+            [issued] = offers(await c.get("/paid"))
+            credential = authorization(issued)["Authorization"]
+            if fields == "both_fields":
+                headers = {"Authorization": credential, "Payment-Authorization": credential}
+            else:
+                headers = {"Authorization": f"{credential}, {credential}"}
+            response = await c.get("/paid", headers=headers)
+        assert response.status_code == 400
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["type"] == f"{PROBLEMS}/bad-request"
+        assert "www-authenticate" not in response.headers
+        assert method.settled == []
+
+    @pytest.mark.parametrize(
+        ("headers", "count"),
+        [
+            ({}, 0),
+            ({"Authorization": "Bearer token"}, 0),
+            ({"Authorization": "Payment abc"}, 1),
+            ({"Authorization": 'Digest realm="a, Payment x", Payment abc'}, 1),
+            ({"Authorization": "payment abc, Payment def"}, 2),
+            ({"Authorization": "Payment abc", "Payment-Authorization": "Payment def"}, 2),
+            ({"Authorization": "Payment " + "A" * 70_000}, 0),
+            ({"Authorization": "Bearer x, Payment abc"}, 1),
+            ({"Authorization": 'Example realm="app", Payment = "extension"'}, 0),
+            ({"Authorization": "Example realm=app, Payment=extension"}, 0),
+            ({"Authorization": 'Payment abc, Payment def"'}, 2),
+            ({"Authorization": 'Payment abc, x="\\'}, 1),
+            ({"Authorization": 'x="a\\", Payment b", Payment c'}, 1),
+            ({"Authorization": 'x="a\\\\", Payment b, Payment c'}, 2),
+            ({"Authorization": 'x="a" Payment b, Payment c'}, 1),
+            ({"Authorization": 'x="a",Payment b, Payment c'}, 2),
+            ({"Authorization": 'Payment "a", ' + '""' * 1_000 + ", Payment b"}, 2),
+        ],
+    )
+    def test_payment_credential_count(self, headers: dict[str, str], count: int) -> None:
+        from mpp.server.verify import (
+            _payment_credential_count,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        assert _payment_credential_count(engine_request(headers).headers) == count
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            'x="' + '\\"' * 30_000 + '", Payment a',
+            'Basic a="' + ", payment x" * 6_000 + '"',
+            ", payment" * 7_000,
+            "Payment a, " + '""' * 32_000,
+            "Payment a, " + '""' * 32_000 + ", Payment b",
+        ],
+    )
+    def test_payment_credential_count_stays_small_on_a_large_field(self, value: str) -> None:
+        import tracemalloc
+
+        from mpp.server.verify import (
+            _payment_credential_count,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        headers = engine_request({"Authorization": value}).headers
+        tracemalloc.start()
+        try:
+            _payment_credential_count(headers)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 1_000_000
 
     async def test_non_payment_authorization_is_a_silent_challenge(self) -> None:
         server, _, events, application = await self._paid_route()
@@ -463,9 +615,34 @@ class TestFailureResponses:
         async with http(application) as c:
             response = await c.get("/paid", headers=authorization(foreign))
         assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/invalid-challenge"
         assert offers(response)[0].method == "contract"
         [error] = failures(events)
         assert isinstance(error, InvalidChallengeError)
+        assert method.settled == []
+
+    async def test_credential_from_another_secret_gets_invalid_challenge(self) -> None:
+        server, method, _, application = await self._paid_route()
+        other = Mpp(methods=ContractMethod().server[0], realm=REALM, secret_key="other-secret")
+        foreign = await issue(other.charge(amount="1"))
+        async with http(application) as c:
+            response = await c.get("/paid", headers=authorization(foreign))
+        assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/invalid-challenge"
+        [retry] = offers(response)
+        assert response.json()["challengeId"] == retry.id
+        assert method.settled == []
+
+    async def test_expired_challenge_gets_payment_expired(self) -> None:
+        method = ContractMethod()
+        server = make_server(method)
+        application = app({"/paid": server.charge(amount="1", expires="2020-01-01T00:00:00Z")})
+        async with http(application) as c:
+            [issued] = offers(await c.get("/paid"))
+            response = await c.get("/paid", headers=authorization(issued))
+        assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/payment-expired"
+        assert len(offers(response)) == 1
         assert method.settled == []
 
     @pytest.mark.parametrize(

@@ -353,6 +353,21 @@ class BadRequestError(PaymentError):
         super().__init__(msg)
 
 
+class MultipleCredentialsError(BadRequestError):
+    """A request carries more than one Payment credential.
+
+    Servers answer with 400 and no challenge (draft-httpauth-payment), counting
+    Payment credentials across ``Authorization`` and ``Payment-Authorization`` and
+    within a comma-joined field, as mppx does.
+    """
+
+    type = BadRequestError.type
+    title = BadRequestError.title
+
+    def __init__(self) -> None:
+        super().__init__("request carries more than one Payment credential")
+
+
 class PaymentInsufficientError(PaymentError):
     """Payment amount is insufficient (too low)."""
 
@@ -502,6 +517,49 @@ class InsufficientBalanceError(PaymentError):
 
     def __init__(self, reason: str | None = None) -> None:
         super().__init__(f"Insufficient balance: {reason}." if reason else "Insufficient balance.")
+
+
+class PaymentLimitExceededError(Exception):
+    """The client's spending options refused a payment, so no credential was created.
+
+    ``reason`` is ``amount`` (over ``max_payment``), ``asset`` (no limit names the payment's
+    network and asset, or the challenge names no amount and currency) or ``intent`` (spending
+    options accept only charges). An ``authorize`` hook raises its own error instead. Matches
+    mppx's ``PaymentLimitExceededError``.
+    """
+
+    reason: str
+    """Why the payment was refused: ``amount``, ``asset`` or ``intent``."""
+    limit: str
+    """The option that refused it: ``max_payment`` or ``authorize``."""
+
+    def __init__(self, reason: str, *, limit: str = "max_payment") -> None:
+        messages = {
+            "amount": f"Payment exceeds {limit}, so no credential was created.",
+            "intent": (
+                f"Payment intent cannot be checked against {limit}: spending options accept "
+                "only charges, so no credential was created."
+            ),
+        }
+        super().__init__(
+            messages.get(
+                reason,
+                f"Payment asset cannot be checked against {limit}: no limit names it. "
+                "No credential was created.",
+            )
+        )
+        self.reason = reason
+        self.limit = limit
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Rebuild with ``limit`` too, so the message keeps naming the option that refused.
+        return (_payment_limit_exceeded, (type(self), self.reason, self.limit), self.__dict__)
+
+
+def _payment_limit_exceeded(
+    cls: type[PaymentLimitExceededError], reason: str, limit: str
+) -> PaymentLimitExceededError:
+    return cls(reason, limit=limit)
 
 
 class SpendingLimitExceededError(Exception):

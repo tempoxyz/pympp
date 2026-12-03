@@ -317,6 +317,38 @@ class TestVerifyOrChallenge:
         assert events == [f"success:{credential.challenge.id}:0x123"]
 
 
+class TestRecordedRejections:
+    @pytest.mark.asyncio
+    async def test_a_recorded_rejection_holds_no_traceback(self) -> None:
+        """A rejection kept for the 402's problem type must not keep the verifier's frames."""
+        from mpp.server.verify import _verify_or_challenge
+
+        @intent(name="charge")
+        async def test_intent(credential: Credential, request: dict) -> Receipt:
+            return Receipt.success("0x123")
+
+        # Bound with another server's secret, so authenticating the echo raises.
+        credential = make_bound_credential(
+            {"tx": "0x1"}, {"amount": "1000"}, secret_key="another-secret"
+        )
+        rejections: list[Exception] = []
+        result = await _verify_or_challenge(
+            authorization=credential.to_authorization(),
+            intent=test_intent,
+            request={"amount": "1000"},
+            realm="test.example.com",
+            secret_key="test-secret",
+            rejections=rejections,
+        )
+
+        assert isinstance(result, Challenge)
+        [rejection] = rejections
+        chained: BaseException | None = rejection
+        while chained is not None:
+            assert chained.__traceback__ is None
+            chained = chained.__cause__ or chained.__context__
+
+
 class TestClassBasedIntent:
     @pytest.mark.asyncio
     async def test_class_intent(self) -> None:
