@@ -852,14 +852,13 @@ class TempoMethod:
         chain_id = self._known_expected_chain_id()
         if chain_id is None:
             chain_id = _challenge_chain_id(challenge.request)
-        # An RPC pin not read yet is unknown, not the default chain: credential creation
-        # reads it before comparing the Zone's parent chain, so selection can't tell
-        # whether the Zone settles there and leaves the offer for one this client can pay.
-        if chain_id is None:
-            if not (self._rpc_url_explicit and not self._chain_id_explicit):
-                chain_id = self.chain_id
-            elif parent_chain_id is not None:
-                return False
+        # An RPC pin not read yet is unknown, not the default chain. Selection can't read it
+        # without I/O, and refusing the offer would leave a Zone it alone names unpayable
+        # (the RPC is read only while paying), so as in mppx it counts until read: credential
+        # creation reads it and compares the Zone's parent chain before withdrawing, paying
+        # on Tempo otherwise. Once read and kept, selection checks the parent chain.
+        if chain_id is None and not (self._rpc_url_explicit and not self._chain_id_explicit):
+            chain_id = self.chain_id
         if parent_chain_id is not None and chain_id is not None and parent_chain_id != chain_id:
             return False
         if not challenge.expires:

@@ -794,6 +794,38 @@ class TestClientZoneSelection:
         assert "l1:" in str(error)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("zone_chain_id", "withdraws"),
+        [(1_424_310_003, True), (421_700_003, False)],
+        ids=["zone-on-the-rpc-chain", "zone-on-another-chain"],
+    )
+    async def test_an_rpc_pinned_client_reads_its_chain_before_paying_from_a_zone(
+        self, zone_chain_id: int, withdraws: bool
+    ) -> None:
+        zone_calls: list[str] = []
+        # A custom rpc_url without a chain ID, not read yet, and a push-only sponsored
+        # challenge naming no chain, which only the Zone can pay.
+        method = _tempo_method(
+            account=PAYER,
+            currency=CURRENCY,
+            rpc_url="https://tempo.test",
+            zone=used_zone(zone_chain_id, zone_calls),
+            http_client=failing_l1(),
+        )
+        issued = await zone_challenge([3])
+        details = {k: v for k, v in issued.request["methodDetails"].items() if k != "chainId"}
+        details = {**details, "feePayer": True, "supportedModes": ["push"]}
+        challenge = replace(issued, request={**issued.request, "methodDetails": details})
+        # The offer counts until the RPC's chain is read, so a fresh client pays it.
+        assert method.can_handle_challenge(challenge)
+        error = await error_of(method.create_credential(challenge))
+        # The RPC reports Moderato: only a Zone settling there is withdrawn from.
+        assert ("zone used" in str(error)) is withdraws
+        assert bool(zone_calls) is withdraws
+        # The chain is now kept, so selection checks the Zone's parent chain.
+        assert method.can_handle_challenge(challenge) is withdraws
+
+    @pytest.mark.asyncio
     async def test_refuses_a_tempo_rpc_on_another_chain_before_withdrawing(self) -> None:
         zone_calls: list[str] = []
         l1_calls: list[str] = []

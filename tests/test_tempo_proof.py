@@ -505,15 +505,15 @@ class TestSupportedModes:
         assert method.can_handle_challenge(_challenge("1000", zones=True, **sponsored))
         assert not method.can_handle_challenge(_challenge("1000", **sponsored))
 
-    def test_client_skips_a_zone_charge_until_it_knows_its_rpc_chain(self) -> None:
+    def test_client_checks_a_zone_charge_against_its_rpc_chain_once_read(self) -> None:
         from mpp.methods.tempo.client import Zone
 
         zone = Zone(rpc_url="https://zone.test", chain_id=1_424_310_003)
         method = _tempo_method(account=ROOT, rpc_url="https://rpc.test", zone=zone)
         challenge = _challenge("1000", zones=True, supportedModes=["push"], feePayer=True)
         del challenge.request["methodDetails"]["chainId"]
-        # The RPC's chain isn't read yet, so whether the Zone settles there is unknown.
-        assert not method.can_handle_challenge(challenge)
+        # The RPC's chain isn't read yet: the offer counts, and paying checks the parent chain.
+        assert method.can_handle_challenge(challenge)
         method._cached_chain_ids["https://rpc.test"] = 4_217  # pyright: ignore[reportPrivateUsage]
         assert not method.can_handle_challenge(challenge)
         method._cached_chain_ids["https://rpc.test"] = CHAIN  # pyright: ignore[reportPrivateUsage]
@@ -654,8 +654,8 @@ class TestSupportedModes:
         [
             (1_424_310_003, CHAIN, True),
             (421_700_003, CHAIN, False),
-            (421_700_003, None, False),
-            (1_424_310_003, None, False),
+            (421_700_003, None, True),
+            (1_424_310_003, None, True),
         ],
         ids=["challenge-chain", "other-challenge-chain", "default-chain", "unread-rpc-chain"],
     )
@@ -666,7 +666,7 @@ class TestSupportedModes:
 
         # A custom rpc_url without a chain ID pins a chain only its RPC reports, so the
         # Zone's parent chain is matched against the challenge's chain; until the RPC is
-        # read, a challenge without one is skipped, since the Zone may settle elsewhere.
+        # read, a challenge without one leaves the check to credential creation.
         zone = Zone(rpc_url="https://zone.test", chain_id=zone_chain_id)
         method = _tempo_method(account=ROOT, rpc_url="https://rpc.test", zone=zone)
         challenge = _challenge("1000", zones=True, supportedModes=["push"], feePayer=True)
