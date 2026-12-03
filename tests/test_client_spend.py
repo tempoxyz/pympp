@@ -295,10 +295,27 @@ def test_requirement_refuses_an_amount_longer_than_a_uint256() -> None:
 
 def test_requirement_reads_zero_padded_amounts_as_the_signer_does() -> None:
     padded = challenge(
-        amount="0" * 5000 + "1000",
+        amount="0" * 100 + "1000",
         methodDetails={"splits": [{"recipient": "a", "amount": "0" * 100 + "1"}]},
     )
     assert (requirement(padded).amount, requirement(padded).splits[0].amount) == (1000, 1)
+
+
+def test_requirement_refuses_a_padded_amount_the_signer_cannot_parse() -> None:
+    with pytest.raises(PaymentLimitExceededError) as raised:
+        requirement(challenge(amount="0" * 5000 + "1"))
+    assert raised.value.reason == "asset"
+
+
+async def test_transport_skips_an_offer_with_an_unparseable_padded_amount() -> None:
+    method, paid = tempo_client()
+    padded = challenge(id="padded", amount="0" * 5000 + "1")
+    within = challenge(id="within")
+    server = Server(offer(padded, within), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["within"]
 
 
 async def test_transport_skips_an_offer_with_an_oversized_amount() -> None:

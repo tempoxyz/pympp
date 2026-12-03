@@ -100,12 +100,16 @@ def _atomic(value: object, limit: SpendingOption) -> int:
     # ASCII digits only, as the signers parse them: str.isdigit() also accepts other digits.
     if not isinstance(value, str) or not _ATOMIC.fullmatch(value):
         raise PaymentLimitExceededError("asset", limit=limit)
-    # At most a uint256 once leading zeroes are dropped: a longer value is no payable amount,
-    # and int() refuses strings past its digit limit with ValueError.
-    digits = value.lstrip("0") or "0"
-    if len(digits) > 78:
+    # Parsed as the signers parse it, with int() on the whole string: one it refuses, such as
+    # a zero-padded value past int()'s digit limit, is no payable amount.
+    try:
+        amount = int(value)
+    except ValueError:
+        raise PaymentLimitExceededError("asset", limit=limit) from None
+    # At most a uint256: a larger value is no payable amount.
+    if amount.bit_length() > 256:
         raise PaymentLimitExceededError("asset", limit=limit)
-    return int(digits)
+    return amount
 
 
 def _splits(value: object, amount: int, limit: SpendingOption) -> tuple[Split, ...]:
