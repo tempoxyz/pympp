@@ -654,8 +654,6 @@ _QUOTED_STRING_RE = re.compile(r'"(?:[^"\\]++|\\[\s\S]?)*+(")?')
 # A ``Payment <token>`` member of a comma-joined credential field value whose quoted strings
 # are masked.
 _PAYMENT_MEMBER_RE = re.compile(r"(?:^|(?<=,))\s*+(payment\s+[^\s,][^,]*)", re.IGNORECASE)
-# A value without the word holds no Payment member, so it skips masking and the member scan.
-_PAYMENT_WORD_RE = re.compile("payment", re.IGNORECASE)
 
 
 def _payment_schemes(value: str) -> list[str]:
@@ -666,7 +664,10 @@ def _payment_schemes(value: str) -> list[str]:
     ``Credential.paymentSchemes``. Complete quoted strings are masked with characters of the same
     length, so the members' offsets in the masked value are their offsets in ``value``.
     """
-    if not _PAYMENT_WORD_RE.search(value):
+    # A value without the word holds no Payment member, so it skips masking and the member scan.
+    # A substring test on the lowered value is several times cheaper than a case-insensitive
+    # regex search over the same characters.
+    if "payment" not in value.lower():
         return []
     unterminated = False
 
