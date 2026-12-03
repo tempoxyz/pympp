@@ -771,6 +771,13 @@ async def test_close_supervisor_closes_a_requested_channel(
 
         await chain.request_close_on_chain(rpc_url, payer, entry.descriptor)
         requested = await chain.get_channel_state(rpc_url, channel_id)
+        # Under load the node can answer a latest-block read before the receipt's block, so
+        # wait until the close request is visible before supervising.
+        for _ in range(50):
+            if requested.close_requested_at != 0:
+                break
+            await asyncio.sleep(0.1)
+            requested = await chain.get_channel_state(rpc_url, channel_id)
         assert requested.close_requested_at != 0 and requested.deposit == 1000
 
         supervision = await supervise_closes(

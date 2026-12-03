@@ -180,7 +180,9 @@ def _framework_headers(request: Any) -> list[tuple[str, str]]:
     return []
 
 
-async def _framework_body(request: Any) -> bytes | None:
+async def _framework_body(request: Any, *, strict: bool = False) -> bytes | None:
+    """The framework request's body; with ``strict``, a failed read raises instead of
+    reading as no body, so an offer that binds the body never issues a Challenge without it."""
     try:
         body = getattr(request, "body", None)
         if body is None and callable(get_data := getattr(request, "get_data", None)):
@@ -191,6 +193,8 @@ async def _framework_body(request: Any) -> bytes | None:
         if inspect.isawaitable(body):
             body = await body
     except Exception:
+        if strict:
+            raise
         return None
     if isinstance(body, str):
         return body.encode()
@@ -202,6 +206,11 @@ async def to_request(request: Any, *, read_body: bool = True) -> Request:
 
     With ``read_body=False`` the request body stream is left untouched.
     """
+    return await _to_request(request, read_body=read_body)
+
+
+async def _to_request(request: Any, *, read_body: bool, strict: bool = False) -> Request:
+    """:func:`to_request`; with ``strict``, a body that can't be read raises."""
     scope = framework_scope(request)
     url = get_request_url(request)
     if url is None:
@@ -211,7 +220,7 @@ async def to_request(request: Any, *, read_body: bool = True) -> Request:
         scope.get("http_method", "GET"),
         url,
         headers=_framework_headers(request),
-        body=await _framework_body(request) if read_body else None,
+        body=await _framework_body(request, strict=strict) if read_body else None,
         route=scope.get("route"),
     )
 
@@ -293,7 +302,12 @@ def pay(
                 )
             # Read the body only for an offer whose ``body`` option reads the request.
             read_body = getattr(handler, "needs_request_body", True)
-            result = await handler(await to_request(request_obj, read_body=read_body))
+            # An offer that reads the body (digest=True, a body callable) never sees a body
+            # it failed to read as an empty one: the read error propagates.
+            strict = getattr(handler, "needs_request_body", None) is True
+            result = await handler(
+                await _to_request(request_obj, read_body=read_body, strict=strict)
+            )
             if isinstance(result, PaymentRequired):
                 return to_framework_response(result.challenge)
             if result.response is not None:

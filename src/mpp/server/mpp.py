@@ -8,7 +8,8 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from pydantic import ValidationError
+from pydantic import AliasChoices, ValidationError
+from pydantic.fields import FieldInfo
 
 from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _credential_expiry
 from mpp._parsing import _PAYMENT_METHOD_ID_RE, ParseError, _b64_decode, _parse_timestamp
@@ -144,8 +145,30 @@ def _takes_digest(method: ServerMethod) -> bool:
     """Whether the method reads ``digest`` as its own input."""
     if "digest" in (method.defaults or {}):
         return True
-    fields = method.method.request_model.model_fields
-    return any(name == "digest" or field.alias == "digest" for name, field in fields.items())
+    model = method.method.request_model
+    by_name = bool(
+        model.model_config.get("validate_by_name") or model.model_config.get("populate_by_name")
+    )
+    return any(
+        "digest" in _input_keys(name, field, by_name) for name, field in model.model_fields.items()
+    )
+
+
+def _input_keys(name: str, field: FieldInfo, by_name: bool) -> set[str]:
+    """The input keys a request model field validates from (not the name it serializes to)."""
+    alias = field.validation_alias
+    if alias is None:
+        keys = {field.alias or name}
+    else:
+        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+        keys = {
+            choice if isinstance(choice, str) else str(choice.path[0])
+            for choice in choices
+            if isinstance(choice, str) or (choice.path and isinstance(choice.path[0], str))
+        }
+    if by_name:
+        keys.add(name)
+    return keys
 
 
 def _check_identity(server: Mpp, methods: Sequence[ServerMethod], identity: Route) -> None:
