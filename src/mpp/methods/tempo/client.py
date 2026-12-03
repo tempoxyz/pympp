@@ -253,7 +253,9 @@ class Zone:
         rpc_url: RPC endpoint of the Zone chain.
         account: Account that holds the Zone balance and signs the withdrawal.
             Defaults to the charge account (and its ``root_account``).
-        chain_id: Zone chain ID. Read from ``rpc_url`` when omitted.
+        chain_id: Zone chain ID. Read from ``rpc_url`` when omitted. Set it (or
+            ``zone_id``) so offer selection checks a challenge's Zone allowlist before the
+            first Zone payment reads it.
         zone_id: Zone ID. Derived from the Zone chain ID when omitted.
         parent_chain_id: Tempo chain the Zone settles on. Derived from the
             Zone chain ID when omitted; a Zone ID is only unique per parent
@@ -838,13 +840,11 @@ class TempoMethod:
                 zone_id = _zones.id_from_chain_id(zone_chain_id)
             except ValueError:
                 return False
-        if zone_id is None:
-            # Until the Zone's chain ID is configured or read, only a challenge that accepts
-            # any Zone is known to accept it: counting an allowlist would commit selection to
-            # an offer that creation then pays on Tempo, in a mode this client can't use.
-            if parsed.zones is not True:
-                return False
-        elif not _zones.is_accepted(parsed.zones, zone_id):
+        # Until the Zone's chain ID is configured or read, an allowlist counts: selection
+        # can't read it without I/O, and refusing it would leave a Zone that only an
+        # allowlist names unable ever to pay (its ID is read only while paying from it).
+        # The first payment reads and keeps the ID, so later selections check the list.
+        if zone_id is not None and not _zones.is_accepted(parsed.zones, zone_id):
             return False
         parent_chain_id = zone.parent_chain_id
         if parent_chain_id is None and zone_chain_id is not None:

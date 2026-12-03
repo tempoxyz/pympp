@@ -505,7 +505,7 @@ class TestSupportedModes:
         assert method.can_handle_challenge(_challenge("1000", zones=True, **sponsored))
         assert not method.can_handle_challenge(_challenge("1000", **sponsored))
 
-    def test_client_skips_a_zone_allowlist_until_it_knows_its_zone_id(self) -> None:
+    def test_client_counts_a_zone_allowlist_until_it_knows_its_zone_id(self) -> None:
         from mpp.methods.tempo import _zone as _zones
         from mpp.methods.tempo.client import Zone
 
@@ -514,13 +514,14 @@ class TestSupportedModes:
         zone_id = _zones.id_from_chain_id(1_424_310_003)
         sponsored = {"supportedModes": ["push"], "feePayer": True}
         listed = _challenge("1000", zones=[zone_id], **sponsored)
-        # The Zone's ID is unknown, so only a challenge that accepts any Zone counts.
-        assert not method.can_handle_challenge(listed)
-        assert method.can_handle_challenge(_challenge("1000", zones=True, **sponsored))
+        other = _challenge("1000", zones=[zone_id + 1], **sponsored)
+        # The Zone's ID is unknown until a Zone payment reads it, so any allowlist counts.
+        assert method.can_handle_challenge(listed)
+        assert method.can_handle_challenge(other)
         # Once the Zone's chain ID is read, the allowlist is checked against its ID.
         method._zone_chain_id = 1_424_310_003  # pyright: ignore[reportPrivateUsage]
         assert method.can_handle_challenge(listed)
-        assert not method.can_handle_challenge(_challenge("1000", zones=[zone_id + 1], **sponsored))
+        assert not method.can_handle_challenge(other)
 
     def test_client_waives_zone_settlement_window_only_for_a_matching_withdrawal(self) -> None:
         from mpp.methods.tempo import _zone as _zones
