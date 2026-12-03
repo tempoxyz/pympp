@@ -270,6 +270,53 @@ async def test_authorize_runs_after_the_402_is_released() -> None:
     assert closed == [True]
 
 
+def test_requirement_reads_an_empty_split_list_as_unsplit() -> None:
+    # The Tempo signer pays ``splits: []`` as an unsplit charge.
+    assert requirement(challenge(methodDetails={"splits": []})).splits == ()
+
+
+def test_stripe_requirement_lists_no_splits() -> None:
+    # The Stripe token pays the whole amount to ``networkId``, whatever splits the request lists.
+    stripe = challenge(
+        method="stripe",
+        currency="usd",
+        methodDetails={"networkId": "profile_1", "splits": [{"recipient": "a", "amount": "1"}]},
+    )
+    assert (requirement(stripe).recipient, requirement(stripe).splits) == ("profile_1", ())
+
+
+def test_requirement_refuses_an_amount_longer_than_a_uint256() -> None:
+    with pytest.raises(PaymentLimitExceededError) as raised:
+        requirement(challenge(amount="1" * 4301))
+    assert raised.value.reason == "asset"
+    with pytest.raises(PaymentLimitExceededError):
+        requirement(challenge(methodDetails={"splits": [{"recipient": "a", "amount": "1" * 79}]}))
+
+
+async def test_transport_skips_an_offer_with_an_oversized_amount() -> None:
+    method, paid = tempo_client()
+    within = challenge(id="within")
+    oversized = challenge(id="oversized", amount="1" * 4301)
+    server = Server(offer(within, oversized), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["within"]
+
+
+async def test_transport_raises_what_authorize_raises() -> None:
+    method, paid = tempo_client()
+
+    def authorize(plan: Plan, context: Context) -> None:
+        raise PaymentExpiredError("refused by the hook")
+
+    server = Server(offer(challenge()))
+    transport = PaymentTransport(methods=[method], inner=server, authorize=authorize)
+    with pytest.raises(PaymentExpiredError, match="refused by the hook"):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    paid.assert_not_awaited()
+
+
 class Stream(httpx.AsyncByteStream):
     def __init__(self) -> None:
         self.closed = False

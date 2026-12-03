@@ -638,6 +638,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         # same request could pay twice, so the 402 is final.
                         return response
 
+                # Set while the authorize hook runs: what it raises propagates as raised, never
+                # as the 402 an expired or invalid challenge returns.
+                authorizing = False
                 try:
                     if reused is not None:
                         credential = reused
@@ -645,9 +648,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         if self._max_payment is not None or self._authorize is not None:
                             # Only for a credential about to be created, after the 402's
                             # connection is released so the hook can make requests.
-                            await spend.check(
+                            needed = spend.payable(
                                 challenge, max_payment=self._max_payment, authorize=self._authorize
                             )
+                            if self._authorize is not None and needed is not None:
+                                authorizing = True
+                                await spend.approve(self._authorize, needed, challenge)
+                                authorizing = False
                         attempt = PaymentAttempt()
                         arguments: dict[str, Any] = {
                             "request": request,
@@ -733,7 +740,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                             response=response,
                         ),
                     )
-                    if isinstance(error, (InvalidChallengeError, PaymentExpiredError)):
+                    if not authorizing and isinstance(
+                        error, (InvalidChallengeError, PaymentExpiredError)
+                    ):
                         if response.is_stream_consumed:
                             return response
                         # The matched challenge body was discarded before credential work.

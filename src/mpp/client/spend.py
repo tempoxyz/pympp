@@ -22,7 +22,9 @@ from mpp.x402._client import is_x402_challenge
 
 __all__ = ["AssetLimit", "Authorize", "Context", "Plan", "Requirement", "Split"]
 
-_ATOMIC = re.compile(r"[0-9]+")
+# At most a uint256 in decimal: longer strings are no payable amount, and int() refuses
+# strings past its digit limit with ValueError.
+_ATOMIC = re.compile(r"[0-9]{1,78}")
 _ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 
 SpendingOption = Literal["max_payment", "authorize"]
@@ -72,7 +74,8 @@ class Requirement:
     """Payee the credential pays: the request's ``recipient`` (an x402 offer's ``payTo``), or for
     Stripe the Business Network profile (``methodDetails.networkId``) its token is created for."""
     splits: tuple[Split, ...] = ()
-    """Other payees and their shares, paid out of ``amount``; ``recipient`` gets the rest."""
+    """Other payees and their shares, paid out of ``amount``; ``recipient`` gets the rest. Empty for
+    Stripe, whose token pays ``recipient`` the whole amount."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +108,7 @@ def _atomic(value: object, limit: SpendingOption) -> int:
 def _splits(value: object, amount: int, limit: SpendingOption) -> tuple[Split, ...]:
     if value is None:
         return ()
-    if not is_list(value) or not value:
+    if not is_list(value):
         raise PaymentLimitExceededError("asset", limit=limit)
     splits: list[Split] = []
     for entry in value:
@@ -151,7 +154,8 @@ def requirement(challenge: Challenge, *, limit: SpendingOption = "max_payment") 
         network_id = details.get("networkId")
         if not isinstance(network_id, str) or not network_id:
             raise PaymentLimitExceededError("asset", limit=limit)
-        network, recipient = challenge.method, network_id
+        # Its token pays the whole amount, so splits the request lists are never paid.
+        network, recipient, splits = challenge.method, network_id, ()
     else:
         chain_id = details.get("chainId")
         # Only a positive integer names one chain: any other form could be read as another.
@@ -164,6 +168,7 @@ def requirement(challenge: Challenge, *, limit: SpendingOption = "max_payment") 
         network = challenge.method if chain_id is None else f"eip155:{chain_id}"
         payee = request.get("recipient")
         recipient = payee if isinstance(payee, str) else None
+        splits = _splits(details.get("splits"), amount, limit)
     return Requirement(
         method=challenge.method,
         intent=challenge.intent,
@@ -171,7 +176,7 @@ def requirement(challenge: Challenge, *, limit: SpendingOption = "max_payment") 
         asset=asset,
         amount=amount,
         recipient=recipient,
-        splits=_splits(details.get("splits"), amount, limit),
+        splits=splits,
     )
 
 
@@ -205,15 +210,16 @@ def limit(
     return needed
 
 
-async def check(
+def payable(
     challenge: Challenge,
     *,
     max_payment: Sequence[AssetLimit] | None,
     authorize: Authorize | None,
-) -> None:
-    """Refuse a payment the spending options don't allow, before a credential is created."""
+) -> Requirement | None:
+    """Return the requirement of a challenge that is unexpired and that ``max_payment`` allows,
+    or raise. Runs no hook."""
     if max_payment is None and authorize is None:
-        return
+        return None
     if challenge.intent != "charge":
         limit(challenge, max_payment=max_payment, authorize=authorize)
     if challenge.expires:
@@ -226,8 +232,23 @@ async def check(
             raise InvalidChallengeError(challenge.id, "invalid expires")
         if expires <= datetime.now(UTC):
             raise PaymentExpiredError(challenge.expires)
-    needed = limit(challenge, max_payment=max_payment, authorize=authorize)
+    return limit(challenge, max_payment=max_payment, authorize=authorize)
+
+
+async def approve(authorize: Authorize, needed: Requirement, challenge: Challenge) -> None:
+    """Run the ``authorize`` hook; whatever it raises refuses the payment."""
+    result = authorize(Plan(needed), Context(challenge))
+    if inspect.isawaitable(result):
+        await result
+
+
+async def check(
+    challenge: Challenge,
+    *,
+    max_payment: Sequence[AssetLimit] | None,
+    authorize: Authorize | None,
+) -> None:
+    """Refuse a payment the spending options don't allow, before a credential is created."""
+    needed = payable(challenge, max_payment=max_payment, authorize=authorize)
     if authorize is not None and needed is not None:
-        result = authorize(Plan(needed), Context(challenge))
-        if inspect.isawaitable(result):
-            await result
+        await approve(authorize, needed, challenge)
