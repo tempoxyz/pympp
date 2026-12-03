@@ -3051,6 +3051,47 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert calls == before
 
     @pytest.mark.asyncio
+    async def test_selection_counts_a_kept_withdrawal_only_under_the_origin_that_resumes_it(
+        self,
+    ) -> None:
+        from mpp.runtime import PaymentRuntime
+
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        server = setup(zones=[3])
+
+        def zone_only(issued: Challenge) -> Challenge:
+            # Push-only and sponsored: only the Zone can pay it.
+            details = {
+                **issued.request["methodDetails"],
+                "feePayer": True,
+                "supportedModes": ["push"],
+            }
+            return replace(issued, request={**issued.request, "methodDetails": details})
+
+        first = zone_only((await issue(server))[0])
+        retried = zone_only((await issue(server))[0])
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        # Too short-lived for a new withdrawal: only the kept one may pay it.
+        method.zone = replace(method.zone, settlement_timeout=86_400)
+        payable, _ = await issue(setup(), amount="0")
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+
+        other = httpx.Request("GET", "https://other.example.com/resource")
+        candidates = await runtime.order_challenges([retried, payable], request=other)
+        assert [candidate.challenge for candidate in candidates] == [payable]
+        credential = await runtime.create_credential(payable, candidates[0].method, request=other)
+        assert credential.payload["type"] == "proof"
+
+        same = httpx.Request("GET", f"{ORIGIN}/resource")
+        candidates = await runtime.order_challenges([retried, payable], request=same)
+        assert [candidate.challenge for candidate in candidates] == [retried, payable]
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
     async def test_never_withdraws_again_past_the_redemption_grace(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

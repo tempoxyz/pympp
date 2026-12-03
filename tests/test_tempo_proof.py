@@ -580,20 +580,27 @@ class TestSupportedModes:
         sponsored = {"zones": True, "supportedModes": ["push"], "feePayer": True}
         soon = dataclasses.replace(_challenge("1000", **sponsored), expires=_expires(1))
         earlier = _challenge("1000", **sponsored)
+        origin = "https://api.example.com"
         awaited = True
         task: Any = object()
         method._zone_withdrawals[_zone_withdrawal_key(earlier)] = (
             task,
             _ZoneSend(
-                challenge=earlier, terms=_zone_terms(earlier, zone_id), wanted=lambda: awaited
+                challenge=earlier,
+                origin=origin,
+                terms=_zone_terms(earlier, zone_id),
+                wanted=lambda: awaited,
             ),
         )
         # Another caller still awaits it, so creation would refuse to resume it: the
         # short-lived offer is skipped for one this client can pay.
-        assert not method.can_handle_challenge(soon)
-        # Once nobody awaits it, a retry with the same terms resumes it.
+        assert not method.can_handle_challenge(soon, origin=origin)
+        # Once nobody awaits it, a retry with the same terms from its origin resumes it.
         awaited = False
-        assert method.can_handle_challenge(soon)
+        assert method.can_handle_challenge(soon, origin=origin)
+        # Creation never resumes it from another or an unknown origin.
+        assert not method.can_handle_challenge(soon, origin="https://other.example.com")
+        assert not method.can_handle_challenge(soon)
 
     @pytest.mark.parametrize(
         ("zone_chain_id", "zones", "expires"),

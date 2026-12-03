@@ -83,6 +83,10 @@ class ClientMethod:
             or the ``PAYMENT-SIGNATURE`` header value for an x402 challenge.
         can_handle_challenge: Optional predicate selecting the challenges this method pays,
             such as those in a configured currency.
+        can_handle_request: Optional predicate like ``can_handle_challenge`` that also takes
+            the request that received the challenge (an ``httpx.Request`` over HTTP), or
+            ``None`` when unknown. When set, the runtime calls it instead, so a method can
+            select by the server's origin as its credential creation does.
         transaction_hash: Optional derivation of the on-chain hash a credential settles with,
             reported on :class:`~mpp.errors.PaymentOutcomeUnknownError`.
         prepare_selection: Optional hook awaited with the offered challenges before
@@ -94,6 +98,7 @@ class ClientMethod:
     method: MethodDefinition[Any, Any]
     create_credential: Callable[[CredentialParams], Awaitable[str]]
     can_handle_challenge: Callable[[Challenge], bool] | None = None
+    can_handle_request: Callable[[Challenge, Any], bool] | None = None
     transaction_hash: Callable[[Credential], str | None] | None = None
     prepare_selection: Callable[[Sequence[Challenge]], Awaitable[None]] | None = None
 
@@ -156,7 +161,9 @@ class PaymentRuntime:
             self._methods.setdefault((method.name, method.intent), []).append(method)
         self.events = events if events is not None else EventDispatcher()
 
-    def challenge_candidates(self, challenges: Sequence[Challenge]) -> list[ChallengeCandidate]:
+    def challenge_candidates(
+        self, challenges: Sequence[Challenge], *, request: Any = None
+    ) -> list[ChallengeCandidate]:
         """Return every offered challenge a configured method can pay, in default order.
 
         Challenges keep the server's order, except that native Payment challenges come
@@ -165,11 +172,13 @@ class PaymentRuntime:
         configured order. A challenge whose method id the grammar rejects is unpayable
         and skipped, so no method starts a payment its credential could not carry, as is
         one that escaped a bound parameter as \\uXXXX (see :meth:`_legacy_error`).
+        ``request``, the request that received the challenges when known, reaches each
+        method's ``can_handle_request``.
         """
-        return self._candidates(challenges, legacy=False)
+        return self._candidates(challenges, legacy=False, request=request)
 
     def _candidates(
-        self, challenges: Sequence[Challenge], *, legacy: bool
+        self, challenges: Sequence[Challenge], *, legacy: bool, request: Any = None
     ) -> list[ChallengeCandidate]:
         candidates: list[ChallengeCandidate] = []
         for x402 in (False, True):
@@ -181,9 +190,7 @@ class PaymentRuntime:
                 if is_legacy_unicode_escaped(challenge) != legacy:
                     continue
                 for method in self._methods.get((challenge.method, challenge.intent), ()):
-                    if method.can_handle_challenge is None or method.can_handle_challenge(
-                        challenge
-                    ):
+                    if _handles(method, challenge, request):
                         candidates.append(
                             ChallengeCandidate(challenge=challenge, method=method, index=index)
                         )
@@ -210,12 +217,14 @@ class PaymentRuntime:
         order: OrderChallenges | None = None,
         *,
         prepare: bool = True,
+        request: Any = None,
     ) -> list[ChallengeCandidate]:
         """Return the payable candidates in preference order, applying an ``order`` hook.
 
         Methods offered a challenge first run their ``prepare_selection`` hook, unless
         ``prepare`` is ``False``: a caller that will not pay (such as for an origin it does
-        not allow) selects without the hooks, which may make network calls.
+        not allow) selects without the hooks, which may make network calls. ``request`` is the
+        request that received the challenges, when known (see :meth:`challenge_candidates`).
         """
         offered = (
             {(challenge.method, challenge.intent) for challenge in challenges}
@@ -227,7 +236,7 @@ class PaymentRuntime:
             # event loop (trio too); the hooks are cheap and cache what they read.
             if method.prepare_selection is not None and (method.name, method.intent) in offered:
                 await method.prepare_selection(challenges)
-        candidates = self.challenge_candidates(challenges)
+        candidates = self.challenge_candidates(challenges, request=request)
         if order is None:
             return candidates
         ordered = order(candidates)
@@ -286,7 +295,7 @@ class PaymentRuntime:
             raise ValueError(
                 f"Method {method.key!r} does not support {challenge.method}/{challenge.intent}"
             )
-        if method.can_handle_challenge is not None and not method.can_handle_challenge(challenge):
+        if not _handles(method, challenge, request):
             raise ValueError(f"Method {method.key!r} does not accept this challenge")
         if check_expiry and challenge.expires is not None:
             try:
@@ -351,3 +360,10 @@ def _flatten(methods: Sequence[Any]) -> tuple[ClientMethod, ...]:
         else:
             raise TypeError(f"not a client payment method: {entry!r}")
     return tuple(flat)
+
+
+def _handles(method: ClientMethod, challenge: Challenge, request: Any) -> bool:
+    """Whether ``method`` pays ``challenge``, received by ``request`` (``None`` when unknown)."""
+    if method.can_handle_request is not None:
+        return method.can_handle_request(challenge, request)
+    return method.can_handle_challenge is None or method.can_handle_challenge(challenge)

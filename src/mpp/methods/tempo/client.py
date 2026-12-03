@@ -797,13 +797,19 @@ class TempoMethod:
                         "which is not in the client's expected recipients"
                     )
 
-    def can_handle_challenge(self, challenge: Challenge) -> bool:
+    def can_handle_challenge(self, challenge: Challenge, *, origin: str | None = None) -> bool:
         """Return whether a challenge passes the client's chain, recipient and amount policy.
 
         Used during challenge selection so an offer this client would reject is
         skipped in favour of one it will pay. A chain pinned only by a custom
         ``rpc_url`` is checked here once its chain ID is cached;
         ``create_credential`` always re-checks before signing.
+
+        Args:
+            challenge: The offered challenge.
+            origin: Origin of the server that issued ``challenge``, or ``None`` when
+                unknown, as ``create_credential`` takes it: a Zone withdrawal another
+                Challenge started counts for this one only under the origin that may resume it.
         """
         try:
             self._check_charge_policy(challenge.request, self._known_expected_chain_id())
@@ -816,7 +822,7 @@ class TempoMethod:
                 try:
                     self._resolve_mode(details)
                 except ValueError:
-                    if not self._zone_may_pay(challenge):
+                    if not self._zone_may_pay(challenge, origin):
                         raise
         except ValueError:
             return False
@@ -886,7 +892,7 @@ class TempoMethod:
         zone_chain_id = zone.chain_id if zone.chain_id is not None else self._zone_chain_id
         return zone.parent_chain_id is not None or zone_chain_id is not None
 
-    def _zone_may_pay(self, challenge: Challenge) -> bool:
+    def _zone_may_pay(self, challenge: Challenge, origin: str | None = None) -> bool:
         """Whether the configured Zone may pay a challenge, read without I/O.
 
         The conditions :meth:``_zone_payment`` checks, as far as they are known without the
@@ -938,21 +944,25 @@ class TempoMethod:
             return False
         # Unless a withdrawal for this Challenge is under way, one starts only when it
         # settles before expiry.
-        return self._holds_zone_withdrawal(challenge, zone_id) or _zone_settles_before_expiry(
-            challenge.expires, zone.settlement_timeout
-        )
+        return self._holds_zone_withdrawal(
+            challenge, zone_id, origin
+        ) or _zone_settles_before_expiry(challenge.expires, zone.settlement_timeout)
 
-    def _holds_zone_withdrawal(self, challenge: Challenge, zone_id: int | None) -> bool:
+    def _holds_zone_withdrawal(
+        self, challenge: Challenge, zone_id: int | None, origin: str | None = None
+    ) -> bool:
         """Whether a kept withdrawal may pay a challenge, read without changing any entry.
 
         The entries :meth:`_find_zone_withdrawal` may resume: the one for this very
         Challenge, or, with the Zone ID known, one for a Challenge with the same terms that
         can still be redeemed and that no other caller awaits (or whose late credential
-        makes creation fail closed). A withdrawal for other terms, or one another caller
-        still awaits, never pays this Challenge.
+        makes creation fail closed). A withdrawal for other terms, one another caller still
+        awaits, or one whose origin creation refuses (:func:`_zone_origin_resumes`) never
+        pays this Challenge.
         """
-        if _zone_withdrawal_key(challenge) in self._zone_withdrawals:
-            return True
+        own = self._zone_withdrawals.get(_zone_withdrawal_key(challenge))
+        if own is not None:
+            return _zone_origin_resumes(own[1], origin, same=True)
         if zone_id is None:
             return False
         terms = _zone_terms(challenge, zone_id)
@@ -961,6 +971,7 @@ class TempoMethod:
         return any(
             state.terms == terms
             and state.challenge is not None
+            and _zone_origin_resumes(state, origin, same=False)
             and not _zone_past_redemption(state.challenge.expires)
             and (state.redeemed_late or challenge.id in state.resumed_by or not state.wanted())
             for _, state in self._zone_withdrawals.values()
@@ -1813,11 +1824,7 @@ class TempoMethod:
             earlier = state.challenge
             assert earlier is not None
             same = key == _zone_withdrawal_key(challenge)
-            # Only the server that issued the withdrawal's challenge can redeem its
-            # credential, so another (or an unknown) origin never resumes it.
-            if (not same and (origin is None or origin != state.origin)) or (
-                same and origin is not None and state.origin is not None and origin != state.origin
-            ):
+            if not _zone_origin_resumes(state, origin, same=same):
                 raise ZoneSettlementPendingError(
                     challenge_id=earlier.id, zone_id=zone_id, challenge=earlier
                 )
@@ -3030,10 +3037,13 @@ def _client_method(method: TempoMethod) -> ClientMethod:
         return credential.to_authorization()
 
     def can_handle_challenge(challenge: Challenge) -> bool:
+        return can_handle_request(challenge, None)
+
+    def can_handle_request(challenge: Challenge, request: Any) -> bool:
         currency = challenge.request.get("currency")
         if pinned and not (isinstance(currency, str) and currency.lower() in pinned):
             return False
-        return method.can_handle_challenge(challenge)
+        return method.can_handle_challenge(challenge, origin=_request_origin(request))
 
     async def prepare_selection(challenges: Sequence[Challenge]) -> None:
         await method._read_rpc_chain(challenges)  # pyright: ignore[reportPrivateUsage]
@@ -3042,6 +3052,7 @@ def _client_method(method: TempoMethod) -> ClientMethod:
         method=definition,
         create_credential=create_credential,
         can_handle_challenge=can_handle_challenge,
+        can_handle_request=can_handle_request,
         transaction_hash=method.transaction_hash,
         prepare_selection=prepare_selection,
     )
@@ -3053,6 +3064,20 @@ def _zero_amount(amount: Any) -> bool:
         return int(str(amount)) == 0
     except ValueError:
         return False
+
+
+def _zone_origin_resumes(state: _ZoneSend, origin: str | None, *, same: bool) -> bool:
+    """Whether a challenge from ``origin`` may resume the withdrawal ``state`` tracks.
+
+    Only the server that issued the withdrawal's Challenge can redeem its credential, so a
+    newly issued Challenge (``same`` false) resumes it only from that known origin, and a
+    retry of its own Challenge only from that origin or an unknown one (mppx). Selection
+    and credential creation both ask this, so an offer is never chosen for a withdrawal
+    that creation then refuses to resume.
+    """
+    if same:
+        return origin is None or state.origin is None or origin == state.origin
+    return origin is not None and origin == state.origin
 
 
 def _request_origin(request: Any) -> str | None:

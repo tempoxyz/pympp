@@ -469,7 +469,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     self._allowed_origins is None or current_origin in self._allowed_origins
                 )
                 candidates = await self._runtime.order_challenges(
-                    challenges, self._order_challenges, prepare=origin_allowed
+                    challenges, self._order_challenges, prepare=origin_allowed, request=request
                 )
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
