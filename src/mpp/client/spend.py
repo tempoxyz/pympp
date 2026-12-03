@@ -22,9 +22,7 @@ from mpp.x402._client import is_x402_challenge
 
 __all__ = ["AssetLimit", "Authorize", "Context", "Plan", "Requirement", "Split"]
 
-# At most a uint256 in decimal: longer strings are no payable amount, and int() refuses
-# strings past its digit limit with ValueError.
-_ATOMIC = re.compile(r"[0-9]{1,78}")
+_ATOMIC = re.compile(r"[0-9]+")
 _ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 
 SpendingOption = Literal["max_payment", "authorize"]
@@ -102,7 +100,12 @@ def _atomic(value: object, limit: SpendingOption) -> int:
     # ASCII digits only, as the signers parse them: str.isdigit() also accepts other digits.
     if not isinstance(value, str) or not _ATOMIC.fullmatch(value):
         raise PaymentLimitExceededError("asset", limit=limit)
-    return int(value)
+    # At most a uint256 once leading zeroes are dropped: a longer value is no payable amount,
+    # and int() refuses strings past its digit limit with ValueError.
+    digits = value.lstrip("0") or "0"
+    if len(digits) > 78:
+        raise PaymentLimitExceededError("asset", limit=limit)
+    return int(digits)
 
 
 def _splits(value: object, amount: int, limit: SpendingOption) -> tuple[Split, ...]:
