@@ -472,14 +472,25 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 origin_allowed = (
                     self._allowed_origins is None or current_origin in self._allowed_origins
                 )
-                order_options: dict[str, Any] = {}
-                if "prepare" in self._order_keywords:
-                    order_options["prepare"] = origin_allowed
-                if "request" in self._order_keywords:
-                    order_options["request"] = request
-                candidates = await self._runtime.order_challenges(
-                    challenges, self._order_challenges, **order_options
-                )
+                if not origin_allowed and "prepare" not in self._order_keywords:
+                    # An override written before prepare existed would run the hooks; the
+                    # challenge chosen here only names what the refusal below reports.
+                    candidates = await PaymentRuntime.order_challenges(
+                        self._runtime,
+                        challenges,
+                        self._order_challenges,
+                        prepare=False,
+                        request=request,
+                    )
+                else:
+                    order_options: dict[str, Any] = {}
+                    if "prepare" in self._order_keywords:
+                        order_options["prepare"] = origin_allowed
+                    if "request" in self._order_keywords:
+                        order_options["request"] = request
+                    candidates = await self._runtime.order_challenges(
+                        challenges, self._order_challenges, **order_options
+                    )
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
                     # rejected credential) is the server's final answer (mppx Fetch).

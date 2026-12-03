@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -375,8 +376,19 @@ def _handles(method: ClientMethod, challenge: Challenge, request: Any) -> bool:
     if by_request is not None:
         if not by_request(challenge, request):
             return False
-        # can_handle_request stands in only for the can_handle_challenge derived from it;
-        # any other one, such as one set with dataclasses.replace, still narrows selection.
-        if getattr(by_challenge, "func", None) is by_request:
+        # can_handle_request stands in only for the can_handle_challenge derived from it,
+        # partial(can_handle_request, request=None); any other one, such as one set with
+        # dataclasses.replace or a partial binding more arguments, still narrows selection.
+        if _derived_from(by_challenge, by_request):
             return True
     return by_challenge is None or by_challenge(challenge)
+
+
+def _derived_from(by_challenge: Any, by_request: Any) -> bool:
+    """Whether ``by_challenge`` is exactly ``partial(by_request, request=None)``."""
+    return (
+        isinstance(by_challenge, functools.partial)
+        and by_challenge.func is by_request
+        and not by_challenge.args
+        and by_challenge.keywords == {"request": None}
+    )

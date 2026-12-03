@@ -2701,3 +2701,58 @@ class TestSelectionHookCompatibility:
 
         narrowed = dataclasses.replace(client_method, can_handle_challenge=lambda challenge: False)
         assert await PaymentRuntime([narrowed]).order_challenges([self.offer()]) == []
+
+    async def test_partial_binding_more_than_request_still_narrows_selection(self) -> None:
+        calls: list[int | None] = []
+
+        def by_request(
+            challenge: Challenge, request: object, max_amount: int | None = None
+        ) -> bool:
+            calls.append(max_amount)
+            return max_amount is None or int(challenge.request["amount"]) <= max_amount
+
+        capped = dataclasses.replace(
+            MockMethod().client,
+            can_handle_request=by_request,
+            can_handle_challenge=functools.partial(by_request, request=None, max_amount=0),
+        )
+        request = httpx.Request("GET", "https://api.test/")
+        runtime = PaymentRuntime([capped])
+        assert await runtime.order_challenges([self.offer()], request=request) == []
+        assert calls == [None, 0]
+        with pytest.raises(ValueError, match="does not accept this challenge"):
+            await runtime.create_credential(self.offer(), capped, request=request)
+
+    async def test_disallowed_origin_skips_hooks_with_old_order_challenges(self) -> None:
+        prepared: list[Sequence[Challenge]] = []
+
+        async def prepare_selection(challenges: Sequence[Challenge]) -> None:
+            prepared.append(challenges)
+
+        class OldRuntime(PaymentRuntime):
+            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge], order: OrderChallenges | None = None
+            ) -> list[ChallengeCandidate]:
+                return await super().order_challenges(challenges, order)
+
+        client_method = dataclasses.replace(
+            MockMethod().client, prepare_selection=prepare_selection
+        )
+        challenge = self.offer()
+        header = {"WWW-Authenticate": challenge.to_www_authenticate("api.test")}
+        inner = MockTransport(
+            [
+                httpx.Response(402, headers=header),
+                httpx.Response(402, headers=header),
+                httpx.Response(200),
+            ]
+        )
+        transport = PaymentTransport(
+            runtime=OldRuntime([client_method]), inner=inner, allowed_origins=["https://api.test"]
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            with pytest.raises(PaymentError, match="origin is not allowed"):
+                await client.get("https://other.test/")
+            assert prepared == []
+            assert (await client.get("https://api.test/")).status_code == 200
+        assert len(prepared) == 1
