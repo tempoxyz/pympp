@@ -1663,6 +1663,7 @@ module mpp.server.method
         field kw_only secret_key: str
         field kw_only expires: str | None = None
         field kw_only header: str | None = None
+        field kw_only secret_keys: tuple[str, ...] = ()
     VerifyFn = collections.abc.Callable[[mpp.server.method.VerifyContext], collections.abc.Awaitable['Receipt']]
     ValidateFn = collections.abc.Callable[[mpp.server.method.ValidateContext], collections.abc.Awaitable[mpp._validation.Validation]]
     RespondFn = collections.abc.Callable[[mpp.server.method.RespondContext], 'Response | None | Awaitable[Response | None]']
@@ -1695,13 +1696,15 @@ module mpp.server.mpp
         def __call__(self, **options: Any) -> ComposedHandler
         def __init__(self, server: Mpp, methods: Sequence[ServerMethod]) -> None
     class Mpp
-        def __init__(self, methods: ServerMethod | Sequence[ServerMethod | Sequence[ServerMethod]], *, realm: str | None = None, secret_key: str | None = None, store: Store | None = None, requires_auth: bool = False, unique_challenges: bool = True, select_offers: SelectOffers | None = None) -> None
+        def __init__(self, methods: ServerMethod | Sequence[ServerMethod | Sequence[ServerMethod]], *, realm: str | None = None, secret_key: str | Sequence[str] | None = None, store: Store | None = None, requires_auth: bool = False, unique_challenges: bool = True, select_offers: SelectOffers | None = None) -> None
         async def broadcast_credential(self, credential: Credential | str, *, intent: str | None = None, request: dict[str, Any] | None = None, meta: dict[str, str] | None = <unset>, body: str | bytes | dict[str, Any] | None = <unset>, http_request: Request | None = None, **method_options: Any) -> Receipt
         def compose(self, *entries: tuple[Any, Mapping[str, Any]]) -> ComposedHandler
         def on(self, name: str, handler: EventHandler) -> Unsubscribe
         def on_challenge_created(self, handler: EventHandler) -> Unsubscribe
         def on_payment_failed(self, handler: EventHandler) -> Unsubscribe
         def on_payment_success(self, handler: EventHandler) -> Unsubscribe
+        property secret_key: str
+        property secret_keys: tuple[str, ...]
         async def validate_credential(self, credential: Credential | str, *, intent: str | None = None, request: dict[str, Any] | None = None, meta: dict[str, str] | None = <unset>, body: str | bytes | dict[str, Any] | None = <unset>, http_request: Request | None = None, **method_options: Any) -> Validation
 
 module mpp.server.verify
@@ -1709,7 +1712,7 @@ module mpp.server.verify
     class Intent(typing.Protocol)
         name: str
         def __init__(self, *args, **kwargs)
-    async def verify_or_challenge(*, authorization: str | None, intent: Intent, request: dict[str, Any], realm: str, secret_key: str, method: str | None = None, description: str | None = None, meta: dict[str, str] | None = None, expires: str | None = None, body: str | bytes | dict[str, Any] | None = None, events: EventDispatcher | None = None, header: str | None = None, unique_challenges: bool = True, x402: X402Input | None = None, stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None) -> Challenge | tuple[Credential, Receipt]
+    async def verify_or_challenge(*, authorization: str | None, intent: Intent, request: dict[str, Any], realm: str, secret_key: str | Sequence[str], method: str | None = None, description: str | None = None, meta: dict[str, str] | None = None, expires: str | None = None, body: str | bytes | dict[str, Any] | None = None, events: EventDispatcher | None = None, header: str | None = None, unique_challenges: bool = True, x402: X402Input | None = None, stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None) -> Challenge | tuple[Credential, Receipt]
 
 module mpp.store
     class Store(typing.Protocol)
