@@ -95,8 +95,8 @@ class HandlerFactory:
         ``digest=True``, which binds each Challenge to the request's own body and accepts a
         Credential only with that body (requests without a body get no digest), like mppx's
         ``digest`` route option. Every other option, including a non-boolean ``digest`` (or
-        any ``digest`` when a method's ``defaults`` name one), is method input, merged over
-        the method's ``defaults``.
+        any ``digest`` when a method's ``defaults`` or request model name one), is method
+        input, merged over the method's ``defaults``.
         """
         options = _validate_options(options)
         identity = Route.of(options.pop("identity", None))
@@ -125,11 +125,12 @@ def _request_body(request: Request) -> bytes | None:
 def _digest_option(options: Mapping[str, Any], methods: Sequence[ServerMethod]) -> dict[str, Any]:
     """Turn a boolean ``digest`` route option into the ``body`` it binds.
 
-    A method whose ``defaults`` name ``digest`` takes it as method input instead.
+    A method whose ``defaults`` or request model name ``digest`` takes it as method input
+    instead.
     """
     options = dict(options)
     digest = options.get("digest")
-    if not isinstance(digest, bool) or any("digest" in (m.defaults or {}) for m in methods):
+    if not isinstance(digest, bool) or any(_takes_digest(m) for m in methods):
         return options
     del options["digest"]
     if digest:
@@ -137,6 +138,14 @@ def _digest_option(options: Mapping[str, Any], methods: Sequence[ServerMethod]) 
             raise ValueError("digest=True and body cannot both be set")
         options["body"] = _request_body
     return options
+
+
+def _takes_digest(method: ServerMethod) -> bool:
+    """Whether the method reads ``digest`` as its own input."""
+    if "digest" in (method.defaults or {}):
+        return True
+    fields = method.method.request_model.model_fields
+    return any(name == "digest" or field.alias == "digest" for name, field in fields.items())
 
 
 def _check_identity(server: Mpp, methods: Sequence[ServerMethod], identity: Route) -> None:

@@ -474,6 +474,25 @@ class TestDigestRouteOption:
         assert _digest_option({"digest": False}, [plain]) == {}
         assert callable(_digest_option({"digest": True}, [plain])["body"])
 
+    async def test_a_method_whose_request_model_declares_digest_keeps_it(self) -> None:
+        class DigestInput(BaseModel):
+            amount: str
+            digest: bool
+
+        [plain] = ContractMethod().server
+        declared = replace(
+            plain, defaults=None, method=replace(plain.method, request_model=DigestInput)
+        )
+        server = make_server(ContractMethod())
+        from mpp.server.mpp import HandlerFactory
+
+        for digest in (False, True):
+            handler = HandlerFactory(server, [declared])(amount="1", digest=digest)
+            async with http(app({"/upload": handler})) as c:
+                [issued] = offers(await c.post("/upload", content=b"hello"))
+            assert issued.digest is None
+            assert issued.request["digest"] is digest
+
     async def test_a_dropped_method_that_takes_digest_input_keeps_body_binding(self) -> None:
         from mpp.server.mpp import HandlerFactory
 
