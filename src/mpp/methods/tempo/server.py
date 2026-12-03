@@ -28,6 +28,7 @@ from mpp.methods.tempo.intents import ChargeIntent, ValidateSender
 from mpp.methods.tempo.schemas import charge as definition
 from mpp.methods.tempo.session.server._session import session
 from mpp.server.method import RequestContext, ServerMethod, ValidateContext, VerifyContext
+from mpp.server.verify import _without_empty_splits  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     import httpx
@@ -218,11 +219,16 @@ def charge(
         payload: Any = context.credential.payload
         return replace(context.credential, payload=payload.model_dump())
 
+    def echoed(context: VerifyContext) -> dict[str, Any]:
+        # An earlier release issued unsplit charges with an empty splits list: settle
+        # them as the unsplit charge they name, as route verification does.
+        return _without_empty_splits(context.challenge.request)
+
     async def validate(context: ValidateContext) -> Validation:
-        return await verifier.validate(credential(context), context.challenge.request)
+        return await verifier.validate(credential(context), echoed(context))
 
     async def broadcast(context: VerifyContext) -> Receipt:
-        return await verifier.broadcast(credential(context), context.challenge.request)
+        return await verifier.broadcast(credential(context), echoed(context))
 
     return [
         ServerMethod(

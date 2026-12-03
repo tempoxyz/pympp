@@ -531,7 +531,7 @@ class Mpp:
             payload = method.method.parse_payload(credential.payload)
         except ValidationError as error:
             raise InvalidPayloadError(str(error)) from error
-        input = {**echoed_request, **(method_options or {})}
+        input = {**_without_empty_splits(echoed_request), **(method_options or {})}
         return replace(credential, payload=payload), method, input, challenge
 
     @staticmethod
