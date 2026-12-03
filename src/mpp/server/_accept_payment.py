@@ -14,11 +14,14 @@ from typing import TypeVar
 
 _T = TypeVar("_T")
 
-# The parameters run to the end in one pass: a "\s*" beside a ".+" that stops at a newline
-# would try every split of a whitespace run before failing.
+# The parameters run to the end in one pass (DOTALL): a "\s*" beside a ".+" that stops at a
+# newline would try every split of a whitespace run before failing. A line break in them is
+# refused afterwards, as mppx's ".+" refuses it.
 _ENTRY_RE = re.compile(
-    r"^(?P<method>[^/;\s]+|\*)\s*/\s*(?P<intent>[^/;\s]+|\*)(?P<params>(?:\s*;[\s\S]+)?)$"
+    r"^(?P<method>[^/;\s]+|\*)\s*/\s*(?P<intent>[^/;\s]+|\*)(?P<params>(?:\s*;.+)?)$",
+    re.DOTALL,
 )
+_LINE_BREAKS = frozenset("\n\r\u2028\u2029")
 _PARAM_RE = re.compile(r"^(?P<name>[A-Za-z0-9_-]+)\s*=\s*(?P<value>\S+)$")
 _Q_RE = re.compile(r"^0(?:\.\d{0,3})?$|^1(?:\.0{0,3})?$")
 _TOKEN_RE = re.compile(r"^[a-z0-9_-]+$")
@@ -54,8 +57,11 @@ def _parse(header: str) -> list[_Entry]:
         for value in (method, intent):
             if value != "*" and not _TOKEN_RE.match(value):
                 raise ValueError(f"Invalid Accept-Payment entry: {part}")
+        params = match.group("params") or ""
+        if not _LINE_BREAKS.isdisjoint(params):
+            raise ValueError(f"Invalid Accept-Payment entry: {part}")
         q = 1.0
-        for param in (param.strip() for param in (match.group("params") or "").split(";")):
+        for param in (param.strip() for param in params.split(";")):
             if not param:
                 continue
             parameter = _PARAM_RE.match(param)

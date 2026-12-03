@@ -30,6 +30,11 @@ def keys(header: str | None) -> list[tuple[str, str]]:
         ("tempo/charge;q=0.2, tempo/charge;q=0.9, tempo/*;q=0.5", [OFFERS[1], OFFERS[2]]),
         ("tempo/*;q=0.3, */charge;q=0.4", [OFFERS[0], OFFERS[1], OFFERS[2]]),
         ("tempo/check_status, tempo/charge;q=0", OFFERS),
+        ("tempo/charge;x=a;\nq=0, conformance/charge", OFFERS),
+        ("tempo/charge;x=a;\r\n q=0, conformance/charge", OFFERS),
+        ("conformance/charge;x=a;\nq=0.5, tempo/charge", OFFERS),
+        ("tempo/charge;x=a;\u2028q=0, conformance/charge", OFFERS),
+        ("tempo/charge;x=a;q=0,\r\n conformance/charge", [OFFERS[0]]),
     ],
 )
 def test_negotiate(header: str | None, expected: list[tuple[str, str]]) -> None:
