@@ -113,10 +113,11 @@ def _atomic(value: object, limit: SpendingOption) -> int:
 
 
 def _splits(value: object, amount: int, limit: SpendingOption) -> tuple[Split, ...]:
-    if value is None:
-        return ()
-    if not is_list(value):
+    if not is_list(value) and value is not None:
         raise PaymentLimitExceededError("asset", limit=limit)
+    # The Tempo signer pays an empty list as no splits, so it is read exactly as an absent one.
+    if not value:
+        return ()
     splits: list[Split] = []
     for entry in value:
         recipient = entry.get("recipient") if is_dict(entry) else None

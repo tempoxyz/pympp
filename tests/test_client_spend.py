@@ -315,6 +315,19 @@ async def test_authorize_runs_after_the_402_is_released() -> None:
 def test_requirement_reads_an_empty_split_list_as_unsplit() -> None:
     # The Tempo signer pays ``splits: []`` as an unsplit charge.
     assert requirement(challenge(methodDetails={"splits": []})).splits == ()
+    # Even at a zero amount, where any listed split would leave the recipient nothing.
+    zero = challenge(amount="0", methodDetails={"splits": []})
+    assert requirement(zero) == requirement(challenge(amount="0"))
+
+
+async def test_transport_pays_an_only_offer_with_an_empty_split_list() -> None:
+    method, paid = tempo_client()
+    unsplit = challenge(id="unsplit", methodDetails={"splits": []})
+    server = Server(offer(unsplit), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["unsplit"]
 
 
 def test_stripe_requirement_lists_no_splits() -> None:
