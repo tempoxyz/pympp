@@ -523,7 +523,7 @@ class TestFailureResponses:
         async with http(application) as c:
             response = await c.get("/paid", headers={"Authorization": header})
         assert response.status_code == 402
-        assert response.json()["type"] == f"{PROBLEMS}/payment-required"
+        assert response.json()["type"] == f"{PROBLEMS}/malformed-credential"
         assert len(offers(response)) == 1
         [error] = failures(events)
         assert isinstance(error, MalformedCredentialError)
@@ -543,9 +543,34 @@ class TestFailureResponses:
         async with http(application) as c:
             response = await c.get("/paid", headers=authorization(foreign))
         assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/invalid-challenge"
         assert offers(response)[0].method == "contract"
         [error] = failures(events)
         assert isinstance(error, InvalidChallengeError)
+        assert method.settled == []
+
+    async def test_credential_from_another_secret_gets_invalid_challenge(self) -> None:
+        server, method, _, application = await self._paid_route()
+        other = Mpp(methods=ContractMethod().server[0], realm=REALM, secret_key="other-secret")
+        foreign = await issue(other.charge(amount="1"))
+        async with http(application) as c:
+            response = await c.get("/paid", headers=authorization(foreign))
+        assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/invalid-challenge"
+        [retry] = offers(response)
+        assert response.json()["challengeId"] == retry.id
+        assert method.settled == []
+
+    async def test_expired_challenge_gets_payment_expired(self) -> None:
+        method = ContractMethod()
+        server = make_server(method)
+        application = app({"/paid": server.charge(amount="1", expires="2020-01-01T00:00:00Z")})
+        async with http(application) as c:
+            [issued] = offers(await c.get("/paid"))
+            response = await c.get("/paid", headers=authorization(issued))
+        assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/payment-expired"
+        assert len(offers(response)) == 1
         assert method.settled == []
 
     @pytest.mark.parametrize(

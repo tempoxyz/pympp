@@ -7,7 +7,7 @@ import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, TypeVar, cast
 
 import rfc8785
 
@@ -170,6 +170,65 @@ async def verify_or_challenge(
             headers={"Payment-Receipt": receipt.to_payment_receipt()},
         )
     """
+    return await _verify_or_challenge(
+        authorization=authorization,
+        intent=intent,
+        request=request,
+        realm=realm,
+        secret_key=secret_key,
+        method=method,
+        description=description,
+        meta=meta,
+        expires=expires,
+        body=body,
+        events=events,
+        header=header,
+        unique_challenges=unique_challenges,
+        x402=x402,
+        stable_binding=stable_binding,
+    )
+
+
+_E = TypeVar("_E", bound=BaseException)
+
+
+def _without_tracebacks(error: _E) -> _E:
+    """Drop the tracebacks of an error and the errors it chains, and return it.
+
+    A traceback holds the frames that raised it, including the verifier's, which hold the
+    request body and the list the error is recorded in. Kept past the request, that cycle
+    would hold the body until the cyclic garbage collector runs.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current.__traceback__ = None
+        current = current.__cause__ or current.__context__
+    return error
+
+
+async def _verify_or_challenge(
+    *,
+    authorization: str | None,
+    intent: Intent,
+    request: dict[str, Any],
+    realm: str,
+    secret_key: str | Sequence[str],
+    method: str | None = None,
+    description: str | None = None,
+    meta: dict[str, str] | None = None,
+    expires: str | None = None,
+    body: str | bytes | dict[str, Any] | None = None,
+    events: EventDispatcher | None = None,
+    header: str | None = None,
+    unique_challenges: bool = True,
+    x402: X402Input | None = None,
+    stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    rejections: list[Exception] | None = None,
+) -> Challenge | tuple[Credential, Receipt]:
+    """:func:`verify_or_challenge`, recording in ``rejections`` why a credential was
+    rejected when a fresh Challenge answers it, so a route can name that problem type."""
     secret_keys = _secret_keys(secret_key)
     secret_key = secret_keys[0]
     method_name = method or "tempo"
@@ -224,6 +283,8 @@ async def verify_or_challenge(
         # typed reason for why the submitted credential was rejected.
         challenge = await new_challenge()
         await emit_failure(error, challenge, credential)
+        if rejections is not None:
+            rejections.append(_without_tracebacks(error))
         return challenge
 
     async def emit_failure(
