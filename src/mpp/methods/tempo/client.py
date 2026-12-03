@@ -813,6 +813,22 @@ class TempoMethod:
             return False
         return True
 
+    async def _read_rpc_chain(self) -> None:
+        """Read and keep the chain of a custom ``rpc_url`` pinned without a chain ID.
+
+        Awaited before challenge selection, so :meth:`can_handle_challenge` checks the
+        offers against the pinned chain rather than an unread one. A failed read leaves
+        it unread: selection then counts it as unknown, and paying reads it again.
+        """
+        if not (self._rpc_url_explicit and not self._chain_id_explicit):
+            return
+        if self.rpc_url in self._cached_chain_ids:
+            return
+        try:
+            await self._get_chain_id(self.rpc_url)
+        except Exception:
+            return
+
     def _zone_may_pay(self, challenge: Challenge) -> bool:
         """Whether the configured Zone may pay a challenge, read without I/O.
 
@@ -852,11 +868,11 @@ class TempoMethod:
         chain_id = self._known_expected_chain_id()
         if chain_id is None:
             chain_id = _challenge_chain_id(challenge.request)
-        # An RPC pin not read yet is unknown, not the default chain. Selection can't read it
-        # without I/O, and refusing the offer would leave a Zone it alone names unpayable
-        # (the RPC is read only while paying), so as in mppx it counts until read: credential
-        # creation reads it and compares the Zone's parent chain before withdrawing, paying
-        # on Tempo otherwise. Once read and kept, selection checks the parent chain.
+        # An RPC pin not read yet is unknown, not the default chain. Payment clients read it
+        # before selecting (prepare_selection), so selection checks the Zone's parent chain.
+        # A caller that selects without that read, or whose read failed, counts the offer:
+        # refusing it would leave a Zone it alone names unpayable, and credential creation
+        # reads the chain and compares the parent chain before withdrawing.
         if chain_id is None and not (self._rpc_url_explicit and not self._chain_id_explicit):
             chain_id = self.chain_id
         if parent_chain_id is not None and chain_id is not None and parent_chain_id != chain_id:
@@ -2960,11 +2976,15 @@ def _client_method(method: TempoMethod) -> ClientMethod:
             return False
         return method.can_handle_challenge(challenge)
 
+    async def prepare_selection(challenges: Sequence[Challenge]) -> None:
+        await method._read_rpc_chain()  # pyright: ignore[reportPrivateUsage]
+
     return ClientMethod(
         method=definition,
         create_credential=create_credential,
         can_handle_challenge=can_handle_challenge,
         transaction_hash=method.transaction_hash,
+        prepare_selection=prepare_selection,
     )
 
 

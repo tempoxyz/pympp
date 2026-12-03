@@ -825,6 +825,91 @@ class TestClientZoneSelection:
         # The chain is now kept, so selection checks the Zone's parent chain.
         assert method.can_handle_challenge(challenge) is withdraws
 
+    @staticmethod
+    async def chainless_zone_offer() -> Challenge:
+        """A push-only sponsored challenge naming no chain, which only a Zone can pay."""
+        issued = await zone_challenge([3])
+        details = {k: v for k, v in issued.request["methodDetails"].items() if k != "chainId"}
+        details = {**details, "feePayer": True, "supportedModes": ["push"]}
+        return replace(issued, request={**issued.request, "methodDetails": details})
+
+    @pytest.mark.asyncio
+    async def test_a_payment_client_reads_an_rpc_pin_before_selecting_a_zone_offer(
+        self,
+    ) -> None:
+        from mpp.runtime import PaymentRuntime
+
+        zone_calls: list[str] = []
+        l1_calls: list[str] = []
+        # The RPC reports Moderato and the Zone settles on mainnet, so only a payment
+        # on Tempo can pay; the zero-amount offer is paid with a proof.
+        method = _tempo_method(
+            account=PAYER,
+            currency=CURRENCY,
+            rpc_url="https://tempo.test",
+            zone=used_zone(421_700_003, zone_calls),
+            http_client=rpc_client(
+                lambda name, params: hex(MODERATO) if name == "eth_chainId" else None, l1_calls
+            ),
+        )
+        zone_offer = await self.chainless_zone_offer()
+        payable, _ = await issue(setup(), amount="0")
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+        candidates = await runtime.order_challenges([zone_offer, payable])
+        assert l1_calls == ["eth_chainId"]
+        assert [candidate.challenge for candidate in candidates] == [payable]
+        credential = await runtime.create_credential(payable, candidates[0].method)
+        assert credential.payload["type"] == "proof"
+        assert zone_calls == []
+
+    @pytest.mark.asyncio
+    async def test_a_payment_client_pays_a_zone_on_its_rpc_chain_from_a_cold_pin(
+        self,
+    ) -> None:
+        from mpp.runtime import PaymentRuntime
+
+        zone_calls: list[str] = []
+        l1_calls: list[str] = []
+        method = _tempo_method(
+            account=PAYER,
+            currency=CURRENCY,
+            rpc_url="https://tempo.test",
+            zone=used_zone(1_424_310_003, zone_calls),
+            http_client=rpc_client(
+                lambda name, params: hex(MODERATO) if name == "eth_chainId" else None, l1_calls
+            ),
+        )
+        zone_offer = await self.chainless_zone_offer()
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+        candidates = await runtime.order_challenges([zone_offer])
+        assert [candidate.challenge for candidate in candidates] == [zone_offer]
+        with pytest.raises(RuntimeError, match="zone used"):
+            await runtime.create_credential(zone_offer, candidates[0].method)
+        assert zone_calls
+        assert l1_calls == ["eth_chainId"]
+
+    @pytest.mark.asyncio
+    async def test_selection_counts_a_zone_offer_when_the_rpc_pin_cannot_be_read(
+        self,
+    ) -> None:
+        from mpp.runtime import PaymentRuntime
+
+        def unreachable(name: str, params: list[Any]) -> Any:
+            raise RuntimeError("rpc down")
+
+        method = _tempo_method(
+            account=PAYER,
+            currency=CURRENCY,
+            rpc_url="https://tempo.test",
+            zone=used_zone(421_700_003),
+            http_client=rpc_client(unreachable),
+        )
+        zone_offer = await self.chainless_zone_offer()
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+        candidates = await runtime.order_challenges([zone_offer])
+        assert [candidate.challenge for candidate in candidates] == [zone_offer]
+        assert method._known_expected_chain_id() is None
+
     @pytest.mark.asyncio
     async def test_refuses_a_tempo_rpc_on_another_chain_before_withdrawing(self) -> None:
         zone_calls: list[str] = []

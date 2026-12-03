@@ -85,12 +85,17 @@ class ClientMethod:
             such as those in a configured currency.
         transaction_hash: Optional derivation of the on-chain hash a credential settles with,
             reported on :class:`~mpp.errors.PaymentOutcomeUnknownError`.
+        prepare_selection: Optional hook awaited with the offered challenges before
+            :meth:`PaymentRuntime.order_challenges` selects among them, so a method can read
+            what ``can_handle_challenge`` needs but can't read without I/O, such as the chain
+            of a pinned RPC. It must not raise.
     """
 
     method: MethodDefinition[Any, Any]
     create_credential: Callable[[CredentialParams], Awaitable[str]]
     can_handle_challenge: Callable[[Challenge], bool] | None = None
     transaction_hash: Callable[[Credential], str | None] | None = None
+    prepare_selection: Callable[[Sequence[Challenge]], Awaitable[None]] | None = None
 
     @property
     def name(self) -> str:
@@ -204,7 +209,18 @@ class PaymentRuntime:
         challenges: Sequence[Challenge],
         order: OrderChallenges | None = None,
     ) -> list[ChallengeCandidate]:
-        """Return the payable candidates in preference order, applying an ``order`` hook."""
+        """Return the payable candidates in preference order, applying an ``order`` hook.
+
+        Methods offered a challenge first run their ``prepare_selection`` hook.
+        """
+        offered = {(challenge.method, challenge.intent) for challenge in challenges}
+        preparing = [
+            method.prepare_selection(challenges)
+            for method in self.methods
+            if method.prepare_selection is not None and (method.name, method.intent) in offered
+        ]
+        if preparing:
+            await asyncio.gather(*preparing)
         candidates = self.challenge_candidates(challenges)
         if order is None:
             return candidates

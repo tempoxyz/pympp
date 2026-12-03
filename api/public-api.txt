@@ -1447,6 +1447,7 @@ module mpp.runtime
         field kw_only create_credential: Callable[[CredentialParams], Awaitable[str]]
         field kw_only can_handle_challenge: Callable[[Challenge], bool] | None = None
         field kw_only transaction_hash: Callable[[Credential], str | None] | None = None
+        field kw_only prepare_selection: Callable[[Sequence[Challenge]], Awaitable[None]] | None = None
         property intent: str
         property key: str
         property name: str
