@@ -16,19 +16,22 @@ Sessions (pay-as-you-go over a TIP-1034 channel) use :func:`session`::
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from mpp._defaults import DEFAULT_CONFIRMATION_TIMEOUT, DEFAULT_TIMEOUT
+from mpp._parsing import ParseError, _b64_decode
+from mpp._typing import is_dict
 from mpp.methods.tempo._fee_payer import resolve_fee_payer
 from mpp.methods.tempo.client import _CHAIN_ID_UNSET, _tempo_method
 from mpp.methods.tempo.intents import ChargeIntent, ValidateSender
 from mpp.methods.tempo.schemas import charge as definition
 from mpp.methods.tempo.session.server._session import session
 from mpp.server.method import RequestContext, ServerMethod, ValidateContext, VerifyContext
-from mpp.server.verify import _without_empty_splits  # pyright: ignore[reportPrivateUsage]
+from mpp.server.verify import _comparable_request  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     import httpx
@@ -220,9 +223,20 @@ def charge(
         return replace(context.credential, payload=payload.model_dump())
 
     def echoed(context: VerifyContext) -> dict[str, Any]:
-        # An earlier release issued unsplit charges with an empty splits list: settle
-        # them as the unsplit charge they name, as route verification does.
-        return _without_empty_splits(context.challenge.request, method="tempo", intent="charge")
+        request = _comparable_request(context.challenge.request, method="tempo", intent="charge")
+        if relay is None:
+            # Settle a Challenge an earlier release issued (such as one with an empty splits
+            # list) as the charge it names, as route verification matches it.
+            return request
+        # The relay checks the credential's own echo: pass it when it names this charge.
+        with contextlib.suppress(ParseError):
+            raw = _b64_decode(context.credential.challenge.request)
+            if (
+                is_dict(raw)
+                and _comparable_request(raw, method="tempo", intent="charge") == request
+            ):
+                return raw
+        return context.challenge.request
 
     async def validate(context: ValidateContext) -> Validation:
         return await verifier.validate(credential(context), echoed(context))

@@ -78,42 +78,74 @@ def reject_fixed_attribution_memos(request: Mapping[str, Any]) -> None:
             raise ValueError(FIXED_ATTRIBUTION_MEMO_ERROR)
 
 
-def issuable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a charge request a server can verify every credential for, before issuing it.
+def comparable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a charge request in the form a server issues it, refusing nothing.
 
-    An empty ``splits`` list is dropped (an unsplit charge, as :class:`ChargeInput` issues
-    it), more than :data:`MAX_SPLITS` splits raise, and ``feePayer`` is dropped from a
-    route that offers no pull mode: a sponsored charge is paid by pull, so a push-only one
-    could never be paid.
+    Equivalent requests compare equal in this form, so a credential for a Challenge an
+    earlier release issued still matches the route's current request:
+
+    - an empty ``splits`` list is dropped (an unsplit charge, as :class:`ChargeInput`
+      issues it);
+    - ``feePayer`` is dropped from a request that offers no pull mode: a sponsored charge
+      is paid by pull, so a push-only one is never sponsored;
+    - ``push`` is dropped from a positive sponsored charge that accepts no Zones: its
+      hash credentials are refused (req-tempo-charge-031), and a server lists the modes
+      it supports unless it supports both (req-tempo-charge-005). A Zone withdrawal
+      travels under push, so a charge that accepts Zones keeps it.
     """
     details = request.get("methodDetails")
     if not is_mapping(details):
         return dict(request)
     details = dict(details)
-    splits = details.get("splits")
-    if is_list(splits):
-        if not splits:
-            del details["splits"]
-        elif len(splits) > MAX_SPLITS:
-            raise ValueError(f"Invalid splits: name at most {MAX_SPLITS}")
+    if details.get("splits") == []:
+        del details["splits"]
     modes = details.get("supportedModes")
     if details.get("feePayer") and is_list(modes) and "pull" not in modes:
         del details["feePayer"]
+    if details.get("feePayer") is True and details.get("zones") is None and _positive(request):
+        if modes is None:
+            details["supportedModes"] = ["pull"]
+        elif is_list(modes) and "push" in modes:
+            details["supportedModes"] = [mode for mode in modes if mode != "push"]
     return {**request, "methodDetails": details}
+
+
+def issuable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a charge request a server can verify every credential for, before issuing it.
+
+    The request's :func:`comparable_charge_request` form; more than :data:`MAX_SPLITS`
+    splits raise.
+    """
+    request = comparable_charge_request(request)
+    details = request.get("methodDetails")
+    splits = details.get("splits") if is_mapping(details) else None
+    if is_list(splits) and len(splits) > MAX_SPLITS:
+        raise ValueError(f"Invalid splits: name at most {MAX_SPLITS}")
+    return request
+
+
+def _positive(request: Mapping[str, Any]) -> bool:
+    """Whether a charge amount is above zero (a zero amount is paid with a proof)."""
+    try:
+        return int(request.get("amount", 0)) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 def reject_unpayable_charge_details(request: Mapping[str, Any]) -> None:
     """Refuse, before paying, a charge request whose details the server refuses to verify.
 
-    ``splits`` must name one to :data:`MAX_SPLITS` splits, and ``feePayer`` must be a
-    boolean (a server would read another value as sponsored, then refuse a pushed payment).
+    ``splits`` must name at most :data:`MAX_SPLITS` splits (an empty list, which an
+    earlier release issued, is an unsplit charge servers settle), and ``feePayer`` must
+    be a boolean (a server would read another value as sponsored, then refuse a pushed
+    payment).
     """
     details = request.get("methodDetails")
     if not is_mapping(details):
         return
     splits = details.get("splits")
-    if is_list(splits) and not 1 <= len(splits) <= MAX_SPLITS:
-        raise ValueError(f"Invalid splits: name one to {MAX_SPLITS}")
+    if is_list(splits) and len(splits) > MAX_SPLITS:
+        raise ValueError(f"Invalid splits: name at most {MAX_SPLITS}")
     fee_payer = details.get("feePayer")
     if fee_payer is not None and not isinstance(fee_payer, bool):
         raise ValueError("Challenge feePayer must be a boolean.")

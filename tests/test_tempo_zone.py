@@ -337,6 +337,33 @@ class TestServerZoneCredentials:
         assert receipt.status == "success"
 
     @pytest.mark.asyncio
+    async def test_settles_a_push_only_challenge_issued_with_a_fee_payer(self) -> None:
+        from tests import make_bound_credential
+
+        fixture: list[Fixture] = []
+        server = setup(
+            lambda: fixture, supported_modes=["push"], fee_payer="https://fee-payer.test"
+        )
+        issued, _ = await issue(server)
+        assert "feePayer" not in issued.request["methodDetails"]
+        # An earlier release issued feePayer on push-only routes.
+        request = {
+            **issued.request,
+            "methodDetails": {**issued.request["methodDetails"], "feePayer": True},
+        }
+        payload = {"hash": SETTLEMENT_HASH, "senderTag": TAG_A, "type": "zone", "zoneId": ZONE_ID}
+        legacy = make_bound_credential(
+            payload, request, secret_key=SECRET, realm=REALM, expires=issued.expires
+        )
+        fixture[:] = [
+            Fixture(TAG_A, encode_attribution(challenge_id=legacy.challenge.id, server_id=REALM))
+        ]
+        validation = await server.validate_credential(legacy, request=issued.request)
+        assert validation.details["mode"] == "push"
+        receipt = await server.broadcast_credential(legacy)
+        assert receipt.status == "success"
+
+    @pytest.mark.asyncio
     async def test_validates_without_claiming(self) -> None:
         fixture: list[Fixture] = []
         server = setup(lambda: fixture)

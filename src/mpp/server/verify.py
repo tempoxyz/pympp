@@ -421,8 +421,8 @@ def _requests_match(
     intent: str,
 ) -> bool:
     """Whether an echoed wire request pays for the route's current one."""
-    echoed = _without_empty_splits(echoed, method=method, intent=intent)
-    expected = _without_empty_splits(expected, method=method, intent=intent)
+    echoed = _comparable_request(echoed, method=method, intent=intent)
+    expected = _comparable_request(expected, method=method, intent=intent)
     if stable_binding is None:
         return echoed == expected
     if echoed.get("_mppx_scope") != expected.get("_mppx_scope"):
@@ -433,27 +433,20 @@ def _requests_match(
         return False
 
 
-def _without_empty_splits(
-    request: Mapping[str, Any], *, method: str, intent: str
-) -> dict[str, Any]:
-    """Return a Tempo charge's wire request without an empty ``methodDetails.splits`` list.
+def _comparable_request(request: Mapping[str, Any], *, method: str, intent: str) -> dict[str, Any]:
+    """Return a wire request in the form its route issues it, for matching an echo.
 
-    Tempo charges are issued without an empty list, but a Challenge an earlier release
-    issued still echoes it; both name an unsplit charge, so either matches the other.
-    Other methods' requests are returned unchanged: only Tempo charge issuance drops it.
+    A Tempo charge's request is read as
+    :func:`~mpp.methods.tempo.schemas.comparable_charge_request`, so a Challenge an
+    earlier release issued (with an empty ``splits`` list, a push-only ``feePayer``, or no
+    ``supportedModes`` on a sponsored charge) matches the request issued now. Other
+    methods' requests are returned unchanged.
     """
-    details = request.get("methodDetails")
-    if (
-        method != "tempo"
-        or intent != "charge"
-        or not is_dict(details)
-        or details.get("splits") != []
-    ):
+    if method != "tempo" or intent != "charge":
         return dict(request)
-    return {
-        **request,
-        "methodDetails": {key: value for key, value in details.items() if key != "splits"},
-    }
+    from mpp.methods.tempo.schemas import comparable_charge_request
+
+    return comparable_charge_request(request)
 
 
 def _secret_keys(secret_key: str | Sequence[str]) -> tuple[str, ...]:

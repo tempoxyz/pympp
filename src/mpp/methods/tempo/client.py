@@ -852,7 +852,9 @@ class TempoMethod:
         chain_id = self._known_expected_chain_id()
         if chain_id is None:
             chain_id = _challenge_chain_id(challenge.request)
-        if chain_id is None:
+        # An RPC pin not read yet is unknown, not the default chain: credential creation
+        # reads it before comparing the Zone's parent chain.
+        if chain_id is None and not (self._rpc_url_explicit and not self._chain_id_explicit):
             chain_id = self.chain_id
         if parent_chain_id is not None and chain_id is not None and parent_chain_id != chain_id:
             return False

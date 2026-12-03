@@ -1070,6 +1070,7 @@ module mpp.methods.tempo.schemas
     FIXED_ATTRIBUTION_MEMO_ERROR = 'Fixed split memos must not use MPP attribution; omit the memo'
     def is_fixed_attribution_memo(memo: object) -> bool
     def reject_fixed_attribution_memos(request: Mapping[str, Any]) -> None
+    def comparable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]
     def issuable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]
     def reject_unpayable_charge_details(request: Mapping[str, Any]) -> None
     ZoneId = typing.Annotated[int, Strict(strict=True), AfterValidator(func=<function _zone_id>)]

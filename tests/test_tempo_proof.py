@@ -641,9 +641,9 @@ class TestSupportedModes:
             (1_424_310_003, CHAIN, True),
             (421_700_003, CHAIN, False),
             (421_700_003, None, True),
-            (1_424_310_003, None, False),
+            (1_424_310_003, None, True),
         ],
-        ids=["challenge-chain", "other-challenge-chain", "default-chain", "other-default-chain"],
+        ids=["challenge-chain", "other-challenge-chain", "default-chain", "unread-rpc-chain"],
     )
     def test_client_matches_a_zone_to_the_chain_an_rpc_pinned_client_pays_on(
         self, zone_chain_id: int, chain_id: int | None, payable: bool
@@ -651,7 +651,8 @@ class TestSupportedModes:
         from mpp.methods.tempo.client import Zone
 
         # A custom rpc_url without a chain ID pins a chain only its RPC reports, so the
-        # Zone's parent chain is matched against the challenge's chain, else the default.
+        # Zone's parent chain is matched against the challenge's chain; until the RPC is
+        # read, a challenge without one leaves the check to credential creation.
         zone = Zone(rpc_url="https://zone.test", chain_id=zone_chain_id)
         method = _tempo_method(account=ROOT, rpc_url="https://rpc.test", zone=zone)
         challenge = _challenge("1000", zones=True, supportedModes=["push"], feePayer=True)
@@ -687,12 +688,11 @@ class TestSupportedModes:
     @pytest.mark.parametrize(
         "details",
         [
-            {"splits": []},
             {"splits": [{"amount": "1", "recipient": RECIPIENT}] * 11},
             {"feePayer": "true"},
             {"feePayer": 1},
         ],
-        ids=["no-splits", "eleven-splits", "string-fee-payer", "int-fee-payer"],
+        ids=["eleven-splits", "string-fee-payer", "int-fee-payer"],
     )
     async def test_client_refuses_details_the_server_refuses(self, details: dict) -> None:
         method = _tempo_method(account=ROOT, chain_id=CHAIN, mode="push")
@@ -702,6 +702,18 @@ class TestSupportedModes:
         with patch.object(method, "_build_tempo_transfer", build), pytest.raises(ValueError):
             await method.create_credential(challenge)
         build.assert_not_awaited()
+
+    async def test_client_pays_an_empty_split_list_as_unsplit(self) -> None:
+        # An earlier release issued unsplit charges with an empty splits list.
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, mode="pull")
+        challenge = _challenge("1000", splits=[])
+        assert method.can_handle_challenge(challenge)
+        build = AsyncMock(return_value=("0x76signed", CHAIN))
+        with patch.object(method, "_build_tempo_transfer", build):
+            await method.create_credential(challenge)
+        build.assert_awaited_once()
+        assert build.await_args is not None
+        assert not build.await_args.kwargs.get("splits")
 
     def test_charge_input_refuses_more_than_max_splits(self) -> None:
         split = {"amount": "1", "recipient": RECIPIENT}
@@ -755,6 +767,14 @@ class TestSupportedModes:
         }
         sponsored = _request("1000", supportedModes=["pull"], feePayer=True)
         assert issuable_charge_request(sponsored) == sponsored
+        # A sponsored charge never offers push, whose hash credentials it refuses.
+        for modes in ({}, {"supportedModes": ["push", "pull"]}):
+            assert issuable_charge_request(_request("1000", feePayer=True, **modes)) == sponsored
+        # A Zone withdrawal travels under push, and a zero amount is paid with a proof.
+        zones = _request("1000", feePayer=True, zones=True)
+        assert issuable_charge_request(zones) == zones
+        zero = _request("0", feePayer=True)
+        assert issuable_charge_request(zero) == zero
         with pytest.raises(ValueError, match="splits"):
             issuable_charge_request(
                 _request("1000", splits=[{"amount": "1", "recipient": RECIPIENT}] * 11)
@@ -799,6 +819,43 @@ class TestSupportedModes:
         split = [{"amount": "1", "recipient": RECIPIENT}]
         assert not _requests_match(
             _request("1000", splits=split), _request("1000"), None, method="tempo", intent="charge"
+        )
+
+    @pytest.mark.parametrize(
+        ("echoed", "expected"),
+        [
+            # An earlier release issued feePayer on push-only routes.
+            (
+                {"supportedModes": ["push"], "feePayer": True},
+                {"supportedModes": ["push"]},
+            ),
+            # ... and offered push on sponsored ones.
+            ({"feePayer": True}, {"feePayer": True, "supportedModes": ["pull"]}),
+            (
+                {"feePayer": True, "supportedModes": ["push", "pull"]},
+                {"feePayer": True, "supportedModes": ["pull"]},
+            ),
+        ],
+        ids=["push-only-fee-payer", "sponsored-without-modes", "sponsored-with-push"],
+    )
+    def test_a_sponsored_challenge_an_earlier_release_issued_still_matches(
+        self, echoed: dict[str, Any], expected: dict[str, Any]
+    ) -> None:
+        from mpp.server.verify import _requests_match  # pyright: ignore[reportPrivateUsage]
+
+        assert _requests_match(
+            _request("1000", **echoed),
+            _request("1000", **expected),
+            None,
+            method="tempo",
+            intent="charge",
+        )
+        assert not _requests_match(
+            _request("1000", **echoed),
+            _request("1000", supportedModes=["pull"]),
+            None,
+            method="tempo",
+            intent="charge",
         )
 
     def test_mpp_matches_a_challenge_issued_with_empty_splits(self) -> None:

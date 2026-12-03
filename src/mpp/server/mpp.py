@@ -50,8 +50,8 @@ from mpp.server.verify import (
     _body_digest_error,
     _canonical_request,
     _challenge_from_echo,
+    _comparable_request,
     _secret_keys,
-    _without_empty_splits,
 )
 from mpp.store import Store
 
@@ -556,9 +556,7 @@ class Mpp:
             payload = method.method.parse_payload(credential.payload)
         except ValidationError as error:
             raise InvalidPayloadError(str(error)) from error
-        echoed_input = _without_empty_splits(
-            echoed_request, method=method.name, intent=method.intent
-        )
+        echoed_input = _comparable_request(echoed_request, method=method.name, intent=method.intent)
         input = {**echoed_input, **(method_options or {})}
         return replace(credential, payload=payload), method, input, challenge
 
@@ -804,9 +802,9 @@ def _route_scope_matches(http_request: Request, echoed: Mapping[str, Any]) -> bo
 def _comparable(request: Mapping[str, Any], method: str, intent: str) -> dict[str, Any]:
     """A wire request without the route scope the engine binds into it.
 
-    A Tempo charge's empty split list is dropped too, as Tempo charge issuance drops it.
+    A Tempo charge's request is read in the form its route issues it.
     """
-    request = _without_empty_splits(request, method=method, intent=intent)
+    request = _comparable_request(request, method=method, intent=intent)
     return {key: value for key, value in request.items() if key != "_mppx_scope"}
 
 

@@ -308,6 +308,51 @@ async def test_relay_rejection_returns_retryable_http_challenge() -> None:
 
 
 @pytest.mark.asyncio
+async def test_relay_settles_a_challenge_issued_with_empty_splits() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def relay_handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        if request.url.path.endswith("/validate"):
+            return response({"success": True})
+        receipt = {"method": "tempo", "reference": "0xabc", "timestamp": "2026-08-05T12:00:00Z"}
+        return response({"success": True, "receipt": receipt})
+
+    async with mock_relay(relay_handler) as relay:
+
+        @pay(
+            Mpp(
+                methods=tempo_server.charge(relay=relay, recipient="0x" + "11" * 20),
+                realm="api.example.com",
+                secret_key="test-secret",
+            ).charge(amount="0.001")
+        )
+        async def handler(
+            request: MockRequest,
+            credential: Credential,
+            receipt: Receipt,
+        ) -> dict[str, bool]:
+            return {"paid": True}
+
+        issued = challenge_from_402(await handler(MockRequest()))
+        # An earlier release issued unsplit charges with an empty splits list.
+        details = {**issued.request["methodDetails"], "splits": []}
+        request = {**issued.request, "methodDetails": details}
+        legacy = make_bound_credential(
+            {"type": "transaction", "signature": "0x1234"},
+            request,
+            secret_key="test-secret",
+            realm="api.example.com",
+            expires=issued.expires,
+        )
+        paid: Any = await handler(MockRequest(legacy.to_authorization()))
+
+    assert paid == {"paid": True}
+    # The relay checks the credential's own echo.
+    assert [body["challenge"]["request"] for body in bodies] == [request, request]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["transport", "json"])
 async def test_ambiguous_broadcast_does_not_issue_fresh_challenge(failure: str) -> None:
     paths: list[str] = []
