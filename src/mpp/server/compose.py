@@ -22,6 +22,7 @@ from mpp.errors import (
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
+    MultipleCredentialsError,
     PaymentError,
     PaymentRequiredError,
     VerificationFailedError,
@@ -51,8 +52,9 @@ from mpp.server.verify import (
     _authenticate_echo,
     _challenge_from_echo,
     _extract_payment_scheme,
+    _payment_credential_count,
     _requests_match,
-    verify_or_challenge,
+    _verify_or_challenge,
 )
 from mpp.x402 import siwx
 from mpp.x402._header import InvalidHeaderError, decode_payment_signature
@@ -258,6 +260,8 @@ class _PreparedOffer:
     expires: str | None
     body: BodyType | None
     header: str | None = None
+    # Why this offer rejected the request's credential, when a fresh Challenge answered it.
+    rejection: Exception | None = None
 
     async def is_available(self) -> bool:
         """Return whether the method wants to advertise this prepared offer."""
@@ -285,7 +289,8 @@ class _PreparedOffer:
     async def _verify(
         self, server: Mpp, authorization: str | None, x402: X402Input | None
     ) -> Challenge | tuple[Credential, Receipt]:
-        return await verify_or_challenge(
+        rejections: list[Exception] = []
+        result = await _verify_or_challenge(
             authorization=authorization,
             intent=self.intent,
             request=self.request,
@@ -301,7 +306,11 @@ class _PreparedOffer:
             unique_challenges=server.unique_challenges,
             x402=x402,
             stable_binding=self.offer.method.stable_binding,
+            rejections=rejections,
         )
+        if rejections:
+            self.rejection = rejections[0]
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,6 +559,23 @@ class ComposedHandler:
 
     async def _call(self, request: Request, call: _Call) -> PaymentResult:
         server = self._offers[0].server
+        if (
+            not request.url.startswith(MCP_URL_PREFIX)
+            and _payment_credential_count(request.headers) > 1
+        ):
+            # More than one Payment credential is a bad request: 400 and no challenge, before
+            # any preflight hook could answer with its own (mppx MultipleCredentialsError).
+            error = MultipleCredentialsError()
+            return PaymentRequired(
+                Response(
+                    status=error.status,
+                    headers={
+                        "Cache-Control": "no-store",
+                        "Content-Type": "application/problem+json",
+                    },
+                    body=json.dumps(error.to_problem_details()),
+                )
+            )
         authorization = request.headers.get(
             PAYMENT_AUTHORIZATION_HEADER if server.requires_auth else "Authorization"
         )
@@ -753,7 +779,10 @@ class ComposedHandler:
             if selected_offer is not None:
                 result = await selected_offer.verify(authorization)
                 if isinstance(result, Challenge):
-                    return ComposedChallenges((result,))
+                    # Like mppx, the 402 names why the credential was rejected.
+                    return ComposedChallenges(
+                        (result,), error=_http_rejection(request, selected_offer)
+                    )
                 call.settled = selected_offer
                 return result
 
@@ -789,7 +818,16 @@ class ComposedHandler:
                     "request": reporter.request,
                 },
             )
-        return ComposedChallenges(tuple(challenges), error=siwx_error)
+        # A credential no offer accepted gets the problem type of the first rejection.
+        rejection = next(
+            (
+                rejected
+                for offer in advertised
+                if (rejected := _http_rejection(request, offer)) is not None
+            ),
+            None,
+        )
+        return ComposedChallenges(tuple(challenges), error=siwx_error or rejection)
 
     @staticmethod
     async def _sign_in(
@@ -1074,6 +1112,14 @@ def _freeze(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return tuple(_freeze(item) for item in cast("list[Any] | tuple[Any, ...]", value))
     return value
+
+
+def _http_rejection(request: Request, offer: _PreparedOffer) -> Exception | None:
+    """Why an offer rejected an HTTP request's credential, for the 402's problem type.
+
+    MCP tool calls keep answering a rejected credential with a fresh -32042 challenge.
+    """
+    return None if request.url.startswith(MCP_URL_PREFIX) else offer.rejection
 
 
 def _x402_accepts(call: _Call, challenge: Challenge) -> PaymentRequirements | None:

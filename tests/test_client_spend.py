@@ -1,0 +1,408 @@
+"""Client spending options independent of the payment method (mppx Spend)."""
+
+from __future__ import annotations
+
+import pickle
+from typing import Any
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from pydantic import BaseModel, ConfigDict
+
+from mpp import Challenge, Credential
+from mpp.client.spend import AssetLimit, Context, Plan, Split, check, requirement
+from mpp.client.transport import PaymentTransport
+from mpp.errors import PaymentExpiredError, PaymentLimitExceededError
+from mpp.methods import Method
+from mpp.runtime import ClientMethod, CredentialParams
+from mpp.x402._client import X402Challenge
+
+TOKEN = "0x20c0000000000000000000000000000000000000"
+"""A token address, matched in any case."""
+
+
+def challenge(**request: Any) -> Challenge:
+    defaults: dict[str, Any] = {"amount": "1000", "currency": "USD", "recipient": "merchant"}
+    fields = {
+        key: request.pop(key, default)
+        for key, default in [
+            ("id", "ch"),
+            ("method", "tempo"),
+            ("intent", "charge"),
+            ("expires", "2099-01-01T00:00:00Z"),
+        ]
+    }
+    return Challenge(**fields, request={**defaults, **request}, description="Costs 1 cent")
+
+
+def test_requirement_names_the_chain_when_the_challenge_does() -> None:
+    assert requirement(challenge()).network == "tempo"
+    detailed = challenge(methodDetails={"chainId": 4217})
+    assert requirement(detailed).network == "eip155:4217"
+    assert requirement(detailed).amount == 1000
+    assert requirement(detailed).recipient == "merchant"
+
+
+def test_requirement_lists_the_splits_a_charge_pays() -> None:
+    split = challenge(methodDetails={"splits": [{"recipient": "partner", "amount": "100"}]})
+    assert requirement(split).splits == (Split(recipient="partner", amount=100),)
+
+
+def test_stripe_requirement_pays_its_network_id_on_no_chain() -> None:
+    stripe = challenge(
+        method="stripe",
+        currency="usd",
+        methodDetails={"chainId": 4217, "networkId": "profile_1"},
+    )
+    assert requirement(stripe).network == "stripe"
+    assert requirement(stripe).recipient == "profile_1"
+
+
+def test_x402_requirement_reads_the_offer_fields() -> None:
+    offer = X402Challenge(
+        id="x402-0",
+        method="evm",
+        intent="charge",
+        request={
+            "scheme": "exact",
+            "network": "eip155:8453",
+            "amount": "1000",
+            "asset": TOKEN,
+            "payTo": "0xpayee",
+        },
+        realm="example.com",
+    )
+    needed = requirement(offer)
+    assert (needed.network, needed.asset, needed.amount, needed.recipient) == (
+        "eip155:8453",
+        TOKEN,
+        1000,
+        "0xpayee",
+    )
+
+
+def _x402_offer(network: str) -> X402Challenge:
+    return X402Challenge(
+        id="x402-0",
+        method="evm",
+        intent="charge",
+        request={
+            "scheme": "exact",
+            "network": network,
+            "amount": "1000",
+            "asset": TOKEN,
+            "payTo": "0xpayee",
+        },
+        realm="example.com",
+    )
+
+
+@pytest.mark.parametrize("network", ["eip155:08453", "eip155:+8453", "eip155: 8453"])
+async def test_x402_chain_aliases_meet_the_limit_for_the_chain_the_signer_pays(
+    network: str,
+) -> None:
+    offer = _x402_offer(network)
+    assert requirement(offer).network == "eip155:8453"
+    with pytest.raises(PaymentLimitExceededError) as raised:
+        await check(
+            offer,
+            max_payment=[AssetLimit(network="eip155:8453", asset=TOKEN, amount=999)],
+            authorize=None,
+        )
+    assert raised.value.reason == "amount"
+
+
+@pytest.mark.parametrize("network", ["eip155:0", "eip155:-1", "eip155:base", "eip155:"])
+def test_x402_requirement_refuses_a_network_naming_no_chain(network: str) -> None:
+    with pytest.raises(PaymentLimitExceededError) as raised:
+        requirement(_x402_offer(network))
+    assert raised.value.reason == "asset"
+
+
+def test_x402_requirement_keeps_other_networks() -> None:
+    assert requirement(_x402_offer("solana:mainnet")).network == "solana:mainnet"
+
+
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        {"amount": "²"},
+        {"methodDetails": {"chainId": "4217"}},
+        {"methodDetails": {"chainId": True}},
+        {"chainId": 1, "methodDetails": {"chainId": 4217}},
+        {"methodDetails": {"splits": [{"recipient": "partner", "amount": "1000"}]}},
+        {"methodDetails": {"splits": [{"amount": "1"}]}},
+        {"method": "stripe"},
+    ],
+)
+def test_requirement_refuses_what_it_cannot_check(request_fields: dict[str, Any]) -> None:
+    with pytest.raises(PaymentLimitExceededError) as raised:
+        requirement(challenge(**request_fields))
+    assert raised.value.reason == "asset"
+
+
+async def test_no_options_allow_every_payment() -> None:
+    await check(challenge(intent="session"), max_payment=None, authorize=None)
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "reason"),
+    [
+        ({"amount": "1001"}, "amount"),
+        ({"currency": "EUR"}, "asset"),
+        ({"currency": "usd"}, "asset"),
+        ({"intent": "session"}, "intent"),
+        ({"amount": "abc"}, "asset"),
+    ],
+)
+async def test_max_payment_refuses(request_fields: dict[str, Any], reason: str) -> None:
+    with pytest.raises(PaymentLimitExceededError) as raised:
+        await check(
+            challenge(**request_fields),
+            max_payment=[AssetLimit(network="tempo", asset="USD", amount=1000)],
+            authorize=None,
+        )
+    assert raised.value.reason == reason
+
+
+async def test_max_payment_allows_a_payment_within_it() -> None:
+    await check(
+        challenge(amount="1000", currency=TOKEN.upper().replace("0X", "0x")),
+        max_payment=[AssetLimit(network="tempo", asset=TOKEN, amount=1000)],
+        authorize=None,
+    )
+
+
+async def test_authorize_sees_the_requirement_and_can_refuse() -> None:
+    seen: list[tuple[Plan, Context]] = []
+
+    async def authorize(plan: Plan, context: Context) -> None:
+        seen.append((plan, context))
+        if plan.requirement.recipient != "merchant":
+            raise ValueError("recipient not allowed")
+
+    await check(challenge(), max_payment=None, authorize=authorize)
+    with pytest.raises(ValueError, match="recipient"):
+        await check(challenge(recipient="stranger"), max_payment=None, authorize=authorize)
+    assert seen[0][0].requirement.amount == 1000
+    assert seen[0][1].challenge.description == "Costs 1 cent"
+
+
+async def test_authorize_only_refusals_name_authorize() -> None:
+    with pytest.raises(PaymentLimitExceededError) as raised:
+        await check(challenge(amount="x"), max_payment=None, authorize=lambda plan, context: None)
+    copy = pickle.loads(pickle.dumps(raised.value))
+    assert (copy.limit, str(copy)) == ("authorize", str(raised.value))
+    assert "authorize" in str(copy)
+
+
+async def test_an_expired_challenge_is_never_authorized() -> None:
+    expired = Challenge(
+        id="ch",
+        method="tempo",
+        intent="charge",
+        request={"amount": "1", "currency": "USD"},
+        expires="2020-01-01T00:00:00Z",
+    )
+    with pytest.raises(PaymentExpiredError):
+        await check(expired, max_payment=None, authorize=lambda plan, context: None)
+
+
+class Model(BaseModel):
+    """Accepts any request or payload."""
+
+    model_config = ConfigDict(extra="allow")
+
+
+class Server(httpx.AsyncBaseTransport):
+    """Answers with the given responses in order."""
+
+    def __init__(self, *responses: httpx.Response) -> None:
+        self.responses = list(responses)
+        self.requests: list[httpx.Request] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self.responses.pop(0)
+
+
+def offer(*challenges: Challenge) -> httpx.Response:
+    return httpx.Response(
+        402,
+        headers=[("www-authenticate", c.to_www_authenticate("example.com")) for c in challenges],
+    )
+
+
+def tempo_client() -> tuple[ClientMethod, AsyncMock]:
+    paid = AsyncMock()
+
+    async def create(params: CredentialParams) -> str:
+        await paid(params.challenge)
+        return Credential(challenge=params.challenge.to_echo(), payload={}).to_authorization()
+
+    method = Method(name="tempo", intent="charge", request_model=Model, payload_model=Model)
+    return ClientMethod(method=method, create_credential=create), paid
+
+
+LIMIT = [AssetLimit(network="tempo", asset="USD", amount=1000)]
+
+
+async def test_transport_pays_the_first_offer_max_payment_allows() -> None:
+    method, paid = tempo_client()
+    over, within = challenge(id="over", amount="5000"), challenge(id="within")
+    server = Server(offer(over, within), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["within"]
+
+
+async def test_transport_refuses_when_no_offer_is_allowed() -> None:
+    method, paid = tempo_client()
+    server = Server(offer(challenge(amount="5000")))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    with pytest.raises(PaymentLimitExceededError):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    paid.assert_not_awaited()
+
+
+async def test_transport_raises_for_an_expired_challenge() -> None:
+    method, paid = tempo_client()
+    authorize = AsyncMock()
+    server = Server(offer(challenge(expires="2020-01-01T00:00:00Z")))
+    transport = PaymentTransport(methods=[method], inner=server, authorize=authorize)
+    with pytest.raises(PaymentExpiredError):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    authorize.assert_not_awaited()
+    paid.assert_not_awaited()
+
+
+async def test_transport_returns_a_final_402_after_a_paid_retry() -> None:
+    method, paid = tempo_client()
+    authorize = AsyncMock()
+    server = Server(offer(challenge(id="first")), offer(challenge(id="second", amount="5000")))
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, authorize=authorize
+    )
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 402
+    assert authorize.await_count == 1
+    assert paid.await_count == 1
+
+
+async def test_authorize_runs_after_the_402_is_released() -> None:
+    method, _ = tempo_client()
+    closed: list[bool] = []
+    stream = Stream()
+
+    def authorize(plan: Plan, context: Context) -> None:
+        closed.append(stream.closed)
+
+    server = Server(
+        httpx.Response(
+            402,
+            headers={"www-authenticate": challenge().to_www_authenticate("example.com")},
+            stream=stream,
+        ),
+        httpx.Response(200),
+    )
+    transport = PaymentTransport(methods=[method], inner=server, authorize=authorize)
+    await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert closed == [True]
+
+
+def test_requirement_reads_an_empty_split_list_as_unsplit() -> None:
+    # The Tempo signer pays ``splits: []`` as an unsplit charge.
+    assert requirement(challenge(methodDetails={"splits": []})).splits == ()
+    # Even at a zero amount, where any listed split would leave the recipient nothing.
+    zero = challenge(amount="0", methodDetails={"splits": []})
+    assert requirement(zero) == requirement(challenge(amount="0"))
+
+
+async def test_transport_pays_an_only_offer_with_an_empty_split_list() -> None:
+    method, paid = tempo_client()
+    unsplit = challenge(id="unsplit", methodDetails={"splits": []})
+    server = Server(offer(unsplit), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["unsplit"]
+
+
+def test_stripe_requirement_lists_no_splits() -> None:
+    # The Stripe token pays the whole amount to ``networkId``, whatever splits the request lists.
+    stripe = challenge(
+        method="stripe",
+        currency="usd",
+        methodDetails={"networkId": "profile_1", "splits": [{"recipient": "a", "amount": "1"}]},
+    )
+    assert (requirement(stripe).recipient, requirement(stripe).splits) == ("profile_1", ())
+
+
+def test_requirement_refuses_an_amount_longer_than_a_uint256() -> None:
+    with pytest.raises(PaymentLimitExceededError) as raised:
+        requirement(challenge(amount="1" * 4301))
+    assert raised.value.reason == "asset"
+    with pytest.raises(PaymentLimitExceededError):
+        requirement(challenge(methodDetails={"splits": [{"recipient": "a", "amount": "1" * 79}]}))
+
+
+def test_requirement_reads_zero_padded_amounts_as_the_signer_does() -> None:
+    padded = challenge(
+        amount="0" * 100 + "1000",
+        methodDetails={"splits": [{"recipient": "a", "amount": "0" * 100 + "1"}]},
+    )
+    assert (requirement(padded).amount, requirement(padded).splits[0].amount) == (1000, 1)
+
+
+def test_requirement_refuses_a_padded_amount_the_signer_cannot_parse() -> None:
+    with pytest.raises(PaymentLimitExceededError) as raised:
+        requirement(challenge(amount="0" * 5000 + "1"))
+    assert raised.value.reason == "asset"
+
+
+async def test_transport_skips_an_offer_with_an_unparseable_padded_amount() -> None:
+    method, paid = tempo_client()
+    padded = challenge(id="padded", amount="0" * 5000 + "1")
+    within = challenge(id="within")
+    server = Server(offer(padded, within), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["within"]
+
+
+async def test_transport_skips_an_offer_with_an_oversized_amount() -> None:
+    method, paid = tempo_client()
+    within = challenge(id="within")
+    oversized = challenge(id="oversized", amount="1" * 4301)
+    server = Server(offer(within, oversized), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["within"]
+
+
+async def test_transport_raises_what_authorize_raises() -> None:
+    method, paid = tempo_client()
+
+    def authorize(plan: Plan, context: Context) -> None:
+        raise PaymentExpiredError("refused by the hook")
+
+    server = Server(offer(challenge()))
+    transport = PaymentTransport(methods=[method], inner=server, authorize=authorize)
+    with pytest.raises(PaymentExpiredError, match="refused by the hook"):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    paid.assert_not_awaited()
+
+
+class Stream(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def __aiter__(self):  # noqa: ANN204
+        yield b""
+
+    async def aclose(self) -> None:
+        self.closed = True
