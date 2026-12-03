@@ -603,6 +603,88 @@ class TestSupportedModes:
         assert not method.can_handle_challenge(challenge)
 
     @pytest.mark.parametrize(
+        ("mode", "request_fields", "details"),
+        [
+            (None, {}, {"memo": "0x" + "ab" * 32}),
+            (None, {"externalId": 5}, {}),
+            (None, {}, {"splits": [{"amount": "1", "recipient": RECIPIENT}]}),
+            ("pull", {}, {}),
+        ],
+        ids=["server-memo", "malformed-request", "splits", "pull-client"],
+    )
+    def test_client_skips_a_zone_charge_its_zone_cannot_push(
+        self, mode: Any, request_fields: dict, details: dict
+    ) -> None:
+        from mpp.methods.tempo.client import Zone
+
+        zone = Zone(rpc_url="https://zone.test", chain_id=1_424_310_003)
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, zone=zone, mode=mode)
+        offer = _challenge("1000", zones=True, supportedModes=["push"], feePayer=True)
+        assert (mode == "pull") or method.can_handle_challenge(offer)
+        challenge = _challenge(
+            "1000", zones=True, supportedModes=["push"], feePayer=True, **details
+        )
+        challenge = dataclasses.replace(challenge, request={**challenge.request, **request_fields})
+        assert not method.can_handle_challenge(challenge)
+
+    def test_client_skips_a_zone_whose_chain_id_names_no_zone(self) -> None:
+        from mpp.methods.tempo.client import Zone
+
+        zone = Zone(rpc_url="https://zone.test", chain_id=CHAIN)
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, zone=zone)
+        challenge = _challenge("1000", zones=True, supportedModes=["push"], feePayer=True)
+        assert not method.can_handle_challenge(challenge)
+
+    @pytest.mark.parametrize(
+        ("zone_chain_id", "chain_id", "payable"),
+        [
+            (1_424_310_003, CHAIN, True),
+            (421_700_003, CHAIN, False),
+            (421_700_003, None, True),
+            (1_424_310_003, None, False),
+        ],
+        ids=["challenge-chain", "other-challenge-chain", "default-chain", "other-default-chain"],
+    )
+    def test_client_matches_a_zone_to_the_chain_an_rpc_pinned_client_pays_on(
+        self, zone_chain_id: int, chain_id: int | None, payable: bool
+    ) -> None:
+        from mpp.methods.tempo.client import Zone
+
+        # A custom rpc_url without a chain ID pins a chain only its RPC reports, so the
+        # Zone's parent chain is matched against the challenge's chain, else the default.
+        zone = Zone(rpc_url="https://zone.test", chain_id=zone_chain_id)
+        method = _tempo_method(account=ROOT, rpc_url="https://rpc.test", zone=zone)
+        challenge = _challenge("1000", zones=True, supportedModes=["push"], feePayer=True)
+        if chain_id is None:
+            details = {
+                k: v for k, v in challenge.request["methodDetails"].items() if k != "chainId"
+            }
+            challenge = dataclasses.replace(
+                challenge, request={**challenge.request, "methodDetails": details}
+            )
+        assert method.can_handle_challenge(challenge) is payable
+
+    def test_client_waives_zone_settlement_window_not_for_unreadable_terms(self) -> None:
+        from mpp.methods.tempo.client import Zone
+
+        zone = Zone(rpc_url="https://zone.test", chain_id=1_424_310_003)
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, zone=zone)
+        challenge = _challenge("1000", zones=True, supportedModes=["push"], feePayer=True)
+        opaque: Any = ["not", "a", "mapping"]
+        unreadable = dataclasses.replace(challenge, opaque=opaque)
+        # No kept withdrawal can match terms that can't be read, so only the window counts.
+        assert method.can_handle_challenge(unreadable)
+        assert not method.can_handle_challenge(dataclasses.replace(unreadable, expires=_expires(1)))
+
+    def test_client_pays_a_malformed_amount_by_its_mode(self) -> None:
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, mode="pull")
+        zero = _challenge("0", supportedModes=["push"])
+        assert method.can_handle_challenge(zero)
+        # Only a zero amount is paid with a proof whatever the modes.
+        malformed = dataclasses.replace(zero, request={**zero.request, "amount": "zero"})
+        assert not method.can_handle_challenge(malformed)
+
+    @pytest.mark.parametrize(
         "details",
         [
             {"splits": []},
@@ -620,6 +702,14 @@ class TestSupportedModes:
         with patch.object(method, "_build_tempo_transfer", build), pytest.raises(ValueError):
             await method.create_credential(challenge)
         build.assert_not_awaited()
+
+    def test_charge_input_refuses_more_than_max_splits(self) -> None:
+        split = {"amount": "1", "recipient": RECIPIENT}
+        fields = {"amount": "100", "currency": PATH_USD, "recipient": RECIPIENT}
+        with pytest.raises(ValidationError, match="name at most 10"):
+            ChargeInput.model_validate({**fields, "splits": [split] * 11})
+        wire = ChargeInput.model_validate({**fields, "splits": [split] * 10}).model_dump()
+        assert len(wire["methodDetails"]["splits"]) == 10
 
     def test_a_push_only_route_offers_no_fee_payer(self) -> None:
         wire = ChargeInput(
