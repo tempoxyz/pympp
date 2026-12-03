@@ -483,6 +483,9 @@ class TestFailureResponses:
             ({"Authorization": 'Payment abc, x="\\'}, 1),
             ({"Authorization": 'x="a\\", Payment b", Payment c'}, 1),
             ({"Authorization": 'x="a\\\\", Payment b, Payment c'}, 2),
+            ({"Authorization": 'x="a" Payment b, Payment c'}, 1),
+            ({"Authorization": 'x="a",Payment b, Payment c'}, 2),
+            ({"Authorization": 'Payment "a", ' + '""' * 1_000 + ", Payment b"}, 2),
         ],
     )
     def test_payment_credential_count(self, headers: dict[str, str], count: int) -> None:
@@ -498,6 +501,8 @@ class TestFailureResponses:
             'x="' + '\\"' * 30_000 + '", Payment a',
             'Basic a="' + ", payment x" * 6_000 + '"',
             ", payment" * 7_000,
+            "Payment a, " + '""' * 32_000,
+            "Payment a, " + '""' * 32_000 + ", Payment b",
         ],
     )
     def test_payment_credential_count_stays_small_on_a_large_field(self, value: str) -> None:
