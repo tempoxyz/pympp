@@ -41,7 +41,6 @@ from mpp.errors import (
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
-    PaymentError,
     PaymentMethodUnsupportedError,
     VerificationFailedError,
 )
@@ -426,79 +425,30 @@ class TestChallengeBinding:
         assert method.settled == []
 
 
-class TestHttpsOnly:
-    @pytest.mark.parametrize(
-        ("url", "headers", "allowed"),
-        [
-            ("http://api.example.com/paid", {}, False),
-            ("https://api.example.com/paid", {}, True),
-            ("http://127.0.0.1:8000/paid", {}, True),
-            ("http://localhost/paid", {}, True),
-            ("http://api.example.com/paid", {"X-Forwarded-Proto": "https"}, True),
-            ("https://api.example.com/paid", {"X-Forwarded-Proto": "http"}, False),
-        ],
-    )
-    async def test_server_refuses_plain_http(
-        self, url: str, headers: dict[str, str], allowed: bool
-    ) -> None:
-        method = ContractMethod()
-        server = make_server(method, require_https=True)
-        result = await server.charge(amount="1")(Request("GET", url, headers=headers))
-        assert isinstance(result, PaymentRequired)
-        response = result.challenge
-        if allowed:
-            assert response.status == 402
-            return
-        assert response.status == 400
-        assert response.headers.get("www-authenticate") is None
-        assert json.loads(response.body or b"")["type"] == f"{PROBLEMS}/bad-request"
+class TestClientSpendingOptions:
+    @pytest.mark.parametrize("headroom", [0, -1])
+    async def test_max_payment_bounds_any_method(self, headroom: int) -> None:
+        from mpp.client.spend import AssetLimit
+        from mpp.errors import PaymentLimitExceededError
 
-    async def test_server_mode_follows_the_environment(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("MPP_REQUIRE_HTTPS", "1")
-        assert make_server(ContractMethod()).require_https is True
-        monkeypatch.setenv("MPP_REQUIRE_HTTPS", "0")
-        assert make_server(ContractMethod()).require_https is False
-        assert make_server(ContractMethod(), require_https=True).require_https is True
-
-    @pytest.mark.parametrize("strict_first", [True, False])
-    async def test_composed_route_honors_any_server_requiring_https(
-        self, strict_first: bool
-    ) -> None:
-        first, second = ContractMethod("first"), ContractMethod("second")
-        lax = Mpp(methods=first.server[0], realm="one.example.com", secret_key="one")
-        strict = Mpp(
-            methods=second.server[0],
-            realm="two.example.com",
-            secret_key="two",
-            require_https=True,
-        )
-        handlers = [
-            lax.compose((first.server[0], {"amount": "1"})),
-            strict.compose((second.server[0], {"amount": "2"})),
-        ]
-        if strict_first:
-            handlers.reverse()
-        result = await compose(*handlers)(Request("GET", "http://api.example.com/paid"))
-        assert isinstance(result, PaymentRequired)
-        assert result.challenge.status == 400
-        assert result.challenge.headers.get("www-authenticate") is None
-
-    async def test_client_refuses_to_pay_over_plain_http(self) -> None:
         method = ContractMethod()
         server = make_server(method)
-        transport = PaymentTransport(
-            methods=[method.client],
-            inner=httpx.ASGITransport(app=app({"/paid": server.charge(amount="1")})),
-            require_https=True,
+        application = app({"/paid": server.charge(amount="1")})
+        async with http(application) as c:
+            [issued] = offers(await c.get("/paid"))
+        limit = AssetLimit(
+            network="contract",
+            asset=issued.request["currency"],
+            amount=int(issued.request["amount"]) + headroom,
         )
-        async with httpx.AsyncClient(transport=transport) as client:
-            with pytest.raises(PaymentError, match="HTTPS is required"):
-                await client.get("http://api.example.com/paid")
-            loopback = await client.get("http://127.0.0.1/paid")
-        assert loopback.status_code == 200
-        assert len(method.settled) == 1
+        client, _ = paying(application, ContractMethod(), max_payment=[limit])
+        async with client:
+            if headroom == 0:
+                assert (await client.get("/paid")).status_code == 200
+            else:
+                with pytest.raises(PaymentLimitExceededError):
+                    await client.get("/paid")
+        assert len(method.settled) == (1 if headroom == 0 else 0)
 
 
 class TestSecretRotation:
@@ -573,11 +523,83 @@ class TestFailureResponses:
         async with http(application) as c:
             response = await c.get("/paid", headers={"Authorization": header})
         assert response.status_code == 402
-        assert response.json()["type"] == f"{PROBLEMS}/payment-required"
+        assert response.json()["type"] == f"{PROBLEMS}/malformed-credential"
         assert len(offers(response)) == 1
         [error] = failures(events)
         assert isinstance(error, MalformedCredentialError)
         assert method.settled == []
+
+    @pytest.mark.parametrize("fields", ["both_fields", "comma_joined"])
+    async def test_more_than_one_payment_credential_is_a_bad_request(self, fields: str) -> None:
+        server, method, events, application = await self._paid_route()
+        async with http(application) as c:
+            [issued] = offers(await c.get("/paid"))
+            credential = authorization(issued)["Authorization"]
+            if fields == "both_fields":
+                headers = {"Authorization": credential, "Payment-Authorization": credential}
+            else:
+                headers = {"Authorization": f"{credential}, {credential}"}
+            response = await c.get("/paid", headers=headers)
+        assert response.status_code == 400
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["type"] == f"{PROBLEMS}/bad-request"
+        assert "www-authenticate" not in response.headers
+        assert method.settled == []
+
+    @pytest.mark.parametrize(
+        ("headers", "count"),
+        [
+            ({}, 0),
+            ({"Authorization": "Bearer token"}, 0),
+            ({"Authorization": "Payment abc"}, 1),
+            ({"Authorization": 'Digest realm="a, Payment x", Payment abc'}, 1),
+            ({"Authorization": "payment abc, Payment def"}, 2),
+            ({"Authorization": "Payment abc", "Payment-Authorization": "Payment def"}, 2),
+            ({"Authorization": "Payment " + "A" * 70_000}, 0),
+            ({"Authorization": "Bearer x, Payment abc"}, 1),
+            ({"Authorization": 'Example realm="app", Payment = "extension"'}, 0),
+            ({"Authorization": "Example realm=app, Payment=extension"}, 0),
+            ({"Authorization": 'Payment abc, Payment def"'}, 2),
+            ({"Authorization": 'Payment abc, x="\\'}, 1),
+            ({"Authorization": 'x="a\\", Payment b", Payment c'}, 1),
+            ({"Authorization": 'x="a\\\\", Payment b, Payment c'}, 2),
+            ({"Authorization": 'x="a" Payment b, Payment c'}, 1),
+            ({"Authorization": 'x="a",Payment b, Payment c'}, 2),
+            ({"Authorization": 'Payment "a", ' + '""' * 1_000 + ", Payment b"}, 2),
+        ],
+    )
+    def test_payment_credential_count(self, headers: dict[str, str], count: int) -> None:
+        from mpp.server.verify import (
+            _payment_credential_count,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        assert _payment_credential_count(engine_request(headers).headers) == count
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            'x="' + '\\"' * 30_000 + '", Payment a',
+            'Basic a="' + ", payment x" * 6_000 + '"',
+            ", payment" * 7_000,
+            "Payment a, " + '""' * 32_000,
+            "Payment a, " + '""' * 32_000 + ", Payment b",
+        ],
+    )
+    def test_payment_credential_count_stays_small_on_a_large_field(self, value: str) -> None:
+        import tracemalloc
+
+        from mpp.server.verify import (
+            _payment_credential_count,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        headers = engine_request({"Authorization": value}).headers
+        tracemalloc.start()
+        try:
+            _payment_credential_count(headers)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 1_000_000
 
     async def test_non_payment_authorization_is_a_silent_challenge(self) -> None:
         server, _, events, application = await self._paid_route()
@@ -593,9 +615,34 @@ class TestFailureResponses:
         async with http(application) as c:
             response = await c.get("/paid", headers=authorization(foreign))
         assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/invalid-challenge"
         assert offers(response)[0].method == "contract"
         [error] = failures(events)
         assert isinstance(error, InvalidChallengeError)
+        assert method.settled == []
+
+    async def test_credential_from_another_secret_gets_invalid_challenge(self) -> None:
+        server, method, _, application = await self._paid_route()
+        other = Mpp(methods=ContractMethod().server[0], realm=REALM, secret_key="other-secret")
+        foreign = await issue(other.charge(amount="1"))
+        async with http(application) as c:
+            response = await c.get("/paid", headers=authorization(foreign))
+        assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/invalid-challenge"
+        [retry] = offers(response)
+        assert response.json()["challengeId"] == retry.id
+        assert method.settled == []
+
+    async def test_expired_challenge_gets_payment_expired(self) -> None:
+        method = ContractMethod()
+        server = make_server(method)
+        application = app({"/paid": server.charge(amount="1", expires="2020-01-01T00:00:00Z")})
+        async with http(application) as c:
+            [issued] = offers(await c.get("/paid"))
+            response = await c.get("/paid", headers=authorization(issued))
+        assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/payment-expired"
+        assert len(offers(response)) == 1
         assert method.settled == []
 
     @pytest.mark.parametrize(
