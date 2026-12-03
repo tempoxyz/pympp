@@ -142,7 +142,7 @@ def requirement(challenge: Challenge, *, limit: SpendingOption = "max_payment") 
         return Requirement(
             method=challenge.method,
             intent=challenge.intent,
-            network=request["network"],
+            network=_x402_network(request["network"], limit),
             asset=asset,
             amount=_atomic(request.get("amount"), limit),
             recipient=pay_to if isinstance(pay_to, str) else None,
@@ -185,6 +185,25 @@ def requirement(challenge: Challenge, *, limit: SpendingOption = "max_payment") 
         recipient=recipient,
         splits=splits,
     )
+
+
+def _x402_network(network: str, limit: SpendingOption) -> str:
+    """An x402 offer's network, with an ``eip155:`` chain ID read as the signer reads it.
+
+    The signer parses the reference with ``int()``, so ``eip155:08453`` pays chain 8453: it
+    is checked against the limits for ``eip155:8453``. A reference ``int()`` refuses, or a
+    chain ID below 1, names no chain the signer pays.
+    """
+    prefix, separator, reference = network.partition(":")
+    if prefix != "eip155" or not separator:
+        return network
+    try:
+        chain_id = int(reference)
+    except ValueError:
+        raise PaymentLimitExceededError("asset", limit=limit) from None
+    if chain_id <= 0:
+        raise PaymentLimitExceededError("asset", limit=limit)
+    return f"eip155:{chain_id}"
 
 
 def _asset_key(network: str, asset: str) -> tuple[str, str]:

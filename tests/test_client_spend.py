@@ -82,6 +82,48 @@ def test_x402_requirement_reads_the_offer_fields() -> None:
     )
 
 
+def _x402_offer(network: str) -> X402Challenge:
+    return X402Challenge(
+        id="x402-0",
+        method="evm",
+        intent="charge",
+        request={
+            "scheme": "exact",
+            "network": network,
+            "amount": "1000",
+            "asset": TOKEN,
+            "payTo": "0xpayee",
+        },
+        realm="example.com",
+    )
+
+
+@pytest.mark.parametrize("network", ["eip155:08453", "eip155:+8453", "eip155: 8453"])
+async def test_x402_chain_aliases_meet_the_limit_for_the_chain_the_signer_pays(
+    network: str,
+) -> None:
+    offer = _x402_offer(network)
+    assert requirement(offer).network == "eip155:8453"
+    with pytest.raises(PaymentLimitExceededError) as raised:
+        await check(
+            offer,
+            max_payment=[AssetLimit(network="eip155:8453", asset=TOKEN, amount=999)],
+            authorize=None,
+        )
+    assert raised.value.reason == "amount"
+
+
+@pytest.mark.parametrize("network", ["eip155:0", "eip155:-1", "eip155:base", "eip155:"])
+def test_x402_requirement_refuses_a_network_naming_no_chain(network: str) -> None:
+    with pytest.raises(PaymentLimitExceededError) as raised:
+        requirement(_x402_offer(network))
+    assert raised.value.reason == "asset"
+
+
+def test_x402_requirement_keeps_other_networks() -> None:
+    assert requirement(_x402_offer("solana:mainnet")).network == "solana:mainnet"
+
+
 @pytest.mark.parametrize(
     "request_fields",
     [
