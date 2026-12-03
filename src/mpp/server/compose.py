@@ -561,7 +561,8 @@ class ComposedHandler:
         try:
             return await self._call(request, call)
         except IdentityRejectedError as rejected:
-            if rejected.rejection.stage == "request":
+            # Only a 403 body reads the credential flag, so other codes skip the header scan.
+            if rejected.rejection.stage == "request" and rejected.rejected.code == 403:
                 rejected.credential = _carries_payment_credential(request.headers)
             return PaymentRequired(rejected.response, rejection=rejected.rejection)
 
