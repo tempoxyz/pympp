@@ -531,6 +531,38 @@ class TestSupportedModes:
         method._zone_withdrawals[_zone_withdrawal_key(soon)] = (task, _ZoneSend(challenge=soon))
         assert method.can_handle_challenge(soon)
 
+    def test_client_waives_zone_settlement_window_not_for_another_callers_withdrawal(
+        self,
+    ) -> None:
+        from mpp.methods.tempo import _zone as _zones
+        from mpp.methods.tempo.client import (
+            Zone,
+            _zone_terms,
+            _zone_withdrawal_key,
+            _ZoneSend,
+        )
+
+        zone = Zone(rpc_url="https://zone.test", chain_id=1_424_310_003)
+        zone_id = _zones.id_from_chain_id(1_424_310_003)
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, zone=zone)
+        sponsored = {"zones": True, "supportedModes": ["push"], "feePayer": True}
+        soon = dataclasses.replace(_challenge("1000", **sponsored), expires=_expires(1))
+        earlier = _challenge("1000", **sponsored)
+        awaited = True
+        task: Any = object()
+        method._zone_withdrawals[_zone_withdrawal_key(earlier)] = (
+            task,
+            _ZoneSend(
+                challenge=earlier, terms=_zone_terms(earlier, zone_id), wanted=lambda: awaited
+            ),
+        )
+        # Another caller still awaits it, so creation would refuse to resume it: the
+        # short-lived offer is skipped for one this client can pay.
+        assert not method.can_handle_challenge(soon)
+        # Once nobody awaits it, a retry with the same terms resumes it.
+        awaited = False
+        assert method.can_handle_challenge(soon)
+
     @pytest.mark.parametrize(
         ("zone_chain_id", "zones", "expires"),
         [

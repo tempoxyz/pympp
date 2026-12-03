@@ -151,6 +151,31 @@ async def test_can_offer_filters_normalized_composed_offers_before_challenge_eve
 
 
 @pytest.mark.asyncio
+async def test_can_offer_excludes_an_offer_no_challenge_can_be_issued_for() -> None:
+    memo = {"memo": "0x" + "ab" * 32, "supportedModes": ["push"]}
+
+    def can_offer(request: dict[str, Any]) -> bool:
+        return "memo" not in request.get("methodDetails", {})
+
+    server = create_server(third_party_method("tempo", can_offer=can_offer))
+    handler = server.compose(
+        ("tempo/charge", {"amount": "1.50", "methodDetails": memo}),
+        ("tempo/charge", {"amount": "2.00"}),
+    )
+    result = challenges(await handler(http_request()))
+    assert [issued.request["amount"] for issued in result] == ["200"]
+    paid = await handler(http_request(credential(result[0]).to_authorization()))
+    assert isinstance(paid, PaymentVerified)
+    # Kept, it still can't be issued.
+    kept = create_server(third_party_method("tempo", can_offer=lambda _request: True))
+    with pytest.raises(ValueError):
+        await kept.compose(
+            ("tempo/charge", {"amount": "1.50", "methodDetails": memo}),
+            ("tempo/charge", {"amount": "2.00"}),
+        )(http_request())
+
+
+@pytest.mark.asyncio
 async def test_can_offer_checks_repeated_offers_but_not_direct_handlers_or_redemption() -> None:
     amounts: list[str] = []
 

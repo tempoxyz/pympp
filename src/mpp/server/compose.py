@@ -412,8 +412,14 @@ async def _prepare_offer(
                 RequestContext(request=input, credential=credential, input=request)
             )
         )
-    # As issued, so the credential's echo matches the offer it pays.
-    wire = _canonical_request(method.name, method.intent, method.method.normalize_request(input))
+    wire = method.method.normalize_request(input)
+    try:
+        # As issued, so the credential's echo matches the offer it pays.
+        wire = _canonical_request(method.name, method.intent, wire)
+    except ValueError:
+        # An offer no Challenge can be issued for: can_offer may still exclude it, and
+        # issuing it raises then, so it never stops other offers from being advertised.
+        pass
     scope: dict[str, Any] = request.scope()
     if wire.get("_mppx_scope") is not None:
         scope = {**scope, "custom": wire["_mppx_scope"]}

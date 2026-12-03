@@ -863,7 +863,9 @@ class TempoMethod:
 
         The entries :meth:`_find_zone_withdrawal` may resume: the one for this very
         Challenge, or, with the Zone ID known, one for a Challenge with the same terms that
-        can still be redeemed. A withdrawal for other terms never pays this Challenge.
+        can still be redeemed and that no other caller awaits (or whose late credential
+        makes creation fail closed). A withdrawal for other terms, or one another caller
+        still awaits, never pays this Challenge.
         """
         if _zone_withdrawal_key(challenge) in self._zone_withdrawals:
             return True
@@ -876,6 +878,7 @@ class TempoMethod:
             state.terms == terms
             and state.challenge is not None
             and not _zone_past_redemption(state.challenge.expires)
+            and (state.redeemed_late or challenge.id in state.resumed_by or not state.wanted())
             for _, state in self._zone_withdrawals.values()
         )
 
