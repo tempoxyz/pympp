@@ -179,10 +179,7 @@ async def verify_or_challenge(
         raise ValueError(
             f"Invalid payment method name {method_name!r}: use lowercase letters only (a-z)."
         )
-    request = transform_units(request)
-    if method_name == "tempo" and intent.name == "charge":
-        # Issued and matched alike, so a Challenge never offers push for a server memo.
-        request = dict(_offer_pull_for_server_memo(request))
+    request = _canonical_request(method_name, intent.name, request)
 
     # A direct intent left to fall back to an in-memory replay store would only fail
     # once a Credential arrives, after a payer may have paid on-chain. Refuse before
@@ -419,6 +416,7 @@ def _requests_match(
     stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None,
 ) -> bool:
     """Whether an echoed wire request pays for the route's current one."""
+    echoed, expected = _without_empty_splits(echoed), _without_empty_splits(expected)
     if stable_binding is None:
         return echoed == expected
     if echoed.get("_mppx_scope") != expected.get("_mppx_scope"):
@@ -427,6 +425,21 @@ def _requests_match(
         return dict(stable_binding(echoed)) == dict(stable_binding(expected))
     except Exception:
         return False
+
+
+def _without_empty_splits(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a wire request without an empty ``methodDetails.splits`` list, for matching.
+
+    Charges are issued without an empty list, but a Challenge an earlier release issued
+    still echoes it; both name an unsplit charge, so either matches the other.
+    """
+    details = request.get("methodDetails")
+    if not is_dict(details) or details.get("splits") != []:
+        return dict(request)
+    return {
+        **request,
+        "methodDetails": {key: value for key, value in details.items() if key != "splits"},
+    }
 
 
 def _secret_keys(secret_key: str | Sequence[str]) -> tuple[str, ...]:
@@ -554,6 +567,23 @@ def _create_challenge(
         meta=issued_meta,
         header=header,
     )
+
+
+def _canonical_request(method: str, intent: str, request: dict[str, Any]) -> dict[str, Any]:
+    """Return the request a Challenge is issued with, in base units.
+
+    Composed offers are matched against this same request, so a credential's echo finds
+    the offer it pays.
+    """
+    request = transform_units(request)
+    if method == "tempo" and intent == "charge":
+        # Never a Challenge that offers push for a server memo.
+        request = dict(_offer_pull_for_server_memo(request))
+        # Never a Challenge whose credentials all fail.
+        from mpp.methods.tempo.schemas import issuable_charge_request
+
+        request = issuable_charge_request(request)
+    return request
 
 
 def _offer_pull_for_server_memo(request: Mapping[str, Any]) -> Mapping[str, Any]:

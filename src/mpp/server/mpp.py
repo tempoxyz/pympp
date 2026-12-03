@@ -48,8 +48,10 @@ from mpp.server.verify import (
     _application_meta,
     _authenticate_echo,
     _body_digest_error,
+    _canonical_request,
     _challenge_from_echo,
     _secret_keys,
+    _without_empty_splits,
 )
 from mpp.store import Store
 
@@ -554,7 +556,7 @@ class Mpp:
             payload = method.method.parse_payload(credential.payload)
         except ValidationError as error:
             raise InvalidPayloadError(str(error)) from error
-        input = {**echoed_request, **(method_options or {})}
+        input = {**_without_empty_splits(echoed_request), **(method_options or {})}
         return replace(credential, payload=payload), method, input, challenge
 
     @staticmethod
@@ -762,7 +764,8 @@ async def _expected_request(
         input = await resolve(
             method.resolve_request(RequestContext(request=input, credential=parsed))
         )
-    return method.method.normalize_request(input)
+    # As issued, so a credential's echo matches the request it was issued with.
+    return _canonical_request(method.name, method.intent, method.method.normalize_request(input))
 
 
 def _binding_matches(
@@ -796,8 +799,10 @@ def _route_scope_matches(http_request: Request, echoed: Mapping[str, Any]) -> bo
 
 
 def _comparable(request: Mapping[str, Any]) -> dict[str, Any]:
-    """A wire request without the route scope the engine binds into it."""
-    return {key: value for key, value in request.items() if key != "_mppx_scope"}
+    """A wire request without the route scope the engine binds into it, or an empty split list."""
+    return {
+        key: value for key, value in _without_empty_splits(request).items() if key != "_mppx_scope"
+    }
 
 
 def _custom_scope_matches(expected: Any, echoed: Any, *, wire: bool) -> bool:
