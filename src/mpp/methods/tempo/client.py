@@ -838,7 +838,13 @@ class TempoMethod:
                 zone_id = _zones.id_from_chain_id(zone_chain_id)
             except ValueError:
                 return False
-        if zone_id is not None and not _zones.is_accepted(parsed.zones, zone_id):
+        if zone_id is None:
+            # Until the Zone's chain ID is configured or read, only a challenge that accepts
+            # any Zone is known to accept it: counting an allowlist would commit selection to
+            # an offer that creation then pays on Tempo, in a mode this client can't use.
+            if parsed.zones is not True:
+                return False
+        elif not _zones.is_accepted(parsed.zones, zone_id):
             return False
         parent_chain_id = zone.parent_chain_id
         if parent_chain_id is None and zone_chain_id is not None:
