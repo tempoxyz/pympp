@@ -515,6 +515,18 @@ async def test_custom_tempo_offers_match_the_request_they_are_issued_with() -> N
 
 
 @pytest.mark.asyncio
+async def test_custom_tempo_credentials_settle_against_route_input() -> None:
+    method = EmptySplitsMethod("tempo")
+    server = Mpp(methods=method.server, realm="api.example.com", secret_key="shared-secret")
+    configured = server.compose(("tempo/charge", {"amount": "2.00"}))
+    issued = challenges(await configured(http_request()))[0]
+    assert issued.request["methodDetails"] == {}
+    receipt = await server.broadcast_credential(credential(issued), request={"amount": "2.00"})
+    assert receipt.status == "success"
+    assert method.settlements == 1
+
+
+@pytest.mark.asyncio
 async def test_stable_binding_offers_prefer_the_signed_offer_then_the_first() -> None:
     method = MockMethod("session", intent="session")
     verified: list[dict[str, Any]] = []

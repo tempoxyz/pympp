@@ -48,6 +48,7 @@ from mpp.server.verify import (
     _application_meta,
     _authenticate_echo,
     _body_digest_error,
+    _canonical_request,
     _challenge_from_echo,
 )
 from mpp.store import Store
@@ -737,7 +738,8 @@ async def _expected_request(
         input = await resolve(
             method.resolve_request(RequestContext(request=input, credential=parsed))
         )
-    return method.method.normalize_request(input)
+    # As issued, so a credential's echo matches the request it was issued with.
+    return _canonical_request(method.name, method.intent, method.method.normalize_request(input))
 
 
 def _binding_matches(
