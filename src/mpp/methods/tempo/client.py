@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio  # httpx depends on it
 import rfc8785
 
 from mpp import Challenge, Credential
@@ -830,9 +831,10 @@ class TempoMethod:
         Zone offer names no chain while the Zone's parent chain is known. Otherwise
         selection makes no RPC call, as mppx does.
 
-        The read is bounded by a short timeout. A failed read leaves the chain unread:
-        selection then counts it as unknown, paying reads it again, and selections within
-        the next ``_SELECTION_CHAIN_RETRY`` seconds don't read it.
+        The whole read is bounded by a short deadline, on asyncio and trio alike. A failed
+        or timed-out read leaves the chain unread: selection then counts it as unknown,
+        paying reads it again, and selections within the next ``_SELECTION_CHAIN_RETRY``
+        seconds don't read it.
 
         It reads without the asyncio lock :meth:`_get_chain_id` holds, so selection runs
         on any event loop (trio too); concurrent selections may read the chain twice.
@@ -848,16 +850,18 @@ class TempoMethod:
         if failed_at is not None and time.monotonic() - failed_at < _SELECTION_CHAIN_RETRY:
             return
         try:
-            chain_id = int(
-                await _rpc_call(
-                    rpc_url,
-                    "eth_chainId",
-                    [],
-                    timeout=_SELECTION_CHAIN_READ_TIMEOUT,
-                    **self._rpc,
-                ),
-                16,
-            )
+            # One deadline for the whole read, not only for each phase of the request.
+            with anyio.fail_after(_SELECTION_CHAIN_READ_TIMEOUT):
+                chain_id = int(
+                    await _rpc_call(
+                        rpc_url,
+                        "eth_chainId",
+                        [],
+                        timeout=_SELECTION_CHAIN_READ_TIMEOUT,
+                        **self._rpc,
+                    ),
+                    16,
+                )
         except Exception:
             self._rpc_chain_read_failed_at = time.monotonic()
             return
@@ -3097,14 +3101,20 @@ def _resolve_currencies(currencies: Sequence[str]) -> tuple[str, ...]:
 
 
 def _challenge_chain_id(request: dict[str, Any]) -> int | None:
-    """Return the challenge's numeric ``methodDetails.chainId``, ignoring other values."""
+    """Return the challenge's numeric ``methodDetails.chainId``, ignoring other values.
+
+    A value that is not a finite integer (such as ``1.5``, or ``1e309``, which JSON reads
+    as infinity) is ignored like any other non-numeric value, rather than raising.
+    """
     method_details = request.get("methodDetails")
     chain_id = method_details.get("chainId") if is_dict(method_details) else None
     if chain_id is None:
         return None
+    if isinstance(chain_id, float) and not chain_id.is_integer():
+        return None
     try:
         return int(chain_id)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

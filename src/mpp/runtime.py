@@ -208,12 +208,20 @@ class PaymentRuntime:
         self,
         challenges: Sequence[Challenge],
         order: OrderChallenges | None = None,
+        *,
+        prepare: bool = True,
     ) -> list[ChallengeCandidate]:
         """Return the payable candidates in preference order, applying an ``order`` hook.
 
-        Methods offered a challenge first run their ``prepare_selection`` hook.
+        Methods offered a challenge first run their ``prepare_selection`` hook, unless
+        ``prepare`` is ``False``: a caller that will not pay (such as for an origin it does
+        not allow) selects without the hooks, which may make network calls.
         """
-        offered = {(challenge.method, challenge.intent) for challenge in challenges}
+        offered = (
+            {(challenge.method, challenge.intent) for challenge in challenges}
+            if prepare
+            else set[tuple[str, str]]()
+        )
         for method in self.methods:
             # One at a time rather than with asyncio.gather, so selection runs on any
             # event loop (trio too); the hooks are cheap and cache what they read.

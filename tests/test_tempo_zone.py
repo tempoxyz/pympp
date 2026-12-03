@@ -1002,6 +1002,93 @@ class TestClientZoneSelection:
         assert l1_calls == ["eth_chainId"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("chain_id", [float("inf"), float("nan"), 1.5, "1e309"])
+    async def test_selection_ignores_a_chain_id_that_is_not_a_finite_integer(
+        self, chain_id: Any
+    ) -> None:
+        from mpp.runtime import PaymentRuntime
+
+        l1_calls: list[str] = []
+        method = _tempo_method(
+            account=PAYER,
+            currency=CURRENCY,
+            rpc_url="https://tempo.test",
+            zone=used_zone(421_700_003),
+            http_client=rpc_client(lambda name, params: hex(MODERATO), l1_calls),
+        )
+        offer = await self.chainless_zone_offer()
+        # JSON reads a chainId of 1e309 as infinity.
+        assert json.loads('{"chainId": 1e309}')["chainId"] == float("inf")
+        details = {**offer.request["methodDetails"], "chainId": chain_id}
+        zone_offer = replace(offer, request={**offer.request, "methodDetails": details})
+        payable, _ = await issue(setup(), amount="0")
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+        # The chainId is ignored, as a non-numeric one is: selection reads the RPC pin,
+        # finds the Zone settles on another chain, and picks the payable sibling.
+        candidates = await runtime.order_challenges([zone_offer, payable])
+        assert [candidate.challenge for candidate in candidates] == [payable]
+        assert l1_calls == ["eth_chainId"]
+
+    @staticmethod
+    def stalled_rpc_method(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> Any:
+        """A client whose RPC pin never answers, with a short selection deadline."""
+        import anyio
+
+        async def stalled(url: str, method_name: str, params: list[Any], **kwargs: Any) -> Any:
+            calls.append(method_name)
+            await anyio.sleep(30)
+
+        monkeypatch.setattr(tempo_client, "_rpc_call", stalled)
+        monkeypatch.setattr(tempo_client, "_SELECTION_CHAIN_READ_TIMEOUT", 0.05)
+        return _tempo_method(
+            account=PAYER,
+            currency=CURRENCY,
+            rpc_url="https://tempo.test",
+            zone=used_zone(421_700_003),
+            http_client=rpc_client(lambda name, params: hex(MODERATO)),
+        )
+
+    @pytest.mark.asyncio
+    async def test_selection_bounds_the_whole_rpc_pin_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mpp.runtime import PaymentRuntime
+
+        calls: list[str] = []
+        method = self.stalled_rpc_method(monkeypatch, calls)
+        zone_offer = await self.chainless_zone_offer()
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+        started = time.monotonic()
+        candidates = await runtime.order_challenges([zone_offer])
+        assert time.monotonic() - started < 5
+        # A timed-out read counts as a failed one: the offer is counted, and the next
+        # selection does not read again.
+        assert [candidate.challenge for candidate in candidates] == [zone_offer]
+        await runtime.order_challenges([zone_offer])
+        assert calls == ["eth_chainId"]
+
+    def test_selection_bounds_the_whole_rpc_pin_read_under_trio(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import anyio
+
+        from mpp.runtime import PaymentRuntime
+
+        calls: list[str] = []
+        method = self.stalled_rpc_method(monkeypatch, calls)
+        zone_offer = asyncio.run(self.chainless_zone_offer())
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+
+        async def select() -> list[Challenge]:
+            candidates = await runtime.order_challenges([zone_offer])
+            return [candidate.challenge for candidate in candidates]
+
+        started = time.monotonic()
+        assert anyio.run(select, backend="trio") == [zone_offer]
+        assert time.monotonic() - started < 5
+        assert calls == ["eth_chainId"]
+
+    @pytest.mark.asyncio
     async def test_refuses_a_tempo_rpc_on_another_chain_before_withdrawing(self) -> None:
         zone_calls: list[str] = []
         l1_calls: list[str] = []

@@ -463,8 +463,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     except X402FormatError as error:
                         parse_error = parse_error or error
 
+                # A disallowed origin is refused below; select without the methods'
+                # selection hooks, so its 402 makes no further network call.
+                origin_allowed = (
+                    self._allowed_origins is None or current_origin in self._allowed_origins
+                )
                 candidates = await self._runtime.order_challenges(
-                    challenges, self._order_challenges
+                    challenges, self._order_challenges, prepare=origin_allowed
                 )
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
@@ -489,10 +494,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     raise error from parse_error
                 challenge, matched_method = candidates[0].challenge, candidates[0].method
 
-                if (
-                    self._allowed_origins is not None
-                    and current_origin not in self._allowed_origins
-                ):
+                if not origin_allowed:
                     error = PaymentError("Payment origin is not allowed")
                     await self._events.emit(
                         PAYMENT_FAILED,

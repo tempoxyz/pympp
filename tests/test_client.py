@@ -1,6 +1,7 @@
 """Tests for client-side transport."""
 
 import asyncio
+import dataclasses
 import gzip
 import random
 from collections.abc import Callable, Sequence
@@ -2577,3 +2578,31 @@ async def test_payment_methods_refuse_legacy_unicode_escaped_challenge() -> None
     tempo_challenge = Challenge.from_www_authenticate(_legacy_header("caf\\u2014.example.com"))
     with pytest.raises(LegacyUnicodeEscapedChallengeError):
         await _tempo_method().create_credential(tempo_challenge)
+
+
+async def test_disallowed_origin_skips_selection_hooks():
+    """A 402 from an origin the client does not allow runs no method's selection hook."""
+    method = MockMethod()
+    prepared: list[Sequence[Challenge]] = []
+
+    async def prepare_selection(challenges: Sequence[Challenge]) -> None:
+        prepared.append(challenges)
+
+    client_method = dataclasses.replace(method.client, prepare_selection=prepare_selection)
+    challenge = Challenge(
+        id="offer", realm="api.test", method="tempo", intent="charge", request={"amount": "1"}
+    )
+    responses = [
+        httpx.Response(402, headers={"WWW-Authenticate": challenge.to_www_authenticate("api.test")})
+        for _ in range(2)
+    ]
+    inner = MockTransport([*responses, httpx.Response(200)])
+    transport = PaymentTransport(
+        methods=[client_method], inner=inner, allowed_origins=["https://api.test"]
+    )
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(PaymentError, match="origin is not allowed"):
+            await client.get("https://other.test/")
+        assert prepared == []
+        assert (await client.get("https://api.test/")).status_code == 200
+    assert len(prepared) == 1
