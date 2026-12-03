@@ -373,10 +373,10 @@ async def test_echoed_request_too_deep_to_canonicalize_reports_failure(
     issued = challenge(await server.charge()(http_request()))
     credential = Credential(challenge=issued.to_echo(), payload={"token": "valid"})
 
-    def too_deep(**kwargs: Any) -> str:
+    def too_deep(**kwargs: Any) -> bytes:
         raise RecursionError
 
-    monkeypatch.setattr(verify, "generate_challenge_id", too_deep)
+    monkeypatch.setattr(verify, "_challenge_input", too_deep)
     failures: list[Exception] = []
     server.on_payment_failed(lambda payload: failures.append(payload["error"]))
 

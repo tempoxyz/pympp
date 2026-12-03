@@ -238,7 +238,7 @@ class _Offer:
         if credential.challenge.realm != self.server.realm:
             return False
         try:
-            _authenticate_echo(credential, secret_key=self.server.secret_key)
+            _authenticate_echo(credential, secret_key=self.server.secret_keys)
         except (InvalidChallengeError, MalformedCredentialError):
             return False
         return True
@@ -290,7 +290,7 @@ class _PreparedOffer:
             intent=self.intent,
             request=self.request,
             realm=server.realm,
-            secret_key=server.secret_key,
+            secret_key=server.secret_keys,
             method=self.offer.method.name,
             description=self.offer.options.get("description"),
             meta=self.offer.meta,
@@ -315,19 +315,19 @@ class _PayerMatch:
     vetted: str | None = None
 
     def before_broadcast(self, validation: Validation) -> None:
-        self._match(validation.payer)
+        self._match(validation.payer, settled=False)
 
     def after_settle(self, receipt: Receipt) -> None:
-        self._match(receipt.payer)
+        self._match(receipt.payer, settled=True)
 
-    def _match(self, payer: str | None) -> None:
+    def _match(self, payer: str | None, *, settled: bool) -> None:
         # A method that cannot say who paid cannot prove it was the vetted account.
         if not self.vetted:
             return
         if not payer:
-            raise IdentityRejectedError("payment", PAYER_UNKNOWN)
+            raise IdentityRejectedError("payment", PAYER_UNKNOWN, settled=settled)
         if payer.lower() != self.vetted.lower():
-            raise IdentityRejectedError("payment", PAYER_MISMATCH)
+            raise IdentityRejectedError("payment", PAYER_MISMATCH, settled=settled)
 
 
 _PaymentGate: TypeAlias = Callable[[Credential, Challenge], Awaitable[_PayerMatch]]
@@ -649,6 +649,7 @@ class ComposedHandler:
                         credential=credential,
                         realm=offer.server.realm,
                         secret_key=offer.server.secret_key,
+                        secret_keys=offer.server.secret_keys,
                         expires=_offer_expires(offer),
                         header=offer.server.credential_header,
                     )
