@@ -1135,6 +1135,34 @@ class TestPaymentTransport:
         assert len(inner.requests) == 2
 
     @pytest.mark.asyncio
+    async def test_head_pays_the_charge_after_a_zero_amount_proof(self) -> None:
+        proof = Challenge(id="proof-id", method="tempo", intent="charge", request={"amount": "0"})
+        charge = Challenge(
+            id="charge-id", method="tempo", intent="charge", request={"amount": "100"}
+        )
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": proof.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402, headers={"www-authenticate": charge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(200),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(
+            httpx.Request("HEAD", "https://example.com")
+        )
+
+        assert response.status_code == 200
+        assert method.create_credential.await_count == 2
+        assert len(inner.requests) == 3
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "headers",
         [
