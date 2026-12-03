@@ -819,15 +819,20 @@ class TempoMethod:
         Awaited before challenge selection, so :meth:`can_handle_challenge` checks the
         offers against the pinned chain rather than an unread one. A failed read leaves
         it unread: selection then counts it as unknown, and paying reads it again.
+
+        It reads without the asyncio lock :meth:`_get_chain_id` holds, so selection runs
+        on any event loop (trio too); concurrent selections may read the chain twice.
         """
         if not (self._rpc_url_explicit and not self._chain_id_explicit):
             return
-        if self.rpc_url in self._cached_chain_ids:
+        rpc_url = self.rpc_url
+        if rpc_url in self._cached_chain_ids:
             return
         try:
-            await self._get_chain_id(self.rpc_url)
+            chain_id = int(await _rpc_call(rpc_url, "eth_chainId", [], **self._rpc), 16)
         except Exception:
             return
+        self._cached_chain_ids.setdefault(rpc_url, chain_id)
 
     def _zone_may_pay(self, challenge: Challenge) -> bool:
         """Whether the configured Zone may pay a challenge, read without I/O.

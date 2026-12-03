@@ -214,13 +214,11 @@ class PaymentRuntime:
         Methods offered a challenge first run their ``prepare_selection`` hook.
         """
         offered = {(challenge.method, challenge.intent) for challenge in challenges}
-        preparing = [
-            method.prepare_selection(challenges)
-            for method in self.methods
-            if method.prepare_selection is not None and (method.name, method.intent) in offered
-        ]
-        if preparing:
-            await asyncio.gather(*preparing)
+        for method in self.methods:
+            # One at a time rather than with asyncio.gather, so selection runs on any
+            # event loop (trio too); the hooks are cheap and cache what they read.
+            if method.prepare_selection is not None and (method.name, method.intent) in offered:
+                await method.prepare_selection(challenges)
         candidates = self.challenge_candidates(challenges)
         if order is None:
             return candidates

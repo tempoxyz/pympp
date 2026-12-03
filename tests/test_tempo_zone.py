@@ -862,6 +862,37 @@ class TestClientZoneSelection:
         assert credential.payload["type"] == "proof"
         assert zone_calls == []
 
+    def test_selection_reads_an_rpc_pin_under_trio(self) -> None:
+        import anyio
+
+        from mpp.runtime import PaymentRuntime
+
+        l1_calls: list[str] = []
+        method = _tempo_method(
+            account=PAYER,
+            currency=CURRENCY,
+            rpc_url="https://tempo.test",
+            zone=used_zone(421_700_003),
+            http_client=rpc_client(
+                lambda name, params: hex(MODERATO) if name == "eth_chainId" else None, l1_calls
+            ),
+        )
+
+        async def offers() -> tuple[Challenge, Challenge]:
+            payable, _ = await issue(setup(), amount="0")
+            return await self.chainless_zone_offer(), payable
+
+        zone_offer, payable = asyncio.run(offers())
+        runtime = PaymentRuntime([tempo_client._client_method(method)])
+
+        async def select() -> list[Challenge]:
+            candidates = await runtime.order_challenges([zone_offer, payable])
+            return [candidate.challenge for candidate in candidates]
+
+        # The selection hooks run without an asyncio event loop.
+        assert anyio.run(select, backend="trio") == [payable]
+        assert l1_calls == ["eth_chainId"]
+
     @pytest.mark.asyncio
     async def test_a_payment_client_pays_a_zone_on_its_rpc_chain_from_a_cold_pin(
         self,
