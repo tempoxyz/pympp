@@ -425,6 +425,32 @@ class TestChallengeBinding:
         assert method.settled == []
 
 
+class TestClientSpendingOptions:
+    @pytest.mark.parametrize("headroom", [0, -1])
+    async def test_max_payment_bounds_any_method(self, headroom: int) -> None:
+        from mpp.client.spend import AssetLimit
+        from mpp.errors import PaymentLimitExceededError
+
+        method = ContractMethod()
+        server = make_server(method)
+        application = app({"/paid": server.charge(amount="1")})
+        async with http(application) as c:
+            [issued] = offers(await c.get("/paid"))
+        limit = AssetLimit(
+            network="contract",
+            asset=issued.request["currency"],
+            amount=int(issued.request["amount"]) + headroom,
+        )
+        client, _ = paying(application, ContractMethod(), max_payment=[limit])
+        async with client:
+            if headroom == 0:
+                assert (await client.get("/paid")).status_code == 200
+            else:
+                with pytest.raises(PaymentLimitExceededError):
+                    await client.get("/paid")
+        assert len(method.settled) == (1 if headroom == 0 else 0)
+
+
 class TestSecretRotation:
     async def test_a_rotated_server_accepts_challenges_issued_under_the_previous_secret(
         self,

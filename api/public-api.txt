@@ -121,9 +121,36 @@ module mpp.client
     PaymentTransport -> mpp.client.transport.PaymentTransport
     WILDCARD_EVENT = <PaymentEventName.WILDCARD: '*'>
 
+module mpp.client.spend
+    class AssetLimit
+        @dataclass(frozen=True, slots=True)
+        field network: str
+        field asset: str
+        field amount: int
+    Authorize = collections.abc.Callable[[mpp.client.spend.Plan, mpp.client.spend.Context], collections.abc.Awaitable[None] | None]
+    class Context
+        @dataclass(frozen=True, slots=True)
+        field challenge: Challenge
+    class Plan
+        @dataclass(frozen=True, slots=True)
+        field requirement: Requirement
+    class Requirement
+        @dataclass(frozen=True, slots=True)
+        field method: str
+        field intent: str
+        field network: str
+        field asset: str
+        field amount: int
+        field recipient: str | None = None
+        field splits: tuple[Split, ...] = ()
+    class Split
+        @dataclass(frozen=True, slots=True)
+        field recipient: str
+        field amount: int
+
 module mpp.client.transport
     class PaymentTransport(httpx.AsyncBaseTransport)
-        def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, inner: httpx.AsyncBaseTransport | None = None, events: EventDispatcher | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None) -> None
+        def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, inner: httpx.AsyncBaseTransport | None = None, events: EventDispatcher | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None) -> None
         async def aclose(self) -> None
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response
         def on(self, name: str, handler: EventHandler) -> Unsubscribe
@@ -132,7 +159,7 @@ module mpp.client.transport
         def on_payment_failed(self, handler: EventHandler) -> Unsubscribe
         def on_payment_response(self, handler: EventHandler) -> Unsubscribe
     class Mpp
-        def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None) -> None
+        def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None) -> None
         async def aclose(self) -> None
         def client(self, **kwargs: Any) -> httpx.AsyncClient
         async def fetch(self, url: str | httpx.URL, *, method: str = 'GET', **kwargs: Any) -> httpx.Response
@@ -275,6 +302,10 @@ module mpp.errors
         status = 402
         title = 'Insufficient Balance'
         type = 'https://paymentauth.org/problems/session/insufficient-balance'
+    class PaymentLimitExceededError(Exception)
+        reason: str
+        limit: str
+        def __init__(self, reason: str, *, limit: str = 'max_payment') -> None
     class SpendingLimitExceededError(Exception)
         account: str
         access_key: str | None
