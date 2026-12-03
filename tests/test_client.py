@@ -4,6 +4,7 @@ import asyncio
 import gzip
 import json
 import random
+import zlib
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import cast
@@ -91,6 +92,18 @@ class MockTransport(httpx.AsyncBaseTransport):
         if isinstance(response, Exception):
             raise response
         return response
+
+    async def aclose(self) -> None:
+        pass
+
+
+class ChunkedStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
 
     async def aclose(self) -> None:
         pass
@@ -1133,6 +1146,122 @@ class TestPaymentTransport:
         assert response.status_code == 402
         assert method.create_credential.await_count == 1
         assert len(inner.requests) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("content", "encoding", "payments"),
+        [
+            # A large problem body can't be classified within the bound: final, and whole.
+            (
+                json.dumps({"type": "about:blank", "detail": "x" * 70 * 1024}).encode(),
+                None,
+                1,
+            ),
+            # A compressed body that expands past the bound is not fully decoded.
+            (
+                gzip.compress(json.dumps({"type": "about:blank", "detail": "x" * 2**22}).encode()),
+                "gzip",
+                1,
+            ),
+            (gzip.compress(b'{"type": "about:blank"}'), "gzip", 2),
+            (gzip.compress(b'{"type": "about:blank"}'), "br", 1),
+            (zlib.compress(b'{"type": "about:blank"}')[2:-4], "deflate", 2),
+            (b"not gzip", "gzip", 1),
+            (
+                gzip.compress(
+                    json.dumps(
+                        {"type": "https://paymentauth.org/problems/invalid-challenge"}
+                    ).encode()
+                ),
+                "gzip",
+                1,
+            ),
+        ],
+        ids=[
+            "large",
+            "gzip-bomb",
+            "gzip-payable",
+            "unsupported-encoding",
+            "raw-deflate",
+            "corrupt-gzip",
+            "gzip-replay",
+        ],
+    )
+    async def test_classifies_a_problem_body_within_its_bound(
+        self, content: bytes, encoding: str | None, payments: int
+    ) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        headers = {
+            "www-authenticate": fresh.to_www_authenticate("example.com"),
+            "content-type": "application/problem+json",
+        }
+        if encoding is not None:
+            headers["content-encoding"] = encoding
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers=headers,
+                    # Streamed in chunks, as a live response is, so peeking must keep the rest.
+                    stream=ChunkedStream(
+                        [content[i : i + 4096] for i in range(0, len(content), 4096)]
+                    ),
+                ),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert method.create_credential.await_count == payments
+        if payments == 1:
+            assert response.status_code == 402
+            if encoding is None:
+                assert await response.aread() == content
+            assert response.extensions.get("mpp.body_truncated") is None
+
+    @pytest.mark.asyncio
+    async def test_a_slow_problem_body_is_final(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("mpp.client.transport._ERROR_BODY_TIMEOUT", 0.05)
+
+        class SlowBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"type": '
+                await asyncio.sleep(5)
+                yield b'"about:blank"}'
+
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers={
+                        "www-authenticate": fresh.to_www_authenticate("example.com"),
+                        "content-type": "application/problem+json",
+                    },
+                    stream=SlowBody(),
+                ),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 402
+        assert method.create_credential.await_count == 1
+        assert response.extensions.get("mpp.body_truncated") is True
+        assert await response.aread() == b'{"type": '
 
     @pytest.mark.asyncio
     async def test_head_pays_the_charge_after_a_zero_amount_proof(self) -> None:

@@ -16,6 +16,7 @@ import asyncio
 import functools
 import inspect
 import json
+import zlib
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
@@ -80,7 +81,7 @@ from mpp.x402._types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     from mpp.identity import HeaderPairs, Prover
 
@@ -233,16 +234,95 @@ def _has_payment_credential(headers: httpx.Headers) -> bool:
     return count_payment_credentials(headers.get(AUTHORIZATION_HEADER, "")) > 0
 
 
+class _PrefixedStream(httpx.AsyncByteStream):
+    """A response stream whose first bytes were already read: replays them, then the rest."""
+
+    def __init__(
+        self, prefix: bytes, rest: AsyncIterator[bytes], original: httpx.AsyncByteStream
+    ) -> None:
+        self._prefix = prefix
+        self._rest = rest
+        self._original = original
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._prefix:
+            yield self._prefix
+        async for chunk in self._rest:
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._original.aclose()
+
+
+async def _peek_problem_body(response: httpx.Response) -> bytes | None:
+    """Read a 402's raw body up to 64 KiB without consuming it for the caller.
+
+    Returns the raw (still encoded) body when it is complete within the bound, else
+    ``None``. A larger body stays whole for the caller; one still arriving after 2 seconds
+    is cut as ``_buffer_error_body`` cuts it.
+    """
+    stream = response.stream
+    if not isinstance(stream, httpx.AsyncByteStream):
+        return None
+    chunks = stream.__aiter__()
+    body = bytearray()
+    try:
+        async with asyncio.timeout(_ERROR_BODY_TIMEOUT):
+            while len(body) <= _MAX_BUFFERED_ERROR_BODY:
+                try:
+                    body += await chunks.__anext__()
+                except StopAsyncIteration:
+                    response.stream = httpx.ByteStream(bytes(body))
+                    with suppress(Exception):
+                        await stream.aclose()
+                    return bytes(body)
+    except TimeoutError:
+        with suppress(Exception):
+            await stream.aclose()
+        if response.headers.pop("content-encoding", "identity").lower() != "identity":
+            body.clear()
+        response.headers.pop("content-length", None)
+        response.extensions = {**response.extensions, _BODY_TRUNCATED_EXTENSION: True}
+        response.stream = httpx.ByteStream(bytes(body))
+        return None
+    response.stream = _PrefixedStream(bytes(body), chunks, stream)
+    return None
+
+
+def _decode_problem_body(raw: bytes, encoding: str) -> bytes | None:
+    """Decode a problem body to at most 64 KiB, or ``None`` when it is larger or its
+    encoding is not identity, gzip or deflate."""
+    encoding = encoding.strip().lower()
+    if encoding in ("", "identity"):
+        return raw
+    if encoding in ("gzip", "x-gzip"):
+        wbits = [16 + zlib.MAX_WBITS]
+    elif encoding == "deflate":
+        wbits = [zlib.MAX_WBITS, -zlib.MAX_WBITS]
+    else:
+        return None
+    for bits in wbits:
+        decoder = zlib.decompressobj(bits)
+        try:
+            decoded = decoder.decompress(raw, _MAX_BUFFERED_ERROR_BODY + 1)
+        except zlib.error:
+            continue
+        if len(decoded) > _MAX_BUFFERED_ERROR_BODY or decoder.unconsumed_tail:
+            return None
+        return decoded
+    return None
+
+
 async def _is_invalid_challenge(
     response: httpx.Response, method: str, sent_challenge: Challenge
 ) -> bool:
     """Whether a 402 carries an ``invalid-challenge`` problem, such as a replayed
-    credential's. Its body is buffered and stays readable for the caller.
+    credential's. Its body stays readable for the caller.
 
-    A 402 to a HEAD request has no body, and a problem body that can't be read can't rule a
-    replay out: both count as invalid-challenge, so a credential that may have settled is
-    never paid again. A zero-amount Tempo proof settles nothing, so a HEAD 402 answering one
-    is paid as the next round.
+    A 402 to a HEAD request has no body, and a problem body that can't be read within
+    64 KiB can't rule a replay out: both count as invalid-challenge, so a credential that may
+    have settled is never paid again. A zero-amount Tempo proof settles nothing, so a HEAD
+    402 answering one is paid as the next round.
     """
     if method.upper() == "HEAD":
         return not _is_zero_tempo_charge(sent_challenge)
@@ -250,8 +330,13 @@ async def _is_invalid_challenge(
     if "application/problem+json" not in content_type:
         return False
     try:
-        await _buffer_error_body(response)
-        problem = json.loads(await response.aread())
+        raw = await _peek_problem_body(response)
+        if raw is None:
+            return True
+        decoded = _decode_problem_body(raw, response.headers.get("content-encoding", ""))
+        if decoded is None:
+            return True
+        problem = json.loads(decoded)
     except Exception:
         return True
     return not is_dict(problem) or problem.get("type") == InvalidChallengeError.type
