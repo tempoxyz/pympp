@@ -19,12 +19,10 @@ Behaviour already pinned elsewhere is not repeated here:
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, cast
 
@@ -427,57 +425,58 @@ class TestChallengeBinding:
         assert method.settled == []
 
 
-class TestDigestRouteOption:
-    def _route(self) -> tuple[ContractMethod, Starlette]:
+class TestSecretRotation:
+    async def test_a_rotated_server_accepts_challenges_issued_under_the_previous_secret(
+        self,
+    ) -> None:
         method = ContractMethod()
-        server = make_server(method)
-        return method, app({"/upload": server.charge(amount="1", digest=True)})
+        before = Mpp(methods=method.server[0], realm=REALM, secret_key="old-secret")
+        issued = await issue(before.charge(amount="1"))
+        after = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret", "old-secret"])
+        assert after.secret_key == "new-secret"
+        assert after.secret_keys == ("new-secret", "old-secret")
+        result = await after.charge(amount="1")(engine_request(authorization(issued)))
+        assert isinstance(result, PaymentVerified)
+        fresh = await issue(after.charge(amount="1"))
+        assert fresh.verify("new-secret", REALM)
+        assert not fresh.verify("old-secret", REALM)
 
-    async def test_a_challenge_binds_the_request_body(self) -> None:
-        _, application = self._route()
-        async with http(application) as c:
-            [issued] = offers(await c.post("/upload", content=b"hello"))
-            [bodiless] = offers(await c.get("/upload"))
-        expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256=:{expected}:"
-        assert bodiless.digest is None
+    async def test_a_secret_dropped_from_the_rotation_no_longer_verifies(self) -> None:
+        method = ContractMethod()
+        before = Mpp(methods=method.server[0], realm=REALM, secret_key="old-secret")
+        issued = await issue(before.charge(amount="1"))
+        after = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret"])
+        result = await after.charge(amount="1")(engine_request(authorization(issued)))
+        assert not isinstance(result, PaymentVerified)
+        assert method.settled == []
 
-    async def test_a_credential_pays_only_with_the_body_it_binds(self) -> None:
-        method, application = self._route()
-        async with http(application) as c:
-            [issued] = offers(await c.post("/upload", content=b"hello"))
-            tampered = await c.post("/upload", content=b"tampered", headers=authorization(issued))
-            paid = await c.post("/upload", content=b"hello", headers=authorization(issued))
-        assert tampered.status_code == 402
-        assert paid.status_code == 200
-        assert len(method.settled) == 1
+    @pytest.mark.parametrize(
+        "secret_key",
+        [
+            [],
+            ["new-secret", ""],
+            ["new-secret", "  "],
+            ["new-secret", "\ud800"],
+            {"current": "new-secret", "previous": "old-secret"},
+        ],
+        ids=["empty", "empty-key", "blank-key", "non-utf8-key", "mapping"],
+    )
+    def test_an_unusable_rotation_is_refused(self, secret_key: Any) -> None:
+        with pytest.raises(ValueError, match="secret_key"):
+            Mpp(methods=ContractMethod().server[0], realm=REALM, secret_key=secret_key)
 
-    async def test_the_unpadded_and_colonless_forms_also_verify(self) -> None:
-        from mpp import _body_digest  # pyright: ignore[reportPrivateUsage]
-
-        encoded = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        for form in (
-            f"sha-256={encoded}",
-            f"sha-256=:{encoded}:",
-            f"sha-256=:{encoded.rstrip('=')}:",
-        ):
-            assert _body_digest.verify(form, b"hello")
-        assert not _body_digest.verify(f"sha-256=:{encoded}:", b"tampered")
-
-    def test_a_method_that_takes_digest_input_keeps_it(self) -> None:
-        from mpp.server.mpp import _digest_option  # pyright: ignore[reportPrivateUsage]
-
-        [plain] = ContractMethod().server
-        takes_digest = replace(plain, defaults={**(plain.defaults or {}), "digest": True})
-        assert _digest_option({"digest": False}, [takes_digest]) == {"digest": False}
-        assert "body" not in _digest_option({"digest": True}, [takes_digest])
-        assert _digest_option({"digest": False}, [plain]) == {}
-        assert callable(_digest_option({"digest": True}, [plain])["body"])
-
-    def test_digest_and_body_cannot_both_be_set(self) -> None:
-        server = make_server(ContractMethod())
-        with pytest.raises(ValueError, match="digest"):
-            server.charge(amount="1", digest=True, body=b"x")
+    async def test_assigning_the_secret_key_replaces_the_rotation(self) -> None:
+        method = ContractMethod()
+        server = Mpp(methods=method.server[0], realm=REALM, secret_key=["new-secret", "old"])
+        issued = await issue(
+            Mpp(methods=method.server[0], realm=REALM, secret_key="old").charge(amount="1")
+        )
+        server.secret_key = "newest-secret"
+        assert server.secret_keys == ("newest-secret",)
+        result = await server.charge(amount="1")(engine_request(authorization(issued)))
+        assert not isinstance(result, PaymentVerified)
+        fresh = await issue(server.charge(amount="1"))
+        assert fresh.verify("newest-secret", REALM)
 
 
 class TestFailureResponses:
