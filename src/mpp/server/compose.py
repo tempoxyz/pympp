@@ -385,7 +385,7 @@ class _AmbiguousOffersError(Exception):
 
 
 def _carries_payment_credential(headers: httpx.Headers) -> bool:
-    """Whether ``Authorization`` or ``Payment-Authorization`` carries a Payment credential.
+    """Whether ``Authorization`` or ``Payment-Authorization`` carries a Payment Credential.
 
     As mppx's ``paymentCredentialCount(headers) > 0``: an identity 403 for such a request must
     not say that no payment was settled.
