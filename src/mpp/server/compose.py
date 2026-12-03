@@ -49,6 +49,7 @@ from mpp.server.method import (
 from mpp.server.verify import (
     _application_meta,
     _authenticate_echo,
+    _canonical_request,
     _challenge_from_echo,
     _extract_payment_scheme,
     _requests_match,
@@ -411,7 +412,8 @@ async def _prepare_offer(
                 RequestContext(request=input, credential=credential, input=request)
             )
         )
-    wire = method.method.normalize_request(input)
+    # As issued, so the credential's echo matches the offer it pays.
+    wire = _canonical_request(method.name, method.intent, method.method.normalize_request(input))
     scope: dict[str, Any] = request.scope()
     if wire.get("_mppx_scope") is not None:
         scope = {**scope, "custom": wire["_mppx_scope"]}

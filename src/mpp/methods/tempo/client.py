@@ -805,26 +805,56 @@ class TempoMethod:
                 try:
                     self._resolve_mode(details)
                 except ValueError:
-                    if not self._zone_may_pay(details):
+                    if not self._zone_may_pay(challenge):
                         raise
         except ValueError:
             return False
         return True
 
-    def _zone_may_pay(self, method_details: Any) -> bool:
+    def _zone_may_pay(self, challenge: Challenge) -> bool:
         """Whether the configured Zone may pay a challenge, read without I/O.
 
-        The conditions :meth:`_zone_payment` checks before it asks the Zone's RPC: a
-        challenge that fails any of them is paid on Tempo.
+        The conditions :meth:``_zone_payment`` checks, as far as they are known without the
+        Zone's RPC (its chain ID until configured or read once): a challenge that fails any
+        of them is paid on Tempo, so selection skips it for an offer this client can pay.
         """
-        if self.zone is None or not is_dict(method_details):
+        zone = self.zone
+        details = challenge.request.get("methodDetails")
+        if zone is None or not is_dict(details) or details.get("zones") is None:
             return False
-        if method_details.get("zones") is None or _has_server_memo(method_details):
+        if _has_server_memo(details):
             return False
-        modes = method_details.get("supportedModes")
-        supported = modes if is_list(modes) else ["pull", "push"]
-        return (
-            "push" in supported and self.mode in (None, "push") and not method_details.get("splits")
+        try:
+            parsed = _zones.parse_request(challenge.request).methodDetails
+        except ValueError:
+            return False
+        supported = parsed.supportedModes or ["pull", "push"]
+        if "push" not in supported or self.mode not in (None, "push") or parsed.splits:
+            return False
+        zone_chain_id = zone.chain_id if zone.chain_id is not None else self._zone_chain_id
+        zone_id = zone.zone_id
+        if zone_id is None and zone_chain_id is not None:
+            try:
+                zone_id = _zones.id_from_chain_id(zone_chain_id)
+            except ValueError:
+                return False
+        if zone_id is not None and not _zones.is_accepted(parsed.zones, zone_id):
+            return False
+        parent_chain_id = zone.parent_chain_id
+        if parent_chain_id is None and zone_chain_id is not None:
+            parent_chain_id = _zones.parent_chain_id_from_chain_id(zone_chain_id)
+        chain_id = self._known_expected_chain_id()
+        if chain_id is None:
+            chain_id = _challenge_chain_id(challenge.request)
+        if chain_id is None:
+            chain_id = self.chain_id
+        if parent_chain_id is not None and chain_id is not None and parent_chain_id != chain_id:
+            return False
+        if not challenge.expires:
+            return False
+        # Unless a withdrawal is under way, one starts only when it settles before expiry.
+        return bool(self._zone_withdrawals) or _zone_settles_before_expiry(
+            challenge.expires, zone.settlement_timeout
         )
 
     def _pinned(self) -> bool:

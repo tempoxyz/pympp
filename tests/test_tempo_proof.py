@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -503,6 +504,27 @@ class TestSupportedModes:
         sponsored = {"supportedModes": ["push"], "feePayer": True}
         assert method.can_handle_challenge(_challenge("1000", zones=True, **sponsored))
         assert not method.can_handle_challenge(_challenge("1000", **sponsored))
+
+    @pytest.mark.parametrize(
+        ("zone_chain_id", "zones", "expires"),
+        [
+            (1_424_310_003, [4], _expires()),
+            (421_700_003, True, _expires()),
+            (1_424_310_003, True, None),
+            (1_424_310_003, True, _expires(1)),
+        ],
+        ids=["zone-not-accepted", "other-parent-chain", "no-expiry", "expires-before-settling"],
+    )
+    def test_client_skips_a_sponsored_push_only_charge_its_zone_cannot_pay(
+        self, zone_chain_id: int, zones: Any, expires: str | None
+    ) -> None:
+        from mpp.methods.tempo.client import Zone
+
+        zone = Zone(rpc_url="https://zone.test", chain_id=zone_chain_id)
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, zone=zone)
+        challenge = _challenge("1000", zones=zones, supportedModes=["push"], feePayer=True)
+        challenge = dataclasses.replace(challenge, expires=expires)
+        assert not method.can_handle_challenge(challenge)
 
     @pytest.mark.parametrize(
         "details",
