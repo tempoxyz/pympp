@@ -14,8 +14,10 @@ from typing import TypeVar
 
 _T = TypeVar("_T")
 
+# The parameters run to the end in one pass: a "\s*" beside a ".+" that stops at a newline
+# would try every split of a whitespace run before failing.
 _ENTRY_RE = re.compile(
-    r"^(?P<method>[^/;\s]+|\*)\s*/\s*(?P<intent>[^/;\s]+|\*)(?P<params>(?:\s*;\s*.+)?)$"
+    r"^(?P<method>[^/;\s]+|\*)\s*/\s*(?P<intent>[^/;\s]+|\*)(?P<params>(?:\s*;[\s\S]+)?)$"
 )
 _PARAM_RE = re.compile(r"^(?P<name>[A-Za-z0-9_-]+)\s*=\s*(?P<value>\S+)$")
 _Q_RE = re.compile(r"^0(?:\.\d{0,3})?$|^1(?:\.0{0,3})?$")

@@ -39,3 +39,12 @@ def test_negotiate(header: str | None, expected: list[tuple[str, str]]) -> None:
 def test_whitespace_runs_parse_in_linear_time() -> None:
     header = "tempo/charge" + " " * 200_000 + "x, conformance/charge ;" + " " * 200_000 + "q=0"
     assert keys(header) == OFFERS
+
+
+def test_a_whitespace_run_before_a_newline_parses_in_linear_time() -> None:
+    import time
+
+    header = "tempo/charge;" + " " * 200_000 + "x\nq=0"
+    started = time.perf_counter()
+    assert keys(header) == OFFERS
+    assert time.perf_counter() - started < 1
