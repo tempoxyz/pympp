@@ -529,6 +529,78 @@ class TestFailureResponses:
         assert isinstance(error, MalformedCredentialError)
         assert method.settled == []
 
+    @pytest.mark.parametrize("fields", ["both_fields", "comma_joined"])
+    async def test_more_than_one_payment_credential_is_a_bad_request(self, fields: str) -> None:
+        server, method, events, application = await self._paid_route()
+        async with http(application) as c:
+            [issued] = offers(await c.get("/paid"))
+            credential = authorization(issued)["Authorization"]
+            if fields == "both_fields":
+                headers = {"Authorization": credential, "Payment-Authorization": credential}
+            else:
+                headers = {"Authorization": f"{credential}, {credential}"}
+            response = await c.get("/paid", headers=headers)
+        assert response.status_code == 400
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["type"] == f"{PROBLEMS}/bad-request"
+        assert "www-authenticate" not in response.headers
+        assert method.settled == []
+
+    @pytest.mark.parametrize(
+        ("headers", "count"),
+        [
+            ({}, 0),
+            ({"Authorization": "Bearer token"}, 0),
+            ({"Authorization": "Payment abc"}, 1),
+            ({"Authorization": 'Digest realm="a, Payment x", Payment abc'}, 1),
+            ({"Authorization": "payment abc, Payment def"}, 2),
+            ({"Authorization": "Payment abc", "Payment-Authorization": "Payment def"}, 2),
+            ({"Authorization": "Payment " + "A" * 70_000}, 0),
+            ({"Authorization": "Bearer x, Payment abc"}, 1),
+            ({"Authorization": 'Example realm="app", Payment = "extension"'}, 0),
+            ({"Authorization": "Example realm=app, Payment=extension"}, 0),
+            ({"Authorization": 'Payment abc, Payment def"'}, 2),
+            ({"Authorization": 'Payment abc, x="\\'}, 1),
+            ({"Authorization": 'x="a\\", Payment b", Payment c'}, 1),
+            ({"Authorization": 'x="a\\\\", Payment b, Payment c'}, 2),
+            ({"Authorization": 'x="a" Payment b, Payment c'}, 1),
+            ({"Authorization": 'x="a",Payment b, Payment c'}, 2),
+            ({"Authorization": 'Payment "a", ' + '""' * 1_000 + ", Payment b"}, 2),
+        ],
+    )
+    def test_payment_credential_count(self, headers: dict[str, str], count: int) -> None:
+        from mpp.server.verify import (
+            _payment_credential_count,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        assert _payment_credential_count(engine_request(headers).headers) == count
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            'x="' + '\\"' * 30_000 + '", Payment a',
+            'Basic a="' + ", payment x" * 6_000 + '"',
+            ", payment" * 7_000,
+            "Payment a, " + '""' * 32_000,
+            "Payment a, " + '""' * 32_000 + ", Payment b",
+        ],
+    )
+    def test_payment_credential_count_stays_small_on_a_large_field(self, value: str) -> None:
+        import tracemalloc
+
+        from mpp.server.verify import (
+            _payment_credential_count,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        headers = engine_request({"Authorization": value}).headers
+        tracemalloc.start()
+        try:
+            _payment_credential_count(headers)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 1_000_000
+
     async def test_non_payment_authorization_is_a_silent_challenge(self) -> None:
         server, _, events, application = await self._paid_route()
         async with http(application) as c:

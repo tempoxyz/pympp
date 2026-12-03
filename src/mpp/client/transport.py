@@ -31,7 +31,12 @@ from mpp import (
 )
 from mpp._challenge_identity import same_challenge
 from mpp._defaults import DEFAULT_PAID_RETRY_TIMEOUT
-from mpp._parsing import MAX_AUTHORIZATION_SIZE, ParseError, _b64_decode
+from mpp._parsing import (
+    MAX_AUTHORIZATION_SIZE,
+    ParseError,
+    _b64_decode,
+    count_payment_credentials,
+)
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict
 from mpp.client import spend
@@ -216,6 +221,15 @@ async def _buffer_error_body(response: httpx.Response) -> None:
         response.headers.pop("content-length", None)
         response.extensions = {**response.extensions, _BODY_TRUNCATED_EXTENSION: True}
     response.stream = httpx.ByteStream(bytes(body[:_MAX_BUFFERED_ERROR_BODY]))
+
+
+def _has_payment_credential(headers: httpx.Headers) -> bool:
+    """Whether the request already carries a payment credential, alone or beside other
+    authorization schemes such as ``Bearer t, Payment <credential>`` (mppx Fetch)."""
+    if PAYMENT_SIGNATURE_HEADER in headers or headers.get(PAYMENT_AUTHORIZATION_HEADER):
+        return True
+    # Quote-aware, as the server counts them: a quoted auth-param mentioning Payment is not one.
+    return count_payment_credentials(headers.get(AUTHORIZATION_HEADER, "")) > 0
 
 
 def _is_pushed(credential: Credential) -> bool:
@@ -405,17 +419,16 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         if self._identity is not None and current_origin != original_origin:
             # Bearer identity proofs never follow a cross-origin redirect.
             self._identity.strip_sensitive(request)
-        supplied_payment = PAYMENT_SIGNATURE_HEADER in request.headers or any(
-            request.headers.get(header, "").lower().startswith("payment ")
-            for header in _CREDENTIAL_HEADERS
-        )
+        supplied_payment = _has_payment_credential(request.headers)
         if supplied_payment:
             if current_origin != original_origin:
                 raise PaymentError("Refusing to send payment credential across redirect")
             request.extensions[_PAYMENT_ATTEMPTED_EXTENSION] = True
         if supplied_payment or request.extensions.get(_PAYMENT_ATTEMPTED_EXTENSION):
-            # A request already carrying a credential is a paid attempt: never resent.
-            response, _ = await self._send(request)
+            # A request already carrying a credential is a paid attempt: never resent, even
+            # by a prover that would resend a rejection it doesn't see as paid. A redirect of
+            # a paid request carries no credential, so its provers may still resend it.
+            response, _ = await self._send(request, replayable=not supplied_payment)
             return response
 
         accept_payment = _accept_payment(self._runtime.methods)

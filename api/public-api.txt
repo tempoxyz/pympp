@@ -54,6 +54,7 @@ module mpp
     InvalidPayloadError -> mpp.errors.InvalidPayloadError
     LegacyUnicodeEscapedChallengeError -> mpp.errors.LegacyUnicodeEscapedChallengeError
     MalformedCredentialError -> mpp.errors.MalformedCredentialError
+    MultipleCredentialsError -> mpp.errors.MultipleCredentialsError
     MemoryStore -> mpp.store.MemoryStore
     Method -> mpp.methods.Method
     NoMethodFoundError -> mpp.errors.NoMethodFoundError
@@ -269,6 +270,10 @@ module mpp.errors
     class BadRequestError(mpp.errors.PaymentError)
         def __init__(self, reason: str | None = None) -> None
         status = 400
+        title = 'Bad Request'
+        type = 'https://paymentauth.org/problems/bad-request'
+    class MultipleCredentialsError(mpp.errors.BadRequestError)
+        def __init__(self) -> None
         title = 'Bad Request'
         type = 'https://paymentauth.org/problems/bad-request'
     class PaymentInsufficientError(mpp.errors.PaymentError)
@@ -1503,6 +1508,7 @@ module mpp.server
     InvalidChallengeError -> mpp.errors.InvalidChallengeError
     InvalidPayloadError -> mpp.errors.InvalidPayloadError
     MalformedCredentialError -> mpp.errors.MalformedCredentialError
+    MultipleCredentialsError -> mpp.errors.MultipleCredentialsError
     Method -> mpp.methods.Method
     Mpp -> mpp.server.mpp.Mpp
     OfferSelectionContext -> mpp.server.compose.OfferSelectionContext

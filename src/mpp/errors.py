@@ -353,6 +353,21 @@ class BadRequestError(PaymentError):
         super().__init__(msg)
 
 
+class MultipleCredentialsError(BadRequestError):
+    """A request carries more than one Payment credential.
+
+    Servers answer with 400 and no challenge (draft-httpauth-payment), counting
+    Payment credentials across ``Authorization`` and ``Payment-Authorization`` and
+    within a comma-joined field, as mppx does.
+    """
+
+    type = BadRequestError.type
+    title = BadRequestError.title
+
+    def __init__(self) -> None:
+        super().__init__("request carries more than one Payment credential")
+
+
 class PaymentInsufficientError(PaymentError):
     """Payment amount is insufficient (too low)."""
 

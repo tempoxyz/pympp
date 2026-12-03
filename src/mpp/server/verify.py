@@ -26,6 +26,7 @@ from mpp._parsing import (
     MAX_AUTHORIZATION_SIZE,
     ParseError,
     _b64_decode,
+    count_payment_credentials,
     is_valid_payment_method_id,
     with_received_credential_header,
 )
@@ -743,6 +744,24 @@ def _extract_payment_scheme(header: str) -> str | None:
         if scheme.lower().startswith("payment "):
             return scheme
     return None
+
+
+def _payment_credential_count(headers: Any) -> int:  # pyright: ignore[reportUnusedFunction]
+    """Count the Payment credentials across ``Authorization`` and ``Payment-Authorization``.
+
+    Commas inside quoted strings (another scheme's auth-params) don't separate credentials,
+    an auth-param named ``Payment`` is not a credential, and an oversized field is not
+    counted, as in mppx.
+    """
+    values = [
+        value
+        for name in ("Authorization", "Payment-Authorization")
+        if isinstance(value := headers.get(name), str) and len(value) <= MAX_AUTHORIZATION_SIZE
+    ]
+    # Most requests carry no Payment scheme at all: skip the split.
+    if not any("payment" in value.lower() for value in values):
+        return 0
+    return sum(count_payment_credentials(value) for value in values)
 
 
 def _application_meta(meta: dict[str, str] | None) -> dict[str, str] | None:
