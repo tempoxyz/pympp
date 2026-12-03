@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import re
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
@@ -79,6 +80,7 @@ _DEFAULT_MAX_PAYMENT_RETRIES = 3
 _ORIGINAL_ORIGIN_EXTENSION = "mpp.original_origin"
 _PAYMENT_ATTEMPTED_EXTENSION = "mpp.payment_attempted"
 _CREDENTIAL_HEADERS = (AUTHORIZATION_HEADER, PAYMENT_AUTHORIZATION_HEADER)
+_PAYMENT_SCHEME = re.compile(r"(?:^|,)\s*payment\s+\S", re.IGNORECASE)
 _MAX_BUFFERED_ERROR_BODY = 64 * 1024
 _ERROR_BODY_TIMEOUT = 2.0
 _BODY_TRUNCATED_EXTENSION = "mpp.body_truncated"
@@ -212,6 +214,14 @@ async def _buffer_error_body(response: httpx.Response) -> None:
         response.headers.pop("content-length", None)
         response.extensions = {**response.extensions, _BODY_TRUNCATED_EXTENSION: True}
     response.stream = httpx.ByteStream(bytes(body[:_MAX_BUFFERED_ERROR_BODY]))
+
+
+def _has_payment_credential(headers: httpx.Headers) -> bool:
+    """Whether the request already carries a payment credential, alone or beside other
+    authorization schemes such as ``Bearer t, Payment <credential>`` (mppx Fetch)."""
+    if PAYMENT_SIGNATURE_HEADER in headers or headers.get(PAYMENT_AUTHORIZATION_HEADER):
+        return True
+    return _PAYMENT_SCHEME.search(headers.get(AUTHORIZATION_HEADER, "")) is not None
 
 
 def _is_pushed(credential: Credential) -> bool:
@@ -389,10 +399,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         if self._identity is not None and current_origin != original_origin:
             # Bearer identity proofs never follow a cross-origin redirect.
             self._identity.strip_sensitive(request)
-        supplied_payment = PAYMENT_SIGNATURE_HEADER in request.headers or any(
-            request.headers.get(header, "").lower().startswith("payment ")
-            for header in _CREDENTIAL_HEADERS
-        )
+        supplied_payment = _has_payment_credential(request.headers)
         if supplied_payment:
             if current_origin != original_origin:
                 raise PaymentError("Refusing to send payment credential across redirect")
