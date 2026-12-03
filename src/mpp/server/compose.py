@@ -14,11 +14,12 @@ from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from pydantic import ValidationError
 
-from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest
+from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest, _https
 from mpp._parsing import ParseError, _b64_decode, _validate_expires
 from mpp._typing import is_dict, is_mapping
 from mpp._validation import Validation
 from mpp.errors import (
+    BadRequestError,
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
@@ -559,21 +560,31 @@ class ComposedHandler:
 
     async def _call(self, request: Request, call: _Call) -> PaymentResult:
         server = self._offers[0].server
+        refusal: BadRequestError | None = None
         if (
+            # Any composed server's HTTPS-only mode covers the route, whatever the offer order.
+            any(offer.server.require_https for offer in self._offers)
+            and request.url.startswith(("http://", "https://"))
+            and not _https.allows_request(request.url, request.headers)
+        ):
+            # Challenges and Credentials don't cross plain HTTP in HTTPS-only mode (mppx).
+            refusal = BadRequestError("Payment requires HTTPS")
+        elif (
             not request.url.startswith(MCP_URL_PREFIX)
             and _payment_credential_count(request.headers) > 1
         ):
             # More than one Payment credential is a bad request: 400 and no challenge, before
             # any preflight hook could answer with its own (mppx MultipleCredentialsError).
-            error = MultipleCredentialsError()
+            refusal = MultipleCredentialsError()
+        if refusal is not None:
             return PaymentRequired(
                 Response(
-                    status=error.status,
+                    status=refusal.status,
                     headers={
                         "Cache-Control": "no-store",
                         "Content-Type": "application/problem+json",
                     },
-                    body=json.dumps(error.to_problem_details()),
+                    body=json.dumps(refusal.to_problem_details()),
                 )
             )
         authorization = request.headers.get(
