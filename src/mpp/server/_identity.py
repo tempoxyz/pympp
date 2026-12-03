@@ -173,6 +173,5 @@ __all__ = [
     "PAYER_UNKNOWN",
     "X402_REJECTED",
     "IdentityContext",
-    "ACCESS_DENIED_TYPE",
     "IdentityRejectedError",
 ]
