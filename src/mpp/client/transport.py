@@ -308,16 +308,32 @@ _DECODABLE_ENCODINGS = frozenset({"gzip", "x-gzip", "deflate", "identity"})
 
 def _limit_accept_encoding(headers: httpx.Headers) -> None:
     """Advertise on a paid retry only the codings a 402's problem body can be decoded from
-    within its bound, so a compressed refusal can still be classified."""
+    within its bound, so a compressed refusal can still be classified.
+
+    The caller's exclusions (``q=0``) are kept, and the header is left as it is when it accepts
+    none of those codings, so the retry never asks for a representation the caller refused.
+    """
     value = headers.get("accept-encoding")
     if value is None:
         return
-    kept = [
-        coding.strip()
-        for coding in value.split(",")
-        if coding.split(";")[0].strip().lower() in _DECODABLE_ENCODINGS
-    ]
-    headers["accept-encoding"] = ", ".join(kept) or "identity"
+    kept: list[str] = []
+    excluded: list[str] = []
+    for entry in (part.strip() for part in value.split(",")):
+        coding, *params = (piece.strip() for piece in entry.split(";"))
+        quality = 1.0
+        for param in params:
+            name, _, raw = param.partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    quality = float(raw)
+                except ValueError:
+                    quality = 0.0
+        if quality <= 0:
+            excluded.append(entry)
+        elif coding.lower() in _DECODABLE_ENCODINGS:
+            kept.append(entry)
+    if kept:
+        headers["accept-encoding"] = ", ".join(kept + excluded)
 
 
 def _decode_problem_body(raw: bytes, encoding: str) -> bytes | None:

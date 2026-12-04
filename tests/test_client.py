@@ -1345,7 +1345,13 @@ class TestPaymentTransport:
         [
             ("gzip, deflate, br, zstd", "gzip, deflate"),
             ("br;q=1.0, GZIP;q=0.5", "GZIP;q=0.5"),
-            ("br", "identity"),
+            ("gzip, br, *;q=0", "gzip, *;q=0"),
+            # No decodable coding is acceptable: the caller's negotiation is left alone.
+            ("br", "br"),
+            ("br, *;q=0", "br, *;q=0"),
+            ("br, identity;q=0", "br, identity;q=0"),
+            ("gzip;q=0, br", "gzip;q=0, br"),
+            ("gzip;q=bad, br", "gzip;q=bad, br"),
             (None, None),
         ],
     )
