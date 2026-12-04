@@ -1164,7 +1164,7 @@ class TestPaymentTransport:
                 1,
             ),
             (gzip.compress(b'{"type": "about:blank"}'), "gzip", 2),
-            (gzip.compress(b'{"type": "about:blank"}'), "br", 1),
+            (gzip.compress(b'{"type": "about:blank"}'), "compress", 1),
             (zlib.compress(b'{"type": "about:blank"}')[2:-4], "deflate", 2),
             (b"not gzip", "gzip", 1),
             (
@@ -1181,7 +1181,7 @@ class TestPaymentTransport:
             "large",
             "gzip-bomb",
             "gzip-payable",
-            "unsupported-encoding",
+            "unknown-encoding",
             "raw-deflate",
             "corrupt-gzip",
             "gzip-replay",
@@ -1262,6 +1262,114 @@ class TestPaymentTransport:
         assert method.create_credential.await_count == 1
         assert response.extensions.get("mpp.body_truncated") is True
         assert await response.aread() == b'{"type": '
+
+    def test_classifies_a_problem_body_under_trio(self) -> None:
+        trio = pytest.importorskip("trio")
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers={
+                        "www-authenticate": fresh.to_www_authenticate("example.com"),
+                        "content-type": "application/problem+json",
+                    },
+                    stream=ChunkedStream([b'{"type": "about:blank"}']),
+                ),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        async def main() -> httpx.Response:
+            return await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        response = trio.run(main)
+
+        assert response.status_code == 200
+        assert method.create_credential.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_problem_body_read_error_reaches_the_caller(self) -> None:
+        async def chunks():
+            yield b'{"type": '
+            raise httpx.ReadError("connection reset")
+
+        class FailingBody(httpx.AsyncByteStream):
+            """One-shot, as a network stream is: a second read sees what the first left."""
+
+            def __init__(self) -> None:
+                self.chunks = chunks()
+
+            def __aiter__(self):
+                return self.chunks
+
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers={
+                        "www-authenticate": fresh.to_www_authenticate("example.com"),
+                        "content-type": "application/problem+json",
+                    },
+                    stream=FailingBody(),
+                ),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 402
+        assert method.create_credential.await_count == 1
+        received = bytearray()
+        with pytest.raises(httpx.ReadError):
+            async for chunk in response.aiter_raw():
+                received += chunk
+        assert received == b'{"type": '
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("accept", "expected"),
+        [
+            ("gzip, deflate, br, zstd", "gzip, deflate"),
+            ("br;q=1.0, GZIP;q=0.5", "GZIP;q=0.5"),
+            ("br", "identity"),
+            (None, None),
+        ],
+    )
+    async def test_paid_retry_accepts_only_decodable_encodings(
+        self, accept: str | None, expected: str | None
+    ) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        headers = {} if accept is None else {"accept-encoding": accept}
+
+        await transport.handle_async_request(
+            httpx.Request("GET", "https://example.com", headers=headers)
+        )
+
+        assert inner.requests[0].headers.get("accept-encoding") == accept
+        assert inner.requests[1].headers.get("accept-encoding") == expected
 
     @pytest.mark.asyncio
     async def test_head_pays_the_charge_after_a_zero_amount_proof(self) -> None:

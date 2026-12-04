@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import httpx
 
 from mpp import (
@@ -238,15 +239,23 @@ class _PrefixedStream(httpx.AsyncByteStream):
     """A response stream whose first bytes were already read: replays them, then the rest."""
 
     def __init__(
-        self, prefix: bytes, rest: AsyncIterator[bytes], original: httpx.AsyncByteStream
+        self,
+        prefix: bytes,
+        rest: AsyncIterator[bytes],
+        original: httpx.AsyncByteStream,
+        error: Exception | None = None,
     ) -> None:
         self._prefix = prefix
         self._rest = rest
         self._original = original
+        self._error = error
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         if self._prefix:
             yield self._prefix
+        if self._error is not None:
+            # The read failed while peeking: the caller sees the same failure.
+            raise self._error
         async for chunk in self._rest:
             yield chunk
 
@@ -258,8 +267,9 @@ async def _peek_problem_body(response: httpx.Response) -> bytes | None:
     """Read a 402's raw body up to 64 KiB without consuming it for the caller.
 
     Returns the raw (still encoded) body when it is complete within the bound, else
-    ``None``. A larger body stays whole for the caller; one still arriving after 2 seconds
-    is cut as ``_buffer_error_body`` cuts it.
+    ``None``. A larger body stays whole for the caller, and a read error reaches the caller
+    after the bytes read before it; one still arriving after 2 seconds is cut as
+    ``_buffer_error_body`` cuts it. The bound uses anyio, so it holds under trio too.
     """
     stream = response.stream
     if not isinstance(stream, httpx.AsyncByteStream):
@@ -267,7 +277,7 @@ async def _peek_problem_body(response: httpx.Response) -> bytes | None:
     chunks = stream.__aiter__()
     body = bytearray()
     try:
-        async with asyncio.timeout(_ERROR_BODY_TIMEOUT):
+        with anyio.fail_after(_ERROR_BODY_TIMEOUT):
             while len(body) <= _MAX_BUFFERED_ERROR_BODY:
                 try:
                     body += await chunks.__anext__()
@@ -285,8 +295,29 @@ async def _peek_problem_body(response: httpx.Response) -> bytes | None:
         response.extensions = {**response.extensions, _BODY_TRUNCATED_EXTENSION: True}
         response.stream = httpx.ByteStream(bytes(body))
         return None
+    except Exception as error:
+        response.stream = _PrefixedStream(bytes(body), chunks, stream, error)
+        return None
     response.stream = _PrefixedStream(bytes(body), chunks, stream)
     return None
+
+
+_DECODABLE_ENCODINGS = frozenset({"gzip", "x-gzip", "deflate", "identity"})
+"""Content codings ``_decode_problem_body`` decodes within its bound."""
+
+
+def _limit_accept_encoding(headers: httpx.Headers) -> None:
+    """Advertise on a paid retry only the codings a 402's problem body can be decoded from
+    within its bound, so a compressed refusal can still be classified."""
+    value = headers.get("accept-encoding")
+    if value is None:
+        return
+    kept = [
+        coding.strip()
+        for coding in value.split(",")
+        if coding.split(";")[0].strip().lower() in _DECODABLE_ENCODINGS
+    ]
+    headers["accept-encoding"] = ", ".join(kept) or "identity"
 
 
 def _decode_problem_body(raw: bytes, encoding: str) -> bytes | None:
@@ -902,6 +933,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
 
                 headers = httpx.Headers(request.headers)
                 _set_payment_credential(headers, credential_header, credential_value)
+                _limit_accept_encoding(headers)
                 retry_request = httpx.Request(
                     method=request.method,
                     url=request.url,
