@@ -586,7 +586,7 @@ class TestChargeIntent:
                 {**SAMPLE_REQUEST, "externalId": "server-order-123"},
             )
 
-        assert excinfo.value.type == "https://paymentauth.org/problems/verification-failed"
+        assert excinfo.value.type == "https://paymentauth.org/problems/invalid-challenge"
 
     @pytest.mark.asyncio
     async def test_verify_expired_challenge(self):
@@ -1011,8 +1011,9 @@ async def test_cached_stripe_success_never_issues_replacement_challenge(backend,
 
     with pytest.raises(PaymentError) as caught:
         await verify_or_challenge(authorization=credential.to_authorization(), **options)
-    assert caught.value.status == (403 if status == "succeeded" else 402)
-    assert caught.value.retry_challenge is None
+    assert caught.value.status == 402
+    # A replayed success is an invalid challenge answered with a fresh one, as in mppx.
+    assert (caught.value.retry_challenge is not None) is (status == "succeeded")
 
 
 @pytest.mark.parametrize("backend", ["sdk", "http"])

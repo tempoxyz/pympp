@@ -51,9 +51,10 @@ def holds_payment(value: str) -> bool:
 
 def is_paid(request: httpx.Request) -> bool:
     """Whether a request carries a Payment or x402 credential, which may already have settled."""
-    return any(name.lower() in _X402_HEADERS for name in request.headers) or any(
-        holds_payment(value) for value in request.headers.values()
-    )
+    return any(
+        name.lower() in _X402_HEADERS or name.lower() == PAYMENT_AUTHORIZATION_HEADER.lower()
+        for name in request.headers
+    ) or any(holds_payment(value) for value in request.headers.values())
 
 
 class IdentityClient:

@@ -15,11 +15,14 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import json
+import zlib
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import httpx
 
 from mpp import (
@@ -28,18 +31,27 @@ from mpp import (
     Challenge,
     ChallengeEcho,
     Credential,
+    _https,
 )
 from mpp._challenge_identity import same_challenge
 from mpp._defaults import DEFAULT_PAID_RETRY_TIMEOUT
-from mpp._parsing import MAX_AUTHORIZATION_SIZE, ParseError, _b64_decode
+from mpp._parsing import (
+    MAX_AUTHORIZATION_SIZE,
+    ParseError,
+    _b64_decode,
+    count_payment_credentials,
+)
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict
+from mpp.client import spend
 from mpp.client._identity import IdentityClient
+from mpp.client.spend import AssetLimit, Authorize
 from mpp.errors import (
     InvalidChallengeError,
     NoMethodFoundError,
     PaymentError,
     PaymentExpiredError,
+    PaymentLimitExceededError,
     PaymentOutcomeUnknownError,
 )
 from mpp.events import (
@@ -54,6 +66,7 @@ from mpp.events import (
 )
 from mpp.runtime import (
     AttemptOutcome,
+    ChallengeCandidate,
     ClientMethod,
     OrderChallenges,
     PaymentAttempt,
@@ -70,7 +83,7 @@ from mpp.x402._types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     from mpp.identity import HeaderPairs, Prover
 
@@ -214,6 +227,169 @@ async def _buffer_error_body(response: httpx.Response) -> None:
     response.stream = httpx.ByteStream(bytes(body[:_MAX_BUFFERED_ERROR_BODY]))
 
 
+def _has_payment_credential(headers: httpx.Headers) -> bool:
+    """Whether the request already carries a payment credential, alone or beside other
+    authorization schemes such as ``Bearer t, Payment <credential>`` (mppx Fetch)."""
+    if PAYMENT_SIGNATURE_HEADER in headers or headers.get(PAYMENT_AUTHORIZATION_HEADER):
+        return True
+    # Quote-aware, as the server counts them: a quoted auth-param mentioning Payment is not one.
+    return count_payment_credentials(headers.get(AUTHORIZATION_HEADER, "")) > 0
+
+
+class _PrefixedStream(httpx.AsyncByteStream):
+    """A response stream whose first bytes were already read: replays them, then the rest."""
+
+    def __init__(
+        self,
+        prefix: bytes,
+        rest: AsyncIterator[bytes],
+        original: httpx.AsyncByteStream,
+        error: Exception | None = None,
+    ) -> None:
+        self._prefix = prefix
+        self._rest = rest
+        self._original = original
+        self._error = error
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._prefix:
+            yield self._prefix
+        if self._error is not None:
+            # The read failed while peeking: the caller sees the same failure.
+            raise self._error
+        async for chunk in self._rest:
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._original.aclose()
+
+
+async def _peek_problem_body(response: httpx.Response) -> bytes | None:
+    """Read a 402's raw body up to 64 KiB without consuming it for the caller.
+
+    Returns the raw (still encoded) body when it is complete within the bound, else
+    ``None``. A larger body stays whole for the caller, and a read error reaches the caller
+    after the bytes read before it; one still arriving after 2 seconds is cut as
+    ``_buffer_error_body`` cuts it. The bound uses anyio, so it holds under trio too.
+    """
+    stream = response.stream
+    if not isinstance(stream, httpx.AsyncByteStream):
+        return None
+    chunks = stream.__aiter__()
+    body = bytearray()
+    try:
+        with anyio.fail_after(_ERROR_BODY_TIMEOUT):
+            while len(body) <= _MAX_BUFFERED_ERROR_BODY:
+                try:
+                    body += await chunks.__anext__()
+                except StopAsyncIteration:
+                    response.stream = httpx.ByteStream(bytes(body))
+                    with suppress(Exception):
+                        await stream.aclose()
+                    return bytes(body)
+    except TimeoutError:
+        with suppress(Exception):
+            await stream.aclose()
+        if response.headers.pop("content-encoding", "identity").lower() != "identity":
+            body.clear()
+        response.headers.pop("content-length", None)
+        response.extensions = {**response.extensions, _BODY_TRUNCATED_EXTENSION: True}
+        response.stream = httpx.ByteStream(bytes(body))
+        return None
+    except Exception as error:
+        response.stream = _PrefixedStream(bytes(body), chunks, stream, error)
+        return None
+    response.stream = _PrefixedStream(bytes(body), chunks, stream)
+    return None
+
+
+_DECODABLE_ENCODINGS = frozenset({"gzip", "x-gzip", "deflate", "identity"})
+"""Content codings ``_decode_problem_body`` decodes within its bound."""
+
+
+def _limit_accept_encoding(headers: httpx.Headers) -> None:
+    """Advertise on a paid retry only the codings a 402's problem body can be decoded from
+    within its bound, so a compressed refusal can still be classified.
+
+    The caller's exclusions (``q=0``) are kept, and the header is left as it is when it accepts
+    none of those codings, so the retry never asks for a representation the caller refused.
+    """
+    value = headers.get("accept-encoding")
+    if value is None:
+        return
+    kept: list[str] = []
+    excluded: list[str] = []
+    for entry in (part.strip() for part in value.split(",")):
+        coding, *params = (piece.strip() for piece in entry.split(";"))
+        quality = 1.0
+        for param in params:
+            name, _, raw = param.partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    quality = float(raw)
+                except ValueError:
+                    quality = 0.0
+        if quality <= 0:
+            excluded.append(entry)
+        elif coding.lower() in _DECODABLE_ENCODINGS:
+            kept.append(entry)
+    if kept:
+        headers["accept-encoding"] = ", ".join(kept + excluded)
+
+
+def _decode_problem_body(raw: bytes, encoding: str) -> bytes | None:
+    """Decode a problem body to at most 64 KiB, or ``None`` when it is larger or its
+    encoding is not identity, gzip or deflate."""
+    encoding = encoding.strip().lower()
+    if encoding in ("", "identity"):
+        return raw
+    if encoding in ("gzip", "x-gzip"):
+        wbits = [16 + zlib.MAX_WBITS]
+    elif encoding == "deflate":
+        wbits = [zlib.MAX_WBITS, -zlib.MAX_WBITS]
+    else:
+        return None
+    for bits in wbits:
+        decoder = zlib.decompressobj(bits)
+        try:
+            decoded = decoder.decompress(raw, _MAX_BUFFERED_ERROR_BODY + 1)
+        except zlib.error:
+            continue
+        if len(decoded) > _MAX_BUFFERED_ERROR_BODY or decoder.unconsumed_tail:
+            return None
+        return decoded
+    return None
+
+
+async def _is_invalid_challenge(
+    response: httpx.Response, method: str, sent_challenge: Challenge
+) -> bool:
+    """Whether a 402 carries an ``invalid-challenge`` problem, such as a replayed
+    credential's. Its body stays readable for the caller.
+
+    A 402 to a HEAD request has no body, and a problem body that can't be read within
+    64 KiB can't rule a replay out: both count as invalid-challenge, so a credential that may
+    have settled is never paid again. A zero-amount Tempo proof settles nothing, so a HEAD
+    402 answering one is paid as the next round.
+    """
+    if method.upper() == "HEAD":
+        return not _is_zero_tempo_charge(sent_challenge)
+    content_type = response.headers.get("content-type", "").lower()
+    if "application/problem+json" not in content_type:
+        return False
+    try:
+        raw = await _peek_problem_body(response)
+        if raw is None:
+            return True
+        decoded = _decode_problem_body(raw, response.headers.get("content-encoding", ""))
+        if decoded is None:
+            return True
+        problem = json.loads(decoded)
+    except Exception:
+        return True
+    return not is_dict(problem) or problem.get("type") == InvalidChallengeError.type
+
+
 def _is_pushed(credential: Credential) -> bool:
     """Whether the credential reports a payment the client already broadcast."""
     payload = credential.payload
@@ -294,6 +470,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         paid_retry_timeout: float | None = _PAID_RETRY_TIMEOUT_UNSET,
         order_challenges: OrderChallenges | None = None,
         identity: Sequence[Prover] | None = None,
+        require_https: bool | None = None,
+        max_payment: Sequence[AssetLimit] | None = None,
+        authorize: Authorize | None = None,
     ) -> None:
         """Initialize the transport.
 
@@ -320,6 +499,17 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             identity: Identity provers (:class:`mpp.identity.Prover`) applied, in order,
                 to every request to their scope. They prepare proofs from a ``402``
                 before the paid retry, and may resend a rejected unpaid request once.
+            require_https: HTTPS-only mode, like mppx's ``requireHttps``: refuse, before any
+                credential is created, to pay a challenge from an ``http:`` URL on a host other
+                than loopback. Defaults to the ``MPP_REQUIRE_HTTPS`` environment variable.
+            max_payment: Most a single payment may cost, per network and asset
+                (:class:`~mpp.client.spend.AssetLimit`), checked for any payment method
+                before a credential is created (mppx ``maxPayment``). A payment in an asset no
+                limit names is refused, and so are intents other than ``charge``.
+            authorize: Approves each payment after ``max_payment`` and before its credential
+                is created, given a :class:`~mpp.client.spend.Plan` and
+                :class:`~mpp.client.spend.Context`; raise to refuse it (mppx ``authorize``).
+                Neither option reads a challenge's description.
         """
         if (methods is None) == (runtime is None):
             raise TypeError("Provide exactly one of methods or runtime")
@@ -342,6 +532,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             self._runtime.create_credential, ("request", "fetch", "attempt", "check_expiry")
         )
         self._identity = IdentityClient(identity) if identity else None
+        self._require_https = _https.required() if require_https is None else require_https
+        self._max_payment = tuple(max_payment) if max_payment is not None else None
+        self._authorize = authorize
 
     async def _send(
         self,
@@ -396,10 +589,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         if self._identity is not None and current_origin != original_origin:
             # Bearer identity proofs never follow a cross-origin redirect.
             self._identity.strip_sensitive(request)
-        supplied_payment = PAYMENT_SIGNATURE_HEADER in request.headers or any(
-            request.headers.get(header, "").lower().startswith("payment ")
-            for header in _CREDENTIAL_HEADERS
-        )
+        supplied_payment = _has_payment_credential(request.headers)
         if supplied_payment:
             if current_origin != original_origin:
                 raise PaymentError("Refusing to send payment credential across redirect")
@@ -468,6 +658,21 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     except X402FormatError as error:
                         parse_error = parse_error or error
 
+                if sent is not None and await _is_invalid_challenge(
+                    response, request.method, sent.challenge
+                ):
+                    # invalid-challenge answering a sent credential can mean it was already
+                    # settled (a replay): paying a fresh Challenge could pay twice, so the
+                    # 402 is final (mppx Fetch).
+                    attempt, sent = sent.attempt, None
+                    await _settle_attempt(
+                        attempt,
+                        AttemptOutcome(
+                            status="rejected", response=response, challenges=tuple(challenges)
+                        ),
+                    )
+                    return response
+
                 candidates = await self._runtime.order_challenges(
                     challenges, self._order_challenges
                 )
@@ -492,7 +697,60 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         ),
                     )
                     raise error from parse_error
+                if self._max_payment is not None or self._authorize is not None:
+                    # Offers max_payment refuses are skipped, as the realm check below does;
+                    # it reads the request and expiry, never the description.
+                    refusal: PaymentLimitExceededError | None = None
+                    allowed: list[ChallengeCandidate] = []
+                    for candidate in candidates:
+                        try:
+                            spend.limit(
+                                candidate.challenge,
+                                max_payment=self._max_payment,
+                                authorize=self._authorize,
+                            )
+                        except PaymentLimitExceededError as error:
+                            refusal = refusal or error
+                            continue
+                        allowed.append(candidate)
+                    if refusal is not None and not allowed:
+                        # After a paid retry, this 402 is the server's final answer.
+                        if retry > 0:
+                            return response
+                        await self._events.emit(
+                            PAYMENT_FAILED,
+                            _client_payment_failed_payload(
+                                challenge=candidates[0].challenge,
+                                challenges=challenges,
+                                credential=None,
+                                error=refusal,
+                                method=candidates[0].method,
+                                request=request,
+                                response=response,
+                            ),
+                        )
+                        raise refusal
+                    candidates = allowed
                 challenge, matched_method = candidates[0].challenge, candidates[0].method
+
+                if self._require_https and not _https.is_secure_url(str(request.url)):
+                    origin = f"{request.url.scheme}://{request.url.netloc.decode('ascii')}"
+                    error = PaymentError(
+                        f"Refusing to send a payment credential to {origin}: HTTPS is required."
+                    )
+                    await self._events.emit(
+                        PAYMENT_FAILED,
+                        _client_payment_failed_payload(
+                            challenge=challenge,
+                            challenges=challenges,
+                            credential=None,
+                            error=error,
+                            method=matched_method,
+                            request=request,
+                            response=response,
+                        ),
+                    )
+                    raise error
 
                 if (
                     self._allowed_origins is not None
@@ -593,10 +851,23 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         # same request could pay twice, so the 402 is final.
                         return response
 
+                # Set while the authorize hook runs: what it raises propagates as raised, never
+                # as the 402 an expired or invalid challenge returns.
+                authorizing = False
                 try:
                     if reused is not None:
                         credential = reused
                     else:
+                        if self._max_payment is not None or self._authorize is not None:
+                            # Only for a credential about to be created, after the 402's
+                            # connection is released so the hook can make requests.
+                            needed = spend.payable(
+                                challenge, max_payment=self._max_payment, authorize=self._authorize
+                            )
+                            if self._authorize is not None and needed is not None:
+                                authorizing = True
+                                await spend.approve(self._authorize, needed, challenge)
+                                authorizing = False
                         attempt = PaymentAttempt()
                         arguments: dict[str, Any] = {
                             "request": request,
@@ -682,7 +953,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                             response=response,
                         ),
                     )
-                    if isinstance(error, (InvalidChallengeError, PaymentExpiredError)):
+                    # The unpaid request's expired or invalid challenge raises, as in mppx;
+                    # a later round's 402 is the server's answer to a credential it took.
+                    if (
+                        retry > 0
+                        and not authorizing
+                        and isinstance(error, (InvalidChallengeError, PaymentExpiredError))
+                    ):
                         if response.is_stream_consumed:
                             return response
                         # The matched challenge body was discarded before credential work.
@@ -700,6 +977,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
 
                 headers = httpx.Headers(request.headers)
                 _set_payment_credential(headers, credential_header, credential_value)
+                _limit_accept_encoding(headers)
                 retry_request = httpx.Request(
                     method=request.method,
                     url=request.url,
@@ -961,6 +1239,9 @@ class Mpp:
         paid_retry_timeout: float | None = _PAID_RETRY_TIMEOUT_UNSET,
         order_challenges: OrderChallenges | None = None,
         identity: Sequence[Prover] | None = None,
+        require_https: bool | None = None,
+        max_payment: Sequence[AssetLimit] | None = None,
+        authorize: Authorize | None = None,
     ) -> None:
         self.payment_transport = PaymentTransport(
             methods,
@@ -971,6 +1252,9 @@ class Mpp:
             paid_retry_timeout=paid_retry_timeout,
             order_challenges=order_challenges,
             identity=identity,
+            require_https=require_https,
+            max_payment=max_payment,
+            authorize=authorize,
         )
         self._client: httpx.AsyncClient | None = None
 

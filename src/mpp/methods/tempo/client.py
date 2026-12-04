@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import rfc8785
 
-from mpp import Challenge, Credential
+from mpp import Challenge, Credential, _body_digest
 from mpp._parsing import assert_not_legacy_unicode_escaped
 from mpp._typing import is_dict, is_list
 from mpp.errors import (
@@ -796,7 +796,8 @@ class TempoMethod:
             # A zero amount pays with a proof, whatever the modes; otherwise an
             # offer whose supportedModes exclude this client's mode is skipped.
             if str(challenge.request.get("amount")) != "0":
-                self._resolve_mode(challenge.request.get("methodDetails"))
+                details = challenge.request.get("methodDetails")
+                self._resolve_mode(details, zone_may_pay=self._zone_may_pay(challenge))
         except ValueError:
             return False
         return True
@@ -1012,11 +1013,67 @@ class TempoMethod:
             source=f"did:pkh:eip155:{chain_id}:{source_address}",
         )
 
-    def _resolve_mode(self, method_details: Any) -> ChargeMode:
+    def _zone_may_pay(self, challenge: Challenge) -> bool:
+        """Whether this client's Zone may pay the offer, judged without network calls.
+
+        Mirrors the checks in ``_zone_payment``, so selection keeps an offer only a
+        Zone withdrawal (a ``zone`` credential, not a pushed hash) pays. Checks that
+        need the Zone's chain ID (its allowlist entry and parent chain) apply once it is
+        configured or cached; until then the offer may be payable.
+        """
+        zone = self.zone
+        method_details = challenge.request.get("methodDetails")
+        if zone is None or not is_dict(method_details):
+            return False
+        accepted = method_details.get("zones")
+        if accepted is None or _has_server_memo(method_details):
+            return False
+        advertised = method_details.get("supportedModes")
+        supported = advertised if is_list(advertised) else ["pull", "push"]
+        if (
+            "push" not in supported
+            or self.mode not in (None, "push")
+            or method_details.get("splits")
+        ):
+            return False
+        zone_chain_id = zone.chain_id if zone.chain_id is not None else self._zone_chain_id
+        zone_id = zone.zone_id
+        if zone_id is None and zone_chain_id is not None:
+            try:
+                zone_id = _zones.id_from_chain_id(zone_chain_id)
+            except ValueError:
+                return False
+        parent_chain_id = zone.parent_chain_id
+        if parent_chain_id is None and zone_chain_id is not None:
+            parent_chain_id = _zones.parent_chain_id_from_chain_id(zone_chain_id)
+        chain_id = self._known_expected_chain_id()
+        if chain_id is None and not (self._rpc_url_explicit and not self._chain_id_explicit):
+            chain_id = _challenge_chain_id(challenge.request)
+            if chain_id is None:
+                chain_id = self.chain_id
+        if parent_chain_id is not None and chain_id is not None and parent_chain_id != chain_id:
+            return False
+        if zone_id is None:
+            return True
+        if not _zones.is_accepted(accepted, zone_id):
+            return False
+        if not challenge.expires:
+            return False
+        try:
+            started = self._find_zone_withdrawal(challenge, zone_id) is not None
+        except ZoneSettlementPendingError:
+            # Credential creation surfaces the pending withdrawal for this offer.
+            return True
+        return started or _zone_settles_before_expiry(challenge.expires, zone.settlement_timeout)
+
+    def _resolve_mode(self, method_details: Any, *, zone_may_pay: bool = False) -> ChargeMode:
         """Pick push or pull from the challenge's ``supportedModes`` (both when absent).
 
         As mppx, an explicit ``mode`` the challenge does not support fails, and a
-        local account prefers pull.
+        local account prefers pull. A challenge that sets ``methodDetails.memo``
+        is always paid by pull: servers refuse a pushed payment for it. A sponsored
+        (``feePayer``) challenge is paid by pull on Tempo; ``zone_may_pay`` lets
+        selection keep it for a Zone withdrawal, which is not a pushed hash.
         """
         advertised = method_details.get("supportedModes") if is_dict(method_details) else None
         supported: list[ChargeMode] = (
@@ -1026,10 +1083,26 @@ class TempoMethod:
         )
         if not supported:
             raise ValueError("Challenge supportedModes names no known mode.")
+        server_memo = _has_server_memo(method_details)
+        fee_payer = method_details.get("feePayer") if is_dict(method_details) else None
+        # A verifier may coerce a non-boolean, so whether the charge is sponsored is unclear.
+        if fee_payer is not None and not isinstance(fee_payer, bool):
+            raise ValueError("Challenge feePayer must be a boolean.")
+        # A sponsored charge can't be paid with a pushed hash credential (req-tempo-charge-031).
+        if fee_payer is True and not zone_may_pay:
+            if "pull" not in supported:
+                raise ValueError("A sponsored (feePayer) challenge must support pull mode.")
+            if self.mode == "push":
+                raise ValueError("Push mode is not supported for a sponsored (feePayer) challenge.")
+            return "pull"
         if self.mode is not None:
             if self.mode not in supported:
                 raise ValueError(f"Challenge does not support {self.mode} mode.")
+            if server_memo and self.mode == "push":
+                raise ValueError("Push mode is not supported for a challenge with a memo.")
             return self.mode
+        if server_memo and "pull" not in supported:
+            raise ValueError("Challenge has a memo but does not support pull mode.")
         return "pull" if "pull" in supported else supported[0]
 
     def transaction_hash(self, credential: Credential) -> str | None:
@@ -1457,6 +1530,10 @@ class TempoMethod:
         zone = self.zone
         details = challenge.request.get("methodDetails")
         if zone is None or not is_dict(details) or details.get("zones") is None:
+            return None
+        # A Zone withdrawal is a push payment, which servers refuse for a challenge
+        # with a memo.
+        if _has_server_memo(details):
             return None
         # Parsed with the server's schema: a malformed field (such as an unknown
         # mode) fails the whole request there, so it is refused here rather than
@@ -2202,7 +2279,9 @@ def _zone_terms(challenge: Challenge, zone_id: int) -> str | None:
         "request": challenge.request,
     }
     if challenge.digest is not None:
-        terms["digest"] = challenge.digest
+        # One body's digest may arrive colonless or in the byte-sequence form (servers
+        # changed form across releases): key both the same so a retry resumes.
+        terms["digest"] = _body_digest.canonical(challenge.digest)
     if meta:
         terms["meta"] = meta
     try:
@@ -2215,7 +2294,11 @@ def _zone_past_redemption(expires: str | None) -> bool:
     """Whether a Challenge expired longer ago than any server accepts its credential."""
     if not expires:
         return False
-    deadline = _parse_expires(expires) + timedelta(seconds=_zones.REDEMPTION_GRACE)
+    try:
+        deadline = _parse_expires(expires) + timedelta(seconds=_zones.REDEMPTION_GRACE)
+    except OverflowError:
+        # An expiry within the grace of datetime.max is never past redemption.
+        return False
     return datetime.now(UTC) >= deadline
 
 
@@ -2386,6 +2469,12 @@ def _check_recipient_addresses(request: dict[str, Any]) -> None:
     splits = method_details.get("splits") if is_dict(method_details) else None
     if splits is not None and not is_list(splits):
         raise ValueError("Challenge splits must be a list")
+    # As mppx's charge request schema: one to ten splits. A verifier refuses an empty list,
+    # so paying it as a plain push would spend funds for a credential it rejects.
+    from mpp.methods.tempo.schemas import MAX_SPLITS
+
+    if splits is not None and not 1 <= len(splits) <= MAX_SPLITS:
+        raise ValueError(f"Challenge splits must name 1 to {MAX_SPLITS} recipients")
     for split in splits or ():
         split_recipient = split.get("recipient") if is_dict(split) else None
         if not isinstance(split_recipient, str) or _ADDRESS_RE.fullmatch(split_recipient) is None:
@@ -2914,6 +3003,15 @@ def _challenge_chain_id(request: dict[str, Any]) -> int | None:
         return int(chain_id)
     except (TypeError, ValueError):
         return None
+
+
+def _has_server_memo(method_details: Any) -> bool:
+    """Return whether a challenge's ``methodDetails`` sets a server ``memo``.
+
+    Every payer of the route shares that memo, so it can't bind a pushed transfer
+    to the client that claims it: servers refuse push for such a challenge.
+    """
+    return is_dict(method_details) and method_details.get("memo") is not None
 
 
 def _parse_max_atomic_amount(value: int | str) -> int:

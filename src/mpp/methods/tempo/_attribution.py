@@ -20,6 +20,7 @@ The Tempo charge client uses the Challenge ``realm`` as ``server_id``, so
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 TAG = "0xef1ed712"
@@ -100,6 +101,24 @@ def verify_challenge_binding(memo: str, challenge_id: str) -> bool:
     except ValueError:
         return False
     return memo_nonce == challenge_nonce(challenge_id)
+
+
+def bound_memo_matcher(challenge_id: str, realm: str) -> Callable[[str], bool]:
+    """Return a check for MPP memos bound to ``realm`` and ``challenge_id``, whatever their client.
+
+    The expected server fingerprint and nonce are hashed once, not per memo, as in
+    mppx's ``boundMemoMatcher``.
+    """
+    server = _fingerprint(realm).hex()
+    nonce = challenge_nonce(challenge_id).hex()
+
+    def is_bound(memo: str) -> bool:
+        if not is_mpp_memo(memo):
+            return False
+        lower = memo.lower()
+        return lower[12:32] == server and lower[52:66] == nonce
+
+    return is_bound
 
 
 @dataclass(frozen=True, slots=True)
