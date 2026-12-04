@@ -313,7 +313,7 @@ async def test_authorize_runs_after_the_402_is_released() -> None:
 
 
 def test_requirement_reads_an_empty_split_list_as_unsplit() -> None:
-    # The Tempo signer pays ``splits: []`` as an unsplit charge.
+    # Spend caps read ``splits: []`` as unsplit (the Tempo signer refuses to pay it).
     assert requirement(challenge(methodDetails={"splits": []})).splits == ()
     # Even at a zero amount, where any listed split would leave the recipient nothing.
     zero = challenge(amount="0", methodDetails={"splits": []})

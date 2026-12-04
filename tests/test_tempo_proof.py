@@ -985,3 +985,17 @@ def test_empty_splits_are_an_unsplit_charge(amount):
         }
     )
     assert "splits" not in request.model_dump(by_alias=True)
+
+
+@pytest.mark.parametrize("count", [0, 11])
+async def test_client_refuses_empty_or_more_than_ten_splits(count: int) -> None:
+    # A verifier refuses these, so paying would spend funds for a rejected credential.
+    method = _tempo_method(account=ROOT, chain_id=CHAIN)
+    build = AsyncMock(return_value=("0x76signed", CHAIN))
+    splits = [{"amount": "1", "recipient": ROOT.address} for _ in range(count)]
+    with (
+        patch.object(method, "_build_tempo_transfer", build),
+        pytest.raises(ValueError, match="splits"),
+    ):
+        await method.create_credential(_challenge("1000", splits=splits))
+    build.assert_not_awaited()

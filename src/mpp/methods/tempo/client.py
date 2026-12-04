@@ -2405,6 +2405,12 @@ def _check_recipient_addresses(request: dict[str, Any]) -> None:
     splits = method_details.get("splits") if is_dict(method_details) else None
     if splits is not None and not is_list(splits):
         raise ValueError("Challenge splits must be a list")
+    # As mppx's charge request schema: one to ten splits. A verifier refuses an empty list,
+    # so paying it as a plain push would spend funds for a credential it rejects.
+    from mpp.methods.tempo.schemas import MAX_SPLITS
+
+    if splits is not None and not 1 <= len(splits) <= MAX_SPLITS:
+        raise ValueError(f"Challenge splits must name 1 to {MAX_SPLITS} recipients")
     for split in splits or ():
         split_recipient = split.get("recipient") if is_dict(split) else None
         if not isinstance(split_recipient, str) or _ADDRESS_RE.fullmatch(split_recipient) is None:
