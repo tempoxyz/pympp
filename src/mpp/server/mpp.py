@@ -153,8 +153,12 @@ def _takes_digest(method: ServerMethod) -> bool:
     if "digest" in (method.defaults or {}):
         return True
     model = method.method.request_model
+    config = model.model_config
+    # An explicit validate_by_name wins over populate_by_name, as in Pydantic.
     by_name = bool(
-        model.model_config.get("validate_by_name") or model.model_config.get("populate_by_name")
+        config["validate_by_name"]
+        if "validate_by_name" in config
+        else config.get("populate_by_name")
     )
     # A model with validate_by_alias=False validates no field from its alias.
     by_alias = model.model_config.get("validate_by_alias") is not False

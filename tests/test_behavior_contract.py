@@ -567,6 +567,28 @@ class TestDigestRouteOption:
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
         assert issued.digest == f"sha-256=:{expected}:"
 
+    async def test_a_field_named_digest_without_name_validation_keeps_body_binding(
+        self,
+    ) -> None:
+        from pydantic import Field
+
+        from mpp.server.mpp import HandlerFactory
+
+        class AliasOnlyInput(BaseModel):
+            model_config = ConfigDict(extra="ignore", populate_by_name=True, validate_by_name=False)
+            amount: str
+            digest: str = Field("fixed", validation_alias="bodyTag")
+
+        [plain] = ContractMethod().server
+        alias_only = replace(plain, method=replace(plain.method, request_model=AliasOnlyInput))
+        handler = HandlerFactory(make_server(ContractMethod()), [alias_only])(
+            amount="1", digest=True
+        )
+        async with http(app({"/upload": handler})) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+        expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        assert issued.digest == f"sha-256=:{expected}:"
+
     async def test_pay_raises_when_a_bound_body_cannot_be_read(self) -> None:
         from starlette.requests import ClientDisconnect
         from starlette.requests import Request as StarletteRequest
