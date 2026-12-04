@@ -797,7 +797,7 @@ class TempoMethod:
             # offer whose supportedModes exclude this client's mode is skipped.
             if str(challenge.request.get("amount")) != "0":
                 details = challenge.request.get("methodDetails")
-                self._resolve_mode(details, zone_may_pay=self._zone_may_pay(details))
+                self._resolve_mode(details, zone_may_pay=self._zone_may_pay(challenge))
         except ValueError:
             return False
         return True
@@ -1013,21 +1013,58 @@ class TempoMethod:
             source=f"did:pkh:eip155:{chain_id}:{source_address}",
         )
 
-    def _zone_may_pay(self, method_details: Any) -> bool:
+    def _zone_may_pay(self, challenge: Challenge) -> bool:
         """Whether this client's Zone may pay the offer, judged without network calls.
 
-        Mirrors the checks in ``_zone_payment`` that need no RPC, so selection keeps
-        an offer only a Zone withdrawal (a ``zone`` credential, not a pushed hash) pays.
+        Mirrors the checks in ``_zone_payment``, so selection keeps an offer only a
+        Zone withdrawal (a ``zone`` credential, not a pushed hash) pays. Checks that
+        need the Zone's chain ID (its allowlist entry and parent chain) apply once it is
+        configured or cached; until then the offer may be payable.
         """
-        if self.zone is None or not is_dict(method_details):
+        zone = self.zone
+        method_details = challenge.request.get("methodDetails")
+        if zone is None or not is_dict(method_details):
             return False
-        if method_details.get("zones") is None or _has_server_memo(method_details):
+        accepted = method_details.get("zones")
+        if accepted is None or _has_server_memo(method_details):
             return False
         advertised = method_details.get("supportedModes")
         supported = advertised if is_list(advertised) else ["pull", "push"]
-        return (
-            "push" in supported and self.mode in (None, "push") and not method_details.get("splits")
-        )
+        if (
+            "push" not in supported
+            or self.mode not in (None, "push")
+            or method_details.get("splits")
+        ):
+            return False
+        zone_chain_id = zone.chain_id if zone.chain_id is not None else self._zone_chain_id
+        zone_id = zone.zone_id
+        if zone_id is None and zone_chain_id is not None:
+            try:
+                zone_id = _zones.id_from_chain_id(zone_chain_id)
+            except ValueError:
+                return False
+        parent_chain_id = zone.parent_chain_id
+        if parent_chain_id is None and zone_chain_id is not None:
+            parent_chain_id = _zones.parent_chain_id_from_chain_id(zone_chain_id)
+        chain_id = self._known_expected_chain_id()
+        if chain_id is None and not (self._rpc_url_explicit and not self._chain_id_explicit):
+            chain_id = _challenge_chain_id(challenge.request)
+            if chain_id is None:
+                chain_id = self.chain_id
+        if parent_chain_id is not None and chain_id is not None and parent_chain_id != chain_id:
+            return False
+        if zone_id is None:
+            return True
+        if not _zones.is_accepted(accepted, zone_id):
+            return False
+        if not challenge.expires:
+            return False
+        try:
+            started = self._find_zone_withdrawal(challenge, zone_id) is not None
+        except ZoneSettlementPendingError:
+            # Credential creation surfaces the pending withdrawal for this offer.
+            return True
+        return started or _zone_settles_before_expiry(challenge.expires, zone.settlement_timeout)
 
     def _resolve_mode(self, method_details: Any, *, zone_may_pay: bool = False) -> ChargeMode:
         """Pick push or pull from the challenge's ``supportedModes`` (both when absent).

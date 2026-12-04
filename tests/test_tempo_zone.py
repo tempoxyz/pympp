@@ -600,6 +600,40 @@ class TestClientZoneSelection:
             await method.create_credential(sponsored)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "zone_chain_id",
+        [1_424_310_004, 421_700_003],
+        ids=["zone-not-accepted", "zone-on-another-parent-chain"],
+    )
+    async def test_skips_a_sponsored_charge_its_zone_cannot_pay(self, zone_chain_id: int) -> None:
+        # Selection applies the allowlist and parent-chain checks that the Zone payment
+        # does, so a payable sibling offer is chosen instead of failing at signing.
+        issued = await zone_challenge([3])
+        request = dict(issued.request)
+        request["methodDetails"] = {
+            **request["methodDetails"],
+            "feePayer": True,
+            "supportedModes": ["push"],
+        }
+        sponsored = replace(issued, request=request)
+        method = payer_method(used_zone(zone_chain_id))
+        assert not method.can_handle_challenge(sponsored)
+
+    @pytest.mark.asyncio
+    async def test_keeps_a_sponsored_charge_while_the_zone_chain_is_unknown(self) -> None:
+        # Without its chain ID the Zone's ID and parent chain are unknown until signing.
+        issued = await zone_challenge([3])
+        request = dict(issued.request)
+        request["methodDetails"] = {
+            **request["methodDetails"],
+            "feePayer": True,
+            "supportedModes": ["push"],
+        }
+        sponsored = replace(issued, request=request)
+        zone = Zone(rpc_url="https://zone.test", http_client=httpx.AsyncClient())
+        assert payer_method(zone).can_handle_challenge(sponsored)
+
+    @pytest.mark.asyncio
     async def test_pays_from_a_zone_on_the_challenge_chain(self) -> None:
         method = payer_method(used_zone())
         with pytest.raises(RuntimeError, match="zone used"):
