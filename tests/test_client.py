@@ -1548,14 +1548,11 @@ class TestPaymentTransport:
     @pytest.mark.parametrize("expires", ["2020-01-01T00:00:00", "not-a-date"])
     async def test_malformed_expires_is_an_unparseable_challenge(self, expires: str) -> None:
         """A non-RFC 3339 expires fails parsing, as in mppx, so nothing is paid."""
-        challenge = Challenge(
-            id="test-id",
-            method="tempo",
-            intent="charge",
-            request={"amount": "1000"},
-            expires=expires,
+        # Written by hand: pympp refuses to format such a challenge.
+        www_auth = (
+            'Payment id="test-id", realm="example.com", method="tempo", intent="charge", '
+            f'request="eyJhbW91bnQiOiIxMDAwIn0", expires="{expires}"'
         )
-        www_auth = challenge.to_www_authenticate("example.com")
         inner = MockTransport([httpx.Response(402, headers={"www-authenticate": www_auth})])
         method = MockMethod()
         transport = PaymentTransport(methods=[method.client], inner=inner)
