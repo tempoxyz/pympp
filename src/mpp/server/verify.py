@@ -597,7 +597,9 @@ def _create_challenge(
         reject_fixed_attribution_memos(request)
         _assert_sponsored_challenge_lifetime(request, expires)
 
-    digest = _body_digest.compute_byte_sequence(body) if body is not None else None
+    # Issued colonless, as released servers do: released clients key a Zone withdrawal on the
+    # digest string, so a new form would make their retry withdraw again. verify accepts both.
+    digest = _body_digest.compute(body) if body is not None else None
     if meta is not None and "_mpp_nonce" in meta:
         raise ValueError("_mpp_nonce is reserved for challenge issuance")
     issued_meta = (

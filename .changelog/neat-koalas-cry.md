@@ -2,4 +2,4 @@
 pympp: patch
 ---
 
-Added `compute_byte_sequence()` to emit body digests in RFC 9530 byte-sequence form (`sha-256=:<base64>:`), and updated challenge issuance to use this format. Added a new `digest=True` route option to `charge()` that automatically binds each issued Challenge to the incoming request body, mirroring mppx's `digest` route option.
+Added a `digest=True` route option to `charge()` that binds each issued Challenge to the incoming request body, mirroring mppx's `digest` route option. Zone clients now resume a withdrawal whether a server's digest is colonless or in the RFC 9530 byte-sequence form.

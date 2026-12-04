@@ -284,9 +284,8 @@ class TestCoinbaseClient:
         challenge = Challenge.from_www_authenticate(unpaid.headers["WWW-Authenticate"])
         info = required.get("extensions", {})["mppx"]["info"]
         assert challenge.digest
-        # x402 bindings carry the colonless form of the Challenge's digest.
-        assert challenge.digest.startswith("sha-256=:")
-        assert info["digest"] == _body_digest.canonical(challenge.digest)
+        # The Challenge and its x402 binding carry the same colonless digest.
+        assert info["digest"] == challenge.digest == _body_digest.canonical(challenge.digest)
         assert ":" not in info["digest"]
 
         async with coinbase_client() as client:

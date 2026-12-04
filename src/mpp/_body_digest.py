@@ -116,15 +116,6 @@ def compute(body: str | bytes | dict[str, Any]) -> str:
     return _encode(_serialize(body))
 
 
-def compute_byte_sequence(body: str | bytes | dict[str, Any]) -> str:
-    """Compute a body digest in the RFC 9530 byte-sequence form, ``sha-256=:<base64>:``.
-
-    This is the form the Payment spec gives a challenge's ``digest`` (draft-httpauth-payment).
-    :func:`verify` accepts it and the form :func:`compute` returns.
-    """
-    return _encode(_serialize(body)).replace("sha-256=", "sha-256=:", 1) + ":"
-
-
 def canonical(digest: str) -> str:
     """Spell a digest in the colonless, padded form :func:`compute` returns.
 
