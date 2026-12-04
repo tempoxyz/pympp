@@ -1032,8 +1032,19 @@ class TestClientZoneSelection:
             await method.create_credential(zone_offer)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("splits", [5, True])
-    async def test_selection_skips_a_zone_offer_with_malformed_splits(self, splits: Any) -> None:
+    @pytest.mark.parametrize(
+        "details",
+        [
+            {"splits": 5},
+            {"splits": True},
+            {"feePayer": "true"},
+            {"splits": [{"amount": "1", "recipient": MERCHANT}] * 11},
+        ],
+        ids=["splits-int", "splits-bool", "fee-payer-string", "eleven-splits"],
+    )
+    async def test_selection_skips_a_zone_offer_with_malformed_details(
+        self, details: dict[str, Any]
+    ) -> None:
         from mpp.runtime import PaymentRuntime
 
         l1_calls: list[str] = []
@@ -1046,7 +1057,7 @@ class TestClientZoneSelection:
             expected_recipients=[offer.request["recipient"]],
             http_client=rpc_client(lambda name, params: hex(MODERATO), l1_calls),
         )
-        details = {**offer.request["methodDetails"], "splits": splits}
+        details = {**offer.request["methodDetails"], **details}
         zone_offer = replace(offer, request={**offer.request, "methodDetails": details})
         runtime = PaymentRuntime([tempo_client._client_method(method)])
         assert await runtime.order_challenges([zone_offer]) == []

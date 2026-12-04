@@ -899,9 +899,7 @@ class TempoMethod:
             return False
         try:
             # An offer the chain-independent checks refuse is never selected: no read.
-            _check_recipient_addresses(challenge.request)
-            self._check_expected_recipients(challenge.request)
-            self._check_amount_caps(challenge.request)
+            self._check_charge_policy(challenge.request, None)
         except Exception:
             # Selection hooks must not raise: a malformed offer is skipped, not fatal.
             return False
