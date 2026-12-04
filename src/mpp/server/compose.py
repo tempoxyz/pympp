@@ -52,7 +52,6 @@ from mpp.server.method import (
 from mpp.server.verify import (
     _application_meta,
     _authenticate_echo,
-    _canonical_request,
     _challenge_from_echo,
     _extract_payment_scheme,
     _payment_credential_count,
@@ -446,13 +445,6 @@ async def _prepare_offer(
             )
         )
     wire = method.method.normalize_request(input)
-    try:
-        # As issued, so the credential's echo matches the offer it pays.
-        wire = _canonical_request(method.name, method.intent, wire)
-    except ValueError:
-        # An offer no Challenge can be issued for: can_offer may still exclude it, and
-        # issuing it raises then, so it never stops other offers from being advertised.
-        pass
     scope: dict[str, Any] = request.scope()
     if wire.get("_mppx_scope") is not None:
         scope = {**scope, "custom": wire["_mppx_scope"]}
@@ -549,6 +541,12 @@ class ComposedHandler:
         handler._composed = composed
         _check_identity_composition(handler._offers)
         return handler
+
+    @property
+    def _binds_request_body(self) -> bool:
+        """Whether an offer binds the Challenge to the request body (``digest=True`` or a
+        ``body`` callable), so a body that can't be read must not read as no body."""
+        return any(callable(offer.options.get("body")) for offer in self._offers)
 
     @property
     def needs_request_body(self) -> bool:
@@ -1091,13 +1089,7 @@ class ComposedHandler:
         request_matches = [
             offer
             for offer in offers
-            if _requests_match(
-                echoed_request,
-                offer.request,
-                offer.offer.method.stable_binding,
-                method=offer.offer.method.name,
-                intent=offer.offer.method.intent,
-            )
+            if _requests_match(echoed_request, offer.request, offer.offer.method.stable_binding)
         ]
         digest = credential.challenge.digest
         binding_matches = [
@@ -1122,13 +1114,7 @@ class ComposedHandler:
                 exact = [
                     offer
                     for offer in authenticated_matches
-                    if _requests_match(
-                        echoed_request,
-                        offer.request,
-                        None,
-                        method=offer.offer.method.name,
-                        intent=offer.offer.method.intent,
-                    )
+                    if _requests_match(echoed_request, offer.request, None)
                 ]
                 return (exact or authenticated_matches)[0]
             raise _AmbiguousOffersError(authenticated_matches)

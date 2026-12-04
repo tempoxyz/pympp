@@ -78,81 +78,6 @@ def reject_fixed_attribution_memos(request: Mapping[str, Any]) -> None:
             raise ValueError(FIXED_ATTRIBUTION_MEMO_ERROR)
 
 
-def comparable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a charge request in the form a server issues it, refusing nothing.
-
-    Equivalent requests compare equal in this form, so a credential for a Challenge an
-    earlier release issued still matches the route's current request:
-
-    - an empty ``splits`` list is dropped (an unsplit charge, as :class:`ChargeInput`
-      issues it);
-    - ``feePayer`` is dropped from a request that offers no pull mode: a sponsored charge
-      is paid by pull, so a push-only one is never sponsored;
-    - ``push`` is dropped from a positive sponsored charge that accepts no Zones or has
-      splits: its hash credentials are refused (req-tempo-charge-031), and a server lists
-      the modes it supports unless it supports both (req-tempo-charge-005). A Zone
-      withdrawal travels under push, so an unsplit charge that accepts Zones keeps it
-      (Zone credentials are refused for a split charge).
-    """
-    details = request.get("methodDetails")
-    if not is_mapping(details):
-        return dict(request)
-    details = dict(details)
-    if details.get("splits") == []:
-        del details["splits"]
-    modes = details.get("supportedModes")
-    if details.get("feePayer") and is_list(modes) and "pull" not in modes:
-        del details["feePayer"]
-    zone_payable = details.get("zones") is not None and not details.get("splits")
-    if details.get("feePayer") is True and not zone_payable and _positive(request):
-        if modes is None:
-            details["supportedModes"] = ["pull"]
-        elif is_list(modes) and "push" in modes:
-            details["supportedModes"] = [mode for mode in modes if mode != "push"]
-    return {**request, "methodDetails": details}
-
-
-def issuable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a charge request a server can verify every credential for, before issuing it.
-
-    The request's :func:`comparable_charge_request` form; more than :data:`MAX_SPLITS`
-    splits raise.
-    """
-    request = comparable_charge_request(request)
-    details = request.get("methodDetails")
-    splits = details.get("splits") if is_mapping(details) else None
-    if is_list(splits) and len(splits) > MAX_SPLITS:
-        raise ValueError(f"Invalid splits: name at most {MAX_SPLITS}")
-    return request
-
-
-def _positive(request: Mapping[str, Any]) -> bool:
-    """Whether a charge amount is above zero (a zero amount is paid with a proof)."""
-    try:
-        return int(request.get("amount", 0)) > 0
-    except (OverflowError, TypeError, ValueError):
-        return False
-
-
-def reject_unpayable_charge_details(request: Mapping[str, Any]) -> None:
-    """Refuse, before paying, a charge request whose details the server refuses to verify.
-
-    ``splits`` must name at most :data:`MAX_SPLITS` splits (an empty list, which an
-    earlier release issued, is an unsplit charge servers settle), and ``feePayer`` must
-    be a boolean (a server would read another value as sponsored, then refuse a pushed
-    payment).
-    """
-    details = request.get("methodDetails")
-    if not is_mapping(details):
-        return
-    splits = details.get("splits")
-    if is_list(splits) and len(splits) > MAX_SPLITS:
-        raise ValueError(f"Invalid splits: name at most {MAX_SPLITS}")
-    fee_payer = details.get("feePayer")
-    if fee_payer is not None and not isinstance(fee_payer, bool):
-        raise ValueError("Challenge feePayer must be a boolean.")
-
-
 def _zone_id(zone_id: int) -> int:
     from mpp.methods.tempo._zone import is_id
 
@@ -296,8 +221,7 @@ class ChargeInput(BaseModel):
         details: dict[str, Any] = {}
         if self.splits:
             details["splits"] = [split.model_dump(exclude_none=True) for split in self.splits]
-        # A sponsored charge is paid by pull, so a push-only route offers no fee payer.
-        if self.fee_payer and (self.supported_modes is None or "pull" in self.supported_modes):
+        if self.fee_payer:
             details["feePayer"] = True
         if self.machine_token_enabled:
             details["machineTokenEnabled"] = True

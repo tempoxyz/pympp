@@ -7,7 +7,6 @@ charge challenges; :class:`TempoMethod` implements its credential creation.
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 import math
 import re
@@ -18,11 +17,9 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, cast
 
-import anyio  # httpx depends on it
 import rfc8785
 
-from mpp import Challenge, Credential
-from mpp._keywords import accepted_keywords
+from mpp import Challenge, Credential, _body_digest
 from mpp._parsing import assert_not_legacy_unicode_escaped
 from mpp._typing import is_dict, is_list
 from mpp.errors import (
@@ -256,9 +253,7 @@ class Zone:
         rpc_url: RPC endpoint of the Zone chain.
         account: Account that holds the Zone balance and signs the withdrawal.
             Defaults to the charge account (and its ``root_account``).
-        chain_id: Zone chain ID. Read from ``rpc_url`` when omitted. Set it (or
-            ``zone_id``) so offer selection checks a challenge's Zone allowlist before the
-            first Zone payment reads it.
+        chain_id: Zone chain ID. Read from ``rpc_url`` when omitted.
         zone_id: Zone ID. Derived from the Zone chain ID when omitted.
         parent_chain_id: Tempo chain the Zone settles on. Derived from the
             Zone chain ID when omitted; a Zone ID is only unique per parent
@@ -344,11 +339,6 @@ _ZONE_LATE_TAG_LOOKUP = 5.0
 # Seconds a retry's lookup of a withdrawal's Zone receipt may take before the sender
 # tag derivation falls back to the last known block (at most half its own deadline).
 _ZONE_RECEIPT_REFRESH_TIMEOUT = 2.0
-# Seconds the read of an RPC pin's chain before selecting a Zone offer may take: an
-# unreachable RPC then holds up a 402 briefly, and paying reads the chain again.
-_SELECTION_CHAIN_READ_TIMEOUT = 3.0
-# Seconds after a failed selection read during which selection does not read again.
-_SELECTION_CHAIN_RETRY = 30.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -479,9 +469,6 @@ class TempoMethod:
         repr=False,
     )
     _zone_chain_id: int | None = field(default=None, init=False, repr=False)
-    # When the selection read of an RPC pin's chain last failed (time.monotonic), so
-    # later selections skip it for a while instead of each waiting on the RPC again.
-    _rpc_chain_read_failed_at: float | None = field(default=None, init=False, repr=False)
     _cached_chain_ids: dict[str, int] = field(
         default_factory=dict[str, int], init=False, repr=False
     )
@@ -706,10 +693,6 @@ class TempoMethod:
         Runs during challenge selection and again before signing.
         """
         challenge_chain_id = _challenge_chain_id(request)
-        if _fractional_chain_id(request):
-            # A numeric chain ID that isn't an integer (such as 1.5) is refused, not read
-            # as no chain and paid on the client's.
-            raise ValueError("Challenge requests an invalid chain ID")
         if (
             expected_chain_id is not None
             and challenge_chain_id is not None
@@ -736,13 +719,9 @@ class TempoMethod:
         _check_recipient_addresses(request)
         self._check_expected_recipients(request)
         self._check_amount_caps(request)
-        from mpp.methods.tempo.schemas import (
-            reject_fixed_attribution_memos,
-            reject_unpayable_charge_details,
-        )
+        from mpp.methods.tempo.schemas import reject_fixed_attribution_memos
 
         reject_fixed_attribution_memos(request)
-        reject_unpayable_charge_details(request)
 
     def _check_allowed_chain_id(self, chain_id: int | None) -> None:
         """Reject a payment chain outside ``allowed_chain_ids``.
@@ -803,193 +782,24 @@ class TempoMethod:
                         "which is not in the client's expected recipients"
                     )
 
-    def can_handle_challenge(self, challenge: Challenge, *, origin: str | None = None) -> bool:
+    def can_handle_challenge(self, challenge: Challenge) -> bool:
         """Return whether a challenge passes the client's chain, recipient and amount policy.
 
         Used during challenge selection so an offer this client would reject is
         skipped in favour of one it will pay. A chain pinned only by a custom
         ``rpc_url`` is checked here once its chain ID is cached;
         ``create_credential`` always re-checks before signing.
-
-        Args:
-            challenge: The offered challenge.
-            origin: Origin of the server that issued ``challenge``, or ``None`` when
-                unknown, as ``create_credential`` takes it: a Zone withdrawal another
-                Challenge started counts for this one only under the origin that may resume it.
         """
         try:
             self._check_charge_policy(challenge.request, self._known_expected_chain_id())
             self._rpc_url_for(challenge.request)
             # A zero amount pays with a proof, whatever the modes; otherwise an
-            # offer whose supportedModes exclude this client's mode is skipped,
-            # unless a Zone may pay it (create_credential tries the Zone first).
-            if not _zero_amount(challenge.request.get("amount")):
-                details = challenge.request.get("methodDetails")
-                try:
-                    self._resolve_mode(details)
-                except ValueError:
-                    if not self._zone_may_pay(challenge, origin):
-                        raise
+            # offer whose supportedModes exclude this client's mode is skipped.
+            if str(challenge.request.get("amount")) != "0":
+                self._resolve_mode(challenge.request.get("methodDetails"))
         except ValueError:
             return False
         return True
-
-    async def _read_rpc_chain(self, challenges: Sequence[Challenge]) -> None:
-        """Read and keep the chain of a custom ``rpc_url`` pinned without a chain ID.
-
-        Awaited before challenge selection, so :meth:`can_handle_challenge` checks a Zone
-        offer against the pinned chain rather than an unread one. It reads only when that
-        can change the selection: a Zone is configured, the chain is not known yet, and a
-        Zone offer names no chain while the Zone's parent chain is known. Otherwise
-        selection makes no RPC call, as mppx does.
-
-        The whole read is bounded by a short deadline, on asyncio and trio alike. A failed
-        or timed-out read leaves the chain unread: selection then counts it as unknown,
-        paying reads it again, and selections within the next ``_SELECTION_CHAIN_RETRY``
-        seconds don't read it.
-
-        It reads without the asyncio lock :meth:`_get_chain_id` holds, so selection runs
-        on any event loop (trio too); concurrent selections may read the chain twice.
-        """
-        if not (self._rpc_url_explicit and not self._chain_id_explicit):
-            return
-        rpc_url = self.rpc_url
-        if rpc_url in self._cached_chain_ids:
-            return
-        if not any(self._zone_offer_needs_chain(challenge) for challenge in challenges):
-            return
-        failed_at = self._rpc_chain_read_failed_at
-        if failed_at is not None and time.monotonic() - failed_at < _SELECTION_CHAIN_RETRY:
-            return
-        try:
-            # One deadline for the whole read, not only for each phase of the request.
-            with anyio.fail_after(_SELECTION_CHAIN_READ_TIMEOUT):
-                chain_id = int(
-                    await _rpc_call(
-                        rpc_url,
-                        "eth_chainId",
-                        [],
-                        timeout=_SELECTION_CHAIN_READ_TIMEOUT,
-                        **self._rpc,
-                    ),
-                    16,
-                )
-        except Exception:
-            self._rpc_chain_read_failed_at = time.monotonic()
-            return
-        self._rpc_chain_read_failed_at = None
-        self._cached_chain_ids.setdefault(rpc_url, chain_id)
-
-    def _zone_offer_needs_chain(self, challenge: Challenge) -> bool:
-        """Whether selecting a challenge as a Zone offer depends on the unread RPC chain.
-
-        A ``tempo/charge`` offer accepting Zones and naming no chain, for a configured
-        Zone whose parent chain is known: :meth:`_zone_may_pay` compares that parent
-        chain with the client's, which only the RPC reports.
-        """
-        zone = self.zone
-        if zone is None or challenge.method != "tempo" or challenge.intent != "charge":
-            return False
-        details = challenge.request.get("methodDetails")
-        if not is_dict(details) or details.get("zones") is None:
-            return False
-        if _challenge_chain_id(challenge.request) is not None or _fractional_chain_id(
-            challenge.request
-        ):
-            return False
-        try:
-            # An offer the chain-independent checks refuse is never selected: no read.
-            self._check_charge_policy(challenge.request, None)
-        except Exception:
-            # Selection hooks must not raise: a malformed offer is skipped, not fatal.
-            return False
-        zone_chain_id = zone.chain_id if zone.chain_id is not None else self._zone_chain_id
-        return zone.parent_chain_id is not None or zone_chain_id is not None
-
-    def _zone_may_pay(self, challenge: Challenge, origin: str | None = None) -> bool:
-        """Whether the configured Zone may pay a challenge, read without I/O.
-
-        The conditions :meth:``_zone_payment`` checks, as far as they are known without the
-        Zone's RPC (its chain ID until configured or read once): a challenge that fails any
-        of them is paid on Tempo, so selection skips it for an offer this client can pay.
-        """
-        zone = self.zone
-        details = challenge.request.get("methodDetails")
-        if zone is None or not is_dict(details) or details.get("zones") is None:
-            return False
-        if _has_server_memo(details):
-            return False
-        try:
-            parsed = _zones.parse_request(challenge.request).methodDetails
-        except ValueError:
-            return False
-        supported = parsed.supportedModes or ["pull", "push"]
-        if "push" not in supported or self.mode not in (None, "push") or parsed.splits:
-            return False
-        zone_chain_id = zone.chain_id if zone.chain_id is not None else self._zone_chain_id
-        zone_id = zone.zone_id
-        if zone_id is None and zone_chain_id is not None:
-            try:
-                zone_id = _zones.id_from_chain_id(zone_chain_id)
-            except ValueError:
-                return False
-        # Until the Zone's chain ID is configured or read, an allowlist counts: selection
-        # can't read it without I/O, and refusing it would leave a Zone that only an
-        # allowlist names unable ever to pay (its ID is read only while paying from it).
-        # The first payment reads and keeps the ID, so later selections check the list.
-        if zone_id is not None and not _zones.is_accepted(parsed.zones, zone_id):
-            return False
-        parent_chain_id = zone.parent_chain_id
-        if parent_chain_id is None and zone_chain_id is not None:
-            parent_chain_id = _zones.parent_chain_id_from_chain_id(zone_chain_id)
-        chain_id = self._known_expected_chain_id()
-        if chain_id is None:
-            chain_id = _challenge_chain_id(challenge.request)
-        # An RPC pin not read yet is unknown, not the default chain. Payment clients read it
-        # before selecting (prepare_selection), so selection checks the Zone's parent chain.
-        # A caller that selects without that read, or whose read failed, counts the offer:
-        # refusing it would leave a Zone it alone names unpayable, and credential creation
-        # reads the chain and compares the parent chain before withdrawing.
-        if chain_id is None and not (self._rpc_url_explicit and not self._chain_id_explicit):
-            chain_id = self.chain_id
-        if parent_chain_id is not None and chain_id is not None and parent_chain_id != chain_id:
-            return False
-        if not challenge.expires:
-            return False
-        # Unless a withdrawal for this Challenge is under way, one starts only when it
-        # settles before expiry.
-        return self._holds_zone_withdrawal(
-            challenge, zone_id, origin
-        ) or _zone_settles_before_expiry(challenge.expires, zone.settlement_timeout)
-
-    def _holds_zone_withdrawal(
-        self, challenge: Challenge, zone_id: int | None, origin: str | None = None
-    ) -> bool:
-        """Whether a kept withdrawal may pay a challenge, read without changing any entry.
-
-        The entries :meth:`_find_zone_withdrawal` may resume: the one for this very
-        Challenge, or, with the Zone ID known, one for a Challenge with the same terms that
-        can still be redeemed and that no other caller awaits (or whose late credential
-        makes creation fail closed). A withdrawal for other terms, one another caller still
-        awaits, or one whose origin creation refuses (:func:`_zone_origin_resumes`) never
-        pays this Challenge.
-        """
-        own = self._zone_withdrawals.get(_zone_withdrawal_key(challenge))
-        if own is not None:
-            return _zone_origin_resumes(own[1], origin, same=True)
-        if zone_id is None:
-            return False
-        terms = _zone_terms(challenge, zone_id)
-        if terms is None:
-            return False
-        return any(
-            state.terms == terms
-            and state.challenge is not None
-            and _zone_origin_resumes(state, origin, same=False)
-            and not _zone_past_redemption(state.challenge.expires)
-            and (state.redeemed_late or challenge.id in state.resumed_by or not state.wanted())
-            for _, state in self._zone_withdrawals.values()
-        )
 
     def _pinned(self) -> bool:
         return not self._follow_challenge_chain
@@ -1644,9 +1454,7 @@ class TempoMethod:
         if zone.chain_id is not None:
             return zone.chain_id
         if self._zone_chain_id is None:
-            kwargs: dict[str, Any] = (
-                {} if zone.http_client is None else {"client": zone.http_client}
-            )
+            kwargs = {} if zone.http_client is None else {"client": zone.http_client}
             chain_id = int(await _rpc_call(zone.rpc_url, "eth_chainId", [], **kwargs), 16)
             _assert_zone_chain(zone.zone_id, chain_id)
             self._zone_chain_id = chain_id
@@ -1838,7 +1646,11 @@ class TempoMethod:
             earlier = state.challenge
             assert earlier is not None
             same = key == _zone_withdrawal_key(challenge)
-            if not _zone_origin_resumes(state, origin, same=same):
+            # Only the server that issued the withdrawal's challenge can redeem its
+            # credential, so another (or an unknown) origin never resumes it.
+            if (not same and (origin is None or origin != state.origin)) or (
+                same and origin is not None and state.origin is not None and origin != state.origin
+            ):
                 raise ZoneSettlementPendingError(
                     challenge_id=earlier.id, zone_id=zone_id, challenge=earlier
                 )
@@ -2407,7 +2219,9 @@ def _zone_terms(challenge: Challenge, zone_id: int) -> str | None:
         "request": challenge.request,
     }
     if challenge.digest is not None:
-        terms["digest"] = challenge.digest
+        # One body's digest may arrive colonless or in the byte-sequence form (servers
+        # changed form across releases): key both the same so a retry resumes.
+        terms["digest"] = _body_digest.canonical(challenge.digest)
     if meta:
         terms["meta"] = meta
     try:
@@ -3050,63 +2864,18 @@ def _client_method(method: TempoMethod) -> ClientMethod:
             attempt.settle = settle
         return credential.to_authorization()
 
-    # A subclass overriding can_handle_challenge with its older signature keeps working.
-    takes_origin = "origin" in accepted_keywords(method.can_handle_challenge, ("origin",))
-
-    def can_handle_request(challenge: Challenge, request: Any) -> bool:
+    def can_handle_challenge(challenge: Challenge) -> bool:
         currency = challenge.request.get("currency")
         if pinned and not (isinstance(currency, str) and currency.lower() in pinned):
             return False
-        if not takes_origin:
-            return method.can_handle_challenge(challenge)
-        return method.can_handle_challenge(challenge, origin=_request_origin(request))
-
-    # Derived from can_handle_request, so the runtime calls only that one.
-    can_handle_challenge = functools.partial(can_handle_request, request=None)
-
-    async def prepare_selection(challenges: Sequence[Challenge]) -> None:
-        # Offers outside the pinned currencies are never selected: they need no RPC read.
-        selectable = [
-            challenge
-            for challenge in challenges
-            if not pinned
-            or (
-                isinstance(currency := challenge.request.get("currency"), str)
-                and currency.lower() in pinned
-            )
-        ]
-        await method._read_rpc_chain(selectable)  # pyright: ignore[reportPrivateUsage]
+        return method.can_handle_challenge(challenge)
 
     return ClientMethod(
         method=definition,
         create_credential=create_credential,
         can_handle_challenge=can_handle_challenge,
-        can_handle_request=can_handle_request,
         transaction_hash=method.transaction_hash,
-        prepare_selection=prepare_selection,
     )
-
-
-def _zero_amount(amount: Any) -> bool:
-    """Whether a charge amount is zero (such as ``"0"`` or ``"00"``), paid with a proof."""
-    try:
-        return int(str(amount)) == 0
-    except ValueError:
-        return False
-
-
-def _zone_origin_resumes(state: _ZoneSend, origin: str | None, *, same: bool) -> bool:
-    """Whether a challenge from ``origin`` may resume the withdrawal ``state`` tracks.
-
-    Only the server that issued the withdrawal's Challenge can redeem its credential, so a
-    newly issued Challenge (``same`` false) resumes it only from that known origin, and a
-    retry of its own Challenge only from that origin or an unknown one (mppx). Selection
-    and credential creation both ask this, so an offer is never chosen for a withdrawal
-    that creation then refuses to resume.
-    """
-    if same:
-        return origin is None or state.origin is None or origin == state.origin
-    return origin is not None and origin == state.origin
 
 
 def _request_origin(request: Any) -> str | None:
@@ -3155,29 +2924,15 @@ def _resolve_currencies(currencies: Sequence[str]) -> tuple[str, ...]:
 
 
 def _challenge_chain_id(request: dict[str, Any]) -> int | None:
-    """Return the challenge's numeric ``methodDetails.chainId``, ignoring other values.
-
-    A value that is not a finite integer (such as ``1.5``, or ``1e309``, which JSON reads
-    as infinity) is ignored like any other non-numeric value, rather than raising.
-    """
+    """Return the challenge's numeric ``methodDetails.chainId``, ignoring other values."""
     method_details = request.get("methodDetails")
     chain_id = method_details.get("chainId") if is_dict(method_details) else None
     if chain_id is None:
         return None
-    if isinstance(chain_id, float) and not chain_id.is_integer():
-        return None
     try:
         return int(chain_id)
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError):
         return None
-
-
-def _fractional_chain_id(request: dict[str, Any]) -> bool:
-    """Whether the challenge's ``methodDetails.chainId`` is a number but not an integer
-    (such as ``1.5``, or infinity), which the client refuses rather than ignores."""
-    method_details = request.get("methodDetails")
-    chain_id = method_details.get("chainId") if is_dict(method_details) else None
-    return isinstance(chain_id, float) and not chain_id.is_integer()
 
 
 def _has_server_memo(method_details: Any) -> bool:

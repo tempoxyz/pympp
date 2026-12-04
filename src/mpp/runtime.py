@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -11,7 +10,6 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 from mpp import Challenge, Credential
-from mpp._keywords import accepted_keywords
 from mpp._parsing import (
     is_legacy_unicode_escaped,
     is_valid_payment_method_id,
@@ -85,26 +83,14 @@ class ClientMethod:
             or the ``PAYMENT-SIGNATURE`` header value for an x402 challenge.
         can_handle_challenge: Optional predicate selecting the challenges this method pays,
             such as those in a configured currency.
-        can_handle_request: Optional predicate like ``can_handle_challenge`` that also takes
-            the request that received the challenge (an ``httpx.Request`` over HTTP), or
-            ``None`` when unknown, so a method can select by the server's origin as its
-            credential creation does. When set, the runtime calls it, and calls
-            ``can_handle_challenge`` too unless that is
-            ``functools.partial(can_handle_request, request=None)``.
         transaction_hash: Optional derivation of the on-chain hash a credential settles with,
             reported on :class:`~mpp.errors.PaymentOutcomeUnknownError`.
-        prepare_selection: Optional hook awaited with the offered challenges before
-            :meth:`PaymentRuntime.order_challenges` selects among them, so a method can read
-            what ``can_handle_challenge`` needs but can't read without I/O, such as the chain
-            of a pinned RPC. It must not raise.
     """
 
     method: MethodDefinition[Any, Any]
     create_credential: Callable[[CredentialParams], Awaitable[str]]
     can_handle_challenge: Callable[[Challenge], bool] | None = None
-    can_handle_request: Callable[[Challenge, Any], bool] | None = None
     transaction_hash: Callable[[Credential], str | None] | None = None
-    prepare_selection: Callable[[Sequence[Challenge]], Awaitable[None]] | None = None
 
     @property
     def name(self) -> str:
@@ -165,9 +151,7 @@ class PaymentRuntime:
             self._methods.setdefault((method.name, method.intent), []).append(method)
         self.events = events if events is not None else EventDispatcher()
 
-    def challenge_candidates(
-        self, challenges: Sequence[Challenge], *, request: Any = None
-    ) -> list[ChallengeCandidate]:
+    def challenge_candidates(self, challenges: Sequence[Challenge]) -> list[ChallengeCandidate]:
         """Return every offered challenge a configured method can pay, in default order.
 
         Challenges keep the server's order, except that native Payment challenges come
@@ -176,13 +160,11 @@ class PaymentRuntime:
         configured order. A challenge whose method id the grammar rejects is unpayable
         and skipped, so no method starts a payment its credential could not carry, as is
         one that escaped a bound parameter as \\uXXXX (see :meth:`_legacy_error`).
-        ``request``, the request that received the challenges when known, reaches each
-        method's ``can_handle_request``.
         """
-        return self._candidates(challenges, legacy=False, request=request)
+        return self._candidates(challenges, legacy=False)
 
     def _candidates(
-        self, challenges: Sequence[Challenge], *, legacy: bool, request: Any = None
+        self, challenges: Sequence[Challenge], *, legacy: bool
     ) -> list[ChallengeCandidate]:
         candidates: list[ChallengeCandidate] = []
         for x402 in (False, True):
@@ -194,7 +176,9 @@ class PaymentRuntime:
                 if is_legacy_unicode_escaped(challenge) != legacy:
                     continue
                 for method in self._methods.get((challenge.method, challenge.intent), ()):
-                    if _handles(method, challenge, request):
+                    if method.can_handle_challenge is None or method.can_handle_challenge(
+                        challenge
+                    ):
                         candidates.append(
                             ChallengeCandidate(challenge=challenge, method=method, index=index)
                         )
@@ -219,34 +203,9 @@ class PaymentRuntime:
         self,
         challenges: Sequence[Challenge],
         order: OrderChallenges | None = None,
-        *,
-        prepare: bool = True,
-        request: Any = None,
     ) -> list[ChallengeCandidate]:
-        """Return the payable candidates in preference order, applying an ``order`` hook.
-
-        Methods offered a challenge first run their ``prepare_selection`` hook, unless
-        ``prepare`` is ``False``: a caller that will not pay (such as for an origin it does
-        not allow) selects without the hooks, which may make network calls. ``request`` is the
-        request that received the challenges, when known (see :meth:`challenge_candidates`).
-        """
-        # Legacy \uXXXX-escaped challenges are never selected, so no hook reads for them.
-        selectable = (
-            [challenge for challenge in challenges if not is_legacy_unicode_escaped(challenge)]
-            if prepare
-            else []
-        )
-        offered = {(challenge.method, challenge.intent) for challenge in selectable}
-        for method in self.methods:
-            # One at a time rather than with asyncio.gather, so selection runs on any
-            # event loop (trio too); the hooks are cheap and cache what they read.
-            if method.prepare_selection is not None and (method.name, method.intent) in offered:
-                await method.prepare_selection(selectable)
-        # A subclass overriding challenge_candidates with its older signature keeps working.
-        if "request" in accepted_keywords(self.challenge_candidates, ("request",)):
-            candidates = self.challenge_candidates(challenges, request=request)
-        else:
-            candidates = self.challenge_candidates(challenges)
+        """Return the payable candidates in preference order, applying an ``order`` hook."""
+        candidates = self.challenge_candidates(challenges)
         if order is None:
             return candidates
         ordered = order(candidates)
@@ -305,7 +264,7 @@ class PaymentRuntime:
             raise ValueError(
                 f"Method {method.key!r} does not support {challenge.method}/{challenge.intent}"
             )
-        if not _handles(method, challenge, request):
+        if method.can_handle_challenge is not None and not method.can_handle_challenge(challenge):
             raise ValueError(f"Method {method.key!r} does not accept this challenge")
         if check_expiry and challenge.expires is not None:
             try:
@@ -370,27 +329,3 @@ def _flatten(methods: Sequence[Any]) -> tuple[ClientMethod, ...]:
         else:
             raise TypeError(f"not a client payment method: {entry!r}")
     return tuple(flat)
-
-
-def _handles(method: ClientMethod, challenge: Challenge, request: Any) -> bool:
-    """Whether ``method`` pays ``challenge``, received by ``request`` (``None`` when unknown)."""
-    by_request, by_challenge = method.can_handle_request, method.can_handle_challenge
-    if by_request is not None:
-        if not by_request(challenge, request):
-            return False
-        # can_handle_request stands in only for the can_handle_challenge derived from it,
-        # partial(can_handle_request, request=None); any other one, such as one set with
-        # dataclasses.replace or a partial binding more arguments, still narrows selection.
-        if _derived_from(by_challenge, by_request):
-            return True
-    return by_challenge is None or by_challenge(challenge)
-
-
-def _derived_from(by_challenge: Any, by_request: Any) -> bool:
-    """Whether ``by_challenge`` is exactly ``partial(by_request, request=None)``."""
-    return (
-        isinstance(by_challenge, functools.partial)
-        and by_challenge.func is by_request
-        and not by_challenge.args
-        and by_challenge.keywords == {"request": None}
-    )

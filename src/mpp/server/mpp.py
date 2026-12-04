@@ -8,7 +8,8 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from pydantic import ValidationError
+from pydantic import AliasChoices, ValidationError
+from pydantic.fields import FieldInfo
 
 from mpp import (
     PAYMENT_AUTHORIZATION_HEADER,
@@ -55,9 +56,7 @@ from mpp.server.verify import (
     _application_meta,
     _authenticate_echo,
     _body_digest_error,
-    _canonical_request,
     _challenge_from_echo,
-    _comparable_request,
     _secret_keys,
 )
 from mpp.store import Store
@@ -99,25 +98,98 @@ class HandlerFactory:
         """Configure the offers of this factory's methods for a route.
 
         Engine options: ``description``, ``meta`` (opaque challenge metadata),
-        ``expires`` or ``expires_in``, and ``body`` (bytes, string or JSON-like dict, or a
-        callable receiving the :class:`~mpp.server.Request`, bound as a digest). Every
-        other option is method input, merged over the method's ``defaults``.
+        ``expires`` or ``expires_in``, ``body`` (bytes, string or JSON-like dict, or a
+        callable receiving the :class:`~mpp.server.Request`, bound as a digest), and
+        ``digest=True``, which binds each Challenge to the request's own body and accepts a
+        Credential only with that body (requests without a body get no digest), like mppx's
+        ``digest`` route option. Every other option, including a non-boolean ``digest`` (or
+        any ``digest`` when a method's ``defaults`` or request model name one), is method
+        input, merged over the method's ``defaults``.
         """
         options = _validate_options(options)
         identity = Route.of(options.pop("identity", None))
         methods = _select(self.methods, options)
-        for method in methods:
-            _check_input(method, options)
+        # Decided per offered method: one _select dropped never changes what digest means.
+        offer_options = [_digest_option(options, [method]) for method in methods]
+        for method, input in zip(methods, offer_options, strict=True):
+            _check_input(method, input)
         _check_identity(self._server, methods, identity)
         composed = self._server._compose_implicit or len(methods) > 1
         selection = object() if composed and self._server.select_offers is not None else None
         return ComposedHandler._from_offers(
             [
-                _Offer(self._server, method, dict(options), selection, identity)
-                for method in methods
+                _Offer(self._server, method, input, selection, identity)
+                for method, input in zip(methods, offer_options, strict=True)
             ],
             composed=composed,
         )
+
+
+def _request_body(request: Request) -> bytes | None:
+    """The request's own body, bound by a route's ``digest=True`` option."""
+    return request.body or None
+
+
+def _digest_option(options: Mapping[str, Any], methods: Sequence[ServerMethod]) -> dict[str, Any]:
+    """Turn a boolean ``digest`` route option into the ``body`` it binds.
+
+    A method whose ``defaults`` or request model name ``digest`` takes it as method input
+    instead.
+    """
+    options = dict(options)
+    digest = options.get("digest")
+    if not isinstance(digest, bool) or any(_takes_digest(m) for m in methods):
+        return options
+    del options["digest"]
+    if digest:
+        if options.get("body") is not None:
+            raise ValueError("digest=True and body cannot both be set")
+        options["body"] = _request_body
+    return options
+
+
+def _takes_digest(method: ServerMethod) -> bool:
+    """Whether the method reads ``digest`` as its own input."""
+    if "digest" in (method.defaults or {}):
+        return True
+    model = method.method.request_model
+    config = model.model_config
+    # An explicit validate_by_name wins over populate_by_name, as in Pydantic.
+    by_name = bool(
+        config["validate_by_name"]
+        if "validate_by_name" in config
+        else config.get("populate_by_name")
+    )
+    # A model with validate_by_alias=False validates no field from its alias.
+    by_alias = model.model_config.get("validate_by_alias") is not False
+    return any(
+        "digest" in _input_keys(name, field, by_name, by_alias)
+        for name, field in model.model_fields.items()
+    )
+
+
+def _input_keys(name: str, field: FieldInfo, by_name: bool, by_alias: bool = True) -> set[str]:
+    """The input keys a request model field validates from (not the name it serializes to)."""
+    alias = field.validation_alias
+    if alias is None and field.alias is None:
+        keys = {name}
+    elif not by_alias:
+        keys: set[str] = set()
+    elif alias is None:
+        keys = {field.alias or name}
+    else:
+        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+        # Only a direct alias reads the scalar option; a longer path (digest.tag) can't
+        # read a key from a boolean, so it leaves body binding on.
+        keys = {
+            choice if isinstance(choice, str) else str(choice.path[0])
+            for choice in choices
+            if isinstance(choice, str)
+            or (len(choice.path) == 1 and isinstance(choice.path[0], str))
+        }
+    if by_name:
+        keys.add(name)
+    return keys
 
 
 def _check_identity(server: Mpp, methods: Sequence[ServerMethod], identity: Route) -> None:
@@ -492,7 +564,7 @@ class Mpp:
         if http_request is not None and not _route_scope_matches(http_request, echoed_request):
             raise InvalidChallengeError(echo.id, "credential route does not match")
 
-        echoed = _comparable(echoed_request, echo.method, echo.intent)
+        echoed = _comparable(echoed_request)
         if request is None:
             # Methods sharing a name and intent may settle through different replay
             # stores: without the route's request, never guess which one issued it,
@@ -521,9 +593,9 @@ class Mpp:
                 if _binding_matches(candidate, expected, echoed):
                     matching.append(candidate)
                     scopes[id(candidate)] = expected.get("_mppx_scope")
-                    if _comparable(expected, echo.method, echo.intent) == echoed:
+                    if _comparable(expected) == echoed:
                         exact.append(candidate)
-            if not normalized and _comparable(request, echo.method, echo.intent) == echoed:
+            if not normalized and _comparable(request) == echoed:
                 # The wire form matches every candidate alike.
                 matching = list(candidates)
                 expected_scope = request.get("_mppx_scope")
@@ -571,8 +643,7 @@ class Mpp:
             payload = method.method.parse_payload(credential.payload)
         except ValidationError as error:
             raise InvalidPayloadError(str(error)) from error
-        echoed_input = _comparable_request(echoed_request, method=method.name, intent=method.intent)
-        input = {**echoed_input, **(method_options or {})}
+        input = {**echoed_request, **(method_options or {})}
         return replace(credential, payload=payload), method, input, challenge
 
     @staticmethod
@@ -780,8 +851,7 @@ async def _expected_request(
         input = await resolve(
             method.resolve_request(RequestContext(request=input, credential=parsed))
         )
-    # As issued, so a credential's echo matches the request it was issued with.
-    return _canonical_request(method.name, method.intent, method.method.normalize_request(input))
+    return method.method.normalize_request(input)
 
 
 def _binding_matches(
@@ -792,7 +862,7 @@ def _binding_matches(
     Like mppx's route validation, a method with a stable binding (such as a session whose
     challenges carry a per-request snapshot) compares only the fields that binding keeps.
     """
-    expected = _comparable(expected, method.name, method.intent)
+    expected = _comparable(expected)
     if method.stable_binding is None:
         return expected == echoed
     try:
@@ -814,12 +884,8 @@ def _route_scope_matches(http_request: Request, echoed: Mapping[str, Any]) -> bo
     return engine == http_request.scope()
 
 
-def _comparable(request: Mapping[str, Any], method: str, intent: str) -> dict[str, Any]:
-    """A wire request without the route scope the engine binds into it.
-
-    A Tempo charge's request is read in the form its route issues it.
-    """
-    request = _comparable_request(request, method=method, intent=intent)
+def _comparable(request: Mapping[str, Any]) -> dict[str, Any]:
+    """A wire request without the route scope the engine binds into it."""
     return {key: value for key, value in request.items() if key != "_mppx_scope"}
 
 
