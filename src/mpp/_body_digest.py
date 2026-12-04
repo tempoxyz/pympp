@@ -116,6 +116,19 @@ def compute(body: str | bytes | dict[str, Any]) -> str:
     return _encode(_serialize(body))
 
 
+def canonical(digest: str) -> str:
+    """Spell a digest in the colonless, padded form :func:`compute` returns.
+
+    The RFC 9530 byte-sequence form (``sha-256=:<base64>:``), padded or not, names the same
+    digest as ``sha-256=<base64>``; other strings are returned unchanged.
+    """
+    match = _BYTE_SEQUENCE.fullmatch(digest)
+    if match is None:
+        return digest
+    unpadded = match.group(1).rstrip("=")
+    return f"sha-256={unpadded}{'=' * (-len(unpadded) % 4)}"
+
+
 def _compute_legacy(body: dict[str, Any]) -> str:
     """Digest of a dict body as earlier pympp releases computed it (sorted keys)."""
     return _encode(_json(body, sort_keys=True).encode("utf-8"))
@@ -143,10 +156,7 @@ def verify(digest: str, body: str | bytes | dict[str, Any]) -> bool:
     # Accept the RFC 9530 byte-sequence form (sha-256=:<base64>:), which the
     # Payment spec shows, by stripping its colons.
     # A byte sequence may also omit its padding (RFC 8941 section 4.2.7).
-    match = _BYTE_SEQUENCE.fullmatch(digest)
-    if match is not None:
-        unpadded = match.group(1).rstrip("=")
-        digest = f"sha-256={unpadded}{'=' * (-len(unpadded) % 4)}"
+    digest = canonical(digest)
     if hmac.compare_digest(compute(body), digest):
         return True
     if isinstance(body, dict):

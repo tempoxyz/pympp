@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import rfc8785
 
-from mpp import Challenge, Credential
+from mpp import Challenge, Credential, _body_digest
 from mpp._parsing import assert_not_legacy_unicode_escaped
 from mpp._typing import is_dict, is_list
 from mpp.errors import (
@@ -2212,7 +2212,9 @@ def _zone_terms(challenge: Challenge, zone_id: int) -> str | None:
         "request": challenge.request,
     }
     if challenge.digest is not None:
-        terms["digest"] = challenge.digest
+        # One body's digest may arrive colonless or in the byte-sequence form (servers
+        # changed form across releases): key both the same so a retry resumes.
+        terms["digest"] = _body_digest.canonical(challenge.digest)
     if meta:
         terms["meta"] = meta
     try:
