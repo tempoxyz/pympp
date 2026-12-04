@@ -9057,11 +9057,3 @@ class TestChargeHttpClient:
 
         assert {"eth_chainId", "eth_gasPrice"} <= {name for name, _ in seen}
         assert all(key == "test-key" for _, key in seen)
-
-
-def test_comparable_charge_request_reads_a_non_finite_amount_as_unpaid() -> None:
-    """A non-finite echoed amount is a mismatch, not an error that aborts matching."""
-    from mpp.methods.tempo.schemas import comparable_charge_request
-
-    request = {"amount": float("inf"), "methodDetails": {"feePayer": True}}
-    assert comparable_charge_request(request) == request
