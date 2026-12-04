@@ -35,6 +35,7 @@ from mpp._typing import is_dict, is_list
 from mpp._units import transform_units
 from mpp._validation import Validation
 from mpp.errors import (
+    CredentialReplayedError,
     InternalPaymentError,
     InvalidChallengeError,
     InvalidPayloadError,
@@ -239,7 +240,10 @@ async def _verify_or_challenge(
         raise ValueError(
             f"Invalid payment method name {method_name!r}: use lowercase letters only (a-z)."
         )
-    request = _canonical_request(method_name, intent.name, request)
+    request = transform_units(request)
+    if method_name == "tempo" and intent.name == "charge":
+        # Issued and matched alike, so a Challenge never offers push for a server memo.
+        request = dict(_offer_pull_for_server_memo(request))
 
     # A direct intent left to fall back to an in-memory replay store would only fail
     # once a Credential arrives, after a payer may have paid on-chain. Refuse before
@@ -401,9 +405,7 @@ async def _verify_or_challenge(
 
     # Assert echoed request matches server's current request.
     # expires is a challenge-level auth-param, not in the request body.
-    if not _requests_match(
-        echo_request, request, stable_binding, method=method_name, intent=intent.name
-    ):
+    if not _requests_match(echo_request, request, stable_binding):
         return await fail(
             InvalidChallengeError(echo.id, "credential request does not match this route"),
             credential,
@@ -449,7 +451,10 @@ async def _verify_or_challenge(
         if error.status != 403:
             error.retry_challenge = (
                 await new_challenge()
-                if isinstance(error, (InvalidPayloadError, PaymentExpiredError))
+                # A spent challenge cannot be paid again: issue a fresh one.
+                if isinstance(
+                    error, (InvalidPayloadError, PaymentExpiredError, CredentialReplayedError)
+                )
                 else submitted_challenge
             )
         await emit_failure(error, submitted_challenge, credential)
@@ -478,13 +483,8 @@ def _requests_match(
     echoed: dict[str, Any],
     expected: dict[str, Any],
     stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None,
-    *,
-    method: str,
-    intent: str,
 ) -> bool:
     """Whether an echoed wire request pays for the route's current one."""
-    echoed = _comparable_request(echoed, method=method, intent=intent)
-    expected = _comparable_request(expected, method=method, intent=intent)
     if stable_binding is None:
         return echoed == expected
     if echoed.get("_mppx_scope") != expected.get("_mppx_scope"):
@@ -493,22 +493,6 @@ def _requests_match(
         return dict(stable_binding(echoed)) == dict(stable_binding(expected))
     except Exception:
         return False
-
-
-def _comparable_request(request: Mapping[str, Any], *, method: str, intent: str) -> dict[str, Any]:
-    """Return a wire request in the form its route issues it, for matching an echo.
-
-    A Tempo charge's request is read as
-    :func:`~mpp.methods.tempo.schemas.comparable_charge_request`, so a Challenge an
-    earlier release issued (with an empty ``splits`` list, a push-only ``feePayer``, or no
-    ``supportedModes`` on a sponsored charge) matches the request issued now. Other
-    methods' requests are returned unchanged.
-    """
-    if method != "tempo" or intent != "charge":
-        return dict(request)
-    from mpp.methods.tempo.schemas import comparable_charge_request
-
-    return comparable_charge_request(request)
 
 
 def _secret_keys(secret_key: str | Sequence[str]) -> tuple[str, ...]:
@@ -617,6 +601,8 @@ def _create_challenge(
         reject_fixed_attribution_memos(request)
         _assert_sponsored_challenge_lifetime(request, expires)
 
+    # Issued colonless, as released servers do: released clients key a Zone withdrawal on the
+    # digest string, so a new form would make their retry withdraw again. verify accepts both.
     digest = _body_digest.compute(body) if body is not None else None
     if meta is not None and "_mpp_nonce" in meta:
         raise ValueError("_mpp_nonce is reserved for challenge issuance")
@@ -636,23 +622,6 @@ def _create_challenge(
         meta=issued_meta,
         header=header,
     )
-
-
-def _canonical_request(method: str, intent: str, request: dict[str, Any]) -> dict[str, Any]:
-    """Return the request a Challenge is issued with, in base units.
-
-    Composed offers are matched against this same request, so a credential's echo finds
-    the offer it pays.
-    """
-    request = transform_units(request)
-    if method == "tempo" and intent == "charge":
-        # Never a Challenge that offers push for a server memo.
-        request = dict(_offer_pull_for_server_memo(request))
-        # Never a Challenge whose credentials all fail.
-        from mpp.methods.tempo.schemas import issuable_charge_request
-
-        request = issuable_charge_request(request)
-    return request
 
 
 def _offer_pull_for_server_memo(request: Mapping[str, Any]) -> Mapping[str, Any]:

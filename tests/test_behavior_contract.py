@@ -19,10 +19,12 @@ Behaviour already pinned elsewhere is not repeated here:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any, cast
 
@@ -426,6 +428,225 @@ class TestChallengeBinding:
         assert method.settled == []
 
 
+class TestDigestRouteOption:
+    def _route(self) -> tuple[ContractMethod, Starlette]:
+        method = ContractMethod()
+        server = make_server(method)
+        return method, app({"/upload": server.charge(amount="1", digest=True)})
+
+    async def test_a_challenge_binds_the_request_body(self) -> None:
+        _, application = self._route()
+        async with http(application) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+            [bodiless] = offers(await c.get("/upload"))
+        expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        assert issued.digest == f"sha-256={expected}"
+        assert bodiless.digest is None
+
+    async def test_a_credential_pays_only_with_the_body_it_binds(self) -> None:
+        method, application = self._route()
+        async with http(application) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+            tampered = await c.post("/upload", content=b"tampered", headers=authorization(issued))
+            paid = await c.post("/upload", content=b"hello", headers=authorization(issued))
+        assert tampered.status_code == 402
+        assert paid.status_code == 200
+        assert len(method.settled) == 1
+
+    async def test_the_unpadded_and_colonless_forms_also_verify(self) -> None:
+        from mpp import _body_digest  # pyright: ignore[reportPrivateUsage]
+
+        encoded = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        for form in (
+            f"sha-256={encoded}",
+            f"sha-256=:{encoded}:",
+            f"sha-256=:{encoded.rstrip('=')}:",
+        ):
+            assert _body_digest.verify(form, b"hello")
+        assert not _body_digest.verify(f"sha-256=:{encoded}:", b"tampered")
+
+    def test_a_method_that_takes_digest_input_keeps_it(self) -> None:
+        from mpp.server.mpp import _digest_option  # pyright: ignore[reportPrivateUsage]
+
+        [plain] = ContractMethod().server
+        takes_digest = replace(plain, defaults={**(plain.defaults or {}), "digest": True})
+        assert _digest_option({"digest": False}, [takes_digest]) == {"digest": False}
+        assert "body" not in _digest_option({"digest": True}, [takes_digest])
+        assert _digest_option({"digest": False}, [plain]) == {}
+        assert callable(_digest_option({"digest": True}, [plain])["body"])
+
+    async def test_a_method_whose_request_model_declares_digest_keeps_it(self) -> None:
+        class DigestInput(BaseModel):
+            amount: str
+            digest: bool
+
+        [plain] = ContractMethod().server
+        declared = replace(
+            plain, defaults=None, method=replace(plain.method, request_model=DigestInput)
+        )
+        server = make_server(ContractMethod())
+        from mpp.server.mpp import HandlerFactory
+
+        for digest in (False, True):
+            handler = HandlerFactory(server, [declared])(amount="1", digest=digest)
+            async with http(app({"/upload": handler})) as c:
+                [issued] = offers(await c.post("/upload", content=b"hello"))
+            assert issued.digest is None
+            assert issued.request["digest"] is digest
+
+    async def test_a_dropped_method_that_takes_digest_input_keeps_body_binding(self) -> None:
+        from mpp.server.mpp import HandlerFactory
+
+        method = ContractMethod()
+        server = make_server(method)
+        [plain] = method.server
+        takes_digest = replace(
+            plain, defaults={**(plain.defaults or {}), "amount": "2", "digest": True}
+        )
+        handler = HandlerFactory(server, [plain, takes_digest])(amount="1", digest=True)
+        async with http(app({"/upload": handler})) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+        expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        assert issued.digest == f"sha-256={expected}"
+
+    async def test_an_output_only_digest_alias_keeps_body_binding(self) -> None:
+        from pydantic import Field
+
+        from mpp.server.mpp import HandlerFactory
+
+        class TaggedInput(BaseModel):
+            model_config = ConfigDict(extra="ignore")
+            amount: str
+            body_tag: str = Field("fixed", alias="digest", validation_alias="bodyTag")
+
+        [plain] = ContractMethod().server
+        tagged = replace(plain, method=replace(plain.method, request_model=TaggedInput))
+        handler = HandlerFactory(make_server(ContractMethod()), [tagged])(amount="1", digest=True)
+        async with http(app({"/upload": handler})) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+        expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        assert issued.digest == f"sha-256={expected}"
+
+    async def test_a_nested_digest_alias_path_keeps_body_binding(self) -> None:
+        from pydantic import AliasPath, Field
+
+        from mpp.server.mpp import HandlerFactory
+
+        class NestedInput(BaseModel):
+            model_config = ConfigDict(extra="ignore")
+            amount: str
+            body_tag: str = Field("fixed", validation_alias=AliasPath("digest", "tag"))
+
+        [plain] = ContractMethod().server
+        nested = replace(plain, method=replace(plain.method, request_model=NestedInput))
+        handler = HandlerFactory(make_server(ContractMethod()), [nested])(amount="1", digest=True)
+        async with http(app({"/upload": handler})) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+        expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        assert issued.digest == f"sha-256={expected}"
+
+    async def test_a_disabled_digest_alias_keeps_body_binding(self) -> None:
+        from pydantic import Field
+
+        from mpp.server.mpp import HandlerFactory
+
+        class NameOnlyInput(BaseModel):
+            model_config = ConfigDict(
+                extra="ignore", validate_by_alias=False, validate_by_name=True
+            )
+            amount: str
+            body_tag: str = Field("fixed", validation_alias="digest")
+
+        [plain] = ContractMethod().server
+        name_only = replace(plain, method=replace(plain.method, request_model=NameOnlyInput))
+        handler = HandlerFactory(make_server(ContractMethod()), [name_only])(
+            amount="1", digest=True
+        )
+        async with http(app({"/upload": handler})) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+        expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        assert issued.digest == f"sha-256={expected}"
+
+    async def test_a_field_named_digest_without_name_validation_keeps_body_binding(
+        self,
+    ) -> None:
+        from pydantic import Field
+
+        from mpp.server.mpp import HandlerFactory
+
+        class AliasOnlyInput(BaseModel):
+            model_config = ConfigDict(extra="ignore", populate_by_name=True, validate_by_name=False)
+            amount: str
+            digest: str = Field("fixed", validation_alias="bodyTag")
+
+        [plain] = ContractMethod().server
+        alias_only = replace(plain, method=replace(plain.method, request_model=AliasOnlyInput))
+        handler = HandlerFactory(make_server(ContractMethod()), [alias_only])(
+            amount="1", digest=True
+        )
+        async with http(app({"/upload": handler})) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+        expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        assert issued.digest == f"sha-256={expected}"
+
+    async def test_pay_raises_when_a_bound_body_cannot_be_read(self) -> None:
+        from starlette.requests import ClientDisconnect
+        from starlette.requests import Request as StarletteRequest
+
+        server = make_server(ContractMethod())
+
+        @pay(server.charge(amount="1", digest=True))
+        async def endpoint(request: Any) -> dict[str, str]:
+            return {"data": "paid"}
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.disconnect"}
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/upload",
+            "headers": [(b"host", b"contract.example.com")],
+            "query_string": b"",
+            "scheme": "https",
+            "server": ("contract.example.com", 443),
+        }
+        with pytest.raises(ClientDisconnect):
+            await endpoint(StarletteRequest(scope, receive))
+
+    async def test_pay_reads_an_unreadable_body_as_none_when_no_offer_binds_it(self) -> None:
+        from starlette.requests import Request as StarletteRequest
+
+        from mpp.server.mpp import HandlerFactory
+
+        [plain] = ContractMethod().server
+        reads_body = replace(plain, needs_request_body=True)
+
+        @pay(HandlerFactory(make_server(ContractMethod()), [reads_body])(amount="1"))
+        async def endpoint(request: Any) -> dict[str, str]:
+            return {"data": "paid"}
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.disconnect"}
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/upload",
+            "headers": [(b"host", b"contract.example.com")],
+            "query_string": b"",
+            "scheme": "https",
+            "server": ("contract.example.com", 443),
+        }
+        response = await endpoint(StarletteRequest(scope, receive))
+        assert getattr(response, "status_code", None) == 402
+
+    def test_digest_and_body_cannot_both_be_set(self) -> None:
+        server = make_server(ContractMethod())
+        with pytest.raises(ValueError, match="digest"):
+            server.charge(amount="1", digest=True, body=b"x")
+
+
 class TestHttpsOnly:
     @pytest.mark.parametrize(
         ("url", "headers", "allowed"),
@@ -727,7 +948,7 @@ class TestFailureResponses:
             ("verification-failed", 402, "verification-failed", True),
             ("invalid-payload", 402, "invalid-payload", False),
             ("unsupported", 402, "method-unsupported", True),
-            ("replayed", 403, "verification-failed", None),
+            ("replayed", 402, "invalid-challenge", False),
         ],
     )
     async def test_intent_rejections(
@@ -762,8 +983,10 @@ class TestFailureResponses:
         client_events = record(transport)
         async with client:
             response = await client.get("/paid")
-        # The client tries once and returns the server's final answer.
-        assert response.status_code == 403
+        # A replayed credential may already have paid: the client tries once and
+        # returns the server's invalid-challenge 402 as final (mppx Fetch).
+        assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/invalid-challenge"
         assert [name for name, _ in client_events] == [
             "challenge.received",
             "credential.created",
@@ -791,13 +1014,9 @@ class TestFailureResponses:
 
         issued = Challenge.from_www_authenticate(values[0])
         replay = await decorated(PlainRequest(authorization(issued, "replayed")))
-        assert replay == {
-            "_mpp_error": True,
-            "status": 403,
-            "headers": {"Cache-Control": "no-store", "Content-Type": "application/problem+json"},
-            "body": replay["body"],
-        }
-        assert json.loads(replay["body"])["status"] == 403
+        assert replay["_mpp_challenge"] is True
+        assert replay["status"] == 402
+        assert json.loads(replay["body"])["type"] == f"{PROBLEMS}/invalid-challenge"
 
 
 class TestComposedOffers:

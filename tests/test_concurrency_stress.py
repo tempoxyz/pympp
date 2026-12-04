@@ -207,7 +207,7 @@ class TestTempoSettlement:
         assert len(paid) == 1
         assert paid[0].receipt.reference == _tx_hash(1)
         rejected = [result for result in results if not isinstance(result, PaymentVerified)]
-        assert {result.status for result in rejected} == {403}
+        assert {result.status for result in rejected} == {402}
         assert len(route.successes) == 1
 
     @pytest.mark.parametrize("payments", SIZES)

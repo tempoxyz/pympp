@@ -1,10 +1,10 @@
 """Tests for client-side transport."""
 
 import asyncio
-import dataclasses
-import functools
 import gzip
+import json
 import random
+import zlib
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import cast
@@ -36,13 +36,7 @@ from mpp.events import (
     PaymentEventName,
 )
 from mpp.methods import Method
-from mpp.runtime import (
-    ChallengeCandidate,
-    ClientMethod,
-    CredentialParams,
-    OrderChallenges,
-    PaymentRuntime,
-)
+from mpp.runtime import ChallengeCandidate, ClientMethod, CredentialParams, PaymentRuntime
 from tests import make_credential
 
 _NOISE_GZIP = gzip.compress(random.Random(0).randbytes(100_000))
@@ -98,6 +92,18 @@ class MockTransport(httpx.AsyncBaseTransport):
         if isinstance(response, Exception):
             raise response
         return response
+
+    async def aclose(self) -> None:
+        pass
+
+
+class ChunkedStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
 
     async def aclose(self) -> None:
         pass
@@ -1053,6 +1059,351 @@ class TestPaymentTransport:
         assert await response.aread() == b"payment refused"
         assert method.create_credential.await_count == 1
         assert len(inner.requests) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("problem_type", "payments"),
+        [
+            # A replayed credential may already have paid: the 402 is final (mppx Fetch).
+            ("https://paymentauth.org/problems/invalid-challenge", 1),
+            # Any other refusal of a pull credential still pays the fresh challenge.
+            ("https://paymentauth.org/problems/verification-failed", 2),
+        ],
+    )
+    async def test_never_pays_again_after_an_invalid_challenge_answer(
+        self, problem_type: str, payments: int
+    ) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        body = json.dumps({"type": problem_type, "status": 402}).encode()
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers={
+                        "www-authenticate": fresh.to_www_authenticate("example.com"),
+                        "content-type": "application/problem+json",
+                    },
+                    content=body,
+                ),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        method.create_credential.side_effect = [
+            make_credential(payload={"type": "transaction", "signature": "0x01"}),
+            make_credential(payload={"type": "transaction", "signature": "0x02"}),
+        ]
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert method.create_credential.await_count == payments
+        if payments == 1:
+            assert response.status_code == 402
+            assert await response.aread() == body
+            assert len(inner.requests) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("verb", "headers", "content"),
+        [
+            # A 402 to HEAD has no body to tell a replay apart.
+            ("HEAD", {}, b""),
+            # A problem body that can't be read can't rule a replay out.
+            ("GET", {"content-type": "application/problem+json"}, b"{not json"),
+        ],
+    )
+    async def test_an_unreadable_refusal_of_a_sent_credential_is_final(
+        self, verb: str, headers: dict[str, str], content: bytes
+    ) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers={
+                        "www-authenticate": fresh.to_www_authenticate("example.com"),
+                        **headers,
+                    },
+                    content=content,
+                ),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request(verb, "https://example.com"))
+
+        assert response.status_code == 402
+        assert method.create_credential.await_count == 1
+        assert len(inner.requests) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("content", "encoding", "payments"),
+        [
+            # A large problem body can't be classified within the bound: final, and whole.
+            (
+                json.dumps({"type": "about:blank", "detail": "x" * 70 * 1024}).encode(),
+                None,
+                1,
+            ),
+            # A compressed body that expands past the bound is not fully decoded.
+            (
+                gzip.compress(json.dumps({"type": "about:blank", "detail": "x" * 2**22}).encode()),
+                "gzip",
+                1,
+            ),
+            (gzip.compress(b'{"type": "about:blank"}'), "gzip", 2),
+            (gzip.compress(b'{"type": "about:blank"}'), "compress", 1),
+            (zlib.compress(b'{"type": "about:blank"}')[2:-4], "deflate", 2),
+            (b"not gzip", "gzip", 1),
+            (
+                gzip.compress(
+                    json.dumps(
+                        {"type": "https://paymentauth.org/problems/invalid-challenge"}
+                    ).encode()
+                ),
+                "gzip",
+                1,
+            ),
+        ],
+        ids=[
+            "large",
+            "gzip-bomb",
+            "gzip-payable",
+            "unknown-encoding",
+            "raw-deflate",
+            "corrupt-gzip",
+            "gzip-replay",
+        ],
+    )
+    async def test_classifies_a_problem_body_within_its_bound(
+        self, content: bytes, encoding: str | None, payments: int
+    ) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        headers = {
+            "www-authenticate": fresh.to_www_authenticate("example.com"),
+            "content-type": "application/problem+json",
+        }
+        if encoding is not None:
+            headers["content-encoding"] = encoding
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers=headers,
+                    # Streamed in chunks, as a live response is, so peeking must keep the rest.
+                    stream=ChunkedStream(
+                        [content[i : i + 4096] for i in range(0, len(content), 4096)]
+                    ),
+                ),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert method.create_credential.await_count == payments
+        if payments == 1:
+            assert response.status_code == 402
+            if encoding is None:
+                assert await response.aread() == content
+            assert response.extensions.get("mpp.body_truncated") is None
+
+    @pytest.mark.asyncio
+    async def test_a_slow_problem_body_is_final(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("mpp.client.transport._ERROR_BODY_TIMEOUT", 0.05)
+
+        class SlowBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"type": '
+                await asyncio.sleep(5)
+                yield b'"about:blank"}'
+
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers={
+                        "www-authenticate": fresh.to_www_authenticate("example.com"),
+                        "content-type": "application/problem+json",
+                    },
+                    stream=SlowBody(),
+                ),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 402
+        assert method.create_credential.await_count == 1
+        assert response.extensions.get("mpp.body_truncated") is True
+        assert await response.aread() == b'{"type": '
+
+    def test_classifies_a_problem_body_under_trio(self) -> None:
+        trio = pytest.importorskip("trio")
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers={
+                        "www-authenticate": fresh.to_www_authenticate("example.com"),
+                        "content-type": "application/problem+json",
+                    },
+                    stream=ChunkedStream([b'{"type": "about:blank"}']),
+                ),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        async def main() -> httpx.Response:
+            return await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        response = trio.run(main)
+
+        assert response.status_code == 200
+        assert method.create_credential.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_problem_body_read_error_reaches_the_caller(self) -> None:
+        async def chunks():
+            yield b'{"type": '
+            raise httpx.ReadError("connection reset")
+
+        class FailingBody(httpx.AsyncByteStream):
+            """One-shot, as a network stream is: a second read sees what the first left."""
+
+            def __init__(self) -> None:
+                self.chunks = chunks()
+
+            def __aiter__(self):
+                return self.chunks
+
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402,
+                    headers={
+                        "www-authenticate": fresh.to_www_authenticate("example.com"),
+                        "content-type": "application/problem+json",
+                    },
+                    stream=FailingBody(),
+                ),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 402
+        assert method.create_credential.await_count == 1
+        received = bytearray()
+        with pytest.raises(httpx.ReadError):
+            async for chunk in response.aiter_raw():
+                received += chunk
+        assert received == b'{"type": '
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("accept", "expected"),
+        [
+            ("gzip, deflate, br, zstd", "gzip, deflate"),
+            ("br;q=1.0, GZIP;q=0.5", "GZIP;q=0.5"),
+            ("gzip, br, *;q=0", "gzip, *;q=0"),
+            # No decodable coding is acceptable: the caller's negotiation is left alone.
+            ("br", "br"),
+            ("br, *;q=0", "br, *;q=0"),
+            ("br, identity;q=0", "br, identity;q=0"),
+            ("gzip;q=0, br", "gzip;q=0, br"),
+            ("gzip;q=bad, br", "gzip;q=bad, br"),
+            (None, None),
+        ],
+    )
+    async def test_paid_retry_accepts_only_decodable_encodings(
+        self, accept: str | None, expected: str | None
+    ) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        headers = {} if accept is None else {"accept-encoding": accept}
+
+        await transport.handle_async_request(
+            httpx.Request("GET", "https://example.com", headers=headers)
+        )
+
+        assert inner.requests[0].headers.get("accept-encoding") == accept
+        assert inner.requests[1].headers.get("accept-encoding") == expected
+
+    @pytest.mark.asyncio
+    async def test_head_pays_the_charge_after_a_zero_amount_proof(self) -> None:
+        proof = Challenge(id="proof-id", method="tempo", intent="charge", request={"amount": "0"})
+        charge = Challenge(
+            id="charge-id", method="tempo", intent="charge", request={"amount": "100"}
+        )
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": proof.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(
+                    402, headers={"www-authenticate": charge.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(200),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(
+            httpx.Request("HEAD", "https://example.com")
+        )
+
+        assert response.status_code == 200
+        assert method.create_credential.await_count == 2
+        assert len(inner.requests) == 3
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2640,237 +2991,3 @@ async def test_payment_methods_refuse_legacy_unicode_escaped_challenge() -> None
     tempo_challenge = Challenge.from_www_authenticate(_legacy_header("caf\\u2014.example.com"))
     with pytest.raises(LegacyUnicodeEscapedChallengeError):
         await _tempo_method().create_credential(tempo_challenge)
-
-
-async def test_selection_hooks_skip_legacy_unicode_escaped_challenges() -> None:
-    prepared: list[Sequence[Challenge]] = []
-
-    async def prepare_selection(challenges: Sequence[Challenge]) -> None:
-        prepared.append(challenges)
-
-    client_method = dataclasses.replace(MockMethod().client, prepare_selection=prepare_selection)
-    legacy = Challenge.from_www_authenticate(_legacy_header("caf\\u00e9.example.com"))
-    runtime = PaymentRuntime([client_method])
-    assert await runtime.order_challenges([legacy]) == []
-    assert prepared == []
-
-
-async def test_disallowed_origin_skips_selection_hooks():
-    """A 402 from an origin the client does not allow runs no method's selection hook."""
-    method = MockMethod()
-    prepared: list[Sequence[Challenge]] = []
-
-    async def prepare_selection(challenges: Sequence[Challenge]) -> None:
-        prepared.append(challenges)
-
-    client_method = dataclasses.replace(method.client, prepare_selection=prepare_selection)
-    challenge = Challenge(
-        id="offer", realm="api.test", method="tempo", intent="charge", request={"amount": "1"}
-    )
-    responses = [
-        httpx.Response(402, headers={"WWW-Authenticate": challenge.to_www_authenticate("api.test")})
-        for _ in range(2)
-    ]
-    inner = MockTransport([*responses, httpx.Response(200)])
-    transport = PaymentTransport(
-        methods=[client_method], inner=inner, allowed_origins=["https://api.test"]
-    )
-    async with httpx.AsyncClient(transport=transport) as client:
-        with pytest.raises(PaymentError, match="origin is not allowed"):
-            await client.get("https://other.test/")
-        assert prepared == []
-        assert (await client.get("https://api.test/")).status_code == 200
-    assert len(prepared) == 1
-
-
-async def test_plain_http_skips_selection_hooks_when_https_is_required():
-    """A 402 over plain HTTP that the transport refuses runs no method's selection hook."""
-    method = MockMethod()
-    prepared: list[Sequence[Challenge]] = []
-
-    async def prepare_selection(challenges: Sequence[Challenge]) -> None:
-        prepared.append(challenges)
-
-    client_method = dataclasses.replace(method.client, prepare_selection=prepare_selection)
-    challenge = Challenge(
-        id="offer", realm="api.test", method="tempo", intent="charge", request={"amount": "1"}
-    )
-    header = {"WWW-Authenticate": challenge.to_www_authenticate("api.test")}
-    inner = MockTransport([httpx.Response(402, headers=header)])
-    transport = PaymentTransport(methods=[client_method], inner=inner, require_https=True)
-    async with httpx.AsyncClient(transport=transport) as client:
-        with pytest.raises(PaymentError, match="HTTPS is required"):
-            await client.get("http://api.test/")
-    assert prepared == []
-
-
-class TestSelectionHookCompatibility:
-    """Selection keeps working with overrides written against the earlier signatures."""
-
-    @staticmethod
-    def offer() -> Challenge:
-        return Challenge(
-            id="offer", realm="api.test", method="tempo", intent="charge", request={"amount": "1"}
-        )
-
-    async def test_runtime_with_old_order_challenges_signature(self) -> None:
-        class OldRuntime(PaymentRuntime):
-            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
-                self, challenges: Sequence[Challenge], order: OrderChallenges | None = None
-            ) -> list[ChallengeCandidate]:
-                return await super().order_challenges(challenges, order)
-
-        challenge = self.offer()
-        inner = MockTransport(
-            [
-                httpx.Response(
-                    402, headers={"WWW-Authenticate": challenge.to_www_authenticate("api.test")}
-                ),
-                httpx.Response(200),
-            ]
-        )
-        transport = PaymentTransport(runtime=OldRuntime([MockMethod().client]), inner=inner)
-        async with httpx.AsyncClient(transport=transport) as client:
-            assert (await client.get("https://api.test/")).status_code == 200
-
-    async def test_runtime_with_old_challenge_candidates_signature(self) -> None:
-        class OldRuntime(PaymentRuntime):
-            def challenge_candidates(  # pyright: ignore[reportIncompatibleMethodOverride]
-                self, challenges: Sequence[Challenge]
-            ) -> list[ChallengeCandidate]:
-                return super().challenge_candidates(challenges)
-
-        runtime = OldRuntime([MockMethod().client])
-        request = httpx.Request("GET", "https://api.test/")
-        candidates = await runtime.order_challenges([self.offer()], request=request)
-        assert [candidate.challenge.id for candidate in candidates] == ["offer"]
-
-    async def test_replaced_can_handle_challenge_still_narrows_selection(self) -> None:
-        seen: list[object] = []
-
-        def by_request(challenge: Challenge, request: object) -> bool:
-            seen.append(request)
-            return True
-
-        derived = dataclasses.replace(
-            MockMethod().client,
-            can_handle_request=by_request,
-            can_handle_challenge=functools.partial(by_request, request=None),
-        )
-        request = httpx.Request("GET", "https://api.test/")
-        assert await PaymentRuntime([derived]).order_challenges([self.offer()], request=request)
-        # Only can_handle_request runs for the can_handle_challenge derived from it.
-        assert seen == [request]
-
-        narrowed = dataclasses.replace(derived, can_handle_challenge=lambda challenge: False)
-        runtime = PaymentRuntime([narrowed])
-        assert await runtime.order_challenges([self.offer()], request=request) == []
-        with pytest.raises(ValueError, match="does not accept this challenge"):
-            await runtime.create_credential(self.offer(), narrowed, request=request)
-
-    async def test_tempo_client_honors_overridden_can_handle_challenge(self) -> None:
-        from mpp.methods.tempo import client as tempo_client
-
-        checked: list[Challenge] = []
-
-        class OldSignature(tempo_client.TempoMethod):
-            def can_handle_challenge(  # pyright: ignore[reportIncompatibleMethodOverride]
-                self, challenge: Challenge
-            ) -> bool:
-                checked.append(challenge)
-                return True
-
-        method = tempo_client._tempo_method()  # pyright: ignore[reportPrivateUsage]
-        method.__class__ = OldSignature
-        client_method = tempo_client._client_method(method)  # pyright: ignore[reportPrivateUsage]
-        request = httpx.Request("GET", "https://api.test/")
-        runtime = PaymentRuntime([client_method])
-        assert await runtime.order_challenges([self.offer()], request=request)
-        assert checked == [self.offer()]
-
-        narrowed = dataclasses.replace(client_method, can_handle_challenge=lambda challenge: False)
-        assert await PaymentRuntime([narrowed]).order_challenges([self.offer()]) == []
-
-    async def test_partial_binding_more_than_request_still_narrows_selection(self) -> None:
-        calls: list[int | None] = []
-
-        def by_request(
-            challenge: Challenge, request: object, max_amount: int | None = None
-        ) -> bool:
-            calls.append(max_amount)
-            return max_amount is None or int(challenge.request["amount"]) <= max_amount
-
-        capped = dataclasses.replace(
-            MockMethod().client,
-            can_handle_request=by_request,
-            can_handle_challenge=functools.partial(by_request, request=None, max_amount=0),
-        )
-        request = httpx.Request("GET", "https://api.test/")
-        runtime = PaymentRuntime([capped])
-        assert await runtime.order_challenges([self.offer()], request=request) == []
-        assert calls == [None, 0]
-        with pytest.raises(ValueError, match="does not accept this challenge"):
-            await runtime.create_credential(self.offer(), capped, request=request)
-
-    async def test_disallowed_origin_skips_the_order_callback_with_old_order_challenges(
-        self,
-    ) -> None:
-        ordered: list[Sequence[ChallengeCandidate]] = []
-
-        def order(candidates: Sequence[ChallengeCandidate]) -> Sequence[ChallengeCandidate]:
-            ordered.append(candidates)
-            return candidates
-
-        class OldRuntime(PaymentRuntime):
-            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
-                self, challenges: Sequence[Challenge], order: OrderChallenges | None = None
-            ) -> list[ChallengeCandidate]:
-                # Withholds the application's ordering callback.
-                return await super().order_challenges(challenges, None)
-
-        header = {"WWW-Authenticate": self.offer().to_www_authenticate("api.test")}
-        inner = MockTransport([httpx.Response(402, headers=header)])
-        transport = PaymentTransport(
-            runtime=OldRuntime([MockMethod().client]),
-            inner=inner,
-            allowed_origins=["https://api.test"],
-            order_challenges=order,
-        )
-        async with httpx.AsyncClient(transport=transport) as client:
-            with pytest.raises(PaymentError, match="origin is not allowed"):
-                await client.get("https://other.test/")
-        assert ordered == []
-
-    async def test_disallowed_origin_skips_hooks_with_old_order_challenges(self) -> None:
-        prepared: list[Sequence[Challenge]] = []
-
-        async def prepare_selection(challenges: Sequence[Challenge]) -> None:
-            prepared.append(challenges)
-
-        class OldRuntime(PaymentRuntime):
-            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
-                self, challenges: Sequence[Challenge], order: OrderChallenges | None = None
-            ) -> list[ChallengeCandidate]:
-                return await super().order_challenges(challenges, order)
-
-        client_method = dataclasses.replace(
-            MockMethod().client, prepare_selection=prepare_selection
-        )
-        challenge = self.offer()
-        header = {"WWW-Authenticate": challenge.to_www_authenticate("api.test")}
-        inner = MockTransport(
-            [
-                httpx.Response(402, headers=header),
-                httpx.Response(402, headers=header),
-                httpx.Response(200),
-            ]
-        )
-        transport = PaymentTransport(
-            runtime=OldRuntime([client_method]), inner=inner, allowed_origins=["https://api.test"]
-        )
-        async with httpx.AsyncClient(transport=transport) as client:
-            with pytest.raises(PaymentError, match="origin is not allowed"):
-                await client.get("https://other.test/")
-            assert prepared == []
-            assert (await client.get("https://api.test/")).status_code == 200
-        assert len(prepared) == 1

@@ -21,7 +21,6 @@ from mpp.server import (
     compose,
     pay,
 )
-from mpp.server.verify import _requests_match  # pyright: ignore[reportPrivateUsage]
 from tests import MockRequest, challenge, challenges, http_request
 
 
@@ -472,61 +471,6 @@ async def test_wire_identical_cross_instance_offers_fail_closed() -> None:
     assert second_method.settlements == 0
 
 
-class EmptySplitsInput(MockInput):
-    """Route input whose wire request names an empty split list, as a custom serializer may."""
-
-    @model_serializer
-    def _wire(self) -> dict[str, Any]:
-        return {
-            "amount": self.wire_amount(),
-            "currency": self.currency,
-            "recipient": self.recipient,
-            "methodDetails": {"splits": []},
-        }
-
-
-class EmptySplitsMethod(MockMethod):
-    request_model = EmptySplitsInput
-
-
-@pytest.mark.asyncio
-async def test_custom_tempo_offers_match_the_request_they_are_issued_with() -> None:
-    method = EmptySplitsMethod("tempo")
-    paid: list[str] = []
-
-    async def verify(context: VerifyContext) -> Receipt:
-        paid.append(context.request["amount"])
-        return Receipt.success("tempo")
-
-    server = Mpp(
-        methods=replace(method.server, verify=verify),
-        realm="api.example.com",
-        secret_key="shared-secret",
-    )
-    configured = server.compose(
-        ("tempo/charge", {"amount": "1.00"}),
-        ("tempo/charge", {"amount": "2.00"}),
-    )
-
-    unpaid = challenges(await configured(http_request()))
-    assert [item.request["methodDetails"] for item in unpaid] == [{}, {}]
-    result = await configured(http_request(credential(unpaid[1]).to_authorization()))
-    assert isinstance(result, PaymentVerified)
-    assert paid == ["2.00"]
-
-
-@pytest.mark.asyncio
-async def test_custom_tempo_credentials_settle_against_route_input() -> None:
-    method = EmptySplitsMethod("tempo")
-    server = Mpp(methods=method.server, realm="api.example.com", secret_key="shared-secret")
-    configured = server.compose(("tempo/charge", {"amount": "2.00"}))
-    issued = challenges(await configured(http_request()))[0]
-    assert issued.request["methodDetails"] == {}
-    receipt = await server.broadcast_credential(credential(issued), request={"amount": "2.00"})
-    assert receipt.status == "success"
-    assert method.settlements == 1
-
-
 @pytest.mark.asyncio
 async def test_stable_binding_offers_prefer_the_signed_offer_then_the_first() -> None:
     method = MockMethod("session", intent="session")
@@ -742,16 +686,3 @@ async def test_requires_auth_compose_advertises_and_accepts_payment_authorizatio
     assert isinstance(paid, PaymentVerified)
     assert paid.receipt.reference == "second"
     assert second.settlements == 1
-
-
-@pytest.mark.parametrize(
-    ("method", "intent", "matches"),
-    [("tempo", "charge", True), ("tempo", "session", False), ("stripe", "charge", False)],
-)
-def test_only_tempo_charges_treat_an_empty_split_list_as_unsplit(
-    method: str, intent: str, matches: bool
-) -> None:
-    echoed = {"amount": "100", "methodDetails": {"splits": []}}
-    expected = {"amount": "100", "methodDetails": {}}
-    assert _requests_match(echoed, expected, None, method=method, intent=intent) is matches
-    assert _requests_match(expected, echoed, None, method=method, intent=intent) is matches
