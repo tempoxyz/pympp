@@ -1041,7 +1041,6 @@ module mpp.methods.tempo.intents
     ACCOUNT_KEYCHAIN = '0xaAAAaaAA00000000000000000000000000000000'
     GET_KEY_SELECTOR = 'bc298553'
     STABLECOIN_DEX = '0xdec0000000000000000000000000000000000000'
-    MAX_SPLITS = 10
     MAX_TRANSFERS = 11
     ALREADY_KNOWN_TRANSACTION_RE: re.Pattern
     EXPIRING_NONCE_REPLAY_RE: re.Pattern
@@ -1098,6 +1097,7 @@ module mpp.methods.tempo.remote_fee_payer
 
 module mpp.methods.tempo.schemas
     ChargeMode = typing.Literal['push', 'pull']
+    MAX_SPLITS = 10
     class Split(pydantic.main.BaseModel)
         field amount: str
         field recipient: str

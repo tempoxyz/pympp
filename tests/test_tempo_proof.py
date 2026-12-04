@@ -455,7 +455,7 @@ class TestSupportedModes:
 
     @pytest.mark.parametrize(
         ("mode", "details"),
-        [(None, {"supportedModes": ["push"], "feePayer": True}), ("push", {})],
+        [(None, {"supportedModes": ["push"]}), ("push", {})],
         ids=["push-only-challenge", "explicit-push"],
     )
     async def test_client_pushes(self, mode: Any, details: dict) -> None:
@@ -472,6 +472,34 @@ class TestSupportedModes:
         # The client pays its own fees when it broadcasts.
         assert build.await_args is not None
         assert build.await_args.kwargs["awaiting_fee_payer"] is False
+
+    @pytest.mark.parametrize(
+        ("mode", "modes"), [(None, ["push"]), ("push", ["push", "pull"])], ids=["push-only", "push"]
+    )
+    async def test_client_refuses_to_push_a_sponsored_charge(
+        self, mode: Any, modes: list[str]
+    ) -> None:
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, mode=mode)
+        build = AsyncMock(return_value=("0x76signed", CHAIN))
+        with patch.object(method, "_build_tempo_transfer", build), pytest.raises(ValueError):
+            await method.create_credential(_challenge("1000", supportedModes=modes, feePayer=True))
+        build.assert_not_awaited()
+
+    async def test_server_rejects_a_hash_credential_for_a_sponsored_charge(self) -> None:
+        credential = make_credential(
+            {"type": "hash", "hash": "0x" + "ab" * 32}, CHALLENGE_ID, REALM, expires=_expires()
+        )
+        with pytest.raises(VerificationError, match="sponsored"):
+            await _intent().validate(credential, _request("1000", feePayer=True))
+
+    @pytest.mark.parametrize("count", [0, 11])
+    async def test_server_rejects_empty_or_more_than_ten_splits(self, count: int) -> None:
+        credential = make_credential(
+            {"type": "hash", "hash": "0x" + "ab" * 32}, CHALLENGE_ID, REALM, expires=_expires()
+        )
+        splits = [{"amount": "1", "recipient": ROOT.address} for _ in range(count)]
+        with pytest.raises(VerificationError, match="splits"):
+            await _intent().validate(credential, _request("1000", splits=splits))
 
     async def test_client_reports_reverted_push(self) -> None:
         method = _tempo_method(account=ROOT, chain_id=CHAIN)
@@ -957,3 +985,32 @@ def test_empty_splits_are_an_unsplit_charge(amount):
         }
     )
     assert "splits" not in request.model_dump(by_alias=True)
+
+
+@pytest.mark.parametrize("count", [0, 11])
+async def test_client_refuses_empty_or_more_than_ten_splits(count: int) -> None:
+    # A verifier refuses these, so paying would spend funds for a rejected credential.
+    method = _tempo_method(account=ROOT, chain_id=CHAIN)
+    build = AsyncMock(return_value=("0x76signed", CHAIN))
+    splits = [{"amount": "1", "recipient": ROOT.address} for _ in range(count)]
+    with (
+        patch.object(method, "_build_tempo_transfer", build),
+        pytest.raises(ValueError, match="splits"),
+    ):
+        await method.create_credential(_challenge("1000", splits=splits))
+    build.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fee_payer", ["true", 1, "false"])
+async def test_client_refuses_a_non_boolean_fee_payer(fee_payer: object) -> None:
+    # A verifier may read it as sponsored and refuse a pushed hash after the funds move.
+    method = _tempo_method(account=ROOT, chain_id=CHAIN)
+    build = AsyncMock(return_value=("0x76signed", CHAIN))
+    challenge = _challenge("1000", feePayer=fee_payer, supportedModes=["push"])
+    assert not method.can_handle_challenge(challenge)
+    with (
+        patch.object(method, "_build_tempo_transfer", build),
+        pytest.raises(ValueError, match="feePayer"),
+    ):
+        await method.create_credential(challenge)
+    build.assert_not_awaited()
