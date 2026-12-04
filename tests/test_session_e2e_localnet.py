@@ -769,6 +769,7 @@ async def test_close_supervisor_closes_a_requested_channel(
             entry = manager.channel
             assert channel_id is not None and entry is not None
 
+        # An unsponsored requestClose returns once broadcast: wait for it to be mined.
         tx_hash = await chain.request_close_on_chain(rpc_url, payer, entry.descriptor)
         await chain.wait_for_successful_receipt(rpc_url, tx_hash)
         requested = await chain.get_channel_state(rpc_url, channel_id)
