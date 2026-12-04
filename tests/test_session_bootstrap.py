@@ -384,9 +384,7 @@ class TestChallengeSnapshot:
         reissued = Challenge.from_www_authenticate(second.challenge.headers["www-authenticate"])
         assert reissued.request != issued.request
         binding = handler.methods[0].stable_binding
-        assert _requests_match(
-            dict(issued.request), dict(reissued.request), binding, method="tempo", intent="session"
-        )
+        assert _requests_match(dict(issued.request), dict(reissued.request), binding)
 
     async def test_no_snapshot_without_a_resolved_channel(self) -> None:
         handler = Mpp(
@@ -502,8 +500,9 @@ class TestBootstrapPreflight:
         issued = await boot.challenge()
         assert (await boot.prove(issued)).status == 204
         replayed = await boot.prove(issued)
-        assert replayed.status == 403
-        assert "www-authenticate" not in replayed.headers
+        assert replayed.status == 402
+        assert "www-authenticate" in replayed.headers
+        assert problem(replayed)["type"] == "https://paymentauth.org/problems/invalid-challenge"
         assert "already been used" in problem(replayed)["detail"]
 
     async def test_no_snapshot_without_a_reusable_channel(self) -> None:
