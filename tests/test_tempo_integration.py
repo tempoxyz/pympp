@@ -388,10 +388,10 @@ class TestChargeIntegration:
             assert request["calls"][-1]["to"].lower() == currency.lower()
             assert request["calls"][-1]["data"].startswith("0x")
 
-    async def test_legacy_server_memo_uses_challenge_bound_attribution(
+    async def test_server_memo_on_primary_transfer(
         self, rpc_url, funded_payer, funded_recipient, currency, charge_intent, chain_id
     ):
-        """Legacy primary memos must not override the client's challenge binding."""
+        """Clients send methodDetails.memo on primary transfer; sponsored verify accepts it."""
         memo = "0x" + "ab" * 32
 
         method = _tempo_method(
@@ -400,7 +400,7 @@ class TestChargeIntegration:
             rpc_url=rpc_url,
         )
         expires = _future_expires()
-        request_dict = {
+        unsponsored_request = {
             "amount": "1000000",
             "currency": currency,
             "recipient": funded_recipient.address,
@@ -411,16 +411,40 @@ class TestChargeIntegration:
                 "memo": memo,
             },
         }
-        challenge = Challenge(
-            id="integ-memo",
+        unsponsored_challenge = Challenge(
+            id="integ-memo-unsponsored",
             method="tempo",
             intent="charge",
-            request=request_dict,
+            request=unsponsored_request,
             expires=expires,
         )
+        from mpp.errors import CredentialReplayedError
 
-        credential = await method.create_credential(challenge)
-        receipt = await charge_intent.verify(credential, request_dict)
+        unsponsored_cred = await method.create_credential(unsponsored_challenge)
+        with pytest.raises(CredentialReplayedError, match="memo is not bound"):
+            await charge_intent.verify(unsponsored_cred, unsponsored_request)
+
+        sponsored_request = {
+            "amount": "1000000",
+            "currency": currency,
+            "recipient": funded_recipient.address,
+            "expires": expires,
+            "methodDetails": {
+                "feePayer": True,
+                "chainId": chain_id,
+                "memo": memo,
+            },
+        }
+        sponsored_challenge = Challenge(
+            id="integ-memo-sponsored",
+            method="tempo",
+            intent="charge",
+            request=sponsored_request,
+            expires=expires,
+        )
+        sponsored_intent = ChargeIntent(rpc_url=rpc_url, fee_payer=funded_payer)
+        sponsored_cred = await method.create_credential(sponsored_challenge)
+        receipt = await sponsored_intent.verify(sponsored_cred, sponsored_request)
 
         assert receipt.status == "success"
         assert receipt.reference.startswith("0x")
@@ -433,9 +457,7 @@ class TestChargeIntegration:
             and len(log.get("topics", [])) == 4
             and log["topics"][0] == TRANSFER_WITH_MEMO_TOPIC
         ]
-        assert payment_memos == [
-            encode_attribution(challenge_id=challenge.id, server_id=challenge.realm)
-        ]
+        assert payment_memos == [memo]
 
     @pytest.mark.parametrize("memo_kind", ["custom", "wrong_challenge", "wrong_realm"])
     async def test_legacy_server_memo_cannot_bypass_challenge_binding(
