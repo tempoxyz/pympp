@@ -2642,6 +2642,19 @@ async def test_payment_methods_refuse_legacy_unicode_escaped_challenge() -> None
         await _tempo_method().create_credential(tempo_challenge)
 
 
+async def test_selection_hooks_skip_legacy_unicode_escaped_challenges() -> None:
+    prepared: list[Sequence[Challenge]] = []
+
+    async def prepare_selection(challenges: Sequence[Challenge]) -> None:
+        prepared.append(challenges)
+
+    client_method = dataclasses.replace(MockMethod().client, prepare_selection=prepare_selection)
+    legacy = Challenge.from_www_authenticate(_legacy_header("caf\\u00e9.example.com"))
+    runtime = PaymentRuntime([client_method])
+    assert await runtime.order_challenges([legacy]) == []
+    assert prepared == []
+
+
 async def test_disallowed_origin_skips_selection_hooks():
     """A 402 from an origin the client does not allow runs no method's selection hook."""
     method = MockMethod()

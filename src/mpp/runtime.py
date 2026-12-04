@@ -230,16 +230,18 @@ class PaymentRuntime:
         not allow) selects without the hooks, which may make network calls. ``request`` is the
         request that received the challenges, when known (see :meth:`challenge_candidates`).
         """
-        offered = (
-            {(challenge.method, challenge.intent) for challenge in challenges}
+        # Legacy \uXXXX-escaped challenges are never selected, so no hook reads for them.
+        selectable = (
+            [challenge for challenge in challenges if not is_legacy_unicode_escaped(challenge)]
             if prepare
-            else set[tuple[str, str]]()
+            else []
         )
+        offered = {(challenge.method, challenge.intent) for challenge in selectable}
         for method in self.methods:
             # One at a time rather than with asyncio.gather, so selection runs on any
             # event loop (trio too); the hooks are cheap and cache what they read.
             if method.prepare_selection is not None and (method.name, method.intent) in offered:
-                await method.prepare_selection(challenges)
+                await method.prepare_selection(selectable)
         # A subclass overriding challenge_candidates with its older signature keeps working.
         if "request" in accepted_keywords(self.challenge_candidates, ("request",)):
             candidates = self.challenge_candidates(challenges, request=request)
