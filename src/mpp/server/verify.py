@@ -35,6 +35,7 @@ from mpp._typing import is_dict, is_list
 from mpp._units import transform_units
 from mpp._validation import Validation
 from mpp.errors import (
+    CredentialReplayedError,
     InternalPaymentError,
     InvalidChallengeError,
     InvalidPayloadError,
@@ -450,7 +451,10 @@ async def _verify_or_challenge(
         if error.status != 403:
             error.retry_challenge = (
                 await new_challenge()
-                if isinstance(error, (InvalidPayloadError, PaymentExpiredError))
+                # A spent challenge cannot be paid again: issue a fresh one.
+                if isinstance(
+                    error, (InvalidPayloadError, PaymentExpiredError, CredentialReplayedError)
+                )
                 else submitted_challenge
             )
         await emit_failure(error, submitted_challenge, credential)

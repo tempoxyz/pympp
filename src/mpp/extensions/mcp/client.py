@@ -37,7 +37,12 @@ from mpp._challenge_identity import same_challenge
 from mpp._parsing import is_payment_authorization_header
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict, is_list
-from mpp.errors import NoMethodFoundError, ZoneSettlementPendingError, ZoneWithdrawalBouncedError
+from mpp.errors import (
+    InvalidChallengeError,
+    NoMethodFoundError,
+    ZoneSettlementPendingError,
+    ZoneWithdrawalBouncedError,
+)
 from mpp.errors import PaymentOutcomeUnknownError as PaymentOutcomeUnknownError
 from mpp.extensions.mcp.constants import (
     CODE_PAYMENT_REQUIRED,
@@ -360,6 +365,9 @@ class McpClient:
                         # An x402 or evm/charge authorization stays spendable after a
                         # refusal: paying a new challenge could pay twice (as over HTTP).
                         and not _stays_spendable(core_challenge)
+                        # invalid-challenge can answer a replay of a credential that
+                        # already paid: a new challenge could pay twice (mppx McpClient).
+                        and not _is_invalid_challenge(exc)
                     ):
                         try:
                             selected = await self._select_challenge(exc)
@@ -516,6 +524,18 @@ def _stays_spendable(challenge: CoreChallenge) -> bool:
     ``evm/charge`` authorization could be redeemed as well as a new payment."""
     return is_x402_challenge(challenge) or (
         challenge.method == "evm" and challenge.intent == "charge"
+    )
+
+
+def _is_invalid_challenge(error: Exception) -> bool:
+    """Whether a refusal carries an ``invalid-challenge`` problem: as ``problem.type`` (mppx)
+    or as pympp's ``failure.reason``."""
+    data = _error_data(error)
+    if not is_dict(data):
+        return False
+    problem, failure = data.get("problem"), data.get("failure")
+    return (is_dict(problem) and problem.get("type") == InvalidChallengeError.type) or (
+        is_dict(failure) and failure.get("reason") == InvalidChallengeError.type.rsplit("/", 1)[-1]
     )
 
 

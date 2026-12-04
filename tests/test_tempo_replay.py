@@ -1,4 +1,4 @@
-"""Spent Tempo payments get a final 403, not a payable challenge."""
+"""Spent Tempo payments get a 402 invalid-challenge, and clients never pay it again."""
 
 import asyncio
 import json
@@ -131,9 +131,9 @@ Scenario = Callable[[Route, str], Awaitable[Any]]
 @pytest.mark.parametrize(
     ("receipt_case", "scenario", "status", "challenged"),
     [
-        ("ok", _replayed, 403, False),
-        ("ok", _in_flight, 403, False),
-        ("memo", _once, 403, False),
+        ("ok", _replayed, 402, True),
+        ("ok", _in_flight, 402, True),
+        ("memo", _once, 402, True),
         ("amount", _once, 402, True),
         ("reverted", _once, 402, True),
     ],
@@ -150,7 +150,12 @@ async def test_hash_credential_failure_response(
     actual, headers, body = _response_parts(result)
     assert actual == status
     assert body["status"] == status
-    assert body["type"] == "https://paymentauth.org/problems/verification-failed"
+    # A spent or misbound payment is an invalid challenge (mppx CredentialReplayedError).
+    assert body["type"] == (
+        "https://paymentauth.org/problems/verification-failed"
+        if receipt_case in ("amount", "reverted")
+        else "https://paymentauth.org/problems/invalid-challenge"
+    )
     assert headers["Cache-Control"] == "no-store"
     assert ("WWW-Authenticate" in headers) is challenged
 
@@ -190,8 +195,8 @@ class RouteTransport(httpx.AsyncBaseTransport):
 @pytest.mark.parametrize(
     ("receipt_case", "consumed", "status", "payments"),
     [
-        ("ok", True, 403, 1),
-        ("memo", False, 403, 1),
+        ("ok", True, 402, 1),
+        ("memo", False, 402, 1),
         # A pushed payment is already on chain: a 402 answering it is final, so the
         # client never broadcasts again for the same request.
         ("amount", False, 402, 1),
@@ -227,5 +232,5 @@ async def test_shared_store_rejects_a_replay_on_another_instance(
 
     assert await _once(first, authorization) == {"reference": TX_HASH}
     status, _, body = _response_parts(await _once(second, authorization))
-    assert status == 403
-    assert body["type"] == "https://paymentauth.org/problems/verification-failed"
+    assert status == 402
+    assert body["type"] == "https://paymentauth.org/problems/invalid-challenge"

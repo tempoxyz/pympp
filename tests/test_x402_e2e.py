@@ -456,9 +456,9 @@ class TestRejectedX402Payments:
         second = await live.get(**{PAYMENT_SIGNATURE_HEADER: signature})
 
         assert first.status_code == 200
-        # Claimed by the per-process fallback store: a 403 without a new challenge.
-        assert second.status_code == 403
-        assert PAYMENT_REQUIRED_HEADER not in second.headers
+        # Claimed by the per-process fallback store: an invalid-challenge 402 (mppx),
+        # and the authorization is never settled again.
+        assert second.status_code == 402
         assert len(live.facilitator.settle_requests) == 1
 
     async def test_composed_payment_matching_no_offer(self, live: Live) -> None:
@@ -782,7 +782,7 @@ class TestRouteBinding:
 
 
 class TestReplayStore:
-    async def test_replay_with_a_store_is_a_403_without_a_challenge(self) -> None:
+    async def test_replay_with_a_store_is_an_invalid_challenge_402(self) -> None:
         facilitator = StubFacilitator()
         async with serve(facilitator.app()) as facilitator_url:
             server = Mpp(
@@ -811,9 +811,8 @@ class TestReplayStore:
                     second = await http.get(f"{url}/paid", headers=headers)
 
         assert first.status_code == 200
-        assert second.status_code == 403
-        assert PAYMENT_REQUIRED_HEADER not in second.headers
-        assert "WWW-Authenticate" not in second.headers
+        # A replay is an invalid challenge (mppx), refused before the facilitator.
+        assert second.status_code == 402
         assert len(facilitator.verify_requests) == 1
 
 
