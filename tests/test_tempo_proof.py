@@ -999,3 +999,18 @@ async def test_client_refuses_empty_or_more_than_ten_splits(count: int) -> None:
     ):
         await method.create_credential(_challenge("1000", splits=splits))
     build.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fee_payer", ["true", 1, "false"])
+async def test_client_refuses_a_non_boolean_fee_payer(fee_payer: object) -> None:
+    # A verifier may read it as sponsored and refuse a pushed hash after the funds move.
+    method = _tempo_method(account=ROOT, chain_id=CHAIN)
+    build = AsyncMock(return_value=("0x76signed", CHAIN))
+    challenge = _challenge("1000", feePayer=fee_payer, supportedModes=["push"])
+    assert not method.can_handle_challenge(challenge)
+    with (
+        patch.object(method, "_build_tempo_transfer", build),
+        pytest.raises(ValueError, match="feePayer"),
+    ):
+        await method.create_credential(challenge)
+    build.assert_not_awaited()

@@ -583,6 +583,23 @@ async def error_of(awaitable: Any) -> BaseException:
 
 class TestClientZoneSelection:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [None, "push"])
+    async def test_pays_a_sponsored_charge_from_a_zone(self, mode: str | None) -> None:
+        # A Zone withdrawal is a zone credential, which a verifier accepts when sponsored.
+        issued = await zone_challenge([3])
+        request = dict(issued.request)
+        request["methodDetails"] = {
+            **request["methodDetails"],
+            "feePayer": True,
+            "supportedModes": ["push"],
+        }
+        sponsored = replace(issued, request=request)
+        method = payer_method(used_zone(), mode=mode)
+        assert method.can_handle_challenge(sponsored)
+        with pytest.raises(RuntimeError, match="zone used"):
+            await method.create_credential(sponsored)
+
+    @pytest.mark.asyncio
     async def test_pays_from_a_zone_on_the_challenge_chain(self) -> None:
         method = payer_method(used_zone())
         with pytest.raises(RuntimeError, match="zone used"):

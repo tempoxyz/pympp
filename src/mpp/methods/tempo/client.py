@@ -796,7 +796,8 @@ class TempoMethod:
             # A zero amount pays with a proof, whatever the modes; otherwise an
             # offer whose supportedModes exclude this client's mode is skipped.
             if str(challenge.request.get("amount")) != "0":
-                self._resolve_mode(challenge.request.get("methodDetails"))
+                details = challenge.request.get("methodDetails")
+                self._resolve_mode(details, zone_may_pay=self._zone_may_pay(details))
         except ValueError:
             return False
         return True
@@ -1012,12 +1013,30 @@ class TempoMethod:
             source=f"did:pkh:eip155:{chain_id}:{source_address}",
         )
 
-    def _resolve_mode(self, method_details: Any) -> ChargeMode:
+    def _zone_may_pay(self, method_details: Any) -> bool:
+        """Whether this client's Zone may pay the offer, judged without network calls.
+
+        Mirrors the checks in ``_zone_payment`` that need no RPC, so selection keeps
+        an offer only a Zone withdrawal (a ``zone`` credential, not a pushed hash) pays.
+        """
+        if self.zone is None or not is_dict(method_details):
+            return False
+        if method_details.get("zones") is None or _has_server_memo(method_details):
+            return False
+        advertised = method_details.get("supportedModes")
+        supported = advertised if is_list(advertised) else ["pull", "push"]
+        return (
+            "push" in supported and self.mode in (None, "push") and not method_details.get("splits")
+        )
+
+    def _resolve_mode(self, method_details: Any, *, zone_may_pay: bool = False) -> ChargeMode:
         """Pick push or pull from the challenge's ``supportedModes`` (both when absent).
 
         As mppx, an explicit ``mode`` the challenge does not support fails, and a
         local account prefers pull. A challenge that sets ``methodDetails.memo``
-        is always paid by pull: servers refuse a pushed payment for it.
+        is always paid by pull: servers refuse a pushed payment for it. A sponsored
+        (``feePayer``) challenge is paid by pull on Tempo; ``zone_may_pay`` lets
+        selection keep it for a Zone withdrawal, which is not a pushed hash.
         """
         advertised = method_details.get("supportedModes") if is_dict(method_details) else None
         supported: list[ChargeMode] = (
@@ -1028,8 +1047,12 @@ class TempoMethod:
         if not supported:
             raise ValueError("Challenge supportedModes names no known mode.")
         server_memo = _has_server_memo(method_details)
+        fee_payer = method_details.get("feePayer") if is_dict(method_details) else None
+        # A verifier may coerce a non-boolean, so whether the charge is sponsored is unclear.
+        if fee_payer is not None and not isinstance(fee_payer, bool):
+            raise ValueError("Challenge feePayer must be a boolean.")
         # A sponsored charge can't be paid with a pushed hash credential (req-tempo-charge-031).
-        if is_dict(method_details) and method_details.get("feePayer") is True:
+        if fee_payer is True and not zone_may_pay:
             if "pull" not in supported:
                 raise ValueError("A sponsored (feePayer) challenge must support pull mode.")
             if self.mode == "push":
