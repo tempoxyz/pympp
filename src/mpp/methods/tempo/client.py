@@ -2294,7 +2294,11 @@ def _zone_past_redemption(expires: str | None) -> bool:
     """Whether a Challenge expired longer ago than any server accepts its credential."""
     if not expires:
         return False
-    deadline = _parse_expires(expires) + timedelta(seconds=_zones.REDEMPTION_GRACE)
+    try:
+        deadline = _parse_expires(expires) + timedelta(seconds=_zones.REDEMPTION_GRACE)
+    except OverflowError:
+        # An expiry within the grace of datetime.max is never past redemption.
+        return False
     return datetime.now(UTC) >= deadline
 
 

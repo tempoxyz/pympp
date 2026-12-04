@@ -3846,6 +3846,10 @@ class TestZoneMayPay:
         offer = replace(await self.offer(), expires=None)
         assert not payer_method(used_zone())._zone_may_pay(offer)
 
+    def test_a_maximum_expiry_is_never_past_redemption(self) -> None:
+        assert not tempo_client._zone_past_redemption("9999-12-31T23:59:59Z")
+        assert tempo_client._zone_past_redemption("2000-01-01T00:00:00Z")
+
     @pytest.mark.asyncio
     async def test_keeps_an_offer_whose_withdrawal_is_pending(
         self, monkeypatch: pytest.MonkeyPatch
