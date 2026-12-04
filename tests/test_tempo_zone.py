@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import math
 import time
@@ -2800,6 +2802,22 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert terms(base, 3) != terms(base, 4)
         assert terms(base, 3) != terms(replace(base, opaque={"_mppx_scope": "GET /y"}), 3)
         assert terms(replace(base, opaque="junk"), 3) is None  # pyright: ignore[reportArgumentType]
+
+    def test_terms_key_one_digest_in_every_form(self) -> None:
+        encoded = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        base = Challenge(
+            id="a",
+            method="tempo",
+            intent="charge",
+            request={"amount": "1"},
+            realm=REALM,
+            digest=f"sha-256={encoded}",
+        )
+        terms = tempo_client._zone_terms  # pyright: ignore[reportPrivateUsage]
+        for form in (f"sha-256=:{encoded}:", f"sha-256=:{encoded.rstrip('=')}:"):
+            assert terms(replace(base, id="b", digest=form), 3) == terms(base, 3)
+        other = base64.b64encode(hashlib.sha256(b"other").digest()).decode()
+        assert terms(replace(base, digest=f"sha-256=:{other}:"), 3) != terms(base, 3)
 
     def test_request_origin(self) -> None:
         origin = tempo_client._request_origin  # pyright: ignore[reportPrivateUsage]

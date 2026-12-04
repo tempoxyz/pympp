@@ -27,7 +27,13 @@ from x402 import x402Client
 from x402.http.clients import x402HttpxClient
 from x402.mechanisms.evm.exact import register_exact_evm_client
 
-from mpp import Challenge, Credential, NoMethodFoundError, Receipt
+from mpp import (
+    Challenge,
+    Credential,
+    NoMethodFoundError,
+    Receipt,
+    _body_digest,  # pyright: ignore[reportPrivateUsage]
+)
 from mpp.client import Mpp as MppClient
 from mpp.events import PAYMENT_FAILED, PAYMENT_SUCCESS
 from mpp.methods.evm import BASE_SEPOLIA_USDC, CELO_USDT, evm
@@ -223,6 +229,17 @@ class TestUnpaid:
         required = decode_payment_required(response.headers[PAYMENT_REQUIRED_HEADER])
         assert [accepted["amount"] for accepted in required["accepts"]] == ["10000", "20000"]
 
+    async def test_accept_payment_leaves_x402_requirements_in_server_order(
+        self, live: Live
+    ) -> None:
+        # Accept-Payment orders the Payment Challenges only: the x402 retry pays the first
+        # matching offer in server order, so PAYMENT-REQUIRED keeps every offer in that order.
+        response = await live.get("/composed", **{"Accept-Payment": "tempo/charge, evm/charge;q=0"})
+
+        assert len(response.headers.get_list("WWW-Authenticate")) == 2
+        required = decode_payment_required(response.headers[PAYMENT_REQUIRED_HEADER])
+        assert [accepted["amount"] for accepted in required["accepts"]] == ["10000", "20000"]
+
 
 class TestCoinbaseClient:
     async def test_pays_with_payment_signature(self, live: Live) -> None:
@@ -267,7 +284,9 @@ class TestCoinbaseClient:
         challenge = Challenge.from_www_authenticate(unpaid.headers["WWW-Authenticate"])
         info = required.get("extensions", {})["mppx"]["info"]
         assert challenge.digest
-        assert info["digest"] == challenge.digest
+        # The Challenge and its x402 binding carry the same colonless digest.
+        assert info["digest"] == challenge.digest == _body_digest.canonical(challenge.digest)
+        assert ":" not in info["digest"]
 
         async with coinbase_client() as client:
             response = await client.get(f"{live.url}/body-bound?order=1")
@@ -445,9 +464,9 @@ class TestRejectedX402Payments:
         second = await live.get(**{PAYMENT_SIGNATURE_HEADER: signature})
 
         assert first.status_code == 200
-        # Claimed by the per-process fallback store: a 403 without a new challenge.
-        assert second.status_code == 403
-        assert PAYMENT_REQUIRED_HEADER not in second.headers
+        # Claimed by the per-process fallback store: an invalid-challenge 402 (mppx),
+        # and the authorization is never settled again.
+        assert second.status_code == 402
         assert len(live.facilitator.settle_requests) == 1
 
     async def test_composed_payment_matching_no_offer(self, live: Live) -> None:
@@ -771,7 +790,7 @@ class TestRouteBinding:
 
 
 class TestReplayStore:
-    async def test_replay_with_a_store_is_a_403_without_a_challenge(self) -> None:
+    async def test_replay_with_a_store_is_an_invalid_challenge_402(self) -> None:
         facilitator = StubFacilitator()
         async with serve(facilitator.app()) as facilitator_url:
             server = Mpp(
@@ -800,9 +819,8 @@ class TestReplayStore:
                     second = await http.get(f"{url}/paid", headers=headers)
 
         assert first.status_code == 200
-        assert second.status_code == 403
-        assert PAYMENT_REQUIRED_HEADER not in second.headers
-        assert "WWW-Authenticate" not in second.headers
+        # A replay is an invalid challenge (mppx), refused before the facilitator.
+        assert second.status_code == 402
         assert len(facilitator.verify_requests) == 1
 
 

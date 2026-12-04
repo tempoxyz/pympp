@@ -500,8 +500,9 @@ class TestBootstrapPreflight:
         issued = await boot.challenge()
         assert (await boot.prove(issued)).status == 204
         replayed = await boot.prove(issued)
-        assert replayed.status == 403
-        assert "www-authenticate" not in replayed.headers
+        assert replayed.status == 402
+        assert "www-authenticate" in replayed.headers
+        assert problem(replayed)["type"] == "https://paymentauth.org/problems/invalid-challenge"
         assert "already been used" in problem(replayed)["detail"]
 
     async def test_no_snapshot_without_a_reusable_channel(self) -> None:
@@ -950,6 +951,16 @@ class TestManagerBootstrap:
             assert server.requests[2].headers["payment-session"] == CHANNEL_ID
             await client.fetch(URL)
             assert heads(server) == [False, True]
+
+    async def test_https_only_mode_sends_no_proof_over_plain_http(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        server = FakeServer()
+        async with manager(server, monkeypatch, require_https=True) as client:
+            response = await client.fetch(URL.replace("https://", "http://"))
+            assert response.status_code == 200
+            assert client.channel_id is None
+            assert heads(server) == []
 
     async def test_probes_keep_cookies_and_query_parameters(
         self, monkeypatch: pytest.MonkeyPatch

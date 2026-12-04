@@ -8,9 +8,17 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from pydantic import ValidationError
+from pydantic import AliasChoices, ValidationError
+from pydantic.fields import FieldInfo
 
-from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _credential_expiry
+from mpp import (
+    PAYMENT_AUTHORIZATION_HEADER,
+    Challenge,
+    Credential,
+    Receipt,
+    _credential_expiry,
+    _https,
+)
 from mpp._parsing import _PAYMENT_METHOD_ID_RE, ParseError, _b64_decode, _parse_timestamp
 from mpp._replay_store import check_fallback_allowed
 from mpp._typing import is_mapping
@@ -90,25 +98,98 @@ class HandlerFactory:
         """Configure the offers of this factory's methods for a route.
 
         Engine options: ``description``, ``meta`` (opaque challenge metadata),
-        ``expires`` or ``expires_in``, and ``body`` (bytes, string or JSON-like dict, or a
-        callable receiving the :class:`~mpp.server.Request`, bound as a digest). Every
-        other option is method input, merged over the method's ``defaults``.
+        ``expires`` or ``expires_in``, ``body`` (bytes, string or JSON-like dict, or a
+        callable receiving the :class:`~mpp.server.Request`, bound as a digest), and
+        ``digest=True``, which binds each Challenge to the request's own body and accepts a
+        Credential only with that body (requests without a body get no digest), like mppx's
+        ``digest`` route option. Every other option, including a non-boolean ``digest`` (or
+        any ``digest`` when a method's ``defaults`` or request model name one), is method
+        input, merged over the method's ``defaults``.
         """
         options = _validate_options(options)
         identity = Route.of(options.pop("identity", None))
         methods = _select(self.methods, options)
-        for method in methods:
-            _check_input(method, options)
+        # Decided per offered method: one _select dropped never changes what digest means.
+        offer_options = [_digest_option(options, [method]) for method in methods]
+        for method, input in zip(methods, offer_options, strict=True):
+            _check_input(method, input)
         _check_identity(self._server, methods, identity)
         composed = self._server._compose_implicit or len(methods) > 1
         selection = object() if composed and self._server.select_offers is not None else None
         return ComposedHandler._from_offers(
             [
-                _Offer(self._server, method, dict(options), selection, identity)
-                for method in methods
+                _Offer(self._server, method, input, selection, identity)
+                for method, input in zip(methods, offer_options, strict=True)
             ],
             composed=composed,
         )
+
+
+def _request_body(request: Request) -> bytes | None:
+    """The request's own body, bound by a route's ``digest=True`` option."""
+    return request.body or None
+
+
+def _digest_option(options: Mapping[str, Any], methods: Sequence[ServerMethod]) -> dict[str, Any]:
+    """Turn a boolean ``digest`` route option into the ``body`` it binds.
+
+    A method whose ``defaults`` or request model name ``digest`` takes it as method input
+    instead.
+    """
+    options = dict(options)
+    digest = options.get("digest")
+    if not isinstance(digest, bool) or any(_takes_digest(m) for m in methods):
+        return options
+    del options["digest"]
+    if digest:
+        if options.get("body") is not None:
+            raise ValueError("digest=True and body cannot both be set")
+        options["body"] = _request_body
+    return options
+
+
+def _takes_digest(method: ServerMethod) -> bool:
+    """Whether the method reads ``digest`` as its own input."""
+    if "digest" in (method.defaults or {}):
+        return True
+    model = method.method.request_model
+    config = model.model_config
+    # An explicit validate_by_name wins over populate_by_name, as in Pydantic.
+    by_name = bool(
+        config["validate_by_name"]
+        if "validate_by_name" in config
+        else config.get("populate_by_name")
+    )
+    # A model with validate_by_alias=False validates no field from its alias.
+    by_alias = model.model_config.get("validate_by_alias") is not False
+    return any(
+        "digest" in _input_keys(name, field, by_name, by_alias)
+        for name, field in model.model_fields.items()
+    )
+
+
+def _input_keys(name: str, field: FieldInfo, by_name: bool, by_alias: bool = True) -> set[str]:
+    """The input keys a request model field validates from (not the name it serializes to)."""
+    alias = field.validation_alias
+    if alias is None and field.alias is None:
+        keys = {name}
+    elif not by_alias:
+        keys: set[str] = set()
+    elif alias is None:
+        keys = {field.alias or name}
+    else:
+        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+        # Only a direct alias reads the scalar option; a longer path (digest.tag) can't
+        # read a key from a boolean, so it leaves body binding on.
+        keys = {
+            choice if isinstance(choice, str) else str(choice.path[0])
+            for choice in choices
+            if isinstance(choice, str)
+            or (len(choice.path) == 1 and isinstance(choice.path[0], str))
+        }
+    if by_name:
+        keys.add(name)
+    return keys
 
 
 def _check_identity(server: Mpp, methods: Sequence[ServerMethod], identity: Route) -> None:
@@ -226,6 +307,7 @@ class Mpp:
         requires_auth: bool = False,
         unique_challenges: bool = True,
         select_offers: SelectOffers | None = None,
+        require_https: bool | None = None,
     ) -> None:
         """Initialize the payment engine.
 
@@ -252,6 +334,11 @@ class Mpp:
                 values and an :class:`~mpp.server.OfferSelectionContext`. It returns a
                 non-empty, ordered subset of them. Credentials addressing an offer
                 bypass it; x402 payments must pay a selected offer.
+            require_https: HTTPS-only mode, like mppx's ``requireHttps``: answer 400 instead of
+                a Challenge, and verify no Credential, unless an HTTP request's URL is
+                ``https:``, its host is loopback, or its first ``X-Forwarded-Proto`` is
+                ``https``. Defaults to the ``MPP_REQUIRE_HTTPS`` environment variable (``1`` or
+                ``true``).
 
         Raises:
             RuntimeError: If a method has no store in a production runtime.
@@ -291,6 +378,8 @@ class Mpp:
             raise ValueError("select_offers must be callable")
         self.select_offers = select_offers
         self.requires_auth = requires_auth
+        self.require_https = _https.required() if require_https is None else require_https
+        """Whether HTTP requests must use HTTPS to get a Challenge or pay."""
         self.credential_header = PAYMENT_AUTHORIZATION_HEADER if requires_auth else None
         # Like mppx, listeners get snapshots they can't use to alter the payment.
         self._events: EventDispatcher = _SnapshotEventDispatcher()

@@ -598,15 +598,14 @@ class CredentialReplayedError(VerificationError):
     the credential was consumed by an earlier request, is being settled by a
     concurrent one, or its transfer is bound to a different challenge.
 
-    Servers answer with 403 and no challenge (the payment was valid, but
-    policy denies access), because a fresh 402 challenge would invite an
-    auto-paying client to pay again. The problem type stays
-    ``verification-failed``.
+    Like mppx, servers answer with a 402 ``invalid-challenge`` problem and a fresh
+    challenge (draft-httpauth-payment, replay protection). Clients never pay a
+    new challenge after a pushed payment, so it cannot be paid twice.
     """
 
-    status = 403
-    type = VerificationFailedError.type
-    title = VerificationFailedError.title
+    status = 402
+    type = InvalidChallengeError.type
+    title = InvalidChallengeError.title
 
     def __init__(
         self,
