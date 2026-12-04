@@ -317,9 +317,9 @@ module mpp.errors
         def __init__(self, account: str, access_key: str | None = None) -> None
     class CredentialReplayedError(mpp.errors.VerificationError)
         def __init__(self, reason: str = 'Credential has already been used', *, details: dict[str, Any] | None = None) -> None
-        status = 403
-        title = 'Verification Failed'
-        type = 'https://paymentauth.org/problems/verification-failed'
+        status = 402
+        title = 'Invalid Challenge'
+        type = 'https://paymentauth.org/problems/invalid-challenge'
 
 module mpp.events
     logger: logging.Logger
@@ -1000,7 +1000,7 @@ module mpp.methods.tempo.client
         field kw_only mode: ChargeMode | None = None
         field kw_only http_client: httpx.AsyncClient | None = None
         field kw_only zone: Zone | None = None
-        def can_handle_challenge(self, challenge: Challenge, *, origin: str | None = None) -> bool
+        def can_handle_challenge(self, challenge: Challenge) -> bool
         async def create_credential(self, challenge: Challenge, *, origin: str | None = None) -> Credential
         def transaction_hash(self, credential: Credential) -> str | None
     def charge(*, account: TempoAccount, chain_id: int | None | object = <object object>, rpc_url: str | None = None, root_account: str | None = None, currency: str | None = None, currencies: Sequence[str] | None = None, client_id: str | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | None = None, max_amount_decimals: int | None = None, expected_recipients: Sequence[str] | None = None, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, mode: ChargeMode | None = None, fee_token: str | None = None, fee_policy: Mapping[str, int] | None = None, http_client: httpx.AsyncClient | None = None, zone: Zone | None = None) -> ClientMethod
@@ -1106,9 +1106,6 @@ module mpp.methods.tempo.schemas
     FIXED_ATTRIBUTION_MEMO_ERROR = 'Fixed split memos must not use MPP attribution; omit the memo'
     def is_fixed_attribution_memo(memo: object) -> bool
     def reject_fixed_attribution_memos(request: Mapping[str, Any]) -> None
-    def comparable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]
-    def issuable_charge_request(request: Mapping[str, Any]) -> dict[str, Any]
-    def reject_unpayable_charge_details(request: Mapping[str, Any]) -> None
     ZoneId = typing.Annotated[int, Strict(strict=True), AfterValidator(func=<function _zone_id>)]
     Zones = typing.Union[typing.Literal[True], typing.Annotated[list[typing.Annotated[int, Strict(strict=True), AfterValidator(func=<function _zone_id>)]], FieldInfo(annotation=NoneType, required=True, metadata=[MinLen(min_length=1)])]]
     class MethodDetails(pydantic.main.BaseModel)
@@ -1482,9 +1479,7 @@ module mpp.runtime
         field kw_only method: MethodDefinition[Any, Any]
         field kw_only create_credential: Callable[[CredentialParams], Awaitable[str]]
         field kw_only can_handle_challenge: Callable[[Challenge], bool] | None = None
-        field kw_only can_handle_request: Callable[[Challenge, Any], bool] | None = None
         field kw_only transaction_hash: Callable[[Credential], str | None] | None = None
-        field kw_only prepare_selection: Callable[[Sequence[Challenge]], Awaitable[None]] | None = None
         property intent: str
         property key: str
         property name: str
@@ -1496,10 +1491,10 @@ module mpp.runtime
     OrderChallenges = collections.abc.Callable[[collections.abc.Sequence[mpp.runtime.ChallengeCandidate]], collections.abc.Sequence[mpp.runtime.ChallengeCandidate] | collections.abc.Awaitable[collections.abc.Sequence[mpp.runtime.ChallengeCandidate]]]
     class PaymentRuntime
         def __init__(self, methods: Sequence[ClientMethod | Sequence[ClientMethod]] = (), *, events: EventDispatcher | None = None) -> None
-        def challenge_candidates(self, challenges: Sequence[Challenge], *, request: Any = None) -> list[ChallengeCandidate]
+        def challenge_candidates(self, challenges: Sequence[Challenge]) -> list[ChallengeCandidate]
         async def create_credential(self, challenge: Challenge, method: ClientMethod, *, event_payload: dict[str, Any] | None = None, request: Any = None, fetch: Callable[[Any], Awaitable[Any]] | None = None, attempt: PaymentAttempt | None = None, check_expiry: bool = True) -> Credential
         def match_challenge(self, challenges: Sequence[Challenge]) -> tuple[Challenge, ClientMethod]
-        async def order_challenges(self, challenges: Sequence[Challenge], order: OrderChallenges | None = None, *, prepare: bool = True, request: Any = None) -> list[ChallengeCandidate]
+        async def order_challenges(self, challenges: Sequence[Challenge], order: OrderChallenges | None = None) -> list[ChallengeCandidate]
 
 module mpp.server
     BadRequestError -> mpp.errors.BadRequestError

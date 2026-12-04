@@ -22,22 +22,17 @@ async def _rpc_call(
     params: list[Any],
     *,
     client: Any | None = None,
-    timeout: float | None = None,
 ) -> Any:
-    """Make a JSON-RPC call.
-
-    ``timeout`` (seconds) bounds this call alone, overriding the client's own timeout.
-    """
+    """Make a JSON-RPC call."""
     import httpx
 
     payload = {"jsonrpc": "2.0", "method": method, "params": params, "id": 1}
-    options: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
 
     if client is not None:
-        resp = await client.post(rpc_url, json=payload, **options)
+        resp = await client.post(rpc_url, json=payload)
     else:
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as c:
-            resp = await c.post(rpc_url, json=payload, **options)
+            resp = await c.post(rpc_url, json=payload)
 
     resp.raise_for_status()
     result = resp.json()

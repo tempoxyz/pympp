@@ -14,11 +14,15 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
+import json
+import zlib
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import httpx
 
 from mpp import (
@@ -31,7 +35,6 @@ from mpp import (
 )
 from mpp._challenge_identity import same_challenge
 from mpp._defaults import DEFAULT_PAID_RETRY_TIMEOUT
-from mpp._keywords import accepted_keywords
 from mpp._parsing import (
     MAX_AUTHORIZATION_SIZE,
     ParseError,
@@ -80,7 +83,7 @@ from mpp.x402._types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     from mpp.identity import HeaderPairs, Prover
 
@@ -233,6 +236,160 @@ def _has_payment_credential(headers: httpx.Headers) -> bool:
     return count_payment_credentials(headers.get(AUTHORIZATION_HEADER, "")) > 0
 
 
+class _PrefixedStream(httpx.AsyncByteStream):
+    """A response stream whose first bytes were already read: replays them, then the rest."""
+
+    def __init__(
+        self,
+        prefix: bytes,
+        rest: AsyncIterator[bytes],
+        original: httpx.AsyncByteStream,
+        error: Exception | None = None,
+    ) -> None:
+        self._prefix = prefix
+        self._rest = rest
+        self._original = original
+        self._error = error
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._prefix:
+            yield self._prefix
+        if self._error is not None:
+            # The read failed while peeking: the caller sees the same failure.
+            raise self._error
+        async for chunk in self._rest:
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._original.aclose()
+
+
+async def _peek_problem_body(response: httpx.Response) -> bytes | None:
+    """Read a 402's raw body up to 64 KiB without consuming it for the caller.
+
+    Returns the raw (still encoded) body when it is complete within the bound, else
+    ``None``. A larger body stays whole for the caller, and a read error reaches the caller
+    after the bytes read before it; one still arriving after 2 seconds is cut as
+    ``_buffer_error_body`` cuts it. The bound uses anyio, so it holds under trio too.
+    """
+    stream = response.stream
+    if not isinstance(stream, httpx.AsyncByteStream):
+        return None
+    chunks = stream.__aiter__()
+    body = bytearray()
+    try:
+        with anyio.fail_after(_ERROR_BODY_TIMEOUT):
+            while len(body) <= _MAX_BUFFERED_ERROR_BODY:
+                try:
+                    body += await chunks.__anext__()
+                except StopAsyncIteration:
+                    response.stream = httpx.ByteStream(bytes(body))
+                    with suppress(Exception):
+                        await stream.aclose()
+                    return bytes(body)
+    except TimeoutError:
+        with suppress(Exception):
+            await stream.aclose()
+        if response.headers.pop("content-encoding", "identity").lower() != "identity":
+            body.clear()
+        response.headers.pop("content-length", None)
+        response.extensions = {**response.extensions, _BODY_TRUNCATED_EXTENSION: True}
+        response.stream = httpx.ByteStream(bytes(body))
+        return None
+    except Exception as error:
+        response.stream = _PrefixedStream(bytes(body), chunks, stream, error)
+        return None
+    response.stream = _PrefixedStream(bytes(body), chunks, stream)
+    return None
+
+
+_DECODABLE_ENCODINGS = frozenset({"gzip", "x-gzip", "deflate", "identity"})
+"""Content codings ``_decode_problem_body`` decodes within its bound."""
+
+
+def _limit_accept_encoding(headers: httpx.Headers) -> None:
+    """Advertise on a paid retry only the codings a 402's problem body can be decoded from
+    within its bound, so a compressed refusal can still be classified.
+
+    The caller's exclusions (``q=0``) are kept, and the header is left as it is when it accepts
+    none of those codings, so the retry never asks for a representation the caller refused.
+    """
+    value = headers.get("accept-encoding")
+    if value is None:
+        return
+    kept: list[str] = []
+    excluded: list[str] = []
+    for entry in (part.strip() for part in value.split(",")):
+        coding, *params = (piece.strip() for piece in entry.split(";"))
+        quality = 1.0
+        for param in params:
+            name, _, raw = param.partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    quality = float(raw)
+                except ValueError:
+                    quality = 0.0
+        if quality <= 0:
+            excluded.append(entry)
+        elif coding.lower() in _DECODABLE_ENCODINGS:
+            kept.append(entry)
+    if kept:
+        headers["accept-encoding"] = ", ".join(kept + excluded)
+
+
+def _decode_problem_body(raw: bytes, encoding: str) -> bytes | None:
+    """Decode a problem body to at most 64 KiB, or ``None`` when it is larger or its
+    encoding is not identity, gzip or deflate."""
+    encoding = encoding.strip().lower()
+    if encoding in ("", "identity"):
+        return raw
+    if encoding in ("gzip", "x-gzip"):
+        wbits = [16 + zlib.MAX_WBITS]
+    elif encoding == "deflate":
+        wbits = [zlib.MAX_WBITS, -zlib.MAX_WBITS]
+    else:
+        return None
+    for bits in wbits:
+        decoder = zlib.decompressobj(bits)
+        try:
+            decoded = decoder.decompress(raw, _MAX_BUFFERED_ERROR_BODY + 1)
+        except zlib.error:
+            continue
+        if len(decoded) > _MAX_BUFFERED_ERROR_BODY or decoder.unconsumed_tail:
+            return None
+        return decoded
+    return None
+
+
+async def _is_invalid_challenge(
+    response: httpx.Response, method: str, sent_challenge: Challenge
+) -> bool:
+    """Whether a 402 carries an ``invalid-challenge`` problem, such as a replayed
+    credential's. Its body stays readable for the caller.
+
+    A 402 to a HEAD request has no body, and a problem body that can't be read within
+    64 KiB can't rule a replay out: both count as invalid-challenge, so a credential that may
+    have settled is never paid again. A zero-amount Tempo proof settles nothing, so a HEAD
+    402 answering one is paid as the next round.
+    """
+    if method.upper() == "HEAD":
+        return not _is_zero_tempo_charge(sent_challenge)
+    content_type = response.headers.get("content-type", "").lower()
+    if "application/problem+json" not in content_type:
+        return False
+    try:
+        raw = await _peek_problem_body(response)
+        if raw is None:
+            return True
+        decoded = _decode_problem_body(raw, response.headers.get("content-encoding", ""))
+        if decoded is None:
+            return True
+        problem = json.loads(decoded)
+    except Exception:
+        return True
+    return not is_dict(problem) or problem.get("type") == InvalidChallengeError.type
+
+
 def _is_pushed(credential: Credential) -> bool:
     """Whether the credential reports a payment the client already broadcast."""
     payload = credential.payload
@@ -371,12 +528,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         self._max_payment_retries = max_payment_retries
         self._paid_retry_timeout = paid_retry_timeout
         self._order_challenges = order_challenges
-        # Runtimes overriding these methods with an older signature keep working.
-        self._credential_keywords = accepted_keywords(
+        self._credential_keywords = _accepted_keywords(
             self._runtime.create_credential, ("request", "fetch", "attempt", "check_expiry")
-        )
-        self._order_keywords = accepted_keywords(
-            self._runtime.order_challenges, ("prepare", "request")
         )
         self._identity = IdentityClient(identity) if identity else None
         self._require_https = _https.required() if require_https is None else require_https
@@ -502,36 +655,24 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     except X402FormatError as error:
                         parse_error = parse_error or error
 
-                # A disallowed origin is refused below; select without the methods'
-                # selection hooks, so its 402 makes no further network call.
-                origin_allowed = (
-                    self._allowed_origins is None or current_origin in self._allowed_origins
-                )
-                # Plain HTTP the transport refuses below runs no selection hook either.
-                may_prepare: bool = origin_allowed and not (
-                    self._require_https and not _https.is_secure_url(str(request.url))
-                )
-                if not may_prepare and "prepare" not in self._order_keywords:
-                    # An override written before prepare existed would run the hooks; the
-                    # challenge chosen here only names what the refusal below reports, so
-                    # the application's ordering callback, which the override may withhold,
-                    # isn't called either.
-                    candidates = await PaymentRuntime.order_challenges(
-                        self._runtime,
-                        challenges,
-                        None,
-                        prepare=False,
-                        request=request,
+                if sent is not None and await _is_invalid_challenge(
+                    response, request.method, sent.challenge
+                ):
+                    # invalid-challenge answering a sent credential can mean it was already
+                    # settled (a replay): paying a fresh Challenge could pay twice, so the
+                    # 402 is final (mppx Fetch).
+                    attempt, sent = sent.attempt, None
+                    await _settle_attempt(
+                        attempt,
+                        AttemptOutcome(
+                            status="rejected", response=response, challenges=tuple(challenges)
+                        ),
                     )
-                else:
-                    order_options: dict[str, Any] = {}
-                    if "prepare" in self._order_keywords:
-                        order_options["prepare"] = may_prepare
-                    if "request" in self._order_keywords:
-                        order_options["request"] = request
-                    candidates = await self._runtime.order_challenges(
-                        challenges, self._order_challenges, **order_options
-                    )
+                    return response
+
+                candidates = await self._runtime.order_challenges(
+                    challenges, self._order_challenges
+                )
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
                     # rejected credential) is the server's final answer (mppx Fetch).
@@ -608,7 +749,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     )
                     raise error
 
-                if not origin_allowed:
+                if (
+                    self._allowed_origins is not None
+                    and current_origin not in self._allowed_origins
+                ):
                     error = PaymentError("Payment origin is not allowed")
                     await self._events.emit(
                         PAYMENT_FAILED,
@@ -830,6 +974,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
 
                 headers = httpx.Headers(request.headers)
                 _set_payment_credential(headers, credential_header, credential_value)
+                _limit_accept_encoding(headers)
                 retry_request = httpx.Request(
                     method=request.method,
                     url=request.url,
@@ -1028,6 +1173,26 @@ def _response_challenges(response: httpx.Response) -> tuple[Challenge, ...]:
             with suppress(ParseError):
                 challenges.append(Challenge.from_www_authenticate(field))
     return tuple(challenges)
+
+
+def _accepted_keywords(function: Any, names: tuple[str, ...]) -> frozenset[str]:
+    """The keyword arguments among ``names`` that ``function`` accepts.
+
+    Runtimes overriding ``create_credential`` with an older signature keep working.
+    """
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return frozenset(names)
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters):
+        return frozenset(names)
+    accepted = {
+        parameter.name
+        for parameter in parameters
+        if parameter.kind
+        in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    }
+    return frozenset(name for name in names if name in accepted)
 
 
 class Mpp:
