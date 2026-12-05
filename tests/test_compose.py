@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import Any
 
@@ -9,18 +10,21 @@ import pytest
 from pydantic import BaseModel, ConfigDict, field_validator, model_serializer
 
 from mpp import Challenge, Credential, Receipt
+from mpp._parsing import count_payment_credentials
 from mpp._units import parse_units
 from mpp.methods import Method
 from mpp.server import (
     Mpp,
     PaymentRequired,
     PaymentVerified,
+    Request,
     RequestContext,
     ServerMethod,
     VerifyContext,
     compose,
     pay,
 )
+from mpp.server.verify import _extract_payment_scheme  # pyright: ignore[reportPrivateUsage]
 from tests import MockRequest, challenge, challenges, http_request
 
 
@@ -686,3 +690,70 @@ async def test_requires_auth_compose_advertises_and_accepts_payment_authorizatio
     assert isinstance(paid, PaymentVerified)
     assert paid.receipt.reference == "second"
     assert second.settlements == 1
+
+
+@pytest.mark.asyncio
+async def test_more_than_one_payment_credential_gets_400_without_a_challenge() -> None:
+    first = MockMethod("first")
+    server = Mpp(methods=[first.server], realm="api.example.com", secret_key="secret")
+    configured = server.compose(("first/charge", {"amount": "1.00"}))
+    paid = credential(challenges(await configured(http_request()))[0]).to_authorization()
+    assert isinstance(await configured(http_request(paid)), PaymentVerified)
+
+    for request in (
+        http_request(f"{paid}, {paid}"),
+        http_request(paid, payment_authorization=paid),
+        Request(
+            "GET",
+            "https://test.example.com/resource",
+            headers=[("Authorization", paid), ("Authorization", paid)],
+        ),
+        # A quoted string opened on one line and closed on the next.
+        Request(
+            "GET",
+            "https://test.example.com/resource",
+            headers=[("Authorization", 'Other realm="x'), ("Authorization", f'y", {paid}, {paid}')],
+        ),
+    ):
+        result = await configured(request)
+        assert isinstance(result, PaymentRequired)
+        assert result.status == 400
+        assert "www-authenticate" not in result.challenge.headers
+        assert result.challenge.headers["content-type"] == "application/problem+json"
+        problem = json.loads(result.challenge.body or b"")
+        assert problem["type"] == "https://paymentauth.org/problems/bad-request"
+        assert problem["status"] == 400
+
+    assert first.settlements == 1
+
+
+@pytest.mark.parametrize(
+    ("header", "scheme"),
+    [
+        ('Digest realm="a, Payment bogus", Payment abc', "Payment abc"),
+        ('Digest realm="a\\", Payment b", Payment c', "Payment c"),
+        ("Bearer x,\tpayment abc", "payment abc"),
+        ("Payment, Payment abc", "Payment abc"),
+        ('Digest realm="x, Payment b', None),
+        ('Example realm="app", Payment = "extension"', None),
+    ],
+)
+def test_the_credential_read_is_the_one_counted(header: str, scheme: str | None) -> None:
+    assert _extract_payment_scheme(header) == scheme
+    assert count_payment_credentials(header) == (scheme is not None)
+
+
+def test_a_member_an_unterminated_quote_leaves_open_is_not_read() -> None:
+    assert _extract_payment_scheme('Payment a"b, Payment c') is None
+
+
+@pytest.mark.asyncio
+async def test_one_payment_credential_beside_other_schemes_is_verified() -> None:
+    first = MockMethod("first")
+    server = Mpp(methods=[first.server], realm="api.example.com", secret_key="secret")
+    configured = server.compose(("first/charge", {"amount": "1.00"}))
+
+    for other in ("Payment", "Bearer app-token"):
+        paid = credential(challenges(await configured(http_request()))[0]).to_authorization()
+        assert isinstance(await configured(http_request(f"{other}, {paid}")), PaymentVerified)
+    assert first.settlements == 2
