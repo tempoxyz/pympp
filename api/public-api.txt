@@ -1693,6 +1693,7 @@ module mpp.server.method
         field kw_only respond: RespondFn | None = None
         field kw_only stable_binding: StableBindingFn | None = None
         field kw_only preflight: PreflightFn | None = None
+        field kw_only rebuild_challenge_on_failure: bool = False
         property intent: str
         property key: str
         property name: str
