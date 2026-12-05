@@ -442,7 +442,10 @@ class TestChargeIntegration:
             request=sponsored_request,
             expires=expires,
         )
-        sponsored_intent = ChargeIntent(rpc_url=rpc_url, fee_payer=funded_payer)
+        # The fee payer must differ from the sender, which the node refuses.
+        fee_payer_account = TempoAccount.from_key("0x" + __import__("os").urandom(32).hex())
+        _fund_account(rpc_url, fee_payer_account.address, currency)
+        sponsored_intent = ChargeIntent(rpc_url=rpc_url, fee_payer=fee_payer_account)
         sponsored_cred = await method.create_credential(sponsored_challenge)
         receipt = await sponsored_intent.verify(sponsored_cred, sponsored_request)
 
