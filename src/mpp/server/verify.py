@@ -79,6 +79,27 @@ async def _settle(intent: Any, credential: Credential, request: dict[str, Any]) 
     )
 
 
+async def _recover_settled(intent: Any, credential: Credential, *, take: bool) -> Receipt | None:
+    """The Receipt a route intent recovers for an already settled ``credential``, if any.
+
+    Only route intents that can recover a payment (``recover_settled``) ever return one.
+    """
+    recover = getattr(intent, "recover_settled", None)
+    if recover is None:
+        return None
+    return await recover(credential, take=take)
+
+
+async def _recover_expired(
+    intent: Any, credential: Credential, request: dict[str, Any]
+) -> Receipt | None:
+    """Recover an expired Challenge's settled payment once its payload and payment check pass."""
+    recover = getattr(intent, "recover_expired", None)
+    if recover is None:
+        return None
+    return await recover(credential, request)
+
+
 async def verify_or_challenge(
     *,
     authorization: str | None,
@@ -433,14 +454,35 @@ async def _verify_or_challenge(
         # it to an aware "now" raises TypeError. Reject it like any other
         # unparseable value so the route still fails closed.
         return await fail(InvalidChallengeError(echo.id, "invalid expires"), credential)
+    expired: PaymentExpiredError | None = None
     if _credential_expiry.is_expired(
         expires_dt, datetime.now(UTC), _credential_expiry.grace_of(intent, credential)
     ):
-        return await fail(PaymentExpiredError(echo.expires), credential)
+        expired = PaymentExpiredError(echo.expires)
+        # Unless this same Credential already paid for this request (such as when its
+        # response was lost): then it is recovered after the payment check.
+        if await _recover_settled(intent, credential, take=False) is None:
+            return await fail(expired, credential)
 
     submitted_challenge = _challenge_from_echo(echo, echo_request, echo_opaque)
+    # Set when the request recovers a payment that already settled: no new payment happened.
+    recovered = False
     try:
-        receipt = await _settle(intent, credential, request)
+        if expired is not None:
+            recovered_receipt = await _recover_expired(intent, credential, request)
+            if recovered_receipt is None:
+                return await fail(expired, credential)
+            receipt, recovered = recovered_receipt, True
+        else:
+            try:
+                receipt = await _settle(intent, credential, request)
+            except (CredentialReplayedError, PaymentExpiredError):
+                # A duplicate of a Credential whose payment already settled for this request
+                # gets that payment's Receipt once instead.
+                settled = await _recover_settled(intent, credential, take=True)
+                if settled is None:
+                    raise
+                receipt, recovered = settled, True
     except (InternalPaymentError, PaymentOutcomeUnknownError) as error:
         # The payment may have landed; a retryable 402 would invite a second one.
         await emit_failure(error, submitted_challenge, credential)
@@ -463,7 +505,7 @@ async def _verify_or_challenge(
         await emit_failure(error, submitted_challenge, credential)
         raise
 
-    if events is not None:
+    if events is not None and not recovered:
         await events.emit(
             PAYMENT_SUCCESS,
             {
