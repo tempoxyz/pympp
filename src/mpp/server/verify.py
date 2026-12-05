@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
@@ -607,7 +608,7 @@ def _create_challenge(
     if meta is not None and "_mpp_nonce" in meta:
         raise ValueError("_mpp_nonce is reserved for challenge issuance")
     issued_meta = (
-        {**(meta or {}), "_mpp_nonce": secrets.token_hex(32)} if unique_challenges else meta
+        {**(meta or {}), "_mpp_nonce": _new_challenge_nonce()} if unique_challenges else meta
     )
 
     return Challenge.create(
@@ -693,6 +694,11 @@ def _assert_sponsored_challenge_lifetime(request: dict[str, Any], expires: str) 
             f"{MIN_REMAINING_VALIDITY_SECONDS} seconds after issuance; "
             "increase expires or expires_in"
         )
+
+
+def _new_challenge_nonce() -> str:
+    """16 random bytes, base64url without padding: the per-issuance nonce (mppx)."""
+    return base64.urlsafe_b64encode(secrets.token_bytes(16)).rstrip(b"=").decode("ascii")
 
 
 def _body_digest_error(
