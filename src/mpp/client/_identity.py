@@ -50,10 +50,15 @@ def holds_payment(value: str) -> bool:
 
 
 def is_paid(request: httpx.Request) -> bool:
-    """Whether a request carries a Payment or x402 credential, which may already have settled."""
+    """Whether a request carries a Payment or x402 credential, which may already have settled.
+
+    An empty ``Payment-Authorization`` carries none, as the payment transport and mppx Fetch
+    read it, so it does not stop an unpaid identity refresh.
+    """
     return any(
-        name.lower() in _X402_HEADERS or name.lower() == PAYMENT_AUTHORIZATION_HEADER.lower()
-        for name in request.headers
+        name.lower() in _X402_HEADERS
+        or (name.lower() == PAYMENT_AUTHORIZATION_HEADER.lower() and value.strip() != "")
+        for name, value in request.headers.items()
     ) or any(holds_payment(value) for value in request.headers.values())
 
 

@@ -151,6 +151,8 @@ async def test_prove_must_return_a_request() -> None:
         ({"Authorization": "Bearer token"}, False),
         ({"Authorization": "Payment eyJ"}, True),
         ({"Payment-Authorization": "Payment eyJ"}, True),
+        ({"Payment-Authorization": "abc"}, True),
+        ({"Payment-Authorization": ""}, False),
         ({"Authorization": "Bearer a, Payment eyJ"}, True),
         ({"Payment-Signature": "abc"}, True),
         ({"X-Payment": "abc"}, True),
@@ -938,6 +940,26 @@ async def test_a_supplied_credential_is_never_resent_by_a_prover() -> None:
     response = await transport.handle_async_request(request)
     assert response.status_code == 401
     assert len(seen) == 1
+
+
+async def test_an_empty_payment_authorization_still_gets_an_unpaid_identity_refresh() -> None:
+    from mpp.client import PaymentTransport
+
+    seen: list[httpx.Request] = []
+
+    async def record(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200 if "x-fresh" in request.headers else 401)
+
+    transport = PaymentTransport(
+        [paying_method()],
+        identity=[header_prover("X-Proof", retry=resend_with({"X-Fresh": "1"}))],
+    )
+    transport._inner = httpx.MockTransport(record)
+    request = httpx.Request("POST", API, headers={"Payment-Authorization": ""}, content=b"x")
+    response = await transport.handle_async_request(request)
+    assert response.status_code == 200
+    assert [r.headers.get("x-fresh") for r in seen] == [None, "1"]
 
 
 async def test_a_redirect_after_payment_is_still_resent_by_a_prover() -> None:
