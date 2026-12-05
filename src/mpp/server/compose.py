@@ -31,6 +31,7 @@ from mpp.errors import (
 from mpp.events import PAYMENT_FAILED
 from mpp.identity import _EMPTY_ROUTE, PaymentCheck, PaymentCheckInput, Rejected, Results, Route
 from mpp.identity import _requirements as identity_requirements
+from mpp.server import _payment_replay
 from mpp.server._accept_payment import negotiate
 from mpp.server._identity import (
     PAYER_MISMATCH,
@@ -126,7 +127,8 @@ class _MethodIntent:
         # The management response the method's ``respond`` hook returned, if any.
         self.response: Response | None = None
 
-    async def verify(self, credential: Credential, request: dict[str, Any]) -> Receipt:
+    def _context(self, credential: Credential, request: dict[str, Any]) -> VerifyContext:
+        """The verify context of ``credential``, its payload parsed by the method's model."""
         try:
             payload = self._method.method.parse_payload(credential.payload)
         except ValidationError as error:
@@ -143,7 +145,7 @@ class _MethodIntent:
                 echoed = _b64_decode(echo.request)
                 if is_dict(echoed):
                     request = echoed
-        context = VerifyContext(
+        return VerifyContext(
             credential=replace(credential, payload=payload),
             request=self._input,
             challenge=_challenge_from_echo(
@@ -151,6 +153,38 @@ class _MethodIntent:
             ),
             input=self._http_request,
         )
+
+    async def recover_settled(self, credential: Credential, *, take: bool) -> Receipt | None:
+        """The Receipt ``credential`` already settled for this request, if it may be recovered.
+
+        With ``take``, uses the one replay the payment allows. Store errors recover nothing.
+        """
+        recover = self._method._recover
+        request = self._http_request
+        if recover is None or request is None:
+            return None
+        if not _payment_replay.applies(request, credential.challenge):
+            return None
+        try:
+            return await recover(request, credential, take)
+        except Exception:  # noqa: BLE001 - a failing lookup recovers nothing
+            return None
+
+    async def recover_expired(
+        self, credential: Credential, request: dict[str, Any]
+    ) -> Receipt | None:
+        """Recover the payment of an expired Challenge's Credential after its checks pass.
+
+        The payload is validated and the route's payment check runs first, so a failed check
+        leaves the one replay for a retry.
+        """
+        context = self._context(credential, request)
+        if self._gate is not None:
+            await self._gate(context.credential, context.challenge)
+        return await self.recover_settled(credential, take=True)
+
+    async def verify(self, credential: Credential, request: dict[str, Any]) -> Receipt:
+        context = self._context(credential, request)
         match = _PayerMatch()
         if self._gate is not None:
             match = await self._gate(context.credential, context.challenge)

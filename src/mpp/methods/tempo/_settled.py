@@ -1,0 +1,141 @@
+"""Receipts of settled Tempo charges, kept so a Credential sent again recovers them once.
+
+After a charge settles through a route for a request whose payment may be recovered (see
+``mpp.server._payment_replay``), its Receipt is kept in the charge store until the Challenge's
+expiry plus the Zone redemption grace (the longest grace any server grants). The same
+Credential sent again for the same request (such as after a lost response) gets that Receipt
+once without settling again (mppx). A record is deleted when that replay uses it or when it is
+read after it expired.
+
+Using the one replay must be atomic, so records are kept only in a store with
+``compare_and_set``, as every built-in store has.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, cast
+
+from mpp import Credential, Receipt
+from mpp.store import CompareAndSetStore, ExpiringStore, Store
+
+if TYPE_CHECKING:
+    from mpp.server.http import Request
+
+SETTLED_KEY_PREFIX = "mppx:charge:settled:"
+_TYPE = "mppx:settled"
+
+
+def _store_key(credential: Credential) -> str:
+    """One key per Challenge, payload and source, so one transaction paying several Challenges
+    keeps a record for each."""
+    material = json.dumps(
+        [credential.challenge.id, credential.payload, credential.source],
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return SETTLED_KEY_PREFIX + hashlib.sha256(material.encode()).hexdigest()
+
+
+def _request_digest(request: Request) -> str:
+    """Digest of a request's method and URL; the Challenge binds its body digest, if any."""
+    return hashlib.sha256(f"{request.method.upper()} {request.url}".encode()).hexdigest()
+
+
+def _expires_at(expires: str | None) -> float | None:
+    from mpp.methods.tempo._zone import REDEMPTION_GRACE
+
+    if not expires:
+        return None
+    try:
+        expires_dt = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if expires_dt.tzinfo is None:
+        return None
+    return expires_dt.timestamp() + REDEMPTION_GRACE
+
+
+async def save(
+    store: Store | None, request: Request, credential: Credential, receipt: Receipt
+) -> None:
+    """Keep ``receipt`` of a settled payment for one replay. A failed write never fails it."""
+    if not isinstance(store, CompareAndSetStore):
+        return
+    expires_at = _expires_at(credential.challenge.expires)
+    if expires_at is None or expires_at <= time.time():
+        return
+    try:
+        value = json.dumps(
+            {
+                "challengeId": credential.challenge.id,
+                "expires": expires_at,
+                "receipt": receipt.to_payment_receipt(),
+                "request": _request_digest(request),
+                "type": _TYPE,
+            }
+        )
+        key = _store_key(credential)
+        if isinstance(store, ExpiringStore):
+            await store.put_if_absent_until(key, value, expires_at)
+        else:
+            await store.put(key, value)
+    except Exception:  # noqa: BLE001 - the payment has settled
+        return
+
+
+def _record(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, bytes):
+        value = value.decode()
+    if not isinstance(value, str):
+        return None
+    try:
+        record: object = json.loads(value)
+    except ValueError:
+        return None
+    if not isinstance(record, dict):
+        return None
+    fields = cast("dict[str, Any]", record)
+    expires = fields.get("expires")
+    if (
+        fields.get("type") != _TYPE
+        or isinstance(expires, bool)
+        or not isinstance(expires, (int, float))
+        or not math.isfinite(expires)
+    ):
+        return None
+    return fields
+
+
+async def take(
+    store: Store | None, request: Request, credential: Credential, *, take: bool
+) -> Receipt | None:
+    """The Receipt ``credential`` settled for this request, if kept; ``take`` uses its replay.
+
+    A record read after it expired is deleted. Another Challenge or request recovers nothing
+    and leaves the record in place.
+    """
+    if not isinstance(store, CompareAndSetStore):
+        return None
+    key = _store_key(credential)
+    current = await store.get(key)
+    record = _record(current)
+    if record is None:
+        return None
+    if record["expires"] <= time.time():
+        await store.compare_and_set(key, current, None)
+        return None
+    if record.get("challengeId") != credential.challenge.id or record.get(
+        "request"
+    ) != _request_digest(request):
+        return None
+    receipt = record.get("receipt")
+    if not isinstance(receipt, str):
+        return None
+    if take and not await store.compare_and_set(key, current, None):
+        return None
+    return Receipt.from_payment_receipt(receipt)

@@ -15,6 +15,7 @@ from mpp.methods import CanOfferFn, Method, PaymentSuccessHandler
 
 if TYPE_CHECKING:
     from mpp import Challenge, Credential, Receipt
+    from mpp.server._payment_replay import RecoverFn
     from mpp.server.http import Request, Response
     from mpp.store import Store
     from mpp.x402._server import X402Intent
@@ -168,6 +169,10 @@ class ServerMethod:
     # Internal: whether the challenges this method issues carry the expiry grace marker,
     # without which ``_credential_grace`` gives none.
     _issue_expiry_grace: bool = False
+    # Internal: looks up the Receipt of a payment this method already settled through a route
+    # for the same Credential and request (see ``mpp.server._payment_replay``), so a Credential
+    # sent again after a lost response recovers it once instead of settling again.
+    _recover: RecoverFn | None = None
     credential_options: tuple[str, ...] = ()
     needs_request_body: bool = False
     respond: RespondFn | None = None
