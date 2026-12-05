@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import json
@@ -473,6 +474,37 @@ async def _prepare_offer(
     return prepared
 
 
+_RETRY_CHALLENGE_TIMEOUT = 2.0
+"""Longest wait, in seconds, for a ``rebuild_challenge_on_failure`` rebuild of the retry challenge.
+
+The failed-verification 402 waits on it, so a ``resolve_request`` hook that stays pending can
+delay it by at most this long before the original challenge is used (mppx
+``retryChallengeTimeoutMs``).
+"""
+
+
+async def _rebuild_retry_challenge(
+    offer: _Offer, request: Request, call: _Call
+) -> Challenge | None:
+    """Issue the challenge a fresh 402 would after verification fails, or None when the
+    rebuild fails or outlasts :data:`_RETRY_CHALLENGE_TIMEOUT`.
+
+    Verification can retire what ``resolve_request`` offered (a single-use recipient, a
+    quote), so the rebuild runs it again without the credential. It reuses the call's body,
+    so the challenge keeps the request's body digest.
+    """
+
+    async def rebuild() -> Challenge | None:
+        prepared = await _prepare_offer(offer, request, None, call)
+        result = await prepared.verify(None)
+        return result if isinstance(result, Challenge) else None
+
+    try:
+        return await asyncio.wait_for(rebuild(), _RETRY_CHALLENGE_TIMEOUT)
+    except Exception:
+        return None
+
+
 def _offer_expires(offer: _Offer) -> str | None:
     """The challenge expiry an offer's route options set, if any."""
     expires_in = offer.options.get("expires_in")
@@ -823,7 +855,18 @@ class ComposedHandler:
                     challenges.append(result)
                 return ComposedChallenges(tuple(challenges))
             if selected_offer is not None:
-                result = await selected_offer.verify(authorization)
+                try:
+                    result = await selected_offer.verify(authorization)
+                except PaymentError as error:
+                    if selected_offer.offer.method.rebuild_challenge_on_failure and isinstance(
+                        error.retry_challenge, Challenge
+                    ):
+                        rebuilt = await _rebuild_retry_challenge(
+                            selected_offer.offer, request, call
+                        )
+                        if rebuilt is not None:
+                            error.retry_challenge = rebuilt
+                    raise
                 if isinstance(result, Challenge):
                     # Like mppx, the 402 names why the credential was rejected.
                     return ComposedChallenges(
