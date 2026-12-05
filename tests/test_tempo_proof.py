@@ -808,6 +808,23 @@ class TestPushSafety:
                 body=body,
             )
 
+    def test_server_memo_helpers_skip_what_they_cannot_read(self) -> None:
+        """A malformed memo falls back to attribution on the client, and a request whose
+        amount isn't a number is left for request validation to refuse."""
+        from mpp.methods.tempo.client import _server_memo  # pyright: ignore[reportPrivateUsage]
+        from mpp.server.verify import (
+            _refuse_unpayable_server_memo,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        memo = "0x" + "AB" * 32
+        assert _server_memo({"memo": memo}) == memo.lower()
+        assert _server_memo(None) is None
+        assert _server_memo({"memo": "0x1234"}) is None
+        assert _server_memo({"memo": "0x" + "zz" * 32}) is None
+        _refuse_unpayable_server_memo(
+            {"amount": "not a number", "methodDetails": {"memo": memo}}, None
+        )
+
     async def test_server_refuses_an_attribution_format_memo(self) -> None:
         from mpp.methods.tempo._attribution import encode as encode_attribution
         from mpp.server.verify import verify_or_challenge
