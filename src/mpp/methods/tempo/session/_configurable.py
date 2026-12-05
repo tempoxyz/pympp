@@ -472,7 +472,14 @@ class ConfigurableAccount:
             if len(signature) != 65:
                 raise ValueError("configurable account owners must sign with secp256k1")
             v = signature[64]
-            approvals.append(signature[:64] + bytes([v + 27 if v in (0, 1) else v]))
+            v = v + 27 if v in (0, 1) else v
+            s = int.from_bytes(signature[32:64], "big")
+            if v in (27, 28) and s > _SECP256K1_N // 2:
+                # Tempo accepts only low-s approvals; some signers (KMS, HSM) return either
+                # form, so use the equivalent (r, n - s) with flipped parity, as mppx does.
+                signature = signature[:32] + (_SECP256K1_N - s).to_bytes(32, "big")
+                v = 55 - v
+            approvals.append(signature[:64] + bytes([v]))
         return ConfigurableAccountSignature(
             account=self._address, config=self.config, approvals=tuple(approvals)
         ).encode()
