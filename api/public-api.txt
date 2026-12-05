@@ -1730,6 +1730,8 @@ module mpp.store
         async def put_if_absent(self, key: str, value: Any) -> bool
     class ExpiringStore(mpp.store.Store, typing.Protocol)
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
+    class ExpiringPutStore(mpp.store.Store, typing.Protocol)
+        async def put_until(self, key: str, value: Any, expires_at: float) -> None
     class CompareAndSetStore(mpp.store.Store, typing.Protocol)
         async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool
     class MemoryStore
@@ -1740,6 +1742,7 @@ module mpp.store
         async def put(self, key: str, value: Any) -> None
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
+        async def put_until(self, key: str, value: Any, expires_at: float) -> None
 
 module mpp.stores
     MemoryStore -> mpp.store.MemoryStore
@@ -1753,6 +1756,7 @@ module mpp.stores.redis
         async def put(self, key: str, value: Any) -> None
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
+        async def put_until(self, key: str, value: Any, expires_at: float) -> None
 
 module mpp.stores.sql
     SQLDialect = typing.Literal['postgres', 'sqlite']
@@ -1770,6 +1774,7 @@ module mpp.stores.sql
         async def put(self, key: str, value: Any) -> None
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
+        async def put_until(self, key: str, value: Any, expires_at: float) -> None
         @classmethod def sqlite(cls, db: Any, *, table: str = 'mppx_store', create_table: bool = True) -> SQLStore
 
 module mpp.stores.sqlite
@@ -1784,6 +1789,7 @@ module mpp.stores.sqlite
         async def put(self, key: str, value: Any) -> None
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
+        async def put_until(self, key: str, value: Any, expires_at: float) -> None
 
 module mpp.x402
     EIP3009 = 'eip3009'
