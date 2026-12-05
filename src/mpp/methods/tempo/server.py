@@ -68,7 +68,8 @@ def charge(
     supported_modes: Sequence[ChargeMode] | None = None,
     machine_token_enabled: bool = False,
     zones: Sequence[int] | Literal[True] | None = None,
-    zone_credential_grace_ms: float = 0,
+    zone_credential_grace_ms: float | None = None,
+    credential_grace_ms: float | None = None,
 ) -> list[ServerMethod]:
     """Create Tempo charge server methods, one per accepted currency in offer order.
 
@@ -127,30 +128,36 @@ def charge(
             challenge-bound memo and sends a ``zone`` credential naming the Tempo
             transaction that settled it. Zone payments are push payments without
             splits. ``None`` accepts none.
-        zone_credential_grace_ms: Milliseconds after its challenge expires that a
-            ``zone`` credential is still accepted, when its withdrawal settled on Tempo
-            before the expiry (default: 0, at most 300000). A client waiting for a slow
-            settlement can then still redeem it. No other credential gets a grace.
+        zone_credential_grace_ms: Deprecated; use ``credential_grace_ms``, which this
+            sets when ``credential_grace_ms`` is not given.
+        credential_grace_ms: Milliseconds after its challenge expires that a ``hash``
+            or ``zone`` credential is still accepted, when its transaction or withdrawal
+            settled on Tempo before the expiry (default: 0, at most 300000). A client
+            whose payment settled late in the challenge's lifetime can then still redeem
+            it instead of paying again. No other credential gets a grace.
 
     Raises:
-        ValueError: If ``zone_credential_grace_ms`` is not a finite number from 0 to
+        ValueError: If ``credential_grace_ms`` is not a finite number from 0 to
             300000, or is set together with ``relay``.
     """
     from mpp.methods.tempo._zone import REDEMPTION_GRACE
 
+    if credential_grace_ms is None:
+        credential_grace_ms = 0 if zone_credential_grace_ms is None else zone_credential_grace_ms
     if (
-        isinstance(zone_credential_grace_ms, bool)
-        or not isinstance(zone_credential_grace_ms, (int, float))
-        or not math.isfinite(zone_credential_grace_ms)
-        or not 0 <= zone_credential_grace_ms <= REDEMPTION_GRACE * 1000
+        isinstance(credential_grace_ms, bool)
+        or not isinstance(credential_grace_ms, (int, float))
+        or not math.isfinite(credential_grace_ms)
+        or not 0 <= credential_grace_ms <= REDEMPTION_GRACE * 1000
     ):
         raise ValueError(
-            "zone_credential_grace_ms must be a finite number of milliseconds "
+            "credential_grace_ms must be a finite number of milliseconds "
             f"from 0 to {REDEMPTION_GRACE * 1000:g}."
         )
-    if relay is not None and zone_credential_grace_ms > 0:
-        # The relay verifies credentials itself and doesn't extend their expiry (mppx).
-        raise ValueError("zone_credential_grace_ms is not supported with relay.")
+    if relay is not None and credential_grace_ms > 0:
+        # The relay verifies credentials itself, without the local check that a late
+        # credential settled before its challenge expired, so it can't honor the grace (mppx).
+        raise ValueError("credential_grace_ms is not supported with relay.")
     if supported_modes is not None:
         if isinstance(supported_modes, str) or not supported_modes:
             raise ValueError("supported_modes must be a non-empty sequence of modes")
@@ -188,7 +195,7 @@ def charge(
         fee_token=config.fee_token,
         allowed_fee_tokens=config.allowed_fee_tokens,
         sponsor_budget=sponsor_budget,
-        zone_credential_grace=zone_credential_grace_ms / 1000,
+        credential_grace=credential_grace_ms / 1000,
     )
     verifier: Any = intent if relay is None else relay.configure(intent)
 
