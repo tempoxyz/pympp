@@ -10,6 +10,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, field_validator, model_serializer
 
 from mpp import Challenge, Credential, Receipt
+from mpp._parsing import count_payment_credentials
 from mpp._units import parse_units
 from mpp.methods import Method
 from mpp.server import (
@@ -23,7 +24,6 @@ from mpp.server import (
     compose,
     pay,
 )
-from mpp.server.compose import _count_payment_credentials  # pyright: ignore[reportPrivateUsage]
 from mpp.server.verify import _extract_payment_scheme  # pyright: ignore[reportPrivateUsage]
 from tests import MockRequest, challenge, challenges, http_request
 
@@ -727,22 +727,6 @@ async def test_more_than_one_payment_credential_gets_400_without_a_challenge() -
     assert first.settlements == 1
 
 
-def test_payment_credential_count_ignores_quoted_commas_and_bare_payment() -> None:
-    assert _count_payment_credentials('Other realm="a, Payment b", Payment abc') == 1
-    assert _count_payment_credentials("Payment, Bearer app-token, payment abc") == 1
-    assert _count_payment_credentials("Payment a, Payment b") == 2
-
-
-def test_payment_credential_count_handles_unterminated_and_escaped_quotes() -> None:
-    assert _count_payment_credentials('Payment a, Other realm="x, Payment b') == 1
-    assert _count_payment_credentials('Other realm="x\\", Payment b", Payment c') == 1
-    assert _count_payment_credentials('Payment "' + '\\"' * 20_000) == 0
-    assert _count_payment_credentials("Payment a, " + '"' * 60_000) == 1
-    escapes = "\\x" * 30_000
-    assert _count_payment_credentials(f'Payment a, Other realm="{escapes}", Payment b') == 2
-    assert _count_payment_credentials('Payment a, Other realm="x\\') == 1
-
-
 @pytest.mark.parametrize(
     ("header", "scheme"),
     [
@@ -750,13 +734,17 @@ def test_payment_credential_count_handles_unterminated_and_escaped_quotes() -> N
         ('Digest realm="a\\", Payment b", Payment c', "Payment c"),
         ("Bearer x,\tpayment abc", "payment abc"),
         ("Payment, Payment abc", "Payment abc"),
-        ('Payment a"b, Payment c', None),
         ('Digest realm="x, Payment b', None),
+        ('Example realm="app", Payment = "extension"', None),
     ],
 )
 def test_the_credential_read_is_the_one_counted(header: str, scheme: str | None) -> None:
     assert _extract_payment_scheme(header) == scheme
-    assert _count_payment_credentials(header) == (scheme is not None)
+    assert count_payment_credentials(header) == (scheme is not None)
+
+
+def test_a_member_an_unterminated_quote_leaves_open_is_not_read() -> None:
+    assert _extract_payment_scheme('Payment a"b, Payment c') is None
 
 
 @pytest.mark.asyncio

@@ -11,7 +11,7 @@ state can then resume that channel instead of opening a new one.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -105,7 +105,7 @@ async def _verify_proof_credential(
     expected: Mapping[str, Any],
     *,
     realm: str,
-    secret_key: str,
+    secret_key: str | Sequence[str],
     store: Store,
 ) -> None:
     """Authenticate a zero-amount charge proof answering this route's bootstrap challenge."""
@@ -193,7 +193,7 @@ async def handle_bootstrap_preflight(
             credential,
             request,
             realm=context.realm,
-            secret_key=context.secret_key,
+            secret_key=context.secret_keys or context.secret_key,
             store=proof_store,
         )
     except PaymentError as error:

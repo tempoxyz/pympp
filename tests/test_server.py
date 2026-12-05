@@ -317,6 +317,38 @@ class TestVerifyOrChallenge:
         assert events == [f"success:{credential.challenge.id}:0x123"]
 
 
+class TestRecordedRejections:
+    @pytest.mark.asyncio
+    async def test_a_recorded_rejection_holds_no_traceback(self) -> None:
+        """A rejection kept for the 402's problem type must not keep the verifier's frames."""
+        from mpp.server.verify import _verify_or_challenge
+
+        @intent(name="charge")
+        async def test_intent(credential: Credential, request: dict) -> Receipt:
+            return Receipt.success("0x123")
+
+        # Bound with another server's secret, so authenticating the echo raises.
+        credential = make_bound_credential(
+            {"tx": "0x1"}, {"amount": "1000"}, secret_key="another-secret"
+        )
+        rejections: list[Exception] = []
+        result = await _verify_or_challenge(
+            authorization=credential.to_authorization(),
+            intent=test_intent,
+            request={"amount": "1000"},
+            realm="test.example.com",
+            secret_key="test-secret",
+            rejections=rejections,
+        )
+
+        assert isinstance(result, Challenge)
+        [rejection] = rejections
+        chained: BaseException | None = rejection
+        while chained is not None:
+            assert chained.__traceback__ is None
+            chained = chained.__cause__ or chained.__context__
+
+
 class TestClassBasedIntent:
     @pytest.mark.asyncio
     async def test_class_intent(self) -> None:
@@ -565,7 +597,7 @@ class TestVerificationError:
         [
             (VerificationError("Payment verification failed"), True, False),
             (PaymentExpiredError("2020-01-01T00:00:00Z"), True, True),
-            (CredentialReplayedError("Transaction hash already used"), False, False),
+            (CredentialReplayedError("Transaction hash already used"), True, True),
             (InternalPaymentError(), False, False),
         ],
         ids=["verification", "expired", "replay", "internal"],
@@ -1333,15 +1365,15 @@ class TestPay:
         ("error", "status", "challenged"),
         [
             (VerificationError("Transaction reverted"), 402, True),
-            (CredentialReplayedError("Transaction hash already used"), 403, False),
-            (CredentialReplayedError("memo is not bound to this challenge"), 403, False),
+            (CredentialReplayedError("Transaction hash already used"), 402, True),
+            (CredentialReplayedError("memo is not bound to this challenge"), 402, True),
         ],
         ids=["verification", "replay", "memo"],
     )
     async def test_payment_error_response(
         self, error: PaymentError, status: int, challenged: bool
     ) -> None:
-        """Verification failures get a fresh challenge; spent payments get a final 403."""
+        """Verification failures and replayed payments get a 402 with a fresh challenge."""
 
         @intent(name="charge")
         async def failing_intent(credential: Credential, request: dict) -> Receipt:
@@ -1365,12 +1397,14 @@ class TestPay:
             headers = result["headers"]
         assert actual == status
         assert body["status"] == status
-        assert body["type"] == "https://paymentauth.org/problems/verification-failed"
+        assert body["type"] == error.type
         assert body["detail"] == str(error)
         assert headers["Cache-Control"] == "no-store"
         assert ("WWW-Authenticate" in headers) is challenged
         if challenged:
-            assert challenge_from_402(result).id == credential.challenge.id
+            # A spent challenge cannot be paid again: a replay gets a fresh one.
+            same = not isinstance(error, CredentialReplayedError)
+            assert (challenge_from_402(result).id == credential.challenge.id) is same
 
     @pytest.mark.asyncio
     async def test_internal_payment_error_is_not_answered_with_402(self) -> None:

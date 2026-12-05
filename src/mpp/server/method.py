@@ -84,7 +84,8 @@ class PreflightContext:
     ``credential`` is the Payment credential the request carries, of any method, unverified.
     ``expires`` is the route's challenge expiry, when it sets one; ``header`` is the field
     credentials are sent in when it is not ``Authorization``. ``realm`` and ``secret_key`` are
-    the server's, so a preflight can issue and authenticate its own challenges.
+    the server's, so a preflight can issue and authenticate its own challenges; ``secret_keys``,
+    when set, is every key that authenticates them, current first (``secret_key`` issues).
     """
 
     input: Request
@@ -94,6 +95,7 @@ class PreflightContext:
     secret_key: str
     expires: str | None = None
     header: str | None = None
+    secret_keys: tuple[str, ...] = ()
 
 
 VerifyFn = Callable[[VerifyContext], Awaitable["Receipt"]]

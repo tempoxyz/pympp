@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from mpp import AUTHORIZATION_HEADER, Challenge, Credential
+from mpp import AUTHORIZATION_HEADER, Challenge, Credential, _https
 from mpp._parsing import ParseError, is_legacy_unicode_escaped
 from mpp._typing import is_dict
 from mpp._units import parse_units
@@ -228,6 +228,7 @@ class SessionManager:
         bootstrap: bool = False,
         trusted_tempo_realms: Mapping[str, str] | None = None,
         voucher_signer: ConfigurableAccount | None = None,
+        require_https: bool | None = None,
     ) -> None:
         from mpp.client.transport import PaymentTransport
 
@@ -262,6 +263,7 @@ class SessionManager:
             methods=[self._method.client_method()],
             inner=self._inner,
             trusted_tempo_realms=trusted_tempo_realms,
+            require_https=require_https,
         )
         self._payment_transport.on(CHALLENGE_RECEIVED, self._on_challenge_received)
         self._client = httpx.AsyncClient(transport=self._payment_transport)
@@ -275,6 +277,7 @@ class SessionManager:
         self._account = account
         self._allowed_chain_ids = self._method.allowed_chain_ids
         self._bootstrap = bootstrap
+        self._require_https = _https.required() if require_https is None else require_https
         from mpp.client.transport import (
             _origin,  # pyright: ignore[reportPrivateUsage]
             _payment_origins,  # pyright: ignore[reportPrivateUsage]
@@ -471,6 +474,9 @@ class SessionManager:
         server returns. Any failure leaves the manager to open a channel as usual.
         """
         if not self._bootstrap or self.opened:
+            return None
+        if self._require_https and not _https.is_secure_url(str(url)):
+            # HTTPS-only mode: the proof is a Credential, so it never crosses plain HTTP.
             return None
         head = httpx.Headers(headers)
         head["Accept-Payment"] = "tempo/charge"
@@ -824,6 +830,7 @@ def session_manager(
     bootstrap: bool = False,
     trusted_tempo_realms: Mapping[str, str] | None = None,
     voucher_signer: ConfigurableAccount | None = None,
+    require_https: bool | None = None,
 ) -> SessionManager:
     """Create a :class:`SessionManager` (mppx ``tempo.session.manager``).
 
@@ -836,6 +843,9 @@ def session_manager(
     - ``trusted_tempo_realms``: server origins allowed to request bootstrap proofs or session
       payments for a realm other than their hostname, mapped to that realm, such as
       ``{"https://api.example.com": "MPP Payment"}``.
+    - ``require_https``: HTTPS-only mode, like mppx's ``requireHttps``: send no bootstrap proof
+      or payment Credential to an ``http:`` URL on a host other than loopback. Defaults to
+      the ``MPP_REQUIRE_HTTPS`` environment variable.
 
     Example:
         from mpp.methods.tempo import TempoAccount
@@ -862,4 +872,5 @@ def session_manager(
         bootstrap=bootstrap,
         trusted_tempo_realms=trusted_tempo_realms,
         voucher_signer=voucher_signer,
+        require_https=require_https,
     )

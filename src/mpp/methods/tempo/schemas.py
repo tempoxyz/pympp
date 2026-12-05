@@ -24,6 +24,10 @@ ChargeMode = Literal["push", "pull"]
 """How a charge settles: the client broadcasts (``push``) or the server does (``pull``)."""
 
 
+MAX_SPLITS = 10
+"""Most splits a charge request may name (mppx's charge request schema)."""
+
+
 class Split(BaseModel):
     """A single split in a split payment."""
 
@@ -190,6 +194,8 @@ class ChargeInput(BaseModel):
     @model_validator(mode="after")
     def _check(self) -> ChargeInput:
         total = parse_units(self.amount, self.decimals)
+        if self.splits is not None and len(self.splits) > MAX_SPLITS:
+            raise ValueError(f"Invalid splits: name at most {MAX_SPLITS}")
         if self.splits:
             # As mppx's charge request schema: every split is positive and together
             # they leave the primary recipient something, so a zero amount has none.

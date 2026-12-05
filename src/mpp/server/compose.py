@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from pydantic import ValidationError
 
-from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest
-from mpp._parsing import MAX_AUTHORIZATION_SIZE, ParseError, _b64_decode, _validate_expires
+from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest, _https
+from mpp._parsing import ParseError, _b64_decode, _validate_expires
 from mpp._typing import is_dict, is_mapping
 from mpp._validation import Validation
 from mpp.errors import (
@@ -23,6 +23,7 @@ from mpp.errors import (
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
+    MultipleCredentialsError,
     PaymentError,
     PaymentRequiredError,
     VerificationFailedError,
@@ -30,6 +31,7 @@ from mpp.errors import (
 from mpp.events import PAYMENT_FAILED
 from mpp.identity import _EMPTY_ROUTE, PaymentCheck, PaymentCheckInput, Rejected, Results, Route
 from mpp.identity import _requirements as identity_requirements
+from mpp.server._accept_payment import negotiate
 from mpp.server._identity import (
     PAYER_MISMATCH,
     PAYER_UNKNOWN,
@@ -52,9 +54,9 @@ from mpp.server.verify import (
     _authenticate_echo,
     _challenge_from_echo,
     _extract_payment_scheme,
-    _payment_schemes,
+    _payment_credential_count,
     _requests_match,
-    verify_or_challenge,
+    _verify_or_challenge,
 )
 from mpp.x402 import siwx
 from mpp.x402._header import InvalidHeaderError, decode_payment_signature
@@ -91,6 +93,13 @@ class ComposedChallenges:
 
     challenges: tuple[Challenge, ...]
     error: Exception | None = None
+    x402: tuple[Challenge, ...] | None = None
+    """The Challenges, in server order, that x402's ``PAYMENT-REQUIRED`` header describes.
+
+    Accept-Payment orders and filters only the Payment Challenges: the x402 retry pays the
+    first offer in server order whose requirements match, and SIWX rides on its offer.
+    Defaults to ``challenges``.
+    """
 
 
 ComposedResult: TypeAlias = ComposedChallenges | tuple[Credential, Receipt]
@@ -242,7 +251,7 @@ class _Offer:
         if credential.challenge.realm != self.server.realm:
             return False
         try:
-            _authenticate_echo(credential, secret_key=self.server.secret_key)
+            _authenticate_echo(credential, secret_key=self.server.secret_keys)
         except (InvalidChallengeError, MalformedCredentialError):
             return False
         return True
@@ -262,6 +271,8 @@ class _PreparedOffer:
     expires: str | None
     body: BodyType | None
     header: str | None = None
+    # Why this offer rejected the request's credential, when a fresh Challenge answered it.
+    rejection: Exception | None = None
 
     async def is_available(self) -> bool:
         """Return whether the method wants to advertise this prepared offer."""
@@ -289,12 +300,13 @@ class _PreparedOffer:
     async def _verify(
         self, server: Mpp, authorization: str | None, x402: X402Input | None
     ) -> Challenge | tuple[Credential, Receipt]:
-        return await verify_or_challenge(
+        rejections: list[Exception] = []
+        result = await _verify_or_challenge(
             authorization=authorization,
             intent=self.intent,
             request=self.request,
             realm=server.realm,
-            secret_key=server.secret_key,
+            secret_key=server.secret_keys,
             method=self.offer.method.name,
             description=self.offer.options.get("description"),
             meta=self.offer.meta,
@@ -305,7 +317,11 @@ class _PreparedOffer:
             unique_challenges=server.unique_challenges,
             x402=x402,
             stable_binding=self.offer.method.stable_binding,
+            rejections=rejections,
         )
+        if rejections:
+            self.rejection = rejections[0]
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,19 +335,19 @@ class _PayerMatch:
     vetted: str | None = None
 
     def before_broadcast(self, validation: Validation) -> None:
-        self._match(validation.payer)
+        self._match(validation.payer, settled=False)
 
     def after_settle(self, receipt: Receipt) -> None:
-        self._match(receipt.payer)
+        self._match(receipt.payer, settled=True)
 
-    def _match(self, payer: str | None) -> None:
+    def _match(self, payer: str | None, *, settled: bool) -> None:
         # A method that cannot say who paid cannot prove it was the vetted account.
         if not self.vetted:
             return
         if not payer:
-            raise IdentityRejectedError("payment", PAYER_UNKNOWN)
+            raise IdentityRejectedError("payment", PAYER_UNKNOWN, settled=settled)
         if payer.lower() != self.vetted.lower():
-            raise IdentityRejectedError("payment", PAYER_MISMATCH)
+            raise IdentityRejectedError("payment", PAYER_MISMATCH, settled=settled)
 
 
 _PaymentGate: TypeAlias = Callable[[Credential, Challenge], Awaitable[_PayerMatch]]
@@ -386,28 +402,17 @@ class _AmbiguousOffersError(Exception):
         super().__init__("credential matches multiple configured offers")
 
 
-def _payment_credential_count(headers: httpx.Headers) -> int:
-    """Count the Payment credentials across ``Authorization`` and ``Payment-Authorization``.
+def _carries_payment_credential(headers: httpx.Headers) -> bool:
+    """Whether ``Authorization`` or ``Payment-Authorization`` carries a Payment Credential.
 
-    Each field is counted as the server reads it: its lines joined with ", ", as in mppx's HTTP
-    transport, so a quoted string spanning two lines is read the same way by both. Fields over
-    64 KiB count as none.
+    As mppx's ``paymentCredentialCount(headers) > 0``: an identity 403 for such a request must
+    not say that no payment was settled.
     """
-    total = 0
-    for name in ("Authorization", PAYMENT_AUTHORIZATION_HEADER):
-        value = headers.get(name)
-        if value and len(value) <= MAX_AUTHORIZATION_SIZE:
-            total += _count_payment_credentials(value)
-    return total
-
-
-def _count_payment_credentials(value: str) -> int:
-    """Count the ``Payment <token>`` credentials in a comma-joined credential field value.
-
-    It splits the value as ``_extract_payment_scheme`` does, so the count and the Credential
-    the server reads always agree.
-    """
-    return len(_payment_schemes(value))
+    return any(
+        _extract_payment_scheme(value) is not None
+        for name in ("Authorization", PAYMENT_AUTHORIZATION_HEADER)
+        for value in headers.get_list(name)
+    )
 
 
 def _parse_credential(authorization: str | None) -> Credential | None:
@@ -538,6 +543,12 @@ class ComposedHandler:
         return handler
 
     @property
+    def _binds_request_body(self) -> bool:
+        """Whether an offer binds the Challenge to the request body (``digest=True`` or a
+        ``body`` callable), so a body that can't be read must not read as no body."""
+        return any(callable(offer.options.get("body")) for offer in self._offers)
+
+    @property
     def needs_request_body(self) -> bool:
         """Whether an offer reads the request body.
 
@@ -574,29 +585,38 @@ class ComposedHandler:
         try:
             return await self._call(request, call)
         except IdentityRejectedError as rejected:
+            # Only a 403 body reads the credential flag, so other codes skip the header scan.
+            if rejected.rejection.stage == "request" and rejected.rejected.code == 403:
+                rejected.credential = _carries_payment_credential(request.headers)
             return PaymentRequired(rejected.response, rejection=rejected.rejection)
 
     async def _call(self, request: Request, call: _Call) -> PaymentResult:
         server = self._offers[0].server
-        # A client sends one Payment credential; an HTTP request with several is a bad request,
-        # answered without a challenge and before any offer verifies or settles either. MCP
-        # requests carry their one credential in both fields, so they are not counted.
+        refusal: BadRequestError | None = None
         if (
+            # Any composed server's HTTPS-only mode covers the route, whatever the offer order.
+            any(offer.server.require_https for offer in self._offers)
+            and request.url.startswith(("http://", "https://"))
+            and not _https.allows_request(request.url, request.headers)
+        ):
+            # Challenges and Credentials don't cross plain HTTP in HTTPS-only mode (mppx).
+            refusal = BadRequestError("Payment requires HTTPS")
+        elif (
             not request.url.startswith(MCP_URL_PREFIX)
             and _payment_credential_count(request.headers) > 1
         ):
+            # More than one Payment credential is a bad request: 400 and no challenge, before
+            # any preflight hook could answer with its own (mppx MultipleCredentialsError).
+            refusal = MultipleCredentialsError()
+        if refusal is not None:
             return PaymentRequired(
                 Response(
-                    status=400,
+                    status=refusal.status,
                     headers={
                         "Cache-Control": "no-store",
                         "Content-Type": "application/problem+json",
                     },
-                    body=json.dumps(
-                        BadRequestError(
-                            "more than one Payment credential in the request"
-                        ).to_problem_details()
-                    ),
+                    body=json.dumps(refusal.to_problem_details()),
                 )
             )
         authorization = request.headers.get(
@@ -635,7 +655,9 @@ class ComposedHandler:
             raise
         if isinstance(result, ComposedChallenges):
             return PaymentRequired(
-                self._challenge_response(request, result.challenges, result.error, call)
+                self._challenge_response(
+                    request, result.challenges, result.error, call, result.x402
+                )
             )
         credential, receipt = result
         identity = Results()
@@ -698,6 +720,7 @@ class ComposedHandler:
                         credential=credential,
                         realm=offer.server.realm,
                         secret_key=offer.server.secret_key,
+                        secret_keys=offer.server.secret_keys,
                         expires=_offer_expires(offer),
                         header=offer.server.credential_header,
                     )
@@ -715,6 +738,7 @@ class ComposedHandler:
         challenges: Sequence[Challenge],
         error: Exception | None,
         call: _Call,
+        x402_challenges: Sequence[Challenge] | None = None,
     ) -> Response:
         """Build a 402 (or 410) challenge response with RFC 9457 problem details."""
         realm = self._offers[0].server.realm
@@ -740,7 +764,7 @@ class ComposedHandler:
             )
         if request.url.startswith(("http://", "https://")):
             x402 = challenges_payment_required_header(
-                challenges,
+                challenges if x402_challenges is None else x402_challenges,
                 lambda challenge: _x402_accepts(call, challenge),
                 request.url,
                 request.method,
@@ -801,7 +825,10 @@ class ComposedHandler:
             if selected_offer is not None:
                 result = await selected_offer.verify(authorization)
                 if isinstance(result, Challenge):
-                    return ComposedChallenges((result,))
+                    # Like mppx, the 402 names why the credential was rejected.
+                    return ComposedChallenges(
+                        (result,), error=_http_rejection(request, selected_offer)
+                    )
                 call.settled = selected_offer
                 return result
 
@@ -823,13 +850,21 @@ class ComposedHandler:
                 call.settled = prepared_offer
                 return result
             challenges.append(result)
+        issued = tuple(challenges)
+        if self._composed:
+            # Like mppx's compose, offers follow the client's Accept-Payment preferences.
+            challenges = negotiate(
+                request.headers.get("Accept-Payment"),
+                challenges,
+                lambda challenge: (challenge.method, challenge.intent),
+            )
         if siwx_error is not None and challenges:
             # Report the rejected proof like a rejected Payment credential, as mppx does.
             reporter = next(offer for offer in advertised if _siwx_offer(offer) is not None)
             await reporter.offer.server._events.emit(
                 PAYMENT_FAILED,
                 {
-                    "challenge": challenges[0],
+                    "challenge": issued[0],
                     "credential": None,
                     "error": siwx_error,
                     "intent": reporter.intent.name,
@@ -837,7 +872,16 @@ class ComposedHandler:
                     "request": reporter.request,
                 },
             )
-        return ComposedChallenges(tuple(challenges), error=siwx_error)
+        # A credential no offer accepted gets the problem type of the first rejection.
+        rejection = next(
+            (
+                rejected
+                for offer in advertised
+                if (rejected := _http_rejection(request, offer)) is not None
+            ),
+            None,
+        )
+        return ComposedChallenges(tuple(challenges), error=siwx_error or rejection, x402=issued)
 
     @staticmethod
     async def _sign_in(
@@ -1122,6 +1166,14 @@ def _freeze(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return tuple(_freeze(item) for item in cast("list[Any] | tuple[Any, ...]", value))
     return value
+
+
+def _http_rejection(request: Request, offer: _PreparedOffer) -> Exception | None:
+    """Why an offer rejected an HTTP request's credential, for the 402's problem type.
+
+    MCP tool calls keep answering a rejected credential with a fresh -32042 challenge.
+    """
+    return None if request.url.startswith(MCP_URL_PREFIX) else offer.rejection
 
 
 def _x402_accepts(call: _Call, challenge: Challenge) -> PaymentRequirements | None:
