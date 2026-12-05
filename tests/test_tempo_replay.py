@@ -150,10 +150,11 @@ async def test_hash_credential_failure_response(
     actual, headers, body = _response_parts(result)
     assert actual == status
     assert body["status"] == status
-    # A spent or misbound payment is an invalid challenge (mppx CredentialReplayedError).
+    # A spent payment is an invalid challenge (mppx CredentialReplayedError); a payment
+    # without this challenge's memo fails verification, as in mppx.
     assert body["type"] == (
         "https://paymentauth.org/problems/verification-failed"
-        if receipt_case in ("amount", "reverted")
+        if receipt_case in ("memo", "amount", "reverted")
         else "https://paymentauth.org/problems/invalid-challenge"
     )
     assert headers["Cache-Control"] == "no-store"

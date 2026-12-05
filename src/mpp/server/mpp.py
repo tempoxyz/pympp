@@ -329,6 +329,9 @@ class Mpp:
                 ``Authorization`` remains available for application authentication.
             unique_challenges: Disable only while rolling out nonce-aware verification
                 to all replicas; enable afterward to prevent fixed-expiry collisions.
+                While disabled, Tempo charge accepts only pull (transaction) credentials
+                and rejects push (hash, Zone) and proof credentials, as mppx does with
+                challengeNonce set to false.
             select_offers: Chooses which of a composed handler's available offers to
                 advertise, given them in order as :class:`~mpp.server.ServerOffer`
                 values and an :class:`~mpp.server.OfferSelectionContext`. It returns a
