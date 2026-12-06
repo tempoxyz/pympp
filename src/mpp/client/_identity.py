@@ -136,13 +136,16 @@ class IdentityClient:
         sent, response = await self._send_once(send, request, challenge, carried)
         if not retriers or not replayable or not _can_resend(paid, response, expires):
             return response, carried
+        copy: Callable[[], httpx.Response] | None = None
         if paid:
             # A paid attempt's 401 is copied, within a size and time bound, and released before
             # the retry hooks run, so a hook refreshing identity through the same connection
-            # pool never waits on it. The copy is returned if the attempt is not resent.
-            response = await _detach(response)
+            # pool never waits on it. The copy is returned if the attempt is not resent, and
+            # each hook reads its own copy so the returned one stays unread (mppx clones it).
+            copy = await _detached(response)
+            response = copy()
         try:
-            resend = await _resend_headers(retriers, response, sent)
+            resend = await _resend_headers(retriers, response, sent, copy=copy)
         except Exception:
             # The server's 401 to a paid attempt was received and nothing was resent, so a
             # failing retry hook returns that 401 rather than leaving the payment's outcome
@@ -258,10 +261,16 @@ class IdentityClient:
 
 
 async def _resend_headers(
-    provers: Sequence[Prover], response: httpx.Response, request: httpx.Request
+    provers: Sequence[Prover],
+    response: httpx.Response,
+    request: httpx.Request,
+    *,
+    copy: Callable[[], httpx.Response] | None = None,
 ) -> HeaderPairs | None:
     """Ask each prover whether to resend a rejected response.
 
+    With ``copy``, each prover gets a fresh copy of the response instead of ``response``, so a hook
+    that reads or iterates it leaves the response returned to the caller readable.
     Same-named headers from several provers are combined, comma-separated, in prover order;
     payment credential headers are dropped. None when no prover asks to resend.
     """
@@ -270,7 +279,7 @@ async def _resend_headers(
     combined: dict[str, tuple[str, list[str]]] = {}
     for prover in provers:
         assert prover.retry is not None
-        decision = await prover.retry(response, context)
+        decision = await prover.retry(copy() if copy is not None else response, context)
         if decision is None:
             continue
         resend = True
@@ -339,8 +348,9 @@ def _resendable_expiry(request: httpx.Request, challenge: Challenge | None) -> d
     return _parse_expires(echoes[0].expires) if echoes else None
 
 
-async def _detach(response: httpx.Response) -> httpx.Response:
-    """Read a rejected response into a copy within a size and time bound, then release it.
+async def _detached(response: httpx.Response) -> Callable[[], httpx.Response]:
+    """Read a rejected response within a size and time bound, release it, and return a
+    function that makes a fresh, unread copy of it on each call.
 
     A body larger than 64 KiB, or still arriving after 2 seconds, is cut off to what arrived (or
     dropped if it is encoded, since a partial encoding cannot be decoded reliably), marked with
@@ -381,16 +391,23 @@ async def _detach(response: httpx.Response) -> httpx.Response:
             chunks.clear()
         headers.pop("content-length", None)
         headers["Mppx-Body-Truncated"] = "true"
-    copy = httpx.Response(
-        response.status_code,
-        headers=headers,
-        stream=httpx.ByteStream(b"".join(chunks)[:_MAX_FALLBACK_BYTES]),
-        extensions=dict(response.extensions),
-    )
+    body = b"".join(chunks)[:_MAX_FALLBACK_BYTES]
     try:
-        copy.request = response.request
+        request: httpx.Request | None = response.request
     except RuntimeError:  # the transport sets no request
-        pass
+        request = None
+
+    def copy() -> httpx.Response:
+        fresh = httpx.Response(
+            response.status_code,
+            headers=headers,
+            stream=httpx.ByteStream(body),
+            extensions=dict(response.extensions),
+        )
+        if request is not None:
+            fresh.request = request
+        return fresh
+
     return copy
 
 

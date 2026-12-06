@@ -13,7 +13,7 @@ import pytest
 
 from mpp import Challenge, Credential, PaymentOutcomeUnknownError
 from mpp.client import Mpp
-from mpp.client._identity import IdentityClient, _detach, is_paid
+from mpp.client._identity import IdentityClient, _detached, is_paid
 from mpp.identity import (
     PaymentCheck,
     PaymentCheckInput,
@@ -583,6 +583,52 @@ async def test_a_gzip_paid_401_read_by_a_retry_hook_is_returned_readable() -> No
     assert response.text == "denied"
 
 
+async def unchanged(request: httpx.Request, context: ProveContext) -> httpx.Request:
+    return request
+
+
+async def test_a_paid_401_iterated_by_a_retry_hook_is_returned_readable() -> None:
+    seen: list[bytes] = []
+
+    async def retry(response: httpx.Response, context: RetryContext) -> None:
+        seen.append(b"".join([chunk async for chunk in response.aiter_bytes()]))
+
+    client = IdentityClient([Prover(scope=(API,), prove=unchanged, retry=retry)])
+    target = live()
+    send = Script(httpx.Response(401, stream=httpx.ByteStream(b"denied")))
+    response, _ = await client.send(
+        send,
+        httpx.Request("GET", API, headers={"Authorization": credential_for(target)}),
+        challenge=target,
+    )
+    assert seen == [b"denied"]
+    assert response.status_code == 401
+    assert await response.aread() == b"denied"
+
+
+async def test_each_retry_hook_reads_its_own_copy_of_a_paid_401() -> None:
+    seen: list[bytes] = []
+
+    async def retry(response: httpx.Response, context: RetryContext) -> None:
+        seen.append(b"".join([chunk async for chunk in response.aiter_bytes()]))
+
+    client = IdentityClient(
+        [
+            Prover(scope=(API,), prove=unchanged, retry=retry),
+            Prover(scope=(API,), prove=unchanged, retry=retry),
+        ]
+    )
+    target = live()
+    send = Script(httpx.Response(401, stream=httpx.ByteStream(b"denied")))
+    response, _ = await client.send(
+        send,
+        httpx.Request("GET", API, headers={"Authorization": credential_for(target)}),
+        challenge=target,
+    )
+    assert seen == [b"denied", b"denied"]
+    assert await response.aread() == b"denied"
+
+
 async def test_a_decoded_paid_401_is_copied_without_its_encoding() -> None:
     body = gzip.compress(b"denied")
     rejected = httpx.Response(
@@ -591,7 +637,7 @@ async def test_a_decoded_paid_401_is_copied_without_its_encoding() -> None:
         stream=httpx.ByteStream(body),
     )
     await rejected.aread()
-    copy = await _detach(rejected)
+    copy = (await _detached(rejected))()
     assert "content-encoding" not in copy.headers
     assert "content-length" not in copy.headers
     assert await copy.aread() == b"denied"
@@ -604,7 +650,7 @@ async def test_a_truncated_encoded_paid_401_is_copied_without_its_partial_body()
         headers={"Content-Encoding": "gzip", "Content-Length": str(len(raw))},
         stream=httpx.ByteStream(raw),
     )
-    copy = await _detach(rejected)
+    copy = (await _detached(rejected))()
     assert "content-encoding" not in copy.headers
     assert "content-length" not in copy.headers
     assert copy.headers["Mppx-Body-Truncated"] == "true"
