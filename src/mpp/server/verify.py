@@ -745,45 +745,26 @@ def _extract_payment_scheme(header: str) -> str | None:
     """
     if len(header) > MAX_AUTHORIZATION_SIZE:
         return None
-    schemes = _payment_schemes(header)
-    return schemes[0] if schemes else None
+    match = _FIRST_PAYMENT_MEMBER_RE.match(header) if "payment" in header.lower() else None
+    return match.group(1).strip() if match else None
 
 
-# A quoted string, to its closing quote (group 1) or to the end of the value when it is
-# unterminated. Possessive matching never backtracks, so one pass reads each character once.
-_QUOTED_STRING_RE = re.compile(r'"(?:[^"\\]++|\\[\s\S]?)*+(")?')
-# A ``Payment <token>`` member of a comma-joined credential field value whose quoted strings
-# are masked. An auth-param named Payment (``Payment = x``) is not one, as the server counts.
-_PAYMENT_MEMBER_RE = re.compile(r"(?:^|(?<=,))\s*+(payment\s+[^\s=,][^,]*)", re.IGNORECASE)
-
-
-def _payment_schemes(value: str) -> list[str]:
-    """Return the ``Payment <token>`` members of a comma-joined credential field value, trimmed.
-
-    Commas inside quoted strings (another scheme's auth-params) don't separate members, and the
-    member an unterminated quoted string starts in is unfinished, so it is dropped, as in mppx's
-    ``Credential.paymentSchemes``. Complete quoted strings are masked with characters of the same
-    length, so the members' offsets in the masked value are their offsets in ``value``.
-    """
-    # A value without the word holds no Payment member, so it skips masking and the member scan.
-    # A substring test on the lowered value is several times cheaper than a case-insensitive
-    # regex search over the same characters.
-    if "payment" not in value.lower():
-        return []
-    unterminated = False
-
-    def mask(match: re.Match[str]) -> str:
-        nonlocal unterminated
-        if match.group(1) is None:
-            # It runs to the end of the value, so it is the last match.
-            unterminated = True
-            return ""
-        return "q" * len(match.group())
-
-    masked = _QUOTED_STRING_RE.sub(mask, value)
-    if unterminated:
-        masked = masked[: masked.rfind(",") + 1]
-    return [value[m.start(1) : m.end(1)].strip() for m in _PAYMENT_MEMBER_RE.finditer(masked)]
+# The scheme name, case-insensitively. Spelled out rather than with re.IGNORECASE, which makes
+# every other character class in the pattern case-fold each character it reads.
+_PAYMENT = "".join(f"[{c.upper()}{c}]" for c in "payment")
+# A complete quoted string; a backslash escapes the next character.
+_QUOTED = r'"[^"\\]*+(?:\\[\s\S][^"\\]*+)*+"'
+# The first ``Payment <token>`` member (group 1) of a comma-joined credential field value, read
+# member by member from the start, as mppx's ``Credential.paymentSchemes`` reads them: commas
+# inside quoted strings (another scheme's auth-params) don't separate members, an auth-param
+# named Payment (``Payment = x``) is not one, and a member an unterminated quoted string
+# leaves open is unfinished, so neither it nor anything after it is read. Every repeat is
+# possessive, so the engine reads each character a bounded number of times, in one C-level
+# pass with no Python work per quoted string, and it stops at the first Payment member.
+_FIRST_PAYMENT_MEMBER_RE = re.compile(
+    rf'(?:(?!\s*+{_PAYMENT}\s++[^\s=,])(?:[^",]++|{_QUOTED})*+,)*+'
+    rf'\s*+({_PAYMENT}\s++(?=[^\s=,])(?:[^",]++|{_QUOTED})*+)(?=,|\Z)'
+)
 
 
 def _payment_credential_count(headers: Any) -> int:  # pyright: ignore[reportUnusedFunction]

@@ -747,6 +747,14 @@ def test_a_member_an_unterminated_quote_leaves_open_is_not_read() -> None:
     assert _extract_payment_scheme('Payment a"b, Payment c') is None
 
 
+def test_the_credential_read_is_the_first_payment_member_of_a_long_value() -> None:
+    padded = "Payment abc" + ", Bearer x" * 6000 + ", Payment def"
+    assert _extract_payment_scheme(padded) == "Payment abc"
+    quoted = "Bearer a, " + 'realm="' + "x, " * 6000 + '", ' + "payment " + '""' * 3000
+    assert _extract_payment_scheme(quoted) == "payment " + '""' * 3000
+    assert _extract_payment_scheme("Basic a," * 8000 + " PAYMENT tok") == "PAYMENT tok"
+
+
 @pytest.mark.asyncio
 async def test_one_payment_credential_beside_other_schemes_is_verified() -> None:
     first = MockMethod("first")
