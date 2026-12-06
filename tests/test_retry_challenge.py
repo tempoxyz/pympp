@@ -7,12 +7,13 @@ import importlib
 from dataclasses import replace
 from typing import Any
 
+import anyio
 import pytest
 
 from mpp import Challenge, Credential, Receipt, _body_digest
 from mpp._parsing import _b64_decode
 from mpp.errors import VerificationFailedError
-from mpp.server import Mpp, RequestContext, VerifyContext
+from mpp.server import Mpp, RequestContext, RespondContext, VerifyContext
 from tests import challenge, http_request, server_method
 
 # `mpp.server.compose` is shadowed by the `compose` function `mpp.server` exports.
@@ -165,3 +166,62 @@ def test_rebuild_challenge_on_failure_defaults_off() -> None:
     method = server_method(verify=reject)
     assert method.rebuild_challenge_on_failure is False
     assert replace(method, rebuild_challenge_on_failure=True).rebuild_challenge_on_failure
+
+
+def test_retry_challenge_rebuild_runs_under_trio() -> None:
+    async def run() -> None:
+        state = {"current": "addr-1"}
+
+        def resolve_request(context: RequestContext) -> dict[str, Any]:
+            paid = paid_recipient(context.credential)
+            return {**context.request, "recipient": paid or state["current"]}
+
+        async def verify(_context: VerifyContext) -> Receipt:
+            state["current"] = "addr-2"
+            raise VerificationFailedError("payment was refunded")
+
+        method = server_method(
+            verify=verify, resolve_request=resolve_request, rebuild_challenge_on_failure=True
+        )
+        handler = Mpp(methods=method, realm=REALM, secret_key=SECRET).charge(
+            amount="1", currency="usd"
+        )
+
+        issued = challenge(await handler(http_request()))
+        retry = challenge(await handler(http_request(authorization(issued))))
+        # The bound is backend-neutral, so trio gets the rebuilt Challenge, not the fallback.
+        assert issued.request["recipient"] == "addr-1"
+        assert retry.request["recipient"] == "addr-2"
+
+    anyio.run(run, backend="trio")
+
+
+async def test_retry_challenge_is_not_rebuilt_after_settlement() -> None:
+    credentials: list[Credential | None] = []
+
+    def resolve_request(context: RequestContext) -> dict[str, Any]:
+        credentials.append(context.credential)
+        return context.request
+
+    async def verify(_context: VerifyContext) -> Receipt:
+        return Receipt.success("0xpaid")
+
+    async def respond(_context: RespondContext) -> None:
+        raise VerificationFailedError("respond failed")
+
+    method = server_method(
+        request={"currency": "usd"},
+        verify=verify,
+        respond=respond,
+        resolve_request=resolve_request,
+        rebuild_challenge_on_failure=True,
+    )
+    handler = Mpp(methods=method, realm=REALM, secret_key=SECRET).charge(amount="1")
+
+    issued = challenge(await handler(http_request()))
+    credentials.clear()
+
+    retry = challenge(await handler(http_request(authorization(issued))))
+    # The payment settled, so the client is asked to resend it, not to pay a new Challenge.
+    assert retry.id == issued.id
+    assert None not in credentials

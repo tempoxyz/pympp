@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 from eth_account import Account
 
 from mpp import Challenge, ChallengeEcho, Credential, Receipt
+from mpp.errors import VerificationFailedError
 from mpp.events import PAYMENT_FAILED, EventDispatcher
 from mpp.methods.evm import BASE_SEPOLIA_USDC, evm
 from mpp.methods.evm.server import charge as evm_charge
@@ -529,3 +531,39 @@ class TestX402Extra:
     def test_rejects_an_oversized_extra(self) -> None:
         with pytest.raises(ValueError, match="at most 8192 bytes"):
             evm_method(x402_extra={"blob": "a" * 8192})
+
+
+async def test_x402_settlement_failure_rebuilds_the_retry_challenge() -> None:
+    state = {"amount": "0.01"}
+
+    def settle(_authorization: Any) -> str:
+        # The quote is retired once settlement fails.
+        state["amount"] = "0.02"
+        raise VerificationFailedError("quote expired")
+
+    method = evm_method(settle=settle)
+    original = method.resolve_request
+    assert original is not None
+
+    def resolve_request(context: RequestContext) -> Any:
+        return original(
+            RequestContext(
+                request={**context.request, "amount": state["amount"]},
+                credential=context.credential,
+                input=context.input,
+            )
+        )
+
+    server = Mpp(
+        methods=replace(method, resolve_request=resolve_request, rebuild_challenge_on_failure=True),
+        realm=REALM,
+        secret_key="k",
+    )
+    signature = await signed(server)
+
+    result = await server.charge(amount="0.01")(x402_request(signature))
+    # Like a Payment credential, the retry offers the terms a fresh 402 would.
+    assert challenge(result).request["amount"] == "20000"
+    header = payment_required(result)
+    assert header is not None
+    assert decode_payment_required(header)["accepts"][0]["amount"] == "20000"

@@ -147,7 +147,8 @@ class ServerMethod:
             that verification changed (such as a retired single-use recipient), as mppx's
             ``rebuildChallengeOnFailure`` does. A rebuild that fails or takes longer than 2
             seconds falls back to the original challenge, which methods that leave it unset
-            always reuse.
+            always reuse. A failure after settlement returned a receipt (in ``respond``) keeps
+            the original challenge, so the client resends the same payment.
     """
 
     method: Method[Any, Any]
