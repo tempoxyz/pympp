@@ -382,7 +382,10 @@ Nonces prevent identical challenges across callers even with fixed expirations,
 but do not authenticate a presenter who stole the entire credential. Low-level
 `Challenge.create()` remains deterministic; custom issuance must provide its own
 unique authenticated context. Nonce-free challenges remain valid when their
-other bindings match. HTTP credentials lacking method scope or using the old custom-scope representation
+other bindings match, but Tempo charge accepts only pull (`transaction`)
+credentials for them and rejects push (`hash`, Zone) and proof credentials, as
+mppx does. Custom issuance that offers those must put a fresh random `_mpp_nonce`
+in the challenge's `meta`, or advertise `supported_modes=["pull"]`. HTTP credentials lacking method scope or using the old custom-scope representation
 will be rejected after upgrading. Keep credentials confidential and share an
 atomic replay store across workers and replicas.
 
@@ -400,6 +403,8 @@ custom-scope, or metadata bindings. Mixing versions can reject already settled
 hash payments and cause a client to pay again. Nonce-only staging is useful only
 when all other challenge bindings already match; it temporarily retains the
 fixed-expiry collision risk. Shared application authentication is still required.
+While it is off, Tempo charge accepts only pull credentials, so set its
+`supported_modes` to `["pull"]`.
 
 Fixed Tempo split memos must not use the MPP attribution format: such a transfer
 can otherwise also pay the challenge named by its memo. Omit a split's memo to

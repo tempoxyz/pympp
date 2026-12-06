@@ -100,7 +100,9 @@ async def verify_or_challenge(
 ) -> Challenge | tuple[Credential, Receipt]:
     """Verify a payment credential or generate a new challenge.
 
-    Set ``unique_challenges=False`` only for a verifier-first rolling upgrade.
+    Set ``unique_challenges=False`` only for a verifier-first rolling upgrade. Tempo charge
+    then accepts only pull (transaction) credentials, so set its ``supported_modes`` to
+    ``["pull"]``.
 
     This is the core server-side function for handling payment authentication.
     It checks for an Authorization header, verifies the credential if present,
