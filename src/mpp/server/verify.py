@@ -43,6 +43,7 @@ from mpp.errors import (
     PaymentError,
     PaymentExpiredError,
     PaymentOutcomeUnknownError,
+    VerificationError,
     VerificationFailedError,
 )
 from mpp.events import CHALLENGE_CREATED, PAYMENT_FAILED, PAYMENT_SUCCESS, EventDispatcher
@@ -476,9 +477,24 @@ async def _verify_or_challenge(
         else:
             try:
                 receipt = await _settle(intent, credential, request)
-            except (CredentialReplayedError, PaymentExpiredError):
+            except VerificationError as error:
                 # A duplicate of a Credential whose payment already settled for this request
-                # gets that payment's Receipt once instead.
+                # gets that payment's Receipt once instead, also when its Challenge expired
+                # while it was being verified (a method may report that expiry as a plain
+                # verification error).
+                if not isinstance(error, CredentialReplayedError) and not (
+                    _credential_expiry.is_expired(
+                        expires_dt,
+                        datetime.now(UTC),
+                        _credential_expiry.grace_of(intent, credential),
+                    )
+                ):
+                    raise
+                settled = await _recover_settled(intent, credential, take=True)
+                if settled is None:
+                    raise
+                receipt, recovered = settled, True
+            except PaymentExpiredError:
                 settled = await _recover_settled(intent, credential, take=True)
                 if settled is None:
                     raise

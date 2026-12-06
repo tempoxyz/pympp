@@ -126,6 +126,8 @@ class _MethodIntent:
         self._gate = gate
         # The management response the method's ``respond`` hook returned, if any.
         self.response: Response | None = None
+        # The payer match the payment check returned for this Credential, once it passed.
+        self._match: _PayerMatch | None = None
 
     def _context(self, credential: Credential, request: dict[str, Any]) -> VerifyContext:
         """The verify context of ``credential``, its payload parsed by the method's model."""
@@ -157,7 +159,10 @@ class _MethodIntent:
     async def recover_settled(self, credential: Credential, *, take: bool) -> Receipt | None:
         """The Receipt ``credential`` already settled for this request, if it may be recovered.
 
-        With ``take``, uses the one replay the payment allows. Store errors recover nothing.
+        With ``take``, uses the one replay the payment allows, and only after the route's
+        payment check passed for this Credential and its vetted payer (if any) matches the
+        recovered Receipt's payer, as a new settlement would be held to. A mismatch raises
+        and leaves the record in place. Store errors recover nothing.
         """
         recover = self._method._recover
         request = self._http_request
@@ -165,8 +170,21 @@ class _MethodIntent:
             return None
         if not _payment_replay.applies(request, credential.challenge):
             return None
+        match = self._match
+        # Taken only once the payment check passed for this Credential (``verify`` or
+        # ``recover_expired`` sets the match).
+        if take and match is None:
+            return None
         try:
-            return await recover(request, credential, take)
+            receipt = await recover(request, credential, False)
+        except Exception:  # noqa: BLE001 - a failing lookup recovers nothing
+            return None
+        if receipt is None or not take:
+            return receipt
+        assert match is not None
+        match.after_settle(receipt)
+        try:
+            return await recover(request, credential, True)
         except Exception:  # noqa: BLE001 - a failing lookup recovers nothing
             return None
 
@@ -179,8 +197,11 @@ class _MethodIntent:
         leaves the one replay for a retry.
         """
         context = self._context(credential, request)
-        if self._gate is not None:
+        self._match = (
             await self._gate(context.credential, context.challenge)
+            if self._gate is not None
+            else _PayerMatch()
+        )
         return await self.recover_settled(credential, take=True)
 
     async def verify(self, credential: Credential, request: dict[str, Any]) -> Receipt:
@@ -188,6 +209,7 @@ class _MethodIntent:
         match = _PayerMatch()
         if self._gate is not None:
             match = await self._gate(context.credential, context.challenge)
+        self._match = match
         receipt, _ = await self._method.settle(context, before_broadcast=match.before_broadcast)
         match.after_settle(receipt)
         if self._method.respond is not None:

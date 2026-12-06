@@ -22,7 +22,7 @@ from mpp.methods.tempo import CHAIN_ID, _settled
 from mpp.methods.tempo import server as tempo
 from mpp.methods.tempo._attribution import encode as encode_attribution
 from mpp.methods.tempo._settled import SETTLED_KEY_PREFIX
-from mpp.methods.tempo.intents import TRANSFER_WITH_MEMO_TOPIC
+from mpp.methods.tempo.intents import TRANSFER_WITH_MEMO_TOPIC, ChargeIntent
 from mpp.server import Mpp, PaymentRequired, PaymentVerified, Response, _payment_replay
 from mpp.server import verify as verify_module
 from mpp.store import MemoryStore
@@ -465,10 +465,38 @@ class _CasStore(_PlainStore):
         return True
 
 
-class TestStoreWithoutExpiry:
+class _ExpiringCasStore(_CasStore):
+    """A store with compare_and_set whose records expire on their own."""
+
+    async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
+        return await self.put_if_absent(key, value)
+
+
+class TestStoresThatKeepNoRecord:
+    @pytest.mark.asyncio
+    async def test_store_without_expiry_keeps_no_record(self) -> None:
+        # A record that is never read again must not stay stored forever.
+        store = _CasStore()
+        request = http_request(url=URL)
+        credential = _settled_credential()
+        await _settled.save(store, request, credential, Receipt.success(TX_HASH))
+        assert store.data == {}
+        assert await _settled.take(store, request, credential, take=True) is None
+
+    @pytest.mark.asyncio
+    async def test_capped_memory_store_keeps_no_record(self) -> None:
+        # Its slots are left to replay protection, which refuses new keys at capacity.
+        store = MemoryStore(max_entries=2)
+        await _settled.save(
+            store, http_request(url=URL), _settled_credential(), Receipt.success(TX_HASH)
+        )
+        assert store._data == {}
+
+
+class TestStoreReads:
     @pytest.mark.asyncio
     async def test_record_read_after_it_expired_is_deleted(self) -> None:
-        store = _CasStore()
+        store = _ExpiringCasStore()
         request = http_request(url=URL)
         credential = _settled_credential()
         await _settled.save(store, request, credential, Receipt.success(TX_HASH))
@@ -480,7 +508,7 @@ class TestStoreWithoutExpiry:
 
     @pytest.mark.asyncio
     async def test_record_without_a_receipt_recovers_nothing(self) -> None:
-        store = _CasStore()
+        store = _ExpiringCasStore()
         request = http_request(url=URL)
         credential = _settled_credential()
         await _settled.save(store, request, credential, Receipt.success(TX_HASH))
@@ -490,7 +518,7 @@ class TestStoreWithoutExpiry:
 
     @pytest.mark.asyncio
     async def test_a_replay_another_request_used_first_recovers_nothing(self) -> None:
-        store = _CasStore()
+        store = _ExpiringCasStore()
         request = http_request(url=URL)
         credential = _settled_credential()
         await _settled.save(store, request, credential, Receipt.success(TX_HASH))
@@ -500,3 +528,77 @@ class TestStoreWithoutExpiry:
         receipt = await _settled.take(store, request, credential, take=True)
         assert receipt is not None and receipt.reference == TX_HASH
         assert store.data == {}
+
+
+@pytest.mark.asyncio
+async def test_a_recovered_receipt_keeps_the_payer() -> None:
+    route = Route()
+    authorization = await route.credential()
+    paid = await route.pay(authorization)
+    assert isinstance(paid, PaymentVerified) and paid.receipt.payer is not None
+    recovered = await route.pay(authorization)
+    assert isinstance(recovered, PaymentVerified)
+    assert recovered.receipt.payer == paid.receipt.payer
+
+
+def _vetting_route(vetted: list[str]) -> Route:
+    async def vet(_: PaymentCheckInput) -> Verification[str]:
+        return Valid(vetted[0])
+
+    check = PaymentCheck(requires=(), verify=vet, payer=lambda account: account)
+    return Route(identity=IdentityRoute(payment=check))
+
+
+@pytest.mark.asyncio
+async def test_a_retry_vetting_another_payer_recovers_nothing() -> None:
+    vetted = [PAYER]
+    route = _vetting_route(vetted)
+    authorization = await route.credential()
+    paid = receipt_header(await route.pay(authorization))
+    vetted[0] = "0x" + "33" * 20
+    rejected = await route.pay(authorization)
+    assert not isinstance(rejected, PaymentVerified)
+    assert rejected.status == 403
+    # The mismatch leaves the one replay for the payer it was vetted for.
+    assert len(route.settled_keys()) == 1
+    vetted[0] = PAYER
+    assert receipt_header(await route.pay(authorization)) == paid
+    assert len(route.successes) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_expired_retry_vetting_another_payer_recovers_nothing(clock: Any) -> None:
+    vetted = [PAYER]
+    route = _vetting_route(vetted)
+    issued = await route.issue()
+    authorization = route.authorization(issued)
+    paid = receipt_header(await route.pay(authorization))
+    clock(expires_of(issued) + 60)
+    vetted[0] = "0x" + "33" * 20
+    rejected = await route.pay(authorization)
+    assert not isinstance(rejected, PaymentVerified)
+    assert rejected.status == 403
+    assert len(route.settled_keys()) == 1
+    vetted[0] = PAYER
+    assert receipt_header(await route.pay(authorization)) == paid
+
+
+@pytest.mark.asyncio
+async def test_recovers_when_the_challenge_expires_during_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = Route()
+    authorization = await route.credential()
+    paid = receipt_header(await route.pay(authorization))
+    # Live at the route's expiry check, expired by the time the charge checks it again.
+    real = verify_module._credential_expiry.is_expired
+    calls: list[bool] = []
+
+    def is_expired(*args: Any) -> bool:
+        calls.append(True)
+        return len(calls) > 1 or real(*args)
+
+    monkeypatch.setattr(verify_module._credential_expiry, "is_expired", is_expired)
+    monkeypatch.setattr(ChargeIntent, "_challenge_expired", lambda *_: True)
+    assert receipt_header(await route.pay(authorization)) == paid
+    assert len(route.successes) == 1

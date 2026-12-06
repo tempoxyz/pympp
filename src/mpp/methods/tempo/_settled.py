@@ -7,8 +7,10 @@ Credential sent again for the same request (such as after a lost response) gets 
 once without settling again (mppx). A record is deleted when that replay uses it or when it is
 read after it expired.
 
-Using the one replay must be atomic, so records are kept only in a store with
-``compare_and_set``, as every built-in store has.
+Using the one replay must be atomic, and a record that is never read again must not stay
+stored, so records are kept only in a store with ``compare_and_set`` and
+``put_if_absent_until``, as every built-in store has. A ``MemoryStore`` with
+``max_entries`` keeps none: its slots are left to replay protection.
 """
 
 from __future__ import annotations
@@ -17,11 +19,12 @@ import hashlib
 import json
 import math
 import time
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from mpp import Credential, Receipt
-from mpp.store import CompareAndSetStore, ExpiringStore, Store
+from mpp.store import CompareAndSetStore, ExpiringStore, MemoryStore, Store
 
 if TYPE_CHECKING:
     from mpp.server.http import Request
@@ -60,12 +63,28 @@ def _expires_at(expires: str | None) -> float | None:
     return expires_dt.timestamp() + REDEMPTION_GRACE
 
 
+def _keeps_records(store: Store | None) -> bool:
+    """Whether ``store`` can use a record's one replay atomically and expire it on its own.
+
+    A capped ``MemoryStore`` refuses new keys at capacity, so a record there would take a
+    slot a later payment's replay protection needs.
+    """
+    if isinstance(store, MemoryStore) and store._max_entries is not None:  # pyright: ignore[reportPrivateUsage]
+        return False
+    return isinstance(store, CompareAndSetStore) and isinstance(store, ExpiringStore)
+
+
 async def save(
     store: Store | None, request: Request, credential: Credential, receipt: Receipt
 ) -> None:
-    """Keep ``receipt`` of a settled payment for one replay. A failed write never fails it."""
-    if not isinstance(store, CompareAndSetStore):
+    """Keep ``receipt`` of a settled payment for one replay. A failed write never fails it.
+
+    The record also keeps the server-side ``payer``, which the ``Payment-Receipt`` header
+    does not carry, so a recovered Receipt still names it.
+    """
+    if not _keeps_records(store):
         return
+    assert isinstance(store, ExpiringStore)
     expires_at = _expires_at(credential.challenge.expires)
     if expires_at is None or expires_at <= time.time():
         return
@@ -74,16 +93,13 @@ async def save(
             {
                 "challengeId": credential.challenge.id,
                 "expires": expires_at,
+                "payer": receipt.payer,
                 "receipt": receipt.to_payment_receipt(),
                 "request": _request_digest(request),
                 "type": _TYPE,
             }
         )
-        key = _store_key(credential)
-        if isinstance(store, ExpiringStore):
-            await store.put_if_absent_until(key, value, expires_at)
-        else:
-            await store.put(key, value)
+        await store.put_if_absent_until(_store_key(credential), value, expires_at)
     except Exception:  # noqa: BLE001 - the payment has settled
         return
 
@@ -119,8 +135,9 @@ async def take(
     A record read after it expired is deleted. Another Challenge or request recovers nothing
     and leaves the record in place.
     """
-    if not isinstance(store, CompareAndSetStore):
+    if not _keeps_records(store):
         return None
+    assert isinstance(store, CompareAndSetStore)
     key = _store_key(credential)
     current = await store.get(key)
     record = _record(current)
@@ -138,4 +155,7 @@ async def take(
         return None
     if take and not await store.compare_and_set(key, current, None):
         return None
-    return Receipt.from_payment_receipt(receipt)
+    payer = record.get("payer")
+    return replace(
+        Receipt.from_payment_receipt(receipt), payer=payer if isinstance(payer, str) else None
+    )
