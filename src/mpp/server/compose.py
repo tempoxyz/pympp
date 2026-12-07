@@ -1099,19 +1099,40 @@ class ComposedHandler:
             if _requests_match(echoed_request, offer.request, offer.offer.method.stable_binding)
         ]
         digest = credential.challenge.digest
-        binding_matches = [
+        # Offers share the request's body, so hash each body at most once per credential.
+        digest_checks: dict[int, bool] = {}
+
+        def digest_matches(body: Any) -> bool:
+            if digest is None:
+                return False
+            key = id(body)
+            if key not in digest_checks:
+                digest_checks[key] = _body_digest.verify(digest, body)
+            return digest_checks[key]
+
+        meta_matches = [
             offer
             for offer in request_matches
+            if _application_meta(echoed_meta) == _application_meta(offer.offer.meta)
+        ]
+        # Authenticate the echo before hashing a body, so a forged echo costs no body scan.
+        owned = {id(offer) for offer in meta_matches if offer.offer.owns(credential)}
+        binding_matches = [
+            offer
+            for offer in meta_matches
             if (
                 # An offer that binds no body takes a digest that matches the request's own body.
                 digest is None
-                or (offer.http_body is not None and _body_digest.verify(digest, offer.http_body))
+                or (
+                    id(offer) in owned
+                    and offer.http_body is not None
+                    and digest_matches(offer.http_body)
+                )
                 if offer.body is None
-                else digest is not None and _body_digest.verify(digest, offer.body)
+                else digest_matches(offer.body)
             )
-            and _application_meta(echoed_meta) == _application_meta(offer.offer.meta)
         ]
-        authenticated_matches = [offer for offer in binding_matches if offer.offer.owns(credential)]
+        authenticated_matches = [offer for offer in binding_matches if id(offer) in owned]
         if digest is not None:
             # An offer that binds the digest's body outranks one that only matches the
             # request's own body, so composing a method with and without digest=True stays

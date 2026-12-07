@@ -506,6 +506,45 @@ class TestDigestRouteOption:
         assert paid.status_code == 200
         assert len(method.settled) == 1
 
+    async def test_offer_selection_hashes_the_body_once_and_never_for_a_forged_echo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib
+        import types
+
+        from mpp import _body_digest  # pyright: ignore[reportPrivateUsage]
+
+        compose = importlib.import_module("mpp.server.compose")
+
+        scans: list[object] = []
+
+        def verify(digest: str, body: Any) -> bool:
+            scans.append(body)
+            return _body_digest.verify(digest, body)
+
+        counting = types.SimpleNamespace(**vars(_body_digest))
+        counting.verify = verify
+        monkeypatch.setattr(compose, "_body_digest", counting)
+        method = ContractMethod()
+        server = make_server(method)
+        [plain] = method.server
+        # The bound offer makes the route read the body for the unbound ones too.
+        handler = server.compose(
+            (plain, {"amount": "2", "digest": True}),
+            *[(plain, {"amount": "1", "description": str(i)}) for i in range(4)],
+        )
+        digest = _body_digest.compute(b"hello")
+        async with http(app({"/upload": handler})) as c:
+            [bound, first, *_] = offers(await c.post("/upload", content=b"hello"))
+            assert first.digest is None
+            forged = replace(first, id="forged", digest=digest)
+            rejected = await c.post("/upload", content=b"hello", headers=authorization(forged))
+            assert rejected.status_code == 402
+            assert scans == []
+            paid = await c.post("/upload", content=b"hello", headers=authorization(bound))
+        assert paid.status_code == 200
+        assert len(scans) == 1
+
     async def test_the_unpadded_and_colonless_forms_also_verify(self) -> None:
         from mpp import _body_digest  # pyright: ignore[reportPrivateUsage]
 
