@@ -490,8 +490,9 @@ class TestDigestRouteOption:
             await server.validate_credential(header, request={"amount": "1"}, http_request=tampered)
         with pytest.raises(InvalidChallengeError, match="request body was not provided"):
             await server.validate_credential(header, request={"amount": "1"})
-        # Without a route context, the digest still binds the request's own body.
-        with pytest.raises(InvalidChallengeError, match="does not match the challenge digest"):
+        # Without a route context, the digest still binds the request's own body, and the
+        # error tells a caller whose route binds another value to pass body=.
+        with pytest.raises(InvalidChallengeError, match="digest; pass body= when the route binds"):
             await server.validate_credential(header, http_request=tampered)
 
     async def test_a_composed_body_bound_offer_outranks_an_unbound_one(self) -> None:
