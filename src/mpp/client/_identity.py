@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+import zlib
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 
@@ -392,19 +393,17 @@ async def _detached(response: httpx.Response) -> Callable[[], httpx.Response]:
         headers.pop("content-length", None)
         headers["Mppx-Body-Truncated"] = "true"
     body = b"".join(chunks)[:_MAX_FALLBACK_BYTES]
-    if headers.get("content-encoding", "identity").lower() != "identity":
-        # Decode a complete encoded body once, so every copy shares the decoded bytes instead
-        # of inflating the same body again on each read.
-        try:
-            decoded_body = httpx.Response(
-                response.status_code, headers=headers, content=body
-            ).read()
-        except httpx.DecodingError:
-            decoded_body = body  # each copy raises the same decoding error when read
-        if decoded_body != body:
-            body = decoded_body
+    encoding = headers.get("content-encoding", "identity")
+    if encoding.lower() != "identity":
+        # Decode a complete encoded body once, within the same 64 KiB bound as a plain one, so
+        # every copy shares the decoded bytes instead of inflating the body on each read.
+        bounded = _decode_bounded(body, encoding)
+        if bounded is not None:
+            body, cut = bounded
             headers.pop("content-encoding", None)
             headers.pop("content-length", None)
+            if cut:
+                headers["Mppx-Body-Truncated"] = "true"
     try:
         request: httpx.Request | None = response.request
     except RuntimeError:  # the transport sets no request
@@ -422,6 +421,38 @@ async def _detached(response: httpx.Response) -> Callable[[], httpx.Response]:
         return fresh
 
     return copy
+
+
+def _decode_bounded(body: bytes, encoding: str) -> tuple[bytes, bool] | None:
+    """Decode ``body`` by its ``Content-Encoding``, keeping at most 64 KiB of each layer.
+
+    Returns the decoded bytes and whether they were cut off, or None for an encoding other than
+    gzip or deflate, or a body that does not decode (it is then copied as it arrived).
+    """
+    data = body
+    cut = False
+    for coding in reversed([part.strip().lower() for part in encoding.split(",")]):
+        if coding in ("", "identity"):
+            continue
+        if coding in ("gzip", "x-gzip"):
+            options = (zlib.MAX_WBITS | 16,)
+        elif coding == "deflate":
+            # A zlib stream, or raw deflate as some servers send it.
+            options = (zlib.MAX_WBITS, -zlib.MAX_WBITS)
+        else:
+            return None
+        for wbits in options:
+            try:
+                decoded = zlib.decompressobj(wbits).decompress(data, _MAX_FALLBACK_BYTES + 1)
+            except zlib.error:
+                continue
+            break
+        else:
+            return None
+        if len(decoded) > _MAX_FALLBACK_BYTES:
+            cut = True
+        data = decoded[:_MAX_FALLBACK_BYTES]
+    return data, cut
 
 
 def _merge(previous: HeaderPairs, next: HeaderPairs) -> HeaderPairs:

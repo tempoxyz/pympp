@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import zlib
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -656,6 +657,35 @@ async def test_an_encoded_paid_401_is_decoded_once_for_every_copy() -> None:
         assert "content-encoding" not in fresh.headers
         assert "content-length" not in fresh.headers
         assert await fresh.aread() == b"denied" * 1000
+
+
+@pytest.mark.parametrize("layers", [1, 2])
+async def test_an_encoded_paid_401_is_decoded_within_the_size_bound(layers: int) -> None:
+    body = b"x" * (64 * 1024 * 1024)
+    for _ in range(layers):
+        body = gzip.compress(body)
+    assert len(body) <= 64 * 1024
+    rejected = httpx.Response(
+        401,
+        headers={"Content-Encoding": ", ".join(["gzip"] * layers)},
+        stream=httpx.ByteStream(body),
+    )
+    copy = (await _detached(rejected))()
+    assert "content-encoding" not in copy.headers
+    assert copy.headers["Mppx-Body-Truncated"] == "true"
+    assert await copy.aread() == b"x" * (64 * 1024)
+
+
+async def test_a_deflate_paid_401_is_decoded_once() -> None:
+    rejected = httpx.Response(
+        401,
+        headers={"Content-Encoding": "deflate"},
+        stream=httpx.ByteStream(zlib.compress(b"denied")),
+    )
+    copy = (await _detached(rejected))()
+    assert "content-encoding" not in copy.headers
+    assert "Mppx-Body-Truncated" not in copy.headers
+    assert await copy.aread() == b"denied"
 
 
 async def test_an_undecodable_paid_401_keeps_its_encoding() -> None:
