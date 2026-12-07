@@ -1112,6 +1112,12 @@ class ComposedHandler:
             and _application_meta(echoed_meta) == _application_meta(offer.offer.meta)
         ]
         authenticated_matches = [offer for offer in binding_matches if offer.offer.owns(credential)]
+        if digest is not None:
+            # An offer that binds the digest's body outranks one that only matches the
+            # request's own body, so composing a method with and without digest=True stays
+            # unambiguous.
+            bound = [offer for offer in authenticated_matches if offer.body is not None]
+            authenticated_matches = bound or authenticated_matches
         if len(authenticated_matches) > 1:
             # Like mppx, offers matched by stable binding (reusable challenges) may differ only
             # in unbound fields such as the quoted amount: the first configured one pays.

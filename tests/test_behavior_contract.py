@@ -490,6 +490,21 @@ class TestDigestRouteOption:
             await server.validate_credential(header, request={"amount": "1"}, http_request=tampered)
         with pytest.raises(InvalidChallengeError, match="request body was not provided"):
             await server.validate_credential(header, request={"amount": "1"})
+        # Without a route context, the digest still binds the request's own body.
+        with pytest.raises(InvalidChallengeError, match="does not match the challenge digest"):
+            await server.validate_credential(header, http_request=tampered)
+
+    async def test_a_composed_body_bound_offer_outranks_an_unbound_one(self) -> None:
+        method = ContractMethod()
+        server = make_server(method)
+        [plain] = method.server
+        handler = server.compose((plain, {"amount": "1", "digest": True}), (plain, {"amount": "1"}))
+        async with http(app({"/upload": handler})) as c:
+            [bound, _unbound] = offers(await c.post("/upload", content=b"hello"))
+            assert bound.digest is not None
+            paid = await c.post("/upload", content=b"hello", headers=authorization(bound))
+        assert paid.status_code == 200
+        assert len(method.settled) == 1
 
     async def test_the_unpadded_and_colonless_forms_also_verify(self) -> None:
         from mpp import _body_digest  # pyright: ignore[reportPrivateUsage]

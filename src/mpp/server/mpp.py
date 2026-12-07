@@ -638,6 +638,10 @@ class Mpp:
             http_body = http_request.body if http_request is not None else None
             if digest_error := _body_digest_error(echo.digest, expected_body, http_body):
                 raise InvalidChallengeError(echo.id, digest_error)
+        elif http_request is not None and echo.digest is not None:
+            # Without a route context, a digest still binds the request's own body.
+            if digest_error := _body_digest_error(echo.digest, None, http_request.body):
+                raise InvalidChallengeError(echo.id, digest_error)
 
         challenge = _challenge_from_echo(echo, echoed_request, echoed_opaque)
         try:

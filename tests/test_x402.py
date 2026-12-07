@@ -611,6 +611,18 @@ class TestRouteBinding:
             == route_extensions(http_method="POST", digest=f"sha-256=:{encoded}:")["mppx"]["info"]
         )
 
+    def test_a_binding_matches_either_digest_form(self) -> None:
+        from mpp.x402._server import _contains_extensions  # pyright: ignore[reportPrivateUsage]
+
+        encoded = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        colon = route_extensions(http_method="POST", digest=f"sha-256=:{encoded}:")
+        bare = route_extensions(http_method="POST", digest=f"sha-256={encoded}")
+        other = route_extensions(http_method="POST", digest="sha-256=:AAAA:")
+        # Earlier releases bound the colonless form: a payment signed against it still verifies.
+        assert _contains_extensions(bare, colon)
+        assert _contains_extensions(colon, bare)
+        assert not _contains_extensions(other, colon)
+
     def test_route_requires_binding(self) -> None:
         assert not route_requires_binding()
         assert not route_requires_binding(meta={"_mpp_nonce": "issuance"})
