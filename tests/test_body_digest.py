@@ -48,7 +48,7 @@ class TestCompute:
 
     def test_known_sha256_vector(self) -> None:
         """Empty string digest should match the known SHA-256 of empty bytes."""
-        assert compute("") == "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"
+        assert compute("") == "sha-256=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
 
     def test_large_body(self) -> None:
         """1MB body should compute and roundtrip-verify successfully."""
@@ -65,8 +65,8 @@ class TestCompute:
         import base64
 
         digest = compute("some data")
-        assert digest.startswith("sha-256=:") and digest.endswith(":")
-        payload = digest.removeprefix("sha-256=:").removesuffix(":")
+        assert ":" not in digest
+        payload = digest.removeprefix("sha-256=")
         raw = base64.b64decode(payload, validate=True)
         assert len(raw) == 32
 
@@ -74,14 +74,14 @@ class TestCompute:
         """Dict digests hash JSON in insertion order, matching mppx's JSON.stringify."""
         body = {"z": "1", "a": "2"}
         # mppx: BodyDigest.compute({ z: '1', a: '2' })
-        assert compute(body) == "sha-256=:WSxerte9Ij4rZhT5zPpISv1H2Sjidi2PaHo2Iu8d+Mc=:"
+        assert compute(body) == "sha-256=WSxerte9Ij4rZhT5zPpISv1H2Sjidi2PaHo2Iu8d+Mc="
         assert compute(body) == compute('{"z":"1","a":"2"}')
         assert compute(body) != compute({"a": "2", "z": "1"})
 
     def test_nested_dict_preserves_insertion_order(self) -> None:
         """Nested dicts also keep insertion order."""
         body = {"outer_z": {"inner_b": 1, "inner_a": 2}, "outer_a": 3}
-        assert compute(body) == "sha-256=:EVh89pgYAJz45/LcDMXKrGwCn8DVHGu3b28UfZw1dBE=:"
+        assert compute(body) == "sha-256=EVh89pgYAJz45/LcDMXKrGwCn8DVHGu3b28UfZw1dBE="
         assert compute(body) == compute(json.dumps(body, separators=(",", ":")))
 
 

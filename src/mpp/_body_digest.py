@@ -112,14 +112,16 @@ def compute(body: str | bytes | dict[str, Any]) -> str:
         body: The request body as a string, bytes, or dict (JSON-serialized).
 
     Returns:
-        Digest in the RFC 9530 byte-sequence form ``sha-256=:<base64>:``, as mppx
-        issues it. :func:`verify` also accepts the colonless ``sha-256=<base64>``.
+        Digest in the colonless form ``sha-256=<base64>``, as released servers issue it:
+        released clients key a Zone withdrawal on the digest string, so a new spelling would
+        make their retry withdraw again. :func:`verify` also accepts the RFC 9530
+        byte-sequence form ``sha-256=:<base64>:`` that mppx issues.
     """
-    return f"sha-256=:{_encode(_serialize(body)).removeprefix('sha-256=')}:"
+    return _encode(_serialize(body))
 
 
 def canonical(digest: str) -> str:
-    """Spell a digest in the colonless, padded form ``sha-256=<base64>``.
+    """Spell a digest in the colonless, padded form :func:`compute` returns.
 
     The RFC 9530 byte-sequence form (``sha-256=:<base64>:``), padded or not, names the same
     digest as ``sha-256=<base64>``; other strings are returned unchanged.
@@ -141,8 +143,7 @@ def verify(digest: str, body: str | bytes | dict[str, Any]) -> bool:
 
     For dict bodies, the sorted-key digest issued by earlier pympp releases is
     also accepted, so challenges issued before an upgrade (or by an older
-    replica) still verify. New digests are always issued in the mppx form.
-    Both the colonless form and the byte-sequence form are accepted.
+    replica) still verify. Both the colonless form and the byte-sequence form are accepted.
 
     Args:
         digest: The digest string to verify: ``sha-256=<base64>`` or the RFC 9530

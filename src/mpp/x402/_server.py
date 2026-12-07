@@ -156,9 +156,9 @@ def challenge_route_extensions(challenge: Any, http_method: str) -> dict[str, An
     return route_extensions(
         http_method=http_method,
         scope=scope,
-        # Like mppx, the binding carries the Challenge's digest as issued, which
-        # verify_x402 rebuilds from the request body.
-        digest=digest,
+        # x402 bindings carry the colonless digest, which mppx clients sign and
+        # verify_x402 rebuilds, whatever form the Challenge itself carries.
+        digest=_body_digest.canonical(digest) if isinstance(digest, str) else digest,
         meta=getattr(challenge, "opaque", None),
     )
 
@@ -200,8 +200,8 @@ def _contains_extensions(actual: Any, expected: Mapping[str, Any]) -> bool:
 
 
 def _canonical_digest(info: Mapping[str, Any]) -> Mapping[str, Any]:
-    # Earlier releases bound the colonless digest form: both forms of one digest bind the
-    # same body, so a payment signed against either verifies (the nonce keeps the signed bytes).
+    # Both forms of one digest bind the same body, so a payment signed against either
+    # verifies (the nonce keeps the signed bytes).
     digest = info.get("digest")
     if not isinstance(digest, str):
         return info
