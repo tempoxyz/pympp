@@ -24,7 +24,10 @@ from mpp.server import (
     compose,
     pay,
 )
-from mpp.server.verify import _extract_payment_scheme  # pyright: ignore[reportPrivateUsage]
+from mpp.server.verify import (  # pyright: ignore[reportPrivateUsage]
+    _FIRST_PAYMENT_MEMBER_RE,
+    _extract_payment_scheme,
+)
 from tests import MockRequest, challenge, challenges, http_request
 
 
@@ -753,6 +756,27 @@ def test_the_credential_read_is_the_first_payment_member_of_a_long_value() -> No
     quoted = "Bearer a, " + 'realm="' + "x, " * 6000 + '", ' + "payment " + '""' * 3000
     assert _extract_payment_scheme(quoted) == "payment " + '""' * 3000
     assert _extract_payment_scheme("Basic a," * 8000 + " PAYMENT tok") == "PAYMENT tok"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Payment abc",
+        "  payment	abc def",
+        "Bearer x, Payment abc, Payment def",
+        "Payment, Payment = x, PAYMENT tok",
+        "Payment =x, Basic y",
+        "Paymentabc, Payment ,x",
+        "Basic a," * 50 + " Payment tok," + " Bearer b" * 3,
+        "Payment !" + "a" * 60000,
+        "Bearer x",
+        "",
+    ],
+)
+def test_a_quote_free_value_reads_the_member_the_regex_reads(header: str) -> None:
+    match = _FIRST_PAYMENT_MEMBER_RE.match(header)
+    expected = match.group(1).strip() if match else None
+    assert _extract_payment_scheme(header) == expected
 
 
 @pytest.mark.asyncio

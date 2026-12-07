@@ -745,7 +745,16 @@ def _extract_payment_scheme(header: str) -> str | None:
     """
     if len(header) > MAX_AUTHORIZATION_SIZE:
         return None
-    match = _FIRST_PAYMENT_MEMBER_RE.match(header) if "payment" in header.lower() else None
+    if "payment" not in header.lower():
+        return None
+    if '"' not in header:
+        # No quoted strings, so every comma separates members: find the first Payment member
+        # with plain splits and keep the quote-aware regex for values that need it.
+        for member in header.split(","):
+            if _PAYMENT_MEMBER_START_RE.match(member):
+                return member.strip()
+        return None
+    match = _FIRST_PAYMENT_MEMBER_RE.match(header)
     return match.group(1).strip() if match else None
 
 
@@ -761,6 +770,8 @@ _QUOTED = r'"[^"\\]*+(?:\\[\s\S][^"\\]*+)*+"'
 # leaves open is unfinished, so neither it nor anything after it is read. Every repeat is
 # possessive, so the engine reads each character a bounded number of times, in one C-level
 # pass with no Python work per quoted string, and it stops at the first Payment member.
+# The start of a ``Payment <token>`` member, as the regex below reads it.
+_PAYMENT_MEMBER_START_RE = re.compile(rf"\s*+{_PAYMENT}\s++[^\s=,]")
 _FIRST_PAYMENT_MEMBER_RE = re.compile(
     rf'(?:(?!\s*+{_PAYMENT}\s++[^\s=,])(?:[^",]++|{_QUOTED})*+,)*+'
     rf'\s*+({_PAYMENT}\s++(?=[^\s=,])(?:[^",]++|{_QUOTED})*+)(?=,|\Z)'
