@@ -95,6 +95,7 @@ _BYTE_SEQUENCE = re.compile(r"sha-256=:([^:]+):")
 
 
 def _encode(data: bytes) -> str:
+    """The colonless ``sha-256=<base64>`` digest of data, the form :func:`canonical` spells."""
     digest = hashlib.sha256(data).digest()
     encoded = base64.b64encode(digest).decode("ascii")
     return f"sha-256={encoded}"
@@ -111,7 +112,10 @@ def compute(body: str | bytes | dict[str, Any]) -> str:
         body: The request body as a string, bytes, or dict (JSON-serialized).
 
     Returns:
-        Digest in the format ``sha-256=<base64>``.
+        Digest in the colonless form ``sha-256=<base64>``, as released servers issue it:
+        released clients key a Zone withdrawal on the digest string, so a new spelling would
+        make their retry withdraw again. :func:`verify` also accepts the RFC 9530
+        byte-sequence form ``sha-256=:<base64>:`` that mppx issues.
     """
     return _encode(_serialize(body))
 
@@ -139,7 +143,7 @@ def verify(digest: str, body: str | bytes | dict[str, Any]) -> bool:
 
     For dict bodies, the sorted-key digest issued by earlier pympp releases is
     also accepted, so challenges issued before an upgrade (or by an older
-    replica) still verify. New digests are always issued in the mppx form.
+    replica) still verify. Both the colonless form and the byte-sequence form are accepted.
 
     Args:
         digest: The digest string to verify: ``sha-256=<base64>`` or the RFC 9530
@@ -157,7 +161,7 @@ def verify(digest: str, body: str | bytes | dict[str, Any]) -> bool:
     # Payment spec shows, by stripping its colons.
     # A byte sequence may also omit its padding (RFC 8941 section 4.2.7).
     digest = canonical(digest)
-    if hmac.compare_digest(compute(body), digest):
+    if hmac.compare_digest(_encode(_serialize(body)), digest):
         return True
     if isinstance(body, dict):
         return hmac.compare_digest(_compute_legacy(body), digest)

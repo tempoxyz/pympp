@@ -65,8 +65,9 @@ class TestCompute:
         import base64
 
         digest = compute("some data")
+        assert ":" not in digest
         payload = digest.removeprefix("sha-256=")
-        raw = base64.b64decode(payload)
+        raw = base64.b64decode(payload, validate=True)
         assert len(raw) == 32
 
     def test_preserves_insertion_order_like_mppx(self) -> None:

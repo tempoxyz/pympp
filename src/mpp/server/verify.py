@@ -228,9 +228,13 @@ async def _verify_or_challenge(
     x402: X402Input | None = None,
     stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     rejections: list[Exception] | None = None,
+    http_body: bytes | None = None,
 ) -> Challenge | tuple[Credential, Receipt]:
     """:func:`verify_or_challenge`, recording in ``rejections`` why a credential was
-    rejected when a fresh Challenge answers it, so a route can name that problem type."""
+    rejected when a fresh Challenge answers it, so a route can name that problem type.
+
+    ``http_body`` is the HTTP request's own body, when read: a route that binds no ``body``
+    checks a credential's digest against it, as mppx does."""
     secret_keys = _secret_keys(secret_key)
     secret_key = secret_keys[0]
     method_name = method or "tempo"
@@ -417,7 +421,7 @@ async def _verify_or_challenge(
             credential,
         )
 
-    if digest_error := _body_digest_error(echo.digest, body):
+    if digest_error := _body_digest_error(echo.digest, body, http_body):
         return await fail(InvalidChallengeError(echo.id, digest_error), credential)
 
     # Enforce challenge expiry — fail closed.  Credentials without an
@@ -746,10 +750,20 @@ def _assert_sponsored_challenge_lifetime(request: dict[str, Any], expires: str) 
 def _body_digest_error(
     digest: str | None,
     body: str | bytes | dict[str, Any] | None,
+    http_body: bytes | None = None,
 ) -> str | None:
+    """Why a credential's echoed digest doesn't bind the route's body, or None when it does.
+
+    A route that binds no ``body`` still checks a digest the credential carries against the
+    HTTP request's own body (``http_body``), as mppx does; without one it can't, so it rejects.
+    """
     if body is None:
-        if digest is not None:
+        if digest is None:
+            return None
+        if http_body is None:
             return "body digest present but request body was not provided"
+        if not _body_digest.verify(digest, http_body):
+            return "request body does not match the challenge digest"
         return None
     if not digest:
         return "missing body digest"
