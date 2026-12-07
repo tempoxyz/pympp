@@ -227,18 +227,22 @@ def charge(
         return await verifier.validate(credential(context), context.challenge.request)
 
     async def broadcast(context: VerifyContext) -> Receipt:
-        settling = credential(context)
-        receipt = await verifier.broadcast(settling, context.challenge.request)
+        return await verifier.broadcast(credential(context), context.challenge.request)
+
+    async def on_settled(context: VerifyContext, receipt: Receipt) -> None:
         # Kept so the same Credential sent again for the same request (such as after a lost
-        # response) recovers this Receipt once. Proofs stay single use; the relay settles itself.
+        # response) recovers this Receipt once, with the payer its validation named. Proofs
+        # stay single use; the relay settles itself.
+        payload: Any = context.credential.payload
+        if not isinstance(payload, dict):
+            payload = payload.model_dump()
+        settling = replace(context.credential, payload=payload)
         if (
-            relay is None
-            and context.input is not None
+            context.input is not None
             and settling.payload.get("type") != "proof"
             and _payment_replay.applies(context.input, settling.challenge)
         ):
             await _settled.save(intent._store, context.input, settling, receipt)
-        return receipt
 
     async def recover(request: Request, value: Credential, take: bool) -> Receipt | None:
         try:
@@ -263,6 +267,7 @@ def charge(
             _credential_grace=intent._credential_grace,
             _issue_expiry_grace=intent._issue_expiry_grace,
             _recover=recover if relay is None else None,
+            _on_settled=on_settled if relay is None else None,
         )
         for accepted in config.currencies
     ]

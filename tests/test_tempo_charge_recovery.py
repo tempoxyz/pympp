@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -563,6 +564,31 @@ async def test_a_retry_vetting_another_payer_recovers_nothing() -> None:
     assert len(route.settled_keys()) == 1
     vetted[0] = PAYER
     assert receipt_header(await route.pay(authorization)) == paid
+    assert len(route.successes) == 1
+
+
+@pytest.mark.asyncio
+async def test_recovers_for_the_vetted_payer_when_the_broadcast_names_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A pull `transaction` (or Zone) broadcast returns a Receipt without a payer; the payer
+    # comes from its validation, and the record keeps that final payer.
+    broadcast = ChargeIntent.broadcast
+
+    async def without_payer(self: ChargeIntent, *args: Any, **kwargs: Any) -> Receipt:
+        return replace(await broadcast(self, *args, **kwargs), payer=None)
+
+    monkeypatch.setattr(ChargeIntent, "broadcast", without_payer)
+    route = _vetting_route([PAYER])
+    authorization = await route.credential()
+    paid = await route.pay(authorization)
+    assert isinstance(paid, PaymentVerified) and paid.receipt.payer == PAYER
+    recovered = await route.pay(authorization)
+    assert isinstance(recovered, PaymentVerified)
+    assert recovered.receipt.payer == PAYER
+    assert recovered.with_receipt(Response(status=200)).headers.get(
+        "payment-receipt"
+    ) == receipt_header(paid)
     assert len(route.successes) == 1
 
 
