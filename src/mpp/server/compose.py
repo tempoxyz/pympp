@@ -273,6 +273,10 @@ class _PreparedOffer:
     header: str | None = None
     # Why this offer rejected the request's credential, when a fresh Challenge answered it.
     rejection: Exception | None = None
+    # The HTTP request's own body, which a credential's digest must match when the offer binds
+    # no body, as in mppx. None (an MCP tool call, or a body the integration didn't read) can't
+    # prove a digest.
+    http_body: bytes | None = None
 
     async def is_available(self) -> bool:
         """Return whether the method wants to advertise this prepared offer."""
@@ -318,6 +322,7 @@ class _PreparedOffer:
             x402=x402,
             stable_binding=self.offer.method.stable_binding,
             rejections=rejections,
+            http_body=self.http_body,
         )
         if rejections:
             self.rejection = rejections[0]
@@ -460,7 +465,8 @@ async def _prepare_offer(
             value = await value
         call.bodies[key] = value
     # MCP tool calls carry credentials in _meta, not an HTTP field: bind no header.
-    header = None if request.url.startswith(MCP_URL_PREFIX) else offer.server.credential_header
+    mcp = request.url.startswith(MCP_URL_PREFIX)
+    header = None if mcp else offer.server.credential_header
     prepared = _PreparedOffer(
         offer,
         _intent(method, input, request, call.gate(offer, request)),
@@ -468,6 +474,7 @@ async def _prepare_offer(
         expires,
         call.bodies[key],
         header,
+        http_body=None if mcp else request.body,
     )
     call.prepared.append(prepared)
     return prepared
@@ -1096,7 +1103,9 @@ class ComposedHandler:
             offer
             for offer in request_matches
             if (
+                # An offer that binds no body takes a digest that matches the request's own body.
                 digest is None
+                or (offer.http_body is not None and _body_digest.verify(digest, offer.http_body))
                 if offer.body is None
                 else digest is not None and _body_digest.verify(digest, offer.body)
             )

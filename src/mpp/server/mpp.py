@@ -635,7 +635,8 @@ class Mpp:
             expected_body = None if body is _CONTEXT_UNSET else body
             if _application_meta(echoed_opaque) != _application_meta(expected_meta):
                 raise InvalidChallengeError(echo.id, "credential opaque does not match")
-            if digest_error := _body_digest_error(echo.digest, expected_body):
+            http_body = http_request.body if http_request is not None else None
+            if digest_error := _body_digest_error(echo.digest, expected_body, http_body):
                 raise InvalidChallengeError(echo.id, digest_error)
 
         challenge = _challenge_from_echo(echo, echoed_request, echoed_opaque)
@@ -699,7 +700,8 @@ class Mpp:
             http_request: If provided, also require the challenge's signed route
                 scope (HTTP method, route, path and query) to be this request's,
                 as an HTTP route handler does, so a credential issued for one
-                route cannot be spent on another.
+                route cannot be spent on another. Without ``body``, a digest the
+                challenge carries must match this request's own body.
 
         Returns:
             The intent's validation record for the accepted credential.
@@ -774,7 +776,8 @@ class Mpp:
             http_request: If provided, also require the challenge's signed route
                 scope (HTTP method, route, path and query) to be this request's,
                 as an HTTP route handler does, so a credential issued for one
-                route cannot be spent on another.
+                route cannot be spent on another. Without ``body``, a digest the
+                challenge carries must match this request's own body.
 
         Returns:
             The settlement receipt from the intent's terminal operation.

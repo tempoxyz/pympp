@@ -593,7 +593,7 @@ class TestRouteBinding:
         assert extensions["mppx"]["schema"] == ROUTE_BINDING_SCHEMA
         assert route_extensions(http_method="GET")["mppx"]["info"] == {"method": "GET"}
 
-    def test_challenge_route_extensions_carry_the_colonless_digest(self) -> None:
+    def test_challenge_route_extensions_carry_the_challenge_digest(self) -> None:
         encoded = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
         challenge = Challenge(
             id="c",
@@ -604,10 +604,11 @@ class TestRouteBinding:
             digest=f"sha-256=:{encoded}:",
         )
         info = challenge_route_extensions(challenge, "post")["mppx"]["info"]
-        assert info["digest"] == f"sha-256={encoded}"
+        # Like mppx's routeExtensions, the binding carries the digest as the Challenge does.
+        assert info["digest"] == f"sha-256=:{encoded}:"
         assert (
             info
-            == route_extensions(http_method="POST", digest=f"sha-256={encoded}")["mppx"]["info"]
+            == route_extensions(http_method="POST", digest=f"sha-256=:{encoded}:")["mppx"]["info"]
         )
 
     def test_route_requires_binding(self) -> None:

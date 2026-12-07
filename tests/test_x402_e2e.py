@@ -32,7 +32,6 @@ from mpp import (
     Credential,
     NoMethodFoundError,
     Receipt,
-    _body_digest,  # pyright: ignore[reportPrivateUsage]
 )
 from mpp.client import Mpp as MppClient
 from mpp.events import PAYMENT_FAILED, PAYMENT_SUCCESS
@@ -284,9 +283,9 @@ class TestCoinbaseClient:
         challenge = Challenge.from_www_authenticate(unpaid.headers["WWW-Authenticate"])
         info = required.get("extensions", {})["mppx"]["info"]
         assert challenge.digest
-        # The Challenge and its x402 binding carry the same colonless digest.
-        assert info["digest"] == challenge.digest == _body_digest.canonical(challenge.digest)
-        assert ":" not in info["digest"]
+        # The Challenge and its x402 binding carry the same RFC 9530 byte-sequence digest.
+        assert info["digest"] == challenge.digest
+        assert challenge.digest.startswith("sha-256=:") and challenge.digest.endswith(":")
 
         async with coinbase_client() as client:
             response = await client.get(f"{live.url}/body-bound?order=1")

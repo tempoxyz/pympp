@@ -440,7 +440,7 @@ class TestDigestRouteOption:
             [issued] = offers(await c.post("/upload", content=b"hello"))
             [bodiless] = offers(await c.get("/upload"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
         assert bodiless.digest is None
 
     async def test_a_credential_pays_only_with_the_body_it_binds(self) -> None:
@@ -452,6 +452,44 @@ class TestDigestRouteOption:
         assert tampered.status_code == 402
         assert paid.status_code == 200
         assert len(method.settled) == 1
+
+    async def test_a_route_without_digest_checks_a_digest_against_the_request_body(self) -> None:
+        # Like mppx: a route that binds no body takes a credential whose digest matches the
+        # request's own body, and refuses one whose digest doesn't.
+        method = ContractMethod()
+        server = make_server(method)
+        # One server issues from the route with digest=True, then serves it without.
+        async with http(app({"/upload": server.charge(amount="1", digest=True)})) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+        route = server.charge(amount="1")
+        url = "http://testserver/upload"
+
+        def post(body: bytes) -> Request:
+            return Request("POST", url, headers=authorization(issued), body=body, route="/upload")
+
+        tampered = await route(post(b"tampered"))
+        assert isinstance(tampered, PaymentRequired)
+        paid = await route(post(b"hello"))
+        assert not isinstance(paid, PaymentRequired)
+        assert len(method.settled) == 1
+
+    async def test_validate_credential_checks_a_digest_against_the_http_request(self) -> None:
+        method = ContractMethod()
+        server = make_server(method)
+        application = app({"/upload": server.charge(amount="1", digest=True)})
+        async with http(application) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+        header = authorization(issued)["Authorization"]
+        url = "http://testserver/upload"
+        hello = Request("POST", url, body=b"hello", route="/upload")
+        tampered = Request("POST", url, body=b"x", route="/upload")
+        # The digest matches, so validation gets past it to the method, which can't validate.
+        with pytest.raises(VerificationFailedError, match="non-mutating"):
+            await server.validate_credential(header, request={"amount": "1"}, http_request=hello)
+        with pytest.raises(InvalidChallengeError, match="does not match the challenge digest"):
+            await server.validate_credential(header, request={"amount": "1"}, http_request=tampered)
+        with pytest.raises(InvalidChallengeError, match="request body was not provided"):
+            await server.validate_credential(header, request={"amount": "1"})
 
     async def test_the_unpadded_and_colonless_forms_also_verify(self) -> None:
         from mpp import _body_digest  # pyright: ignore[reportPrivateUsage]
@@ -507,7 +545,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_an_output_only_digest_alias_keeps_body_binding(self) -> None:
         from pydantic import Field
@@ -525,7 +563,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_a_nested_digest_alias_path_keeps_body_binding(self) -> None:
         from pydantic import AliasPath, Field
@@ -543,7 +581,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_a_disabled_digest_alias_keeps_body_binding(self) -> None:
         from pydantic import Field
@@ -565,7 +603,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_a_field_named_digest_without_name_validation_keeps_body_binding(
         self,
@@ -587,7 +625,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_pay_raises_when_a_bound_body_cannot_be_read(self) -> None:
         from starlette.requests import ClientDisconnect

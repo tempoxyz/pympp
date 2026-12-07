@@ -30,7 +30,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
-from mpp import ChallengeEcho, Credential, _body_digest, canonical_b64url
+from mpp import ChallengeEcho, Credential, canonical_b64url
 from mpp._parsing import ParseError, _b64_decode
 from mpp._typing import is_mapping
 from mpp.errors import MalformedCredentialError, VerificationFailedError
@@ -156,9 +156,9 @@ def challenge_route_extensions(challenge: Any, http_method: str) -> dict[str, An
     return route_extensions(
         http_method=http_method,
         scope=scope,
-        # x402 bindings carry the colonless digest, which mppx clients sign and
-        # verify_x402 rebuilds, whatever form the Challenge itself carries.
-        digest=_body_digest.canonical(digest) if isinstance(digest, str) else digest,
+        # Like mppx, the binding carries the Challenge's digest as issued, which
+        # verify_x402 rebuilds from the request body.
+        digest=digest,
         meta=getattr(challenge, "opaque", None),
     )
 
