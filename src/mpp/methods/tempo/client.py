@@ -968,10 +968,15 @@ class TempoMethod:
         if use_fee_payer:
             _assert_sponsored_challenge_time_left(challenge.expires)
 
-        memo = encode_attribution(
-            challenge_id=challenge.id,
-            server_id=challenge.realm,
-            client_id=self.client_id,
+        server_memo = _server_memo(method_details)
+        memo = (
+            server_memo
+            if server_memo is not None
+            else encode_attribution(
+                challenge_id=challenge.id,
+                server_id=challenge.realm,
+                client_id=self.client_id,
+            )
         )
 
         splits = method_details.get("splits") if is_dict(method_details) else None
@@ -1203,7 +1208,7 @@ class TempoMethod:
             transfer_list = get_transfers(int(amount), recipient, memo, parsed_splits)
             call_list: list[Call] = []
             for t in transfer_list:
-                transfer_memo = "0x" + t.memo.hex() if t.memo is not None else memo
+                transfer_memo = "0x" + t.memo.hex() if t.memo is not None else None
                 if transfer_memo is not None:
                     td = self._encode_transfer_with_memo(t.recipient, t.amount, transfer_memo)
                 else:
@@ -3003,6 +3008,23 @@ def _challenge_chain_id(request: dict[str, Any]) -> int | None:
         return int(chain_id)
     except (TypeError, ValueError):
         return None
+
+
+def _server_memo(method_details: Any) -> str | None:
+    """Return ``methodDetails.memo`` when it is a valid 32-byte hex string."""
+    if not is_dict(method_details):
+        return None
+    raw = method_details.get("memo")
+    if not isinstance(raw, str) or not raw:
+        return None
+    hex_str = raw[2:] if raw.startswith(("0x", "0X")) else raw
+    if len(hex_str) != 64:
+        return None
+    try:
+        parsed = bytes.fromhex(hex_str)
+    except ValueError:
+        return None
+    return "0x" + parsed.hex()
 
 
 def _has_server_memo(method_details: Any) -> bool:

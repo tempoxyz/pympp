@@ -1374,6 +1374,7 @@ class ChargeIntent:
                     legs,
                     challenge_id=credential.challenge.id,
                     realm=credential.challenge.realm,
+                    required=self._requires_bound_memo(req, credential.challenge.digest),
                 )
             payer = self._transaction_payer(
                 payload.signature, credential.source, req.methodDetails.chainId
@@ -1479,6 +1480,7 @@ class ChargeIntent:
             realm=credential.challenge.realm,
             source=credential.source,
             expires=credential.challenge.expires,
+            digest=credential.challenge.digest,
         )
         funding_currency = _funding_currency(payload.signature, req)
         if funding_currency is None:
@@ -1889,6 +1891,25 @@ class ChargeIntent:
         sender = source_address or (receipt_from if isinstance(receipt_from, str) else None)
         return replace(Receipt.success(payload.hash), payer=payer), sender
 
+    def _requires_bound_memo(
+        self,
+        request: ChargeRequest,
+        digest: str | None = None,
+    ) -> bool:
+        """Return whether a pull transaction must carry this challenge's attribution memo.
+
+        Sponsored pull charges (feePayer=True with a configured fee payer)
+        without a body digest may carry a server-specified memo instead of an
+        attribution memo, matching mppx. Unsponsored pull charges, body-bound
+        challenges, and all push charges require a challenge-bound memo.
+        """
+        if digest is not None:
+            return True
+        return not (
+            request.methodDetails.feePayer
+            and (self.fee_payer is not None or self.remote_fee_payer is not None)
+        )
+
     def _assert_challenge_bound_memo(
         self,
         matched_logs: list[MatchedTransferLog],
@@ -1896,6 +1917,8 @@ class ChargeIntent:
         realm: str,
         is_bound: Callable[[str], bool] | None = None,
         push: bool = False,
+        *,
+        required: bool = True,
     ) -> None:
         """Require a challenge-bound memo and reject conflicting attribution.
 
@@ -1918,7 +1941,9 @@ class ChargeIntent:
             if not is_bound(memo):
                 raise _memo_not_bound(push)
             bound = True
-        if not bound:
+        if required and not bound:
+            # The transfer already settled to the recipient, so another payment
+            # would not help this credential.
             raise _memo_not_bound(push)
 
     async def _fetch_transaction_receipt(self, client: Any, tx_hash: str) -> dict[str, Any]:
@@ -1956,6 +1981,8 @@ class ChargeIntent:
         realm: str,
         deadline: float,
         error: Exception,
+        *,
+        bound_memo_required: bool = True,
     ) -> Receipt:
         """Verify a broadcast transaction whose outcome is unknown.
 
@@ -1999,7 +2026,12 @@ class ChargeIntent:
             raise error
 
         return self._verify_recovered_receipt(
-            receipt_data, tx_hash, request, challenge_id=challenge_id, realm=realm
+            receipt_data,
+            tx_hash,
+            request,
+            challenge_id=challenge_id,
+            realm=realm,
+            bound_memo_required=bound_memo_required,
         )
 
     async def _lookup_broadcast_receipt(
@@ -2011,6 +2043,8 @@ class ChargeIntent:
         realm: str,
         deadline: float,
         error: Exception,
+        *,
+        bound_memo_required: bool = True,
     ) -> Receipt:
         """Verify a transaction whose broadcast returned a definitive-looking error.
 
@@ -2031,7 +2065,12 @@ class ChargeIntent:
             raise error
 
         return self._verify_recovered_receipt(
-            receipt_data, tx_hash, request, challenge_id=challenge_id, realm=realm
+            receipt_data,
+            tx_hash,
+            request,
+            challenge_id=challenge_id,
+            realm=realm,
+            bound_memo_required=bound_memo_required,
         )
 
     def _verify_recovered_receipt(
@@ -2041,6 +2080,8 @@ class ChargeIntent:
         request: ChargeRequest,
         challenge_id: str,
         realm: str,
+        *,
+        bound_memo_required: bool = True,
     ) -> Receipt:
         """Verify a receipt found after a failed broadcast belongs to ``tx_hash``."""
         receipt_tx_hash = receipt_data.get("transactionHash")
@@ -2052,6 +2093,7 @@ class ChargeIntent:
             request,
             challenge_id=challenge_id,
             realm=realm,
+            bound_memo_required=bound_memo_required,
         )
         return Receipt.success(tx_hash)
 
@@ -2065,6 +2107,7 @@ class ChargeIntent:
         source_address: str | None = None,
         validate_sender: ValidateSender | None = None,
         push: bool = False,
+        bound_memo_required: bool = True,
     ) -> list[MatchedTransferLog]:
         """Match the receipt's transfers to the request and check their attribution.
 
@@ -2105,6 +2148,7 @@ class ChargeIntent:
             realm=realm,
             is_bound=bound_memo,
             push=push,
+            required=bound_memo_required,
         )
 
         # A neutral leg cannot be assigned to one of several challenges in a
@@ -2479,6 +2523,7 @@ class ChargeIntent:
         realm: str,
         source: str | None = None,
         expires: str | None = None,
+        digest: str | None = None,
     ) -> Receipt:
         """Verify and submit a signed transaction.
 
@@ -2491,10 +2536,16 @@ class ChargeIntent:
         limits: the signature it returns is broadcastable independently of
         this SDK. For regular transactions, submits directly.
         """
+        bound_memo_required = self._requires_bound_memo(request, digest)
         legs = self._validate_transaction_payload(payload.signature, request)
         if legs is not None:
             # Reject unbound or conflicting MPP memos before any funds move.
-            self._assert_challenge_bound_memo(legs, challenge_id=challenge_id, realm=realm)
+            self._assert_challenge_bound_memo(
+                legs,
+                challenge_id=challenge_id,
+                realm=realm,
+                required=bound_memo_required,
+            )
         sender = self._transaction_payer(payload.signature, source, request.methodDetails.chainId)
 
         client = await self._get_client()
@@ -2776,6 +2827,7 @@ class ChargeIntent:
                     realm,
                     reconcile=True,
                     legacy_record=legacy_record,
+                    bound_memo_required=bound_memo_required,
                 )
                 if prior is not None:
                     verified = True
@@ -2896,6 +2948,7 @@ class ChargeIntent:
                     realm=realm,
                     deadline=deadline,
                     error=send_error,
+                    bound_memo_required=bound_memo_required,
                 )
                 verified = True
                 await self._clear_broadcast_marker(broadcast_key)
@@ -2917,6 +2970,7 @@ class ChargeIntent:
                         realm=realm,
                         deadline=deadline,
                         error=rpc_error,
+                        bound_memo_required=bound_memo_required,
                     )
                     verified = True
                     await self._clear_broadcast_marker(broadcast_key)
@@ -2930,6 +2984,7 @@ class ChargeIntent:
                     realm=realm,
                     deadline=deadline,
                     error=rpc_error,
+                    bound_memo_required=bound_memo_required,
                 )
                 verified = True
                 await self._clear_broadcast_marker(broadcast_key)
@@ -2948,6 +3003,7 @@ class ChargeIntent:
                 request,
                 challenge_id=challenge_id,
                 realm=realm,
+                bound_memo_required=bound_memo_required,
             )
 
             receipt_tx_hash = receipt_data.get("transactionHash")
@@ -3117,6 +3173,7 @@ class ChargeIntent:
         *,
         reconcile: bool = False,
         legacy_record: bool = False,
+        bound_memo_required: bool = True,
     ) -> Receipt | None:
         """Apply the sponsored validity floor before a first submission.
 
@@ -3172,7 +3229,11 @@ class ChargeIntent:
         if not isinstance(receipt_tx_hash, str) or receipt_tx_hash.lower() != tx_hash.lower():
             raise VerificationError("Receipt transaction hash does not match submitted transaction")
         self._verify_receipt_transfers(
-            receipt_data, request, challenge_id=challenge_id, realm=realm
+            receipt_data,
+            request,
+            challenge_id=challenge_id,
+            realm=realm,
+            bound_memo_required=bound_memo_required,
         )
         return Receipt.success(tx_hash)
 

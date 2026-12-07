@@ -104,9 +104,9 @@ def _validate_expires(expires: str) -> None:
         raise ValueError(f"Invalid expires format: {expires!r}")
 
 
-def _b64_encode(data: dict[str, Any]) -> str:
+def _b64_encode(data: dict[str, Any], *, sort_keys: bool = True) -> str:
     """Encode dict as URL-safe base64 JSON (compact, no padding)."""
-    compact_json = json.dumps(data, separators=(",", ":"), sort_keys=True)
+    compact_json = json.dumps(data, separators=(",", ":"), sort_keys=sort_keys)
     encoded = base64.urlsafe_b64encode(compact_json.encode()).decode()
     return encoded.rstrip("=")
 
@@ -589,6 +589,12 @@ def parse_authorization(header: str) -> Credential:
         raise ParseError("Credential missing required field: challenge")
     if "payload" not in data:
         raise ParseError("Credential missing required field: payload")
+    # Match mppx's Credential.deserialize: the payload is a JSON object and the
+    # source, when present, a string.
+    if not is_dict(data["payload"]):
+        raise ParseError("Credential payload must be an object")
+    if "source" in data and not isinstance(data["source"], str):
+        raise ParseError("Credential source must be a string")
 
     challenge_data = data["challenge"]
     if not is_dict(challenge_data):
@@ -637,7 +643,7 @@ def parse_authorization(header: str) -> Credential:
     return Credential(
         challenge=echo,
         payload=data["payload"],
-        source=str(data["source"]) if data.get("source") else None,
+        source=data.get("source") or None,
     )
 
 
@@ -651,33 +657,39 @@ def format_authorization(credential: Credential) -> str:
         - challenge: ChallengeEcho with id, realm, method, intent, request, expires
         - payload: Method-specific credential data
         - source: Optional payer DID
+
+    Keys follow mppx's Credential.serialize: the challenge's fields in the order
+    mppx's Challenge.from gives them, then opaque, then request, and the payload
+    and source as given.
     """
     challenge_dict: dict[str, Any] = {
         "id": credential.challenge.id,
         "realm": credential.challenge.realm,
         "method": credential.challenge.method,
         "intent": credential.challenge.intent,
-        "request": credential.challenge.request,
     }
-    if credential.challenge.expires:
-        challenge_dict["expires"] = credential.challenge.expires
+    if credential.challenge.description is not None:
+        challenge_dict["description"] = credential.challenge.description
     if credential.challenge.digest:
         challenge_dict["digest"] = credential.challenge.digest
+    if credential.challenge.expires:
+        challenge_dict["expires"] = credential.challenge.expires
     # Echo the challenge's spelling unchanged: the challenge ID binds it.
     if credential.challenge.header:
         challenge_dict["header"] = credential.challenge.header
     if credential.challenge.opaque is not None:
         challenge_dict["opaque"] = credential.challenge.opaque
-    if credential.challenge.description is not None:
-        challenge_dict["description"] = credential.challenge.description
+    challenge_dict["request"] = credential.challenge.request
 
     payload: dict[str, Any] = {
         "challenge": challenge_dict,
         "payload": credential.payload,
     }
-    if credential.source:
-        payload["source"] = credential.source
-    encoded = _b64_encode(payload)
+    source: Any = credential.source
+    # mppx keeps any source that JavaScript reads as true.
+    if source is not None and source is not False and source != "" and source != 0:
+        payload["source"] = source
+    encoded = _b64_encode(payload, sort_keys=False)
     return f"Payment {encoded}"
 
 

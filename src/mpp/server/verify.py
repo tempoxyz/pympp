@@ -608,6 +608,8 @@ def _create_challenge(
     # Issued colonless, as released servers do: released clients key a Zone withdrawal on the
     # digest string, so a new form would make their retry withdraw again. verify accepts both.
     digest = _body_digest.compute(body) if body is not None else None
+    if method == "tempo" and intent_name == "charge":
+        _refuse_unpayable_server_memo(request, digest)
     if meta is not None and "_mpp_nonce" in meta:
         raise ValueError("_mpp_nonce is reserved for challenge issuance")
     issued_meta = (
@@ -662,6 +664,52 @@ def _offer_pull_for_server_memo(request: Mapping[str, Any]) -> Mapping[str, Any]
     if offered == modes:
         return request
     return {**request, "methodDetails": {**details, "supportedModes": offered}}
+
+
+_SERVER_MEMO_HEX = re.compile(r"(?:0x|0X)?[0-9a-fA-F]{64}")
+
+
+def _refuse_unpayable_server_memo(request: Mapping[str, Any], digest: str | None) -> None:
+    """Refuse to issue a non-zero charge with ``methodDetails.memo`` clients can't pay.
+
+    Clients (mppx's and this SDK's) pay a server memo on the primary transfer in
+    place of the Challenge's attribution memo. Verification follows the mppx
+    server, which needs that attribution memo on every pull transaction except
+    one the server co-signs for a Challenge without a body digest, so any other
+    server-memo charge would refuse every Credential a stock client sends. The
+    memo must also be 32 bytes of hex outside the MPP attribution format. (The
+    mppx server issues no server memos.)
+
+    Raises:
+        ValueError: If the request sets a memo the client's payment would not verify with.
+    """
+    from mpp.methods.tempo._attribution import is_mpp_memo
+
+    details = request.get("methodDetails")
+    if not is_dict(details) or details.get("memo") is None:
+        return
+    try:
+        if int(request.get("amount", 0)) <= 0:
+            return
+    except (TypeError, ValueError):
+        return
+    memo = details.get("memo")
+    if not isinstance(memo, str) or not _SERVER_MEMO_HEX.fullmatch(memo):
+        raise ValueError("methodDetails.memo must be 32 bytes of hex")
+    if is_mpp_memo("0x" + memo[-64:].lower()):
+        raise ValueError("methodDetails.memo cannot use the MPP attribution memo format")
+    if details.get("feePayer") is not True:
+        raise ValueError(
+            "A Tempo charge with methodDetails.memo must set methodDetails.feePayer: true: "
+            "clients pay the memo in place of the Challenge's attribution memo, which an "
+            "unsponsored transaction needs"
+        )
+    if digest is not None:
+        raise ValueError(
+            "A Tempo charge with methodDetails.memo cannot be bound to a request body: "
+            "clients pay the memo in place of the Challenge's attribution memo, which a "
+            "body-bound transaction needs"
+        )
 
 
 def _assert_sponsored_challenge_lifetime(request: dict[str, Any], expires: str) -> None:
