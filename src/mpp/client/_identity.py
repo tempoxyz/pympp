@@ -392,6 +392,19 @@ async def _detached(response: httpx.Response) -> Callable[[], httpx.Response]:
         headers.pop("content-length", None)
         headers["Mppx-Body-Truncated"] = "true"
     body = b"".join(chunks)[:_MAX_FALLBACK_BYTES]
+    if headers.get("content-encoding", "identity").lower() != "identity":
+        # Decode a complete encoded body once, so every copy shares the decoded bytes instead
+        # of inflating the same body again on each read.
+        try:
+            decoded_body = httpx.Response(
+                response.status_code, headers=headers, content=body
+            ).read()
+        except httpx.DecodingError:
+            decoded_body = body  # each copy raises the same decoding error when read
+        if decoded_body != body:
+            body = decoded_body
+            headers.pop("content-encoding", None)
+            headers.pop("content-length", None)
     try:
         request: httpx.Request | None = response.request
     except RuntimeError:  # the transport sets no request

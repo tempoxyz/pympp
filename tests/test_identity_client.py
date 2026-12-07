@@ -643,6 +643,33 @@ async def test_a_decoded_paid_401_is_copied_without_its_encoding() -> None:
     assert await copy.aread() == b"denied"
 
 
+async def test_an_encoded_paid_401_is_decoded_once_for_every_copy() -> None:
+    body = gzip.compress(b"denied" * 1000)
+    rejected = httpx.Response(
+        401,
+        headers={"Content-Encoding": "gzip", "Content-Length": str(len(body))},
+        stream=httpx.ByteStream(body),
+    )
+    copy = await _detached(rejected)
+    first, second = copy(), copy()
+    for fresh in (first, second):
+        assert "content-encoding" not in fresh.headers
+        assert "content-length" not in fresh.headers
+        assert await fresh.aread() == b"denied" * 1000
+
+
+async def test_an_undecodable_paid_401_keeps_its_encoding() -> None:
+    rejected = httpx.Response(
+        401,
+        headers={"Content-Encoding": "gzip"},
+        stream=httpx.ByteStream(b"not gzip"),
+    )
+    copy = (await _detached(rejected))()
+    assert copy.headers["content-encoding"] == "gzip"
+    with pytest.raises(httpx.DecodingError):
+        await copy.aread()
+
+
 async def test_a_truncated_encoded_paid_401_is_copied_without_its_partial_body() -> None:
     raw = b"x" * (64 * 1024 + 1)
     rejected = httpx.Response(
