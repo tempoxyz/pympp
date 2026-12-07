@@ -707,6 +707,92 @@ class TestCredential:
         with pytest.raises(ParseError, match="Credential challenge must be an object"):
             Credential.from_authorization(header)
 
+    @pytest.mark.parametrize("payload", [[{"": None}, []], "x", 1, None])
+    def test_parse_rejects_non_object_payload(self, payload: object) -> None:
+        """mppx's Credential.deserialize requires the payload to be an object."""
+        data = {
+            "challenge": {
+                "id": "0",
+                "realm": "api.example.com",
+                "method": "a",
+                "intent": "a",
+                "request": "e30",
+            },
+            "payload": payload,
+        }
+        with pytest.raises(ParseError, match="Credential payload must be an object"):
+            Credential.from_authorization("Payment " + _b64_json(data))
+
+    @pytest.mark.parametrize("source", [None, {}, {"amount": None}, 1, True])
+    def test_parse_rejects_non_string_source(self, source: object) -> None:
+        """mppx's Credential.deserialize requires a present source to be a string."""
+        data = {
+            "challenge": {
+                "id": "0",
+                "realm": "api.example.com",
+                "method": "a",
+                "intent": "a",
+                "request": "e30",
+            },
+            "payload": {},
+            "source": source,
+        }
+        with pytest.raises(ParseError, match="Credential source must be a string"):
+            Credential.from_authorization("Payment " + _b64_json(data))
+
+    def test_parse_drops_empty_source(self) -> None:
+        data = {
+            "challenge": {
+                "id": "0",
+                "realm": "api.example.com",
+                "method": "a",
+                "intent": "a",
+                "request": "e30",
+            },
+            "payload": {},
+            "source": "",
+        }
+        assert Credential.from_authorization("Payment " + _b64_json(data)).source is None
+
+    def test_format_matches_mppx_key_order(self) -> None:
+        """Keys follow mppx's Credential.serialize: request last, payload as given."""
+        credential = Credential(
+            challenge=ChallengeEcho(
+                id="0",
+                realm="r",
+                method="a",
+                intent="a",
+                request="eyJhIjoyLCJiIjoxfQ",
+                expires="2030-01-01T00:00:00Z",
+                digest="sha-256=:x:",
+                opaque="e30",
+                description="d",
+            ),
+            payload={"z": 1, "a": 2},
+            source="did:x",
+        )
+        token = credential.to_authorization().removeprefix("Payment ")
+        decoded = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+        assert decoded == (
+            '{"challenge":{"id":"0","realm":"r","method":"a","intent":"a","description":"d",'
+            '"digest":"sha-256=:x:","expires":"2030-01-01T00:00:00Z","opaque":"e30",'
+            '"request":"eyJhIjoyLCJiIjoxfQ"},"payload":{"z":1,"a":2},"source":"did:x"}'
+        )
+
+    def test_format_keeps_object_source_like_mppx(self) -> None:
+        """mppx emits any source JavaScript reads as true, an empty object included."""
+        credential = Credential(
+            challenge=ChallengeEcho(
+                id="0", realm="api.example.com", method="a", intent="a", request="e30"
+            ),
+            payload={},
+            source={},  # pyright: ignore[reportArgumentType]
+        )
+        assert credential.to_authorization() == (
+            "Payment eyJjaGFsbGVuZ2UiOnsiaWQiOiIwIiwicmVhbG0iOiJhcGkuZXhhbXBsZS5jb20iLCJtZXRob2Qi"
+            "OiJhIiwiaW50ZW50IjoiYSIsInJlcXVlc3QiOiJlMzAifSwicGF5bG9hZCI6e30sInNvdXJjZSI6e319"
+        )
+
     def test_parse_challenge_missing_id(self) -> None:
         data = {
             "challenge": {
