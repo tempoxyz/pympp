@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.28.1 (2026-12-07)
+
+### Patch Changes
+
+- Changed the Tempo client to pay a charge's 32-byte `methodDetails.memo` on the primary transfer in place of the attribution memo and to send memo-less splits as plain transfers, as mppx clients do. Servers accept such payments without the attribution memo only for fee-sponsored charges without a body digest, as the mppx server does, and refuse to issue a server-memo charge that is unsponsored, bound to a request body or whose memo is not 32 bytes of hex. (by @brendanjryan, [#500](https://github.com/tempoxyz/pympp/pull/500))
+- Fixed Credential payload and source validation to match mppx's `Credential.deserialize` behavior, rejecting non-object payloads and non-string sources. Updated `format_authorization` to follow mppx's `Credential.serialize` key ordering and truthy-source logic. (by @brendanjryan, [#508](https://github.com/tempoxyz/pympp/pull/508))
+
 ## 0.28.0 (2026-12-04)
 
 ### Minor Changes
