@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.0 (2026-12-07)
+
+### Minor Changes
+
+- Changed routes that bind no body to check a Credential's digest against the HTTP request's own body, as mppx does, instead of refusing every digest; `validate_credential`, `broadcast_credential` and the `pay` decorator do this when given `http_request` without `body`, so a route that binds another value with `body=` must pass it to both `validate_credential` and `broadcast_credential`. Servers keep issuing colonless digests and accept the RFC 9530 form (`sha-256=:<base64>:`) that mppx issues, in Challenges and x402 bindings. (by @brendanjryan, [#509](https://github.com/tempoxyz/pympp/pull/509))
+
 ## 0.28.1 (2026-12-07)
 
 ### Patch Changes
