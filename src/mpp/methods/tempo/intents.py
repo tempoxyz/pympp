@@ -975,7 +975,8 @@ class ChargeIntent:
         fee_token: str | None = None,
         allowed_fee_tokens: Sequence[str] | None = None,
         sponsor_budget: _sponsor_budget.SponsorBudget | Literal[False] | None = None,
-        zone_credential_grace: float = 0.0,
+        zone_credential_grace: float | None = None,
+        credential_grace: float | None = None,
     ) -> None:
         """Initialize the charge intent.
 
@@ -1014,29 +1015,33 @@ class ChargeIntent:
             sponsor_budget: Caps the fees ``fee_payer`` has in flight (default:
                 :class:`~mpp.methods.tempo.sponsor_budget.SponsorBudget` on the
                 replay store). Pass ``False`` only when it is enforced elsewhere.
-            zone_credential_grace: Seconds after its challenge expires that a ``zone``
-                credential is still accepted (default: 0, at most 300), when its
-                withdrawal settled on Tempo before the expiry: a client that waited for
-                a slow settlement can still redeem it. No other credential gets a grace.
-                Equivalent to mppx's ``zoneCredentialGraceMs``.
+            zone_credential_grace: Deprecated; use ``credential_grace``, which this sets
+                when ``credential_grace`` is not given.
+            credential_grace: Seconds after its challenge expires that a ``hash`` or
+                ``zone`` credential is still accepted (default: 0, at most 300), when its
+                transaction or withdrawal settled on Tempo before the expiry: a client whose
+                payment settled late can still redeem it instead of paying again. No other
+                credential gets a grace. Equivalent to mppx's ``credentialGraceMs``.
 
         Raises:
-            ValueError: If ``zone_credential_grace`` is not a finite number of seconds
+            ValueError: If ``credential_grace`` is not a finite number of seconds
                 from 0 to 300.
         """
         from mpp.methods.tempo._zone import REDEMPTION_GRACE
 
+        if credential_grace is None:
+            credential_grace = 0.0 if zone_credential_grace is None else zone_credential_grace
         if (
-            isinstance(zone_credential_grace, bool)
-            or not isinstance(zone_credential_grace, (int, float))
-            or not math.isfinite(zone_credential_grace)
-            or not 0 <= zone_credential_grace <= REDEMPTION_GRACE
+            isinstance(credential_grace, bool)
+            or not isinstance(credential_grace, (int, float))
+            or not math.isfinite(credential_grace)
+            or not 0 <= credential_grace <= REDEMPTION_GRACE
         ):
             raise ValueError(
-                "zone_credential_grace must be a finite number of seconds "
+                "credential_grace must be a finite number of seconds "
                 f"from 0 to {REDEMPTION_GRACE:g}."
             )
-        self._zone_credential_grace = float(zone_credential_grace)
+        self._grace_seconds = float(credential_grace)
         if sponsor_budget is not None and sponsor_budget is not False:
             if not isinstance(sponsor_budget, _sponsor_budget.SponsorBudget):
                 raise TypeError("sponsor_budget must be a SponsorBudget, False or None")
@@ -1066,28 +1071,29 @@ class ChargeIntent:
     def _credential_grace(self, credential: Credential) -> float:
         """Seconds past its challenge's expiry this intent accepts ``credential``.
 
-        Only a ``zone`` credential gets ``zone_credential_grace``: its settlement block
-        proves the payment completed before the expiry (:meth:`_validate_zone`). And only
+        Only a ``hash`` or ``zone`` credential gets ``credential_grace``: its block proves
+        the payment completed before the expiry (:meth:`_assert_settled_before`). And only
         for a challenge issued with the grace on, which carries the expiry grace marker in its
-        HMAC-bound opaque metadata: one issued without it (by an earlier release, or with no
-        grace) gets none (mppx).
+        HMAC-bound opaque metadata: one issued without it (with no grace, or by an earlier
+        release, whose replay claims end at the expiry) gets none. A ``hash`` credential gets
+        none for a challenge whose marker an earlier release issued either (mppx).
         """
-        from mpp._credential_expiry import has_expiry_grace
+        from mpp._credential_expiry import has_expiry_grace, has_hash_expiry_grace
 
         payload = credential.payload
-        if (
-            self._zone_credential_grace > 0
-            and is_dict(payload)
-            and payload.get("type") == "zone"
-            and has_expiry_grace(credential.challenge)
-        ):
-            return self._zone_credential_grace
+        if self._grace_seconds <= 0 or not is_dict(payload):
+            return 0.0
+        kind = payload.get("type")
+        if kind == "zone" and has_expiry_grace(credential.challenge):
+            return self._grace_seconds
+        if kind == "hash" and has_hash_expiry_grace(credential.challenge):
+            return self._grace_seconds
         return 0.0
 
     @property
     def _issue_expiry_grace(self) -> bool:
         """Whether challenges issued for this intent carry the expiry grace marker."""
-        return self._zone_credential_grace > 0
+        return self._grace_seconds > 0
 
     def _challenge_expired(self, credential: Credential, expires: str) -> bool:
         """Whether a challenge expired, past any grace its credential gets."""
@@ -1311,6 +1317,7 @@ class ChargeIntent:
                 challenge_id=credential.challenge.id,
                 realm=credential.challenge.realm,
                 source=credential.source,
+                expires=credential.challenge.expires,
             )
             payer = receipt.payer
             details: dict[str, Any] = {
@@ -1412,6 +1419,7 @@ class ChargeIntent:
                     challenge_id=credential.challenge.id,
                     realm=credential.challenge.realm,
                     source=credential.source,
+                    expires=credential.challenge.expires,
                 )
             except (Exception, asyncio.CancelledError):
                 if store_key is not None and self._store is not None:
@@ -1535,7 +1543,7 @@ class ChargeIntent:
         under a memo bound to this challenge (the event carries no memo).
 
         A credential presented after its challenge's ``expires`` (within
-        ``zone_credential_grace``) must have settled in a block from before it.
+        ``credential_grace``) must have settled in a block from before it.
 
         Raises:
             PaymentExpiredError: If the challenge expired and the withdrawal settled
@@ -1610,7 +1618,10 @@ class ChargeIntent:
     async def _assert_settled_before(
         self, client: httpx.AsyncClient, receipt: dict[str, Any], expires: str
     ) -> None:
-        """Refuse a settlement whose block is not from before a challenge's expiry."""
+        """Refuse a payment whose block is not from before a challenge's expiry.
+
+        Shared by late ``hash`` and ``zone`` credentials; see ``credential_grace``.
+        """
         expires_ms = datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp() * 1000
         block_number = receipt.get("blockNumber")
         try:
@@ -1795,6 +1806,7 @@ class ChargeIntent:
         challenge_id: str,
         realm: str,
         source: str | None = None,
+        expires: str | None = None,
     ) -> Receipt:
         """Validate a transaction hash without consuming its replay key.
 
@@ -1802,7 +1814,7 @@ class ChargeIntent:
         or ``None`` if they came from different senders.
         """
         receipt, _ = await self._validate_hash_and_sender(
-            payload, request, challenge_id=challenge_id, realm=realm, source=source
+            payload, request, challenge_id=challenge_id, realm=realm, source=source, expires=expires
         )
         return receipt
 
@@ -1813,11 +1825,18 @@ class ChargeIntent:
         challenge_id: str,
         realm: str,
         source: str | None = None,
+        expires: str | None = None,
     ) -> tuple[Receipt, str | None]:
         """Validate a transaction hash and return its receipt and expected sender.
 
         The expected sender is the credential source's address, or else the
-        transaction receipt's ``from``, as in mppx.
+        transaction receipt's ``from``, as in mppx. A credential presented after its
+        challenge's ``expires`` (within ``credential_grace``) must name a transaction
+        mined in a block from before it.
+
+        Raises:
+            PaymentExpiredError: If the challenge expired and the transaction was mined
+                at or after its expiry.
         """
         source_address = self._parse_hash_credential_source(source, request.methodDetails.chainId)
 
@@ -1834,6 +1853,10 @@ class ChargeIntent:
             validate_sender=self._validate_sender,
             push=True,
         )
+        # Presented after expiry, within the grace: only a transaction mined before the
+        # expiry pays this challenge.
+        if expires is not None and _challenge_expired(expires):
+            await self._assert_settled_before(client, receipt_data, expires)
 
         senders = {matched_log.sender for matched_log in matched_logs}
         payer = senders.pop() if len(senders) == 1 else None

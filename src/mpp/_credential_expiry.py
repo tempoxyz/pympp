@@ -24,6 +24,11 @@ EXPIRY_GRACE_KEY = "_mppx_expiry_grace"
 """Reserved opaque metadata key marking a challenge whose method accepts some of its
 credentials for a while after it expires (mppx). Bound by the challenge HMAC."""
 
+EXPIRY_GRACE_VERSION = "2"
+"""Expiry grace marker value this release issues. Earlier releases issued ``"1"`` and held only
+Zone withdrawal claims through the grace, so only ``"2"`` grants the grace to ``hash``
+credentials (mppx)."""
+
 GraceFn = Callable[[Credential], float]
 """Seconds after its challenge expires that a method still accepts a credential."""
 
@@ -32,7 +37,7 @@ def with_expiry_grace(meta: dict[str, str] | None, grace: bool) -> dict[str, str
     """``meta`` with the expiry grace marker when ``grace`` is true, else without any copy of it."""
     rest = {key: value for key, value in (meta or {}).items() if key != EXPIRY_GRACE_KEY}
     if grace:
-        return {**rest, EXPIRY_GRACE_KEY: "1"}
+        return {**rest, EXPIRY_GRACE_KEY: EXPIRY_GRACE_VERSION}
     if meta is None or EXPIRY_GRACE_KEY not in meta:
         return meta
     return rest or None
@@ -47,8 +52,8 @@ def issuance_meta(target: Any, meta: dict[str, str] | None) -> dict[str, str] | 
     return with_expiry_grace(meta, getattr(target, "_issue_expiry_grace", False) is True)
 
 
-def has_expiry_grace(challenge: Any) -> bool:
-    """Whether a challenge, or the echo a credential carries, has the expiry grace marker.
+def _expiry_grace(challenge: Any) -> object:
+    """The expiry grace marker's value on a challenge, or the echo a credential carries.
 
     Reads the opaque metadata the challenge HMAC covers: a dict on a challenge, its
     base64url encoding on an echo. Anything unreadable has no marker.
@@ -58,10 +63,23 @@ def has_expiry_grace(challenge: Any) -> bool:
         try:
             opaque = _b64_decode(opaque)
         except (ParseError, ValueError, TypeError):
-            return False
+            return None
     if not isinstance(opaque, dict):
-        return False
-    return cast("dict[str, object]", opaque).get(EXPIRY_GRACE_KEY) == "1"
+        return None
+    return cast("dict[str, object]", opaque).get(EXPIRY_GRACE_KEY)
+
+
+def has_expiry_grace(challenge: Any) -> bool:
+    """Whether a challenge, or the echo a credential carries, has the expiry grace marker
+    from this or an earlier release."""
+    return _expiry_grace(challenge) in ("1", EXPIRY_GRACE_VERSION)
+
+
+def has_hash_expiry_grace(challenge: Any) -> bool:
+    """Whether a challenge carries the expiry grace marker this release issues, which an
+    earlier release never did: only such a challenge gives a ``hash`` credential a grace
+    (mppx ``hasHashExpiryGrace``)."""
+    return _expiry_grace(challenge) == EXPIRY_GRACE_VERSION
 
 
 def grace_of(target: Any, credential: Credential) -> float:
