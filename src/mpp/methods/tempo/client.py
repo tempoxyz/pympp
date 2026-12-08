@@ -1101,10 +1101,12 @@ class TempoMethod:
                 raise ValueError("Push mode is not supported for a sponsored (feePayer) challenge.")
             return "pull"
         if self.mode is not None:
-            if self.mode not in supported:
-                raise ValueError(f"Challenge does not support {self.mode} mode.")
+            # The memo rule comes first, so an explicit push says why it is refused
+            # whatever the challenge's supportedModes list (as mppx).
             if server_memo and self.mode == "push":
                 raise ValueError("Push mode is not supported for a challenge with a memo.")
+            if self.mode not in supported:
+                raise ValueError(f"Challenge does not support {self.mode} mode.")
             return self.mode
         if server_memo and "pull" not in supported:
             raise ValueError("Challenge has a memo but does not support pull mode.")
