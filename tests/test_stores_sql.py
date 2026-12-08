@@ -188,6 +188,28 @@ class TestCompareAndSet:
         assert [await second.get(f"p{i}") for i in range(50)] == [str(i) for i in range(50)]
 
 
+class TestExpiringPut:
+    async def test_expires_and_a_later_put_replaces_the_expiry(
+        self, store: SQLStore, clock: Clock
+    ) -> None:
+        await store.put_until("k", "value", time.time() + 10)
+        await store.put_until("replaced", "first", time.time() + 10)
+        await store.put("replaced", "second")
+        assert await store.get("k") == "value"
+        assert await store.put_if_absent("k", "other") is False
+        clock.advance(11)
+        assert await store.get("k") is None
+        assert await store.get("replaced") == "second"
+        assert await store.put_if_absent("k", "other") is True
+        assert await store.get("k") == "other"
+
+    async def test_rejects_invalid_deadlines(self, store: SQLStore) -> None:
+        for deadline in (time.time() - 1, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="finite future"):
+                await store.put_until("k", "v", deadline)
+        assert await store.get("k") is None
+
+
 class TestExpiringClaim:
     async def test_refused_before_expiry_reused_after(self, store: SQLStore, clock: Clock) -> None:
         assert await store.put_if_absent_until("claim", "first", time.time() + 10) is True
