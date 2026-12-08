@@ -192,9 +192,20 @@ def _contains_extensions(actual: Any, expected: Mapping[str, Any]) -> bool:
         )
         if not _json_equal(extension.get("schema"), expected_extension["schema"]):
             return False
-        if not _json_equal(stripped, expected_extension["info"]):
+        if not _json_equal(
+            _canonical_digest(stripped), _canonical_digest(expected_extension["info"])
+        ):
             return False
     return True
+
+
+def _canonical_digest(info: Mapping[str, Any]) -> Mapping[str, Any]:
+    # Both forms of one digest bind the same body, so a payment signed against either
+    # verifies (the nonce keeps the signed bytes).
+    digest = info.get("digest")
+    if not isinstance(digest, str):
+        return info
+    return {**info, "digest": _body_digest.canonical(digest)}
 
 
 def is_x402_credential(credential: Credential) -> bool:

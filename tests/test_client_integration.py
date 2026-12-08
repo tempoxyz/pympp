@@ -261,17 +261,19 @@ class TestClientServerIntegration:
     async def test_e2e_charge_with_memo(
         self, rpc_url, funded_payer, funded_recipient, currency, chain_id
     ):
-        """Full roundtrip with server-specified memo."""
+        """Full roundtrip with server-specified memo (sponsored pull)."""
         memo = "0x" + "de" * 32
+        fee_payer_account = TempoAccount.from_key("0x" + os.urandom(32).hex())
+        _fund_account(rpc_url, fee_payer_account.address, currency)
 
-        intent = ChargeIntent(rpc_url=rpc_url)
+        intent = ChargeIntent(rpc_url=rpc_url, fee_payer=fee_payer_account)
         request_params = {
             "amount": "1000000",
             "currency": currency,
             "recipient": funded_recipient.address,
             "expires": (datetime.now(UTC) + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
             "methodDetails": {
-                "feePayer": False,
+                "feePayer": True,
                 "chainId": chain_id,
                 "memo": memo,
             },

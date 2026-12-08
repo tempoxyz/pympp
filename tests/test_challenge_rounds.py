@@ -72,6 +72,9 @@ def offer(
     )
 
 
+PUSHED_HASH = "0x" + "ab" * 32
+
+
 class Wallet:
     """The Tempo charge client method, recording every Challenge it signs.
 
@@ -90,7 +93,8 @@ class Wallet:
                 return await real.create_credential(params)
             return Credential(
                 challenge=params.challenge.to_echo(),
-                payload={"type": payload_type, "signature": "0x76f8"},
+                payload={"type": payload_type, "signature": "0x76f8"}
+                | ({"hash": PUSHED_HASH} if payload_type == "hash" else {}),
                 source=f"did:pkh:eip155:{CHAIN}:{ACCOUNT.address}",
             ).to_authorization()
 
@@ -275,10 +279,12 @@ async def test_refusal_offering_only_unpayable_challenges_is_final() -> None:
 async def test_pushed_payment_refused_is_not_paid_again() -> None:
     server = Server(lambda _, number: payment_required(offer(f"charge-{number}")))
 
-    response = await fetch(server, Wallet(payload_type="hash"))
-
     # The payment is on chain: a second credential for the same request could pay twice.
-    assert response.status_code == 402
+    with pytest.raises(PaymentOutcomeUnknownError) as raised:
+        await fetch(server, Wallet(payload_type="hash"))
+
+    assert raised.value.challenge.id == "charge-1"
+    assert raised.value.transaction_hash == PUSHED_HASH
     assert server.paid_ids == ["charge-1"]
 
 
@@ -578,9 +584,11 @@ async def test_mcp_error_without_challenges_after_payment_is_not_paid_again() ->
 async def test_mcp_pushed_payment_refused_is_not_paid_again() -> None:
     server = McpServer(lambda _, number: _mcp_error(offer(f"charge-{number}")))
 
-    with pytest.raises(PaymentOutcomeUnknownError):
+    with pytest.raises(PaymentOutcomeUnknownError) as raised:
         await _mcp_client(server, Wallet(payload_type="hash")).call_tool("premium", {})
 
+    assert raised.value.transaction_hash == PUSHED_HASH
+    assert raised.value.credential is not None
     assert server.paid_ids == ["charge-1"]
 
 
