@@ -15,6 +15,7 @@ from mpp.methods import CanOfferFn, Method, PaymentSuccessHandler
 
 if TYPE_CHECKING:
     from mpp import Challenge, Credential, Receipt
+    from mpp.server._payment_replay import RecoverFn
     from mpp.server.http import Request, Response
     from mpp.store import Store
     from mpp.x402._server import X402Intent
@@ -168,6 +169,13 @@ class ServerMethod:
     # Internal: whether the challenges this method issues carry the expiry grace marker,
     # without which ``_credential_grace`` gives none.
     _issue_expiry_grace: bool = False
+    # Internal: looks up the Receipt of a payment this method already settled through a route
+    # for the same Credential and request (see ``mpp.server._payment_replay``), so a Credential
+    # sent again after a lost response recovers it once instead of settling again.
+    _recover: RecoverFn | None = None
+    # Internal: sees the final Receipt of a payment `settle` broadcast (the validation's payer
+    # merged), such as to keep it for `_recover`.
+    _on_settled: Callable[[VerifyContext, Receipt], Awaitable[None]] | None = None
     credential_options: tuple[str, ...] = ()
     needs_request_body: bool = False
     respond: RespondFn | None = None
@@ -244,4 +252,7 @@ class ServerMethod:
         receipt = await self.broadcast(context)
         if validation is not None and validation.payer is not None and receipt.payer is None:
             receipt = replace(receipt, payer=validation.payer)
-        return receipt_with_valid_method(receipt, context.challenge.method), validation
+        receipt = receipt_with_valid_method(receipt, context.challenge.method)
+        if self._on_settled is not None:
+            await self._on_settled(context, receipt)
+        return receipt, validation

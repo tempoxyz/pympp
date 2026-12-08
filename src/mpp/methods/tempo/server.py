@@ -21,12 +21,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from pydantic import ValidationError
+
 from mpp._defaults import DEFAULT_CONFIRMATION_TIMEOUT, DEFAULT_TIMEOUT
+from mpp.methods.tempo import _settled
 from mpp.methods.tempo._fee_payer import resolve_fee_payer
 from mpp.methods.tempo.client import _CHAIN_ID_UNSET, _tempo_method
 from mpp.methods.tempo.intents import ChargeIntent, ValidateSender
 from mpp.methods.tempo.schemas import charge as definition
 from mpp.methods.tempo.session.server._session import session
+from mpp.server import _payment_replay
 from mpp.server.method import RequestContext, ServerMethod, ValidateContext, VerifyContext
 
 if TYPE_CHECKING:
@@ -40,6 +44,7 @@ if TYPE_CHECKING:
     from mpp.methods.tempo.remote_fee_payer import RemoteFeePayer
     from mpp.methods.tempo.schemas import ChargeMode
     from mpp.methods.tempo.sponsor_budget import SponsorBudget
+    from mpp.server.http import Request
     from mpp.store import Store
 
 __all__ = ["charge", "session"]
@@ -224,6 +229,29 @@ def charge(
     async def broadcast(context: VerifyContext) -> Receipt:
         return await verifier.broadcast(credential(context), context.challenge.request)
 
+    async def on_settled(context: VerifyContext, receipt: Receipt) -> None:
+        # Kept so the same Credential sent again for the same request (such as after a lost
+        # response) recovers this Receipt once, with the payer its validation named. Proofs
+        # stay single use; the relay settles itself.
+        payload: Any = context.credential.payload
+        if not isinstance(payload, dict):
+            payload = payload.model_dump()
+        settling = replace(context.credential, payload=payload)
+        if (
+            context.input is not None
+            and settling.payload.get("type") != "proof"
+            and _payment_replay.applies(context.input, settling.challenge)
+        ):
+            await _settled.save(intent._store, context.input, settling, receipt)
+
+    async def recover(request: Request, value: Credential, take: bool) -> Receipt | None:
+        try:
+            payload = definition.parse_payload(value.payload)
+        except ValidationError:
+            return None
+        settled = replace(value, payload=payload.model_dump())
+        return await _settled.take(intent._store, request, settled, take=take)
+
     return [
         ServerMethod(
             method=definition,
@@ -238,6 +266,8 @@ def charge(
             _has_store=lambda: relay is not None or intent._store is not None,
             _credential_grace=intent._credential_grace,
             _issue_expiry_grace=intent._issue_expiry_grace,
+            _recover=recover if relay is None else None,
+            _on_settled=on_settled if relay is None else None,
         )
         for accepted in config.currencies
     ]
