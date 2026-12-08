@@ -323,7 +323,9 @@ async def _verify_or_challenge(
                 realm=realm,
                 resource_url=x402_input.resource_url,
                 http_method=x402_input.http_method,
-                digest=_body_digest.compute(body) if body is not None else None,
+                digest=_body_digest.canonical(_body_digest.compute(body))
+                if body is not None
+                else None,
                 meta=meta,
             )
         except PaymentError as error:
@@ -605,8 +607,7 @@ def _create_challenge(
         reject_fixed_attribution_memos(request)
         _assert_sponsored_challenge_lifetime(request, expires)
 
-    # Issued colonless, as released servers do: released clients key a Zone withdrawal on the
-    # digest string, so a new form would make their retry withdraw again. verify accepts both.
+    # Issued in the RFC 9530 byte-sequence form, as mppx does; verify accepts both forms.
     digest = _body_digest.compute(body) if body is not None else None
     if method == "tempo" and intent_name == "charge":
         _refuse_unpayable_server_memo(request, digest)

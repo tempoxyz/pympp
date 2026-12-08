@@ -112,12 +112,12 @@ def compute(body: str | bytes | dict[str, Any]) -> str:
         body: The request body as a string, bytes, or dict (JSON-serialized).
 
     Returns:
-        Digest in the colonless form ``sha-256=<base64>``, as released servers issue it:
-        released clients key a Zone withdrawal on the digest string, so a new spelling would
-        make their retry withdraw again. :func:`verify` also accepts the RFC 9530
-        byte-sequence form ``sha-256=:<base64>:`` that mppx issues.
+        Digest in the RFC 9530 byte-sequence form ``sha-256=:<base64>:``, as mppx issues
+        it. :func:`verify` also accepts the colonless ``sha-256=<base64>`` form earlier
+        releases issued, and :func:`canonical` spells either form colonless.
     """
-    return _encode(_serialize(body))
+    encoded = _encode(_serialize(body)).removeprefix("sha-256=")
+    return f"sha-256=:{encoded}:"
 
 
 def canonical(digest: str) -> str:
