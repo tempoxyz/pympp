@@ -804,8 +804,8 @@ class TestTempoMethod:
         assert await_args.kwargs["memo"] == "0x" + "11" * 32
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("legacy_memo", ["", "0x" + "ab" * 32])
-    async def test_create_credential_uses_attribution_memo(self, legacy_memo: str) -> None:
+    async def test_create_credential_uses_server_memo_when_valid(self) -> None:
+        server_memo = "0x" + "ab" * 32
         account = TempoAccount.from_key(TEST_PRIVATE_KEY)
         method = _tempo_method(account=account, client_id="client-app")
         challenge = Challenge(
@@ -817,7 +817,42 @@ class TestTempoMethod:
                 "amount": "1000",
                 "currency": "0x20c0000000000000000000000000000000000000",
                 "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
-                "methodDetails": {"memo": legacy_memo},
+                "methodDetails": {"memo": server_memo},
+            },
+        )
+
+        with (
+            patch(
+                "mpp.methods.tempo.client.encode_attribution",
+                return_value="0x" + "22" * 32,
+            ) as encode_mock,
+            patch.object(
+                method,
+                "_build_tempo_transfer",
+                AsyncMock(return_value=("0xdeadbeef", 4217)),
+            ) as build_mock,
+        ):
+            await method.create_credential(challenge)
+
+        encode_mock.assert_not_called()
+        await_args = build_mock.await_args
+        assert await_args is not None
+        assert await_args.kwargs["memo"] == server_memo
+
+    @pytest.mark.asyncio
+    async def test_create_credential_falls_back_to_attribution_for_empty_memo(self) -> None:
+        account = TempoAccount.from_key(TEST_PRIVATE_KEY)
+        method = _tempo_method(account=account, client_id="client-app")
+        challenge = Challenge(
+            id="challenge-123",
+            method="tempo",
+            intent="charge",
+            realm="api.example.com",
+            request={
+                "amount": "1000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+                "methodDetails": {"memo": ""},
             },
         )
 
@@ -997,7 +1032,9 @@ class TestExpiringNonce:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("fixed_memo", [None, "0x" + "dd" * 32])
-    async def test_split_client_binds_each_unfixed_leg(self, fixed_memo: str | None) -> None:
+    async def test_split_client_uses_plain_transfer_when_split_has_no_memo(
+        self, fixed_memo: str | None
+    ) -> None:
         method = _tempo_method(
             account=TempoAccount.from_key(TEST_PRIVATE_KEY),
             chain_id=CHAIN_ID,
@@ -1016,10 +1053,96 @@ class TestExpiringNonce:
         calls = _decode_signed_charge(credential.payload["signature"])[4]
         bound = encode_attribution(challenge_id=challenge.id, server_id=challenge.realm)
         assert len(calls) == 2
-        for call, expected in zip(calls, [bound, fixed_memo or bound], strict=True):
-            data = call[2].hex()
-            assert data.startswith(TRANSFER_WITH_MEMO_SELECTOR)
-            assert data[-64:] == expected.removeprefix("0x")
+        primary_data = calls[0][2].hex()
+        assert primary_data.startswith(TRANSFER_WITH_MEMO_SELECTOR)
+        assert primary_data[-64:] == bound.removeprefix("0x")
+        split_data = calls[1][2].hex()
+        if fixed_memo is None:
+            assert split_data.startswith("a9059cbb")
+        else:
+            assert split_data.startswith(TRANSFER_WITH_MEMO_SELECTOR)
+            assert split_data[-64:] == fixed_memo.removeprefix("0x")
+
+    @pytest.mark.asyncio
+    async def test_splits_with_server_memo(self) -> None:
+        server_memo = "0x" + "00" * 28 + "deadbeef"
+        split_memo = "0x" + "00" * 29 + "c0ffee"
+        method = _tempo_method(
+            account=TempoAccount.from_key(TEST_PRIVATE_KEY),
+            chain_id=CHAIN_ID,
+            rpc_url="https://rpc.test",
+        )
+        challenge = self._challenge("split-server-memo", fee_payer=False)
+        challenge.request["methodDetails"]["memo"] = server_memo
+        challenge.request["methodDetails"]["splits"] = [
+            {"amount": "300", "recipient": "0x" + "11" * 20},
+            {"amount": "100", "recipient": "0x" + "22" * 20, "memo": split_memo},
+        ]
+        with (
+            patch("mpp.methods.tempo.client._rpc_call", side_effect=self._fake_rpc([])),
+            patch("mpp.methods.tempo.client.estimate_gas", AsyncMock(return_value=100000)),
+        ):
+            credential = await method.create_credential(challenge)
+        calls = _decode_signed_charge(credential.payload["signature"])[4]
+        assert len(calls) == 3
+        assert calls[0][2].hex().startswith(TRANSFER_WITH_MEMO_SELECTOR)
+        assert calls[0][2].hex()[-64:] == server_memo.removeprefix("0x")
+        assert calls[1][2].hex().startswith("a9059cbb")
+        assert calls[2][2].hex().startswith(TRANSFER_WITH_MEMO_SELECTOR)
+        assert calls[2][2].hex()[-64:] == split_memo.removeprefix("0x")
+
+    @pytest.mark.asyncio
+    async def test_server_memo_validate_requires_fee_payer_without_digest(self) -> None:
+        from mpp import Credential
+        from mpp.errors import CredentialReplayedError
+        from mpp.methods.tempo.intents import ChargeIntent
+
+        server_memo = "0x" + "ab" * 32
+        method = _tempo_method(
+            account=TempoAccount.from_key(TEST_PRIVATE_KEY),
+            chain_id=CHAIN_ID,
+            rpc_url="https://rpc.test",
+        )
+        fee_payer = TempoAccount.from_key("0x" + "33" * 32)
+        expires = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
+        challenge = self._challenge("server-memo-sponsored", fee_payer=True, expires=expires)
+        challenge.request["methodDetails"]["memo"] = server_memo
+        with (
+            patch("mpp.methods.tempo.client._rpc_call", side_effect=self._fake_rpc([])),
+            patch("mpp.methods.tempo.client.estimate_gas", AsyncMock(return_value=100000)),
+        ):
+            credential = await method.create_credential(challenge)
+
+        sponsored_intent = ChargeIntent(rpc_url="https://rpc.test", fee_payer=fee_payer)
+        validation = await sponsored_intent.validate(credential, challenge.request)
+        assert validation.details["mode"] == "pull"
+
+        # With a body digest, a bound attribution memo is still required.
+        from dataclasses import replace
+
+        digest_challenge = replace(
+            credential.challenge,
+            digest="sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:",
+        )
+        digest_cred = Credential(
+            challenge=digest_challenge, payload=credential.payload, source=credential.source
+        )
+        with pytest.raises(CredentialReplayedError, match="memo is not bound"):
+            await sponsored_intent.validate(digest_cred, challenge.request)
+
+        # Unsponsored pull with a server memo still requires a bound attribution memo.
+        unsponsored_challenge = self._challenge(
+            "server-memo-unsponsored", fee_payer=False, expires=expires
+        )
+        unsponsored_challenge.request["methodDetails"]["memo"] = server_memo
+        with (
+            patch("mpp.methods.tempo.client._rpc_call", side_effect=self._fake_rpc([])),
+            patch("mpp.methods.tempo.client.estimate_gas", AsyncMock(return_value=100000)),
+        ):
+            unsponsored_cred = await method.create_credential(unsponsored_challenge)
+        unsponsored_intent = ChargeIntent(rpc_url="https://rpc.test")
+        with pytest.raises(CredentialReplayedError, match="memo is not bound"):
+            await unsponsored_intent.validate(unsponsored_cred, unsponsored_challenge.request)
 
     @pytest.mark.asyncio
     async def test_client_rejects_fixed_attribution_before_payment(self):
@@ -7952,7 +8075,7 @@ class TestSplitLogMemoStrictness:
             ),
             self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.SPLIT_RECIPIENT, 300000, bound),
         ]
-        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+        with pytest.raises(VerificationError, match="memo is not bound to this challenge"):
             self._push(logs)
 
     @pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
@@ -7990,7 +8113,7 @@ class TestSplitLogMemoStrictness:
             self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, 700000, bound),
             self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.SPLIT_RECIPIENT, 300000, other),
         ]
-        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+        with pytest.raises(VerificationError, match="memo is not bound to this challenge"):
             self._push(logs)
 
     def test_push_rejects_plain_split_when_batch_pays_another_realm(self) -> None:
@@ -8017,7 +8140,7 @@ class TestSplitLogMemoStrictness:
             self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, 700000, bound),
         ]
         matches = self._push(logs, request)
-        assert sorted(m.memo for m in matches) == sorted([bound, fixed])
+        assert sorted(m.memo or "" for m in matches) == sorted([bound, fixed])
 
     def test_push_checks_sender_of_one_plain_split_only(self) -> None:
         bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")

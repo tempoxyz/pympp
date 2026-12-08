@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import re
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar, cast
 
 import rfc8785
 
@@ -16,14 +17,17 @@ from mpp import (
     Credential,
     Receipt,
     _body_digest,
+    _challenge_input,
+    _challenge_mac,
     _constant_time_equal,
     _credential_expiry,
-    generate_challenge_id,
 )
+from mpp._canonical import canonical_b64url
 from mpp._parsing import (
     MAX_AUTHORIZATION_SIZE,
     ParseError,
     _b64_decode,
+    count_payment_credentials,
     is_valid_payment_method_id,
     with_received_credential_header,
 )
@@ -32,6 +36,7 @@ from mpp._typing import is_dict, is_list
 from mpp._units import transform_units
 from mpp._validation import Validation
 from mpp.errors import (
+    CredentialReplayedError,
     InternalPaymentError,
     InvalidChallengeError,
     InvalidPayloadError,
@@ -39,6 +44,7 @@ from mpp.errors import (
     PaymentError,
     PaymentExpiredError,
     PaymentOutcomeUnknownError,
+    VerificationError,
     VerificationFailedError,
 )
 from mpp.events import CHALLENGE_CREATED, PAYMENT_FAILED, PAYMENT_SUCCESS, EventDispatcher
@@ -75,13 +81,34 @@ async def _settle(intent: Any, credential: Credential, request: dict[str, Any]) 
     )
 
 
+async def _recover_settled(intent: Any, credential: Credential, *, take: bool) -> Receipt | None:
+    """The Receipt a route intent recovers for an already settled ``credential``, if any.
+
+    Only route intents that can recover a payment (``recover_settled``) ever return one.
+    """
+    recover = getattr(intent, "recover_settled", None)
+    if recover is None:
+        return None
+    return await recover(credential, take=take)
+
+
+async def _recover_expired(
+    intent: Any, credential: Credential, request: dict[str, Any]
+) -> Receipt | None:
+    """Recover an expired Challenge's settled payment once its payload and payment check pass."""
+    recover = getattr(intent, "recover_expired", None)
+    if recover is None:
+        return None
+    return await recover(credential, request)
+
+
 async def verify_or_challenge(
     *,
     authorization: str | None,
     intent: Intent,
     request: dict[str, Any],
     realm: str,
-    secret_key: str,
+    secret_key: str | Sequence[str],
     method: str | None = None,
     description: str | None = None,
     meta: dict[str, str] | None = None,
@@ -95,7 +122,10 @@ async def verify_or_challenge(
 ) -> Challenge | tuple[Credential, Receipt]:
     """Verify a payment credential or generate a new challenge.
 
-    Set ``unique_challenges=False`` only for a verifier-first rolling upgrade.
+    Set ``unique_challenges=False`` only for a verifier-first rolling upgrade. Tempo charge
+    then accepts only pull (transaction) credentials, so set its ``supported_modes`` to
+    ``["pull"]``. A zero-amount Tempo charge accepts only proof credentials, so it needs
+    ``unique_challenges=True``.
 
     This is the core server-side function for handling payment authentication.
     It checks for an Authorization header, verifies the credential if present,
@@ -114,7 +144,9 @@ async def verify_or_challenge(
         realm: The realm for the WWW-Authenticate header.
         secret_key: Server secret for HMAC-bound challenge IDs. Required.
             Enables stateless challenge verification by computing challenge IDs
-            as HMAC-SHA256 over the challenge parameters.
+            as HMAC-SHA256 over the challenge parameters. A sequence
+            ``[current, *previous]`` rotates the secret: challenges are issued with the
+            first and verified with any, as in mppx.
         method: The payment method name (defaults to "tempo").
         description: Optional human-readable description for newly issued challenges.
         meta: Optional opaque challenge metadata.
@@ -166,6 +198,71 @@ async def verify_or_challenge(
             headers={"Payment-Receipt": receipt.to_payment_receipt()},
         )
     """
+    return await _verify_or_challenge(
+        authorization=authorization,
+        intent=intent,
+        request=request,
+        realm=realm,
+        secret_key=secret_key,
+        method=method,
+        description=description,
+        meta=meta,
+        expires=expires,
+        body=body,
+        events=events,
+        header=header,
+        unique_challenges=unique_challenges,
+        x402=x402,
+        stable_binding=stable_binding,
+    )
+
+
+_E = TypeVar("_E", bound=BaseException)
+
+
+def _without_tracebacks(error: _E) -> _E:
+    """Drop the tracebacks of an error and the errors it chains, and return it.
+
+    A traceback holds the frames that raised it, including the verifier's, which hold the
+    request body and the list the error is recorded in. Kept past the request, that cycle
+    would hold the body until the cyclic garbage collector runs.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current.__traceback__ = None
+        current = current.__cause__ or current.__context__
+    return error
+
+
+async def _verify_or_challenge(
+    *,
+    authorization: str | None,
+    intent: Intent,
+    request: dict[str, Any],
+    realm: str,
+    secret_key: str | Sequence[str],
+    method: str | None = None,
+    description: str | None = None,
+    meta: dict[str, str] | None = None,
+    expires: str | None = None,
+    body: str | bytes | dict[str, Any] | None = None,
+    events: EventDispatcher | None = None,
+    header: str | None = None,
+    unique_challenges: bool = True,
+    x402: X402Input | None = None,
+    stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    rejections: list[Exception] | None = None,
+    http_body: bytes | None = None,
+) -> Challenge | tuple[Credential, Receipt]:
+    """:func:`verify_or_challenge`, recording in ``rejections`` why a credential was
+    rejected when a fresh Challenge answers it, so a route can name that problem type.
+
+    ``http_body`` is the HTTP request's own body, when read: a route that binds no ``body``
+    checks a credential's digest against it, as mppx does."""
+    secret_keys = _secret_keys(secret_key)
+    secret_key = secret_keys[0]
     method_name = method or "tempo"
     # The x402 path builds its Credential from this name rather than parsing one, so check
     # it here: a name the grammar rejects would only fail once the payment had settled.
@@ -218,6 +315,8 @@ async def verify_or_challenge(
         # typed reason for why the submitted credential was rejected.
         challenge = await new_challenge()
         await emit_failure(error, challenge, credential)
+        if rejections is not None:
+            rejections.append(_without_tracebacks(error))
         return challenge
 
     async def emit_failure(
@@ -250,7 +349,9 @@ async def verify_or_challenge(
                 realm=realm,
                 resource_url=x402_input.resource_url,
                 http_method=x402_input.http_method,
-                digest=_body_digest.compute(body) if body is not None else None,
+                digest=_body_digest.canonical(_body_digest.compute(body))
+                if body is not None
+                else None,
                 meta=meta,
             )
         except PaymentError as error:
@@ -321,7 +422,7 @@ async def verify_or_challenge(
     # echoed parameters and compare to the credential's challenge ID.
     echo = credential.challenge
     try:
-        echo_request, echo_opaque = _authenticate_echo(credential, secret_key=secret_key)
+        echo_request, echo_opaque = _authenticate_echo(credential, secret_key=secret_keys)
     except (MalformedCredentialError, InvalidChallengeError) as error:
         return await fail(error, credential)
 
@@ -348,7 +449,7 @@ async def verify_or_challenge(
             credential,
         )
 
-    if digest_error := _body_digest_error(echo.digest, body):
+    if digest_error := _body_digest_error(echo.digest, body, http_body):
         return await fail(InvalidChallengeError(echo.id, digest_error), credential)
 
     # Enforce challenge expiry — fail closed.  Credentials without an
@@ -364,14 +465,50 @@ async def verify_or_challenge(
         # it to an aware "now" raises TypeError. Reject it like any other
         # unparseable value so the route still fails closed.
         return await fail(InvalidChallengeError(echo.id, "invalid expires"), credential)
+    expired: PaymentExpiredError | None = None
     if _credential_expiry.is_expired(
         expires_dt, datetime.now(UTC), _credential_expiry.grace_of(intent, credential)
     ):
-        return await fail(PaymentExpiredError(echo.expires), credential)
+        expired = PaymentExpiredError(echo.expires)
+        # Unless this same Credential already paid for this request (such as when its
+        # response was lost): then it is recovered after the payment check.
+        if await _recover_settled(intent, credential, take=False) is None:
+            return await fail(expired, credential)
 
     submitted_challenge = _challenge_from_echo(echo, echo_request, echo_opaque)
+    # Set when the request recovers a payment that already settled: no new payment happened.
+    recovered = False
     try:
-        receipt = await _settle(intent, credential, request)
+        if expired is not None:
+            recovered_receipt = await _recover_expired(intent, credential, request)
+            if recovered_receipt is None:
+                return await fail(expired, credential)
+            receipt, recovered = recovered_receipt, True
+        else:
+            try:
+                receipt = await _settle(intent, credential, request)
+            except VerificationError as error:
+                # A duplicate of a Credential whose payment already settled for this request
+                # gets that payment's Receipt once instead, also when its Challenge expired
+                # while it was being verified (a method may report that expiry as a plain
+                # verification error).
+                if not isinstance(error, CredentialReplayedError) and not (
+                    _credential_expiry.is_expired(
+                        expires_dt,
+                        datetime.now(UTC),
+                        _credential_expiry.grace_of(intent, credential),
+                    )
+                ):
+                    raise
+                settled = await _recover_settled(intent, credential, take=True)
+                if settled is None:
+                    raise
+                receipt, recovered = settled, True
+            except PaymentExpiredError:
+                settled = await _recover_settled(intent, credential, take=True)
+                if settled is None:
+                    raise
+                receipt, recovered = settled, True
     except (InternalPaymentError, PaymentOutcomeUnknownError) as error:
         # The payment may have landed; a retryable 402 would invite a second one.
         await emit_failure(error, submitted_challenge, credential)
@@ -382,7 +519,10 @@ async def verify_or_challenge(
         if error.status != 403:
             error.retry_challenge = (
                 await new_challenge()
-                if isinstance(error, (InvalidPayloadError, PaymentExpiredError))
+                # A spent challenge cannot be paid again: issue a fresh one.
+                if isinstance(
+                    error, (InvalidPayloadError, PaymentExpiredError, CredentialReplayedError)
+                )
                 else submitted_challenge
             )
         await emit_failure(error, submitted_challenge, credential)
@@ -391,7 +531,7 @@ async def verify_or_challenge(
         await emit_failure(error, submitted_challenge, credential)
         raise
 
-    if events is not None:
+    if events is not None and not recovered:
         await events.emit(
             PAYMENT_SUCCESS,
             {
@@ -423,10 +563,32 @@ def _requests_match(
         return False
 
 
+def _secret_keys(secret_key: str | Sequence[str]) -> tuple[str, ...]:
+    """The challenge-binding secrets, current first.
+
+    Refuses an empty sequence, a mapping, and any key that is blank or can't be encoded as
+    UTF-8: a blank key would let anyone mint challenge IDs the server accepts.
+    """
+    if isinstance(secret_key, str):
+        keys: tuple[object, ...] = (secret_key,)
+    elif isinstance(secret_key, Sequence) and not isinstance(secret_key, (bytes, bytearray)):
+        keys = tuple(cast("Sequence[object]", secret_key))
+    else:
+        keys = ()
+    if not keys or any(not isinstance(key, str) or not key.strip() for key in keys):
+        raise ValueError("secret_key must be a non-empty string or sequence of non-empty strings")
+    for key in keys:
+        try:
+            cast("str", key).encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError("secret_key must be encodable as UTF-8") from error
+    return cast("tuple[str, ...]", keys)
+
+
 def _authenticate_echo(
     credential: Credential,
     *,
-    secret_key: str,
+    secret_key: str | Sequence[str],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Authenticate a credential's echoed challenge against the server secret.
 
@@ -450,21 +612,26 @@ def _authenticate_echo(
         raise MalformedCredentialError(str(error)) from error
 
     try:
-        expected_id = generate_challenge_id(
-            secret_key=secret_key,
+        hmac_input = _challenge_input(
             realm=echo.realm,
             method=echo.method,
             intent=echo.intent,
             request=echo_request,
             expires=echo.expires,
             digest=echo.digest,
-            opaque=echo_opaque,
+            opaque_b64=canonical_b64url(echo_opaque) if echo_opaque is not None else "",
             header=echo.header,
         )
     except (rfc8785.CanonicalizationError, RecursionError) as error:
         # json.loads accepts deeper nesting than rfc8785.dumps can recurse into.
         raise MalformedCredentialError("Challenge contains non-canonical JSON") from error
-    if not _constant_time_equal(echo.id, expected_id):
+
+    matched = False
+    # Every key is tried, so the comparison time doesn't reveal which one matched.
+    for key in _secret_keys(secret_key):
+        expected_id = _challenge_mac(key.encode("utf-8"), hmac_input)
+        matched = _constant_time_equal(echo.id, expected_id) or matched
+    if not matched:
         raise InvalidChallengeError(echo.id, "challenge was not issued by this server")
     return echo_request, echo_opaque
 
@@ -502,11 +669,14 @@ def _create_challenge(
         reject_fixed_attribution_memos(request)
         _assert_sponsored_challenge_lifetime(request, expires)
 
+    # Issued in the RFC 9530 byte-sequence form, as mppx does; verify accepts both forms.
     digest = _body_digest.compute(body) if body is not None else None
+    if method == "tempo" and intent_name == "charge":
+        _refuse_unpayable_server_memo(request, digest)
     if meta is not None and "_mpp_nonce" in meta:
         raise ValueError("_mpp_nonce is reserved for challenge issuance")
     issued_meta = (
-        {**(meta or {}), "_mpp_nonce": secrets.token_hex(32)} if unique_challenges else meta
+        {**(meta or {}), "_mpp_nonce": _new_challenge_nonce()} if unique_challenges else meta
     )
 
     return Challenge.create(
@@ -559,6 +729,52 @@ def _offer_pull_for_server_memo(request: Mapping[str, Any]) -> Mapping[str, Any]
     return {**request, "methodDetails": {**details, "supportedModes": offered}}
 
 
+_SERVER_MEMO_HEX = re.compile(r"(?:0x|0X)?[0-9a-fA-F]{64}")
+
+
+def _refuse_unpayable_server_memo(request: Mapping[str, Any], digest: str | None) -> None:
+    """Refuse to issue a non-zero charge with ``methodDetails.memo`` clients can't pay.
+
+    Clients (mppx's and this SDK's) pay a server memo on the primary transfer in
+    place of the Challenge's attribution memo. Verification follows the mppx
+    server, which needs that attribution memo on every pull transaction except
+    one the server co-signs for a Challenge without a body digest, so any other
+    server-memo charge would refuse every Credential a stock client sends. The
+    memo must also be 32 bytes of hex outside the MPP attribution format. (The
+    mppx server issues no server memos.)
+
+    Raises:
+        ValueError: If the request sets a memo the client's payment would not verify with.
+    """
+    from mpp.methods.tempo._attribution import is_mpp_memo
+
+    details = request.get("methodDetails")
+    if not is_dict(details) or details.get("memo") is None:
+        return
+    try:
+        if int(request.get("amount", 0)) <= 0:
+            return
+    except (TypeError, ValueError):
+        return
+    memo = details.get("memo")
+    if not isinstance(memo, str) or not _SERVER_MEMO_HEX.fullmatch(memo):
+        raise ValueError("methodDetails.memo must be 32 bytes of hex")
+    if is_mpp_memo("0x" + memo[-64:].lower()):
+        raise ValueError("methodDetails.memo cannot use the MPP attribution memo format")
+    if details.get("feePayer") is not True:
+        raise ValueError(
+            "A Tempo charge with methodDetails.memo must set methodDetails.feePayer: true: "
+            "clients pay the memo in place of the Challenge's attribution memo, which an "
+            "unsponsored transaction needs"
+        )
+    if digest is not None:
+        raise ValueError(
+            "A Tempo charge with methodDetails.memo cannot be bound to a request body: "
+            "clients pay the memo in place of the Challenge's attribution memo, which a "
+            "body-bound transaction needs"
+        )
+
+
 def _assert_sponsored_challenge_lifetime(request: dict[str, Any], expires: str) -> None:
     """Refuse to issue a sponsored Tempo charge that expires too soon to cosign.
 
@@ -594,13 +810,28 @@ def _assert_sponsored_challenge_lifetime(request: dict[str, Any], expires: str) 
         )
 
 
+def _new_challenge_nonce() -> str:
+    """16 random bytes, base64url without padding: the per-issuance nonce (mppx)."""
+    return base64.urlsafe_b64encode(secrets.token_bytes(16)).rstrip(b"=").decode("ascii")
+
+
 def _body_digest_error(
     digest: str | None,
     body: str | bytes | dict[str, Any] | None,
+    http_body: bytes | None = None,
 ) -> str | None:
+    """Why a credential's echoed digest doesn't bind the route's body, or None when it does.
+
+    A route that binds no ``body`` still checks a digest the credential carries against the
+    HTTP request's own body (``http_body``), as mppx does; without one it can't, so it rejects.
+    """
     if body is None:
-        if digest is not None:
+        if digest is None:
+            return None
+        if http_body is None:
             return "body digest present but request body was not provided"
+        if not _body_digest.verify(digest, http_body):
+            return "request body does not match the challenge digest"
         return None
     if not digest:
         return "missing body digest"
@@ -639,16 +870,83 @@ def _extract_payment_scheme(header: str) -> str | None:
     """Extract the Payment scheme from an Authorization header.
 
     Supports comma-separated multiple schemes per RFC 9110.
-    Returns the full ``Payment ...`` string, or None if not found.
+    Returns the first full ``Payment ...`` string, or None if not found.
     Headers longer than 64 KiB are rejected before splitting.
     """
     if len(header) > MAX_AUTHORIZATION_SIZE:
         return None
-    for scheme in header.split(","):
-        scheme = scheme.strip()
-        if scheme.lower().startswith("payment "):
-            return scheme
-    return None
+    if not _has_payment_name(header):
+        return None
+    if '"' not in header:
+        # No quoted strings, so every comma separates members: find the first Payment member
+        # with plain splits and keep the quote-aware regex for values that need it.
+        for member in header.split(","):
+            if _PAYMENT_MEMBER_START_RE.match(member):
+                return member.strip()
+        return None
+    match = _FIRST_PAYMENT_MEMBER_RE.match(header)
+    return match.group(1).strip() if match else None
+
+
+# The scheme name, case-insensitively. Spelled out rather than with re.IGNORECASE, which makes
+# every other character class in the pattern case-fold each character it reads.
+_PAYMENT = "".join(f"[{c.upper()}{c}]" for c in "payment")
+
+
+# Characters of a field value lowercased at a time while looking for the scheme name.
+_NAME_SCAN_CHUNK = 4096
+
+
+def _has_payment_name(value: str) -> bool:
+    """Whether the scheme name appears anywhere in a field value, case-insensitively.
+
+    Lowercases and searches the value a chunk at a time, each one linear C-level pass, and
+    stops at the first chunk holding the name, so a long suffix after it is never
+    case-converted. An unanchored case-insensitive regex search costs several times more on
+    long values that repeat the name's first letters without it (such as
+    ``Bearer paymenXpaymenX...``). Chunks overlap by one character less than the name, so a
+    name across a chunk boundary is still found.
+    """
+    step = _NAME_SCAN_CHUNK - (len("payment") - 1)
+    for start in range(0, max(len(value) - len("payment") + 1, 1), step):
+        if "payment" in value[start : start + _NAME_SCAN_CHUNK].lower():
+            return True
+    return False
+
+
+# A complete quoted string; a backslash escapes the next character.
+_QUOTED = r'"[^"\\]*+(?:\\[\s\S][^"\\]*+)*+"'
+# The first ``Payment <token>`` member (group 1) of a comma-joined credential field value, read
+# member by member from the start, as mppx's ``Credential.paymentSchemes`` reads them: commas
+# inside quoted strings (another scheme's auth-params) don't separate members, an auth-param
+# named Payment (``Payment = x``) is not one, and a member an unterminated quoted string
+# leaves open is unfinished, so neither it nor anything after it is read. Every repeat is
+# possessive, so the engine reads each character a bounded number of times, in one C-level
+# pass with no Python work per quoted string, and it stops at the first Payment member.
+# The start of a ``Payment <token>`` member, as the regex below reads it.
+_PAYMENT_MEMBER_START_RE = re.compile(rf"\s*+{_PAYMENT}\s++[^\s=,]")
+_FIRST_PAYMENT_MEMBER_RE = re.compile(
+    rf'(?:(?!\s*+{_PAYMENT}\s++[^\s=,])(?:[^",]++|{_QUOTED})*+,)*+'
+    rf'\s*+({_PAYMENT}\s++(?=[^\s=,])(?:[^",]++|{_QUOTED})*+)(?=,|\Z)'
+)
+
+
+def _payment_credential_count(headers: Any) -> int:  # pyright: ignore[reportUnusedFunction]
+    """Count the Payment credentials across ``Authorization`` and ``Payment-Authorization``.
+
+    Commas inside quoted strings (another scheme's auth-params) don't separate credentials,
+    an auth-param named ``Payment`` is not a credential, and an oversized field is not
+    counted, as in mppx.
+    """
+    values = [
+        value
+        for name in ("Authorization", "Payment-Authorization")
+        if isinstance(value := headers.get(name), str) and len(value) <= MAX_AUTHORIZATION_SIZE
+    ]
+    # Most requests carry no Payment scheme at all: skip the split.
+    if not any(_has_payment_name(value) for value in values):
+        return 0
+    return sum(count_payment_credentials(value) for value in values)
 
 
 def _application_meta(meta: dict[str, str] | None) -> dict[str, str] | None:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import math
 import time
@@ -393,7 +395,7 @@ class TestServerZoneCredentials:
         _, memo_a = await issue(server)
         b, _ = await issue(server)
         fixture[:] = [Fixture(TAG_A, memo_a)]
-        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+        with pytest.raises(VerificationError, match="memo is not bound to this challenge"):
             await server.broadcast_credential(zone_credential(b, TAG_A))
 
     @pytest.mark.asyncio
@@ -402,7 +404,7 @@ class TestServerZoneCredentials:
         server = setup(lambda: fixture)
         issued, _ = await issue(server)
         fixture[:] = [Fixture(TAG_A, "0x" + "00" * 32)]
-        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+        with pytest.raises(VerificationError, match="memo is not bound to this challenge"):
             await server.broadcast_credential(zone_credential(issued, TAG_A))
 
     @pytest.mark.asyncio
@@ -580,6 +582,57 @@ async def error_of(awaitable: Any) -> BaseException:
 
 
 class TestClientZoneSelection:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [None, "push"])
+    async def test_pays_a_sponsored_charge_from_a_zone(self, mode: str | None) -> None:
+        # A Zone withdrawal is a zone credential, which a verifier accepts when sponsored.
+        issued = await zone_challenge([3])
+        request = dict(issued.request)
+        request["methodDetails"] = {
+            **request["methodDetails"],
+            "feePayer": True,
+            "supportedModes": ["push"],
+        }
+        sponsored = replace(issued, request=request)
+        method = payer_method(used_zone(), mode=mode)
+        assert method.can_handle_challenge(sponsored)
+        with pytest.raises(RuntimeError, match="zone used"):
+            await method.create_credential(sponsored)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "zone_chain_id",
+        [1_424_310_004, 421_700_003],
+        ids=["zone-not-accepted", "zone-on-another-parent-chain"],
+    )
+    async def test_skips_a_sponsored_charge_its_zone_cannot_pay(self, zone_chain_id: int) -> None:
+        # Selection applies the allowlist and parent-chain checks that the Zone payment
+        # does, so a payable sibling offer is chosen instead of failing at signing.
+        issued = await zone_challenge([3])
+        request = dict(issued.request)
+        request["methodDetails"] = {
+            **request["methodDetails"],
+            "feePayer": True,
+            "supportedModes": ["push"],
+        }
+        sponsored = replace(issued, request=request)
+        method = payer_method(used_zone(zone_chain_id))
+        assert not method.can_handle_challenge(sponsored)
+
+    @pytest.mark.asyncio
+    async def test_keeps_a_sponsored_charge_while_the_zone_chain_is_unknown(self) -> None:
+        # Without its chain ID the Zone's ID and parent chain are unknown until signing.
+        issued = await zone_challenge([3])
+        request = dict(issued.request)
+        request["methodDetails"] = {
+            **request["methodDetails"],
+            "feePayer": True,
+            "supportedModes": ["push"],
+        }
+        sponsored = replace(issued, request=request)
+        zone = Zone(rpc_url="https://zone.test", http_client=httpx.AsyncClient())
+        assert payer_method(zone).can_handle_challenge(sponsored)
+
     @pytest.mark.asyncio
     async def test_pays_from_a_zone_on_the_challenge_chain(self) -> None:
         method = payer_method(used_zone())
@@ -2483,21 +2536,43 @@ class TestServerZoneCredentialGrace:
         assert "eth_getTransactionReceipt" not in rpc_methods
 
     @pytest.mark.asyncio
-    async def test_gives_a_hash_credential_no_grace(self) -> None:
+    async def test_gives_a_transaction_credential_no_grace(self) -> None:
         now = time.time()
         rpc_methods: list[str] = []
-        server = setup(rpc_methods=rpc_methods, zone_credential_grace_ms=60_000)
+        server = setup(rpc_methods=rpc_methods, credential_grace_ms=60_000)
         issued, _ = await issue(server, expires=iso(now - 1))
-        hash_credential = Credential(
-            challenge=issued.to_echo(), payload={"type": "hash", "hash": SETTLEMENT_HASH}
+        transaction = Credential(
+            challenge=issued.to_echo(), payload={"type": "transaction", "signature": "0x76"}
         )
         with pytest.raises(PaymentExpiredError):
-            await server.broadcast_credential(hash_credential)
-        assert "eth_getTransactionReceipt" not in rpc_methods
+            await server.broadcast_credential(transaction)
+        assert rpc_methods == []
+
+    @pytest.mark.asyncio
+    async def test_accepts_a_challenge_marked_by_an_earlier_release(self) -> None:
+        # Earlier releases issued marker "1"; a zone credential keeps its grace for it.
+        now = time.time()
+        fixture: list[Fixture] = []
+        server = setup(lambda: fixture, settled_at=lambda: now - 31, credential_grace_ms=60_000)
+        issued, _ = await issue(server, expires=iso(now - 1))
+        assert issued.opaque is not None
+        earlier = Challenge.create(
+            secret_key=SECRET,
+            realm=issued.realm,
+            method=issued.method,
+            intent=issued.intent,
+            request=issued.request,
+            expires=issued.expires,
+            meta={**issued.opaque, "_mppx_expiry_grace": "1"},
+        )
+        memo = encode_attribution(challenge_id=earlier.id, server_id=earlier.realm)
+        fixture[:] = [Fixture(TAG_A, memo)]
+        receipt = await server.broadcast_credential(zone_credential(earlier, TAG_A))
+        assert receipt.reference == SETTLEMENT_HASH
 
     @pytest.mark.parametrize("grace", [-1, math.nan, math.inf, 300_001])
     def test_refuses_an_invalid_grace(self, grace: float) -> None:
-        with pytest.raises(ValueError, match="zone_credential_grace_ms"):
+        with pytest.raises(ValueError, match="credential_grace_ms must be"):
             tempo_server.charge(
                 recipient=MERCHANT,
                 currencies=[CURRENCY],
@@ -2524,7 +2599,7 @@ class TestServerZoneExpiryGraceMarker:
         marked, _ = await issue(setup(zone_credential_grace_ms=60_000))
         unmarked, _ = await issue(setup())
         assert marked.opaque is not None
-        assert marked.opaque.get("_mppx_expiry_grace") == "1"
+        assert marked.opaque.get("_mppx_expiry_grace") == "2"
         assert "_mppx_expiry_grace" not in (unmarked.opaque or {})
 
     @pytest.mark.asyncio
@@ -2800,6 +2875,22 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert terms(base, 3) != terms(base, 4)
         assert terms(base, 3) != terms(replace(base, opaque={"_mppx_scope": "GET /y"}), 3)
         assert terms(replace(base, opaque="junk"), 3) is None  # pyright: ignore[reportArgumentType]
+
+    def test_terms_key_one_digest_in_every_form(self) -> None:
+        encoded = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        base = Challenge(
+            id="a",
+            method="tempo",
+            intent="charge",
+            request={"amount": "1"},
+            realm=REALM,
+            digest=f"sha-256={encoded}",
+        )
+        terms = tempo_client._zone_terms  # pyright: ignore[reportPrivateUsage]
+        for form in (f"sha-256=:{encoded}:", f"sha-256=:{encoded.rstrip('=')}:"):
+            assert terms(replace(base, id="b", digest=form), 3) == terms(base, 3)
+        other = base64.b64encode(hashlib.sha256(b"other").digest()).decode()
+        assert terms(replace(base, digest=f"sha-256=:{other}:"), 3) != terms(base, 3)
 
     def test_request_origin(self) -> None:
         origin = tempo_client._request_origin  # pyright: ignore[reportPrivateUsage]
@@ -3733,3 +3824,62 @@ class TestClientZoneRedactedOutbox:
         assert error.transaction_hash == REDACTED_TX
         assert reason in str(error.cause)
         assert "names no withdrawal" not in str(error.cause)
+
+
+class TestZoneMayPay:
+    """Selection's offline judgement of whether the configured Zone can pay an offer."""
+
+    @staticmethod
+    async def offer(**details: Any) -> Challenge:
+        issued = await zone_challenge([3])
+        method_details = {**issued.request["methodDetails"], **details}
+        return replace(issued, request={**issued.request, "methodDetails": method_details})
+
+    @pytest.mark.asyncio
+    async def test_pays_a_payable_offer(self) -> None:
+        assert payer_method(used_zone())._zone_may_pay(await self.offer())
+
+    @pytest.mark.asyncio
+    async def test_refuses_pull_mode_and_splits(self) -> None:
+        offer = await self.offer()
+        assert not payer_method(used_zone(), mode="pull")._zone_may_pay(offer)
+        split = {"amount": "1", "recipient": "0x" + "22" * 20}
+        assert not payer_method(used_zone())._zone_may_pay(await self.offer(splits=[split]))
+
+    @pytest.mark.asyncio
+    async def test_refuses_a_zone_whose_chain_id_names_no_zone(self) -> None:
+        assert not payer_method(used_zone(MODERATO))._zone_may_pay(await self.offer())
+
+    @pytest.mark.asyncio
+    async def test_reads_the_chain_from_the_challenge_when_unpinned(self) -> None:
+        method = _tempo_method(
+            account=PAYER, currency=CURRENCY, zone=used_zone(), http_client=failing_l1()
+        )
+        assert method._zone_may_pay(await self.offer())
+        assert not method._zone_may_pay(await self.offer(chainId=4217))
+
+    @pytest.mark.asyncio
+    async def test_keeps_an_offer_while_the_zone_id_is_unknown(self) -> None:
+        zone = Zone(rpc_url="https://zone.test", http_client=httpx.AsyncClient())
+        assert payer_method(zone)._zone_may_pay(await self.offer())
+
+    @pytest.mark.asyncio
+    async def test_refuses_an_offer_without_an_expiry(self) -> None:
+        offer = replace(await self.offer(), expires=None)
+        assert not payer_method(used_zone())._zone_may_pay(offer)
+
+    def test_a_maximum_expiry_is_never_past_redemption(self) -> None:
+        assert not tempo_client._zone_past_redemption("9999-12-31T23:59:59Z")
+        assert tempo_client._zone_past_redemption("2000-01-01T00:00:00Z")
+
+    @pytest.mark.asyncio
+    async def test_keeps_an_offer_whose_withdrawal_is_pending(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        method = payer_method(used_zone())
+
+        def pending(challenge: Challenge, zone_id: int) -> str | None:
+            raise ZoneSettlementPendingError(challenge_id=challenge.id, zone_id=zone_id)
+
+        monkeypatch.setattr(method, "_find_zone_withdrawal", pending)
+        assert method._zone_may_pay(await self.offer())

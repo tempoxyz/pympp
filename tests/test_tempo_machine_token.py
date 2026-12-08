@@ -155,6 +155,18 @@ class TestServer:
                 }
             )
 
+    def test_charge_input_rejects_more_than_ten_splits(self) -> None:
+        split = {"amount": "0.01", "recipient": RECIPIENT}
+        with pytest.raises(ValueError, match="name at most 10"):
+            ChargeInput.model_validate(
+                {
+                    "amount": "1",
+                    "currency": CURRENCY,
+                    "recipient": RECIPIENT,
+                    "splits": [split] * 11,
+                }
+            )
+
     def test_server_charge_enables_it_for_every_route(self) -> None:
         methods = tempo_server.charge(
             recipient=RECIPIENT, chain_id=TESTNET_CHAIN_ID, machine_token_enabled=True

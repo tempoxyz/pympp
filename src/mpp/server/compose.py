@@ -12,16 +12,19 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
+import anyio
 from pydantic import ValidationError
 
-from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest
+from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest, _https
 from mpp._parsing import ParseError, _b64_decode, _validate_expires
 from mpp._typing import is_dict, is_mapping
 from mpp._validation import Validation
 from mpp.errors import (
+    BadRequestError,
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
+    MultipleCredentialsError,
     PaymentError,
     PaymentRequiredError,
     VerificationFailedError,
@@ -29,6 +32,8 @@ from mpp.errors import (
 from mpp.events import PAYMENT_FAILED
 from mpp.identity import _EMPTY_ROUTE, PaymentCheck, PaymentCheckInput, Rejected, Results, Route
 from mpp.identity import _requirements as identity_requirements
+from mpp.server import _payment_replay
+from mpp.server._accept_payment import negotiate
 from mpp.server._identity import (
     PAYER_MISMATCH,
     PAYER_UNKNOWN,
@@ -51,8 +56,9 @@ from mpp.server.verify import (
     _authenticate_echo,
     _challenge_from_echo,
     _extract_payment_scheme,
+    _payment_credential_count,
     _requests_match,
-    verify_or_challenge,
+    _verify_or_challenge,
 )
 from mpp.x402 import siwx
 from mpp.x402._header import InvalidHeaderError, decode_payment_signature
@@ -66,6 +72,8 @@ from mpp.x402._types import (
 )
 
 if TYPE_CHECKING:
+    import httpx
+
     from mpp.server.mpp import Mpp
     from mpp.x402.siwx import SiwxOptions
 
@@ -87,6 +95,13 @@ class ComposedChallenges:
 
     challenges: tuple[Challenge, ...]
     error: Exception | None = None
+    x402: tuple[Challenge, ...] | None = None
+    """The Challenges, in server order, that x402's ``PAYMENT-REQUIRED`` header describes.
+
+    Accept-Payment orders and filters only the Payment Challenges: the x402 retry pays the
+    first offer in server order whose requirements match, and SIWX rides on its offer.
+    Defaults to ``challenges``.
+    """
 
 
 ComposedResult: TypeAlias = ComposedChallenges | tuple[Credential, Receipt]
@@ -112,8 +127,14 @@ class _MethodIntent:
         self._gate = gate
         # The management response the method's ``respond`` hook returned, if any.
         self.response: Response | None = None
+        # Set once settlement returned a receipt, so a later failure (the payer match or the
+        # ``respond`` hook) is known to follow a payment that may have landed.
+        self.settled = False
+        # The payer match the payment check returned for this Credential, once it passed.
+        self._match: _PayerMatch | None = None
 
-    async def verify(self, credential: Credential, request: dict[str, Any]) -> Receipt:
+    def _context(self, credential: Credential, request: dict[str, Any]) -> VerifyContext:
+        """The verify context of ``credential``, its payload parsed by the method's model."""
         try:
             payload = self._method.method.parse_payload(credential.payload)
         except ValidationError as error:
@@ -130,7 +151,7 @@ class _MethodIntent:
                 echoed = _b64_decode(echo.request)
                 if is_dict(echoed):
                     request = echoed
-        context = VerifyContext(
+        return VerifyContext(
             credential=replace(credential, payload=payload),
             request=self._input,
             challenge=_challenge_from_echo(
@@ -138,10 +159,63 @@ class _MethodIntent:
             ),
             input=self._http_request,
         )
+
+    async def recover_settled(self, credential: Credential, *, take: bool) -> Receipt | None:
+        """The Receipt ``credential`` already settled for this request, if it may be recovered.
+
+        With ``take``, uses the one replay the payment allows, and only after the route's
+        payment check passed for this Credential and its vetted payer (if any) matches the
+        recovered Receipt's payer, as a new settlement would be held to. A mismatch raises
+        and leaves the record in place. Store errors recover nothing.
+        """
+        recover = self._method._recover
+        request = self._http_request
+        if recover is None or request is None:
+            return None
+        if not _payment_replay.applies(request, credential.challenge):
+            return None
+        match = self._match
+        # Taken only once the payment check passed for this Credential (``verify`` or
+        # ``recover_expired`` sets the match).
+        if take and match is None:
+            return None
+        try:
+            receipt = await recover(request, credential, False)
+        except Exception:  # noqa: BLE001 - a failing lookup recovers nothing
+            return None
+        if receipt is None or not take:
+            return receipt
+        assert match is not None
+        match.after_settle(receipt)
+        try:
+            return await recover(request, credential, True)
+        except Exception:  # noqa: BLE001 - a failing lookup recovers nothing
+            return None
+
+    async def recover_expired(
+        self, credential: Credential, request: dict[str, Any]
+    ) -> Receipt | None:
+        """Recover the payment of an expired Challenge's Credential after its checks pass.
+
+        The payload is validated and the route's payment check runs first, so a failed check
+        leaves the one replay for a retry.
+        """
+        context = self._context(credential, request)
+        self._match = (
+            await self._gate(context.credential, context.challenge)
+            if self._gate is not None
+            else _PayerMatch()
+        )
+        return await self.recover_settled(credential, take=True)
+
+    async def verify(self, credential: Credential, request: dict[str, Any]) -> Receipt:
+        context = self._context(credential, request)
         match = _PayerMatch()
         if self._gate is not None:
             match = await self._gate(context.credential, context.challenge)
+        self._match = match
         receipt, _ = await self._method.settle(context, before_broadcast=match.before_broadcast)
+        self.settled = True
         match.after_settle(receipt)
         if self._method.respond is not None:
             # Like mppx, after verification and before ``payment.success``.
@@ -238,7 +312,7 @@ class _Offer:
         if credential.challenge.realm != self.server.realm:
             return False
         try:
-            _authenticate_echo(credential, secret_key=self.server.secret_key)
+            _authenticate_echo(credential, secret_key=self.server.secret_keys)
         except (InvalidChallengeError, MalformedCredentialError):
             return False
         return True
@@ -258,6 +332,12 @@ class _PreparedOffer:
     expires: str | None
     body: BodyType | None
     header: str | None = None
+    # Why this offer rejected the request's credential, when a fresh Challenge answered it.
+    rejection: Exception | None = None
+    # The HTTP request's own body, which a credential's digest must match when the offer binds
+    # no body, as in mppx. None (an MCP tool call, or a body the integration didn't read) can't
+    # prove a digest.
+    http_body: bytes | None = None
 
     async def is_available(self) -> bool:
         """Return whether the method wants to advertise this prepared offer."""
@@ -285,12 +365,13 @@ class _PreparedOffer:
     async def _verify(
         self, server: Mpp, authorization: str | None, x402: X402Input | None
     ) -> Challenge | tuple[Credential, Receipt]:
-        return await verify_or_challenge(
+        rejections: list[Exception] = []
+        result = await _verify_or_challenge(
             authorization=authorization,
             intent=self.intent,
             request=self.request,
             realm=server.realm,
-            secret_key=server.secret_key,
+            secret_key=server.secret_keys,
             method=self.offer.method.name,
             description=self.offer.options.get("description"),
             meta=self.offer.meta,
@@ -301,7 +382,12 @@ class _PreparedOffer:
             unique_challenges=server.unique_challenges,
             x402=x402,
             stable_binding=self.offer.method.stable_binding,
+            rejections=rejections,
+            http_body=self.http_body,
         )
+        if rejections:
+            self.rejection = rejections[0]
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,19 +401,19 @@ class _PayerMatch:
     vetted: str | None = None
 
     def before_broadcast(self, validation: Validation) -> None:
-        self._match(validation.payer)
+        self._match(validation.payer, settled=False)
 
     def after_settle(self, receipt: Receipt) -> None:
-        self._match(receipt.payer)
+        self._match(receipt.payer, settled=True)
 
-    def _match(self, payer: str | None) -> None:
+    def _match(self, payer: str | None, *, settled: bool) -> None:
         # A method that cannot say who paid cannot prove it was the vetted account.
         if not self.vetted:
             return
         if not payer:
-            raise IdentityRejectedError("payment", PAYER_UNKNOWN)
+            raise IdentityRejectedError("payment", PAYER_UNKNOWN, settled=settled)
         if payer.lower() != self.vetted.lower():
-            raise IdentityRejectedError("payment", PAYER_MISMATCH)
+            raise IdentityRejectedError("payment", PAYER_MISMATCH, settled=settled)
 
 
 _PaymentGate: TypeAlias = Callable[[Credential, Challenge], Awaitable[_PayerMatch]]
@@ -382,6 +468,19 @@ class _AmbiguousOffersError(Exception):
         super().__init__("credential matches multiple configured offers")
 
 
+def _carries_payment_credential(headers: httpx.Headers) -> bool:
+    """Whether ``Authorization`` or ``Payment-Authorization`` carries a Payment Credential.
+
+    As mppx's ``paymentCredentialCount(headers) > 0``: an identity 403 for such a request must
+    not say that no payment was settled.
+    """
+    return any(
+        _extract_payment_scheme(value) is not None
+        for name in ("Authorization", PAYMENT_AUTHORIZATION_HEADER)
+        for value in headers.get_list(name)
+    )
+
+
 def _parse_credential(authorization: str | None) -> Credential | None:
     """Parse a Payment authorization header for offer routing."""
     payment_scheme = _extract_payment_scheme(authorization) if authorization else None
@@ -427,7 +526,8 @@ async def _prepare_offer(
             value = await value
         call.bodies[key] = value
     # MCP tool calls carry credentials in _meta, not an HTTP field: bind no header.
-    header = None if request.url.startswith(MCP_URL_PREFIX) else offer.server.credential_header
+    mcp = request.url.startswith(MCP_URL_PREFIX)
+    header = None if mcp else offer.server.credential_header
     prepared = _PreparedOffer(
         offer,
         _intent(method, input, request, call.gate(offer, request)),
@@ -435,9 +535,62 @@ async def _prepare_offer(
         expires,
         call.bodies[key],
         header,
+        http_body=None if mcp else request.body,
     )
     call.prepared.append(prepared)
     return prepared
+
+
+_RETRY_CHALLENGE_TIMEOUT = 2.0
+"""Longest wait, in seconds, for a ``rebuild_challenge_on_failure`` rebuild of the retry challenge.
+
+The failed-verification 402 waits on it, so a ``resolve_request`` hook that stays pending can
+delay it by at most this long before the original challenge is used (mppx
+``retryChallengeTimeoutMs``).
+"""
+
+
+async def _rebuild_retry_challenge(
+    offer: _Offer, request: Request, call: _Call
+) -> Challenge | None:
+    """Issue the challenge a fresh 402 would after verification fails, or None when the
+    rebuild fails or outlasts :data:`_RETRY_CHALLENGE_TIMEOUT`.
+
+    Verification can retire what ``resolve_request`` offered (a single-use recipient, a
+    quote), so the rebuild runs it again without the credential. It reuses the call's body,
+    so the challenge keeps the request's body digest.
+    """
+
+    async def rebuild() -> Challenge | None:
+        prepared = await _prepare_offer(offer, request, None, call)
+        result = await prepared.verify(None)
+        return result if isinstance(result, Challenge) else None
+
+    try:
+        # anyio, not asyncio.wait_for, so the bound also holds under trio.
+        with anyio.fail_after(_RETRY_CHALLENGE_TIMEOUT):
+            return await rebuild()
+    except Exception:
+        return None
+
+
+async def _rebuild_failed_retry_challenge(
+    prepared: _PreparedOffer, error: PaymentError, request: Request, call: _Call
+) -> None:
+    """Replace a failed verification's retry challenge when the offer's method opts in.
+
+    Like mppx, only a failure before settlement returned a receipt is rebuilt: after it (the
+    ``respond`` hook), the original challenge stays so the client resends the same payment
+    instead of making a second one.
+    """
+    if (
+        prepared.offer.method.rebuild_challenge_on_failure
+        and isinstance(error.retry_challenge, Challenge)
+        and not prepared.intent.settled
+    ):
+        rebuilt = await _rebuild_retry_challenge(prepared.offer, request, call)
+        if rebuilt is not None:
+            error.retry_challenge = rebuilt
 
 
 def _offer_expires(offer: _Offer) -> str | None:
@@ -510,6 +663,12 @@ class ComposedHandler:
         return handler
 
     @property
+    def _binds_request_body(self) -> bool:
+        """Whether an offer binds the Challenge to the request body (``digest=True`` or a
+        ``body`` callable), so a body that can't be read must not read as no body."""
+        return any(callable(offer.options.get("body")) for offer in self._offers)
+
+    @property
     def needs_request_body(self) -> bool:
         """Whether an offer reads the request body.
 
@@ -546,10 +705,40 @@ class ComposedHandler:
         try:
             return await self._call(request, call)
         except IdentityRejectedError as rejected:
+            # Only a 403 body reads the credential flag, so other codes skip the header scan.
+            if rejected.rejection.stage == "request" and rejected.rejected.code == 403:
+                rejected.credential = _carries_payment_credential(request.headers)
             return PaymentRequired(rejected.response, rejection=rejected.rejection)
 
     async def _call(self, request: Request, call: _Call) -> PaymentResult:
         server = self._offers[0].server
+        refusal: BadRequestError | None = None
+        if (
+            # Any composed server's HTTPS-only mode covers the route, whatever the offer order.
+            any(offer.server.require_https for offer in self._offers)
+            and request.url.startswith(("http://", "https://"))
+            and not _https.allows_request(request.url, request.headers)
+        ):
+            # Challenges and Credentials don't cross plain HTTP in HTTPS-only mode (mppx).
+            refusal = BadRequestError("Payment requires HTTPS")
+        elif (
+            not request.url.startswith(MCP_URL_PREFIX)
+            and _payment_credential_count(request.headers) > 1
+        ):
+            # More than one Payment credential is a bad request: 400 and no challenge, before
+            # any preflight hook could answer with its own (mppx MultipleCredentialsError).
+            refusal = MultipleCredentialsError()
+        if refusal is not None:
+            return PaymentRequired(
+                Response(
+                    status=refusal.status,
+                    headers={
+                        "Cache-Control": "no-store",
+                        "Content-Type": "application/problem+json",
+                    },
+                    body=json.dumps(refusal.to_problem_details()),
+                )
+            )
         authorization = request.headers.get(
             PAYMENT_AUTHORIZATION_HEADER if server.requires_auth else "Authorization"
         )
@@ -573,20 +762,25 @@ class ComposedHandler:
                     self._challenge_response(request, (error.retry_challenge,), error, call)
                 )
             if error.status == 403:
+                headers = {
+                    "Cache-Control": "no-store",
+                    "Content-Type": "application/problem+json",
+                }
+                if error.retry_after is not None:
+                    headers["Retry-After"] = str(error.retry_after)
                 return PaymentRequired(
                     Response(
                         status=error.status,
-                        headers={
-                            "Cache-Control": "no-store",
-                            "Content-Type": "application/problem+json",
-                        },
+                        headers=headers,
                         body=json.dumps(error.to_problem_details()),
                     )
                 )
             raise
         if isinstance(result, ComposedChallenges):
             return PaymentRequired(
-                self._challenge_response(request, result.challenges, result.error, call)
+                self._challenge_response(
+                    request, result.challenges, result.error, call, result.x402
+                )
             )
         credential, receipt = result
         identity = Results()
@@ -649,6 +843,7 @@ class ComposedHandler:
                         credential=credential,
                         realm=offer.server.realm,
                         secret_key=offer.server.secret_key,
+                        secret_keys=offer.server.secret_keys,
                         expires=_offer_expires(offer),
                         header=offer.server.credential_header,
                     )
@@ -666,6 +861,7 @@ class ComposedHandler:
         challenges: Sequence[Challenge],
         error: Exception | None,
         call: _Call,
+        x402_challenges: Sequence[Challenge] | None = None,
     ) -> Response:
         """Build a 402 (or 410) challenge response with RFC 9457 problem details."""
         realm = self._offers[0].server.realm
@@ -679,6 +875,9 @@ class ComposedHandler:
             for challenge in challenges
         ]
         headers += [("Cache-Control", "no-store"), ("Content-Type", "application/problem+json")]
+        # Tells the client when it may retry a temporary failure (core spec, Retry Behavior).
+        if problem.retry_after is not None:
+            headers.append(("Retry-After", str(problem.retry_after)))
         # Matched by terms, not request: a retained session Challenge may carry an older
         # request, and offers with the same terms share their payment check.
         requirements = identity_requirements.merge(
@@ -691,7 +890,7 @@ class ComposedHandler:
             )
         if request.url.startswith(("http://", "https://")):
             x402 = challenges_payment_required_header(
-                challenges,
+                challenges if x402_challenges is None else x402_challenges,
                 lambda challenge: _x402_accepts(call, challenge),
                 request.url,
                 request.method,
@@ -750,9 +949,16 @@ class ComposedHandler:
                     challenges.append(result)
                 return ComposedChallenges(tuple(challenges))
             if selected_offer is not None:
-                result = await selected_offer.verify(authorization)
+                try:
+                    result = await selected_offer.verify(authorization)
+                except PaymentError as error:
+                    await _rebuild_failed_retry_challenge(selected_offer, error, request, call)
+                    raise
                 if isinstance(result, Challenge):
-                    return ComposedChallenges((result,))
+                    # Like mppx, the 402 names why the credential was rejected.
+                    return ComposedChallenges(
+                        (result,), error=_http_rejection(request, selected_offer)
+                    )
                 call.settled = selected_offer
                 return result
 
@@ -774,13 +980,21 @@ class ComposedHandler:
                 call.settled = prepared_offer
                 return result
             challenges.append(result)
+        issued = tuple(challenges)
+        if self._composed:
+            # Like mppx's compose, offers follow the client's Accept-Payment preferences.
+            challenges = negotiate(
+                request.headers.get("Accept-Payment"),
+                challenges,
+                lambda challenge: (challenge.method, challenge.intent),
+            )
         if siwx_error is not None and challenges:
             # Report the rejected proof like a rejected Payment credential, as mppx does.
             reporter = next(offer for offer in advertised if _siwx_offer(offer) is not None)
             await reporter.offer.server._events.emit(
                 PAYMENT_FAILED,
                 {
-                    "challenge": challenges[0],
+                    "challenge": issued[0],
                     "credential": None,
                     "error": siwx_error,
                     "intent": reporter.intent.name,
@@ -788,7 +1002,16 @@ class ComposedHandler:
                     "request": reporter.request,
                 },
             )
-        return ComposedChallenges(tuple(challenges), error=siwx_error)
+        # A credential no offer accepted gets the problem type of the first rejection.
+        rejection = next(
+            (
+                rejected
+                for offer in advertised
+                if (rejected := _http_rejection(request, offer)) is not None
+            ),
+            None,
+        )
+        return ComposedChallenges(tuple(challenges), error=siwx_error or rejection, x402=issued)
 
     @staticmethod
     async def _sign_in(
@@ -946,7 +1169,11 @@ class ComposedHandler:
                     if offer.offer.identity.payment is not None:
                         # An x402 payment names no Challenge a proof could bind to.
                         raise IdentityRejectedError("payment", X402_REJECTED)
-                    result = await offer.verify(None, x402)
+                    try:
+                        result = await offer.verify(None, x402)
+                    except PaymentError as error:
+                        await _rebuild_failed_retry_challenge(offer, error, request, call)
+                        raise
                     if isinstance(result, Challenge):
                         return ComposedChallenges((result,))
                     call.settled = offer
@@ -999,17 +1226,46 @@ class ComposedHandler:
             if _requests_match(echoed_request, offer.request, offer.offer.method.stable_binding)
         ]
         digest = credential.challenge.digest
-        binding_matches = [
+        # Offers share the request's body, so hash each body at most once per credential.
+        digest_checks: dict[int, bool] = {}
+
+        def digest_matches(body: Any) -> bool:
+            if digest is None:
+                return False
+            key = id(body)
+            if key not in digest_checks:
+                digest_checks[key] = _body_digest.verify(digest, body)
+            return digest_checks[key]
+
+        meta_matches = [
             offer
             for offer in request_matches
-            if (
-                digest is None
-                if offer.body is None
-                else digest is not None and _body_digest.verify(digest, offer.body)
-            )
-            and _application_meta(echoed_meta) == _application_meta(offer.offer.meta)
+            if _application_meta(echoed_meta) == _application_meta(offer.offer.meta)
         ]
-        authenticated_matches = [offer for offer in binding_matches if offer.offer.owns(credential)]
+        # Authenticate the echo before hashing a body, so a forged echo costs no body scan.
+        owned = {id(offer) for offer in meta_matches if offer.offer.owns(credential)}
+        binding_matches = [
+            offer
+            for offer in meta_matches
+            if (
+                # An offer that binds no body takes a digest that matches the request's own body.
+                digest is None
+                or (
+                    id(offer) in owned
+                    and offer.http_body is not None
+                    and digest_matches(offer.http_body)
+                )
+                if offer.body is None
+                else digest_matches(offer.body)
+            )
+        ]
+        authenticated_matches = [offer for offer in binding_matches if id(offer) in owned]
+        if digest is not None:
+            # An offer that binds the digest's body outranks one that only matches the
+            # request's own body, so composing a method with and without digest=True stays
+            # unambiguous.
+            bound = [offer for offer in authenticated_matches if offer.body is not None]
+            authenticated_matches = bound or authenticated_matches
         if len(authenticated_matches) > 1:
             # Like mppx, offers matched by stable binding (reusable challenges) may differ only
             # in unbound fields such as the quoted amount: the first configured one pays.
@@ -1073,6 +1329,14 @@ def _freeze(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return tuple(_freeze(item) for item in cast("list[Any] | tuple[Any, ...]", value))
     return value
+
+
+def _http_rejection(request: Request, offer: _PreparedOffer) -> Exception | None:
+    """Why an offer rejected an HTTP request's credential, for the 402's problem type.
+
+    MCP tool calls keep answering a rejected credential with a fresh -32042 challenge.
+    """
+    return None if request.url.startswith(MCP_URL_PREFIX) else offer.rejection
 
 
 def _x402_accepts(call: _Call, challenge: Challenge) -> PaymentRequirements | None:

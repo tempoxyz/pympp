@@ -21,6 +21,7 @@ from mpp.errors import (
 )
 
 _VERIFICATION_FAILED = "https://paymentauth.org/problems/verification-failed"
+_INVALID_CHALLENGE = "https://paymentauth.org/problems/invalid-challenge"
 
 
 class TestToProblemDetails:
@@ -217,6 +218,31 @@ class TestSubclassInstantiation:
         assert "requires action" in str(err)
 
 
+class TestRetryAfter:
+    def test_retry_after(self) -> None:
+        assert VerificationFailedError().retry_after is None
+        assert VerificationFailedError(retry_after=5).retry_after == 5
+        # Retry-After carries whole, non-negative seconds.
+        assert VerificationFailedError(retry_after=1.2).retry_after == 2
+        assert VerificationFailedError(retry_after=-3).retry_after == 0
+        assert VerificationFailedError(retry_after=float("nan")).retry_after is None
+        assert VerificationError("settlement pending", retry_after=30).retry_after == 30
+        # Retry-After is a header, never a Problem Details member.
+        assert (
+            VerificationFailedError(retry_after=5).to_problem_details()
+            == VerificationFailedError().to_problem_details()
+        )
+
+    def test_custom_error_sets_retry_after(self) -> None:
+        class SettlementPendingError(PaymentError):
+            pass
+
+        error = SettlementPendingError("pending")
+        assert error.retry_after is None
+        error.retry_after = 2.5
+        assert error.retry_after == 3
+
+
 class TestHintDefaults:
     def test_payment_required_has_wallet_hint(self) -> None:
         err = PaymentRequiredError()
@@ -292,16 +318,16 @@ class TestServerErrorMapping:
             ),
             (
                 CredentialReplayedError(),
-                403,
-                _VERIFICATION_FAILED,
-                "Verification Failed",
+                402,
+                _INVALID_CHALLENGE,
+                "Invalid Challenge",
                 "Payment verification failed: Credential has already been used.",
             ),
             (
                 CredentialReplayedError("Transaction hash already used"),
-                403,
-                _VERIFICATION_FAILED,
-                "Verification Failed",
+                402,
+                _INVALID_CHALLENGE,
+                "Invalid Challenge",
                 "Payment verification failed: Transaction hash already used.",
             ),
             (
@@ -324,13 +350,15 @@ class TestServerErrorMapping:
             "detail": detail,
         }
 
-    def test_credential_replayed_differs_from_verification_failed_only_in_status(self) -> None:
+    def test_credential_replayed_is_an_invalid_challenge_problem(self) -> None:
         reason = "Transaction hash already used"
         details = {"code": "already_used"}
         expected = VerificationFailedError(reason, details=details).to_problem_details("ch")
         assert CredentialReplayedError(reason, details=details).to_problem_details("ch") == {
             **expected,
-            "status": 403,
+            "type": _INVALID_CHALLENGE,
+            "title": "Invalid Challenge",
+            "status": 402,
         }
 
     def test_internal_error_keeps_cause_out_of_problem_details(self) -> None:

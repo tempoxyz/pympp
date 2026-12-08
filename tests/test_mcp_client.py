@@ -914,6 +914,32 @@ class TestMcpClientAttemptSettlement:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("failure", {"reason": "invalid-challenge"}),
+            ("problem", {"type": "https://paymentauth.org/problems/invalid-challenge"}),
+        ],
+    )
+    async def test_invalid_challenge_answer_starts_no_round(
+        self, key: str, value: dict[str, str]
+    ) -> None:
+        replacement = {**_make_challenge_dict(), "id": "ch_replacement"}
+        error = _payment_required_error(replacement, code=-32043)
+        error.error.data[key] = value  # pyright: ignore[reportAttributeAccessIssue,reportOptionalSubscript,reportIndexIssue]
+        session = AsyncMock()
+        session.call_tool = AsyncMock(side_effect=[_payment_required_error(), error])
+        outcomes: list[AttemptOutcome] = []
+        client = McpClient(session, methods=[settling_method(outcomes)])
+
+        with pytest.raises(PaymentOutcomeUnknownError):
+            await client.call_tool("premium_tool", {})
+
+        # A replayed credential may already have paid: no second credential (mppx).
+        assert session.call_tool.await_count == 2
+        assert [outcome.status for outcome in outcomes] == ["rejected"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("failure", "raised"),
         [
             (RuntimeError("order hook failed"), PaymentOutcomeUnknownError),

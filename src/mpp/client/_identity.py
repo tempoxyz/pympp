@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import importlib
+import io
 import re
+import time
+import zlib
 from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime
+from typing import Any
 
+import anyio
 import httpx
 
-from mpp import AUTHORIZATION_HEADER, PAYMENT_AUTHORIZATION_HEADER, Challenge
+from mpp import AUTHORIZATION_HEADER, PAYMENT_AUTHORIZATION_HEADER, Challenge, ChallengeEcho
+from mpp._parsing import parse_authorization
 from mpp.identity import (
     REQUEST_HEADERS,
     HeaderPairs,
@@ -30,6 +38,15 @@ CREDENTIAL_HEADERS = frozenset(
 
 _PAYMENT_SCHEME_RE = re.compile(r"(?:^|,)\s*payment\s+\S", re.IGNORECASE)
 
+_SETTLEMENT_HEADERS = ("payment-receipt", "payment-response", "x-payment-response")
+"""Response headers that report a settled payment (MPP receipt, x402 settlement response)."""
+
+_MAX_FALLBACK_BYTES = 64 * 1024
+"""Largest part of a rejected paid response's body kept to return when it is not resent."""
+
+_FALLBACK_TIMEOUT = 2.0
+"""Longest wait, in seconds, for a rejected paid response's body."""
+
 
 def holds_payment(value: str) -> bool:
     """Whether a header value carries a Payment credential."""
@@ -37,10 +54,16 @@ def holds_payment(value: str) -> bool:
 
 
 def is_paid(request: httpx.Request) -> bool:
-    """Whether a request carries a Payment or x402 credential, which may already have settled."""
-    return any(name.lower() in _X402_HEADERS for name in request.headers) or any(
-        holds_payment(value) for value in request.headers.values()
-    )
+    """Whether a request carries a Payment or x402 credential, which may already have settled.
+
+    An empty ``Payment-Authorization`` carries none, as the payment transport and mppx Fetch
+    read it, so it does not stop an unpaid identity refresh.
+    """
+    return any(
+        name.lower() in _X402_HEADERS
+        or (name.lower() == PAYMENT_AUTHORIZATION_HEADER.lower() and value.strip() != "")
+        for name, value in request.headers.items()
+    ) or any(holds_payment(value) for value in request.headers.values())
 
 
 class IdentityClient:
@@ -48,8 +71,10 @@ class IdentityClient:
 
     Provers run in order on every attempt, sharing one :class:`~mpp.identity.ProveContext`; list
     request signers last so their signatures cover headers added by earlier provers. A rejected
-    (non-402) response to an unpaid attempt may be resent once if a prover's ``retry`` asks; a
-    paid attempt is never resent, since its payment may have settled.
+    (non-402) response to an unpaid attempt may be resent once if a prover's ``retry`` asks. A
+    paid attempt is resent only after a 401 with no receipt, with the same Payment credential and
+    while its Challenge has not expired: servers check other authentication before verifying a
+    Payment credential, so a 401 means nothing settled.
     """
 
     def __init__(self, provers: Sequence[Prover]) -> None:
@@ -73,6 +98,20 @@ class IdentityClient:
             if name.lower() in self.sensitive_headers:
                 del request.headers[name]
 
+    def may_resend(self, request: httpx.Request, challenge: Challenge | None = None) -> bool:
+        """Whether :meth:`send` could resend ``request`` after a rejection.
+
+        Only then must its body stay readable for a second send: a prover in scope has a
+        ``retry`` hook and, for a paid attempt, its Payment credential answers a Challenge that
+        has not expired (mppx ``keepReadable``).
+        """
+        if not any(prover.retry for prover in self.in_scope(request.url)):
+            return False
+        if challenge is None and not is_paid(request):
+            return True
+        expires = _resendable_expiry(request, challenge)
+        return expires is not None and _unexpired(expires)
+
     async def send(
         self,
         send: Send,
@@ -82,32 +121,69 @@ class IdentityClient:
         carried: HeaderPairs = (),
         replayable: bool = True,
     ) -> tuple[httpx.Response, HeaderPairs]:
-        """Prove and send one request, resending an unpaid rejection once if a prover asks.
+        """Prove and send one request, resending a rejection once if a prover asks.
+
+        An unpaid attempt may be resent after any non-402 rejection. A paid attempt is resent,
+        with the same Payment credential, only after a 401 that carries no receipt and while
+        the Challenge its credential answers has not expired; if a retry hook or re-proving
+        fails, or the Challenge expires first, that 401 is returned without resending.
 
         Returns the response and the retry headers the last attempt carried, to pass on to the
         paid attempt. The caller's request is never changed: provers work on a copy.
         """
         paid = challenge is not None or is_paid(request)
-        retriers = () if paid else tuple(p for p in self.in_scope(request.url) if p.retry)
+        retriers = tuple(p for p in self.in_scope(request.url) if p.retry)
+        # A paid attempt may be resent only with the Payment credential for its Challenge.
+        expires = _resendable_expiry(request, challenge) if paid and retriers else None
+        if paid and (expires is None or not _unexpired(expires)):
+            retriers = ()
         sent, response = await self._send_once(send, request, challenge, carried)
-        if (
-            not retriers
-            or not replayable
-            or response.status_code < 400
-            or response.status_code == 402
-        ):
+        if not retriers or not replayable or not _can_resend(paid, response, expires):
             return response, carried
+        copy: Callable[[], httpx.Response] | None = None
+        if paid:
+            # A paid attempt's 401 is copied, within a size and time bound, and released before
+            # the retry hooks run, so a hook refreshing identity through the same connection
+            # pool never waits on it. The copy is returned if the attempt is not resent, and
+            # each hook reads its own copy so the returned one stays unread (mppx clones it).
+            copy = await _detached(response)
+            response = copy()
         try:
-            resend = await _resend_headers(retriers, response, sent)
+            resend = await _resend_headers(retriers, response, sent, copy=copy)
+        except Exception:
+            # The server's 401 to a paid attempt was received and nothing was resent, so a
+            # failing retry hook returns that 401 rather than leaving the payment's outcome
+            # unknown.
+            if paid:
+                return response, carried
+            await response.aclose()
+            raise
         except BaseException:
             await response.aclose()
             raise
         if resend is None:
             return response, carried
-        await response.aclose()
+        if not paid:
+            await response.aclose()
         headers = _merge(carried, resend)
-        _, response = await self._send_once(send, request, challenge, headers)
-        return response, headers
+
+        def proceed() -> bool:
+            # The Challenge may expire while provers refresh identity: a paid attempt is
+            # checked again right before the resend.
+            return expires is None or _unexpired(expires)
+
+        try:
+            proved = await self._prove(request, challenge, headers, proceed=proceed)
+        except Exception:
+            # A prover failing before the paid resend was sent: the 401 stands.
+            if paid:
+                return response, carried
+            raise
+        if proved is None:
+            return response, carried
+        # Sent outside the guard above: once the paid resend went out, a transport failure
+        # leaves the payment's outcome unknown and propagates to the caller.
+        return await send(proved), headers
 
     async def prepare(self, response: httpx.Response, challenge: Challenge, url: httpx.URL) -> None:
         """Let provers in scope of ``url`` prepare proofs for its 402 before the paid retry."""
@@ -126,9 +202,28 @@ class IdentityClient:
         challenge: Challenge | None,
         carried: HeaderPairs,
     ) -> tuple[httpx.Request, httpx.Response]:
+        """Prove and send one attempt, returning the request as sent and its response."""
+        proved = await self._prove(request, challenge, carried)
+        assert proved is not None
+        return proved, await send(proved)
+
+    async def _prove(
+        self,
+        request: httpx.Request,
+        challenge: Challenge | None,
+        carried: HeaderPairs,
+        *,
+        proceed: Callable[[], bool] | None = None,
+    ) -> httpx.Request | None:
+        """Apply every in-scope prover to a copy of the request.
+
+        ``proceed`` runs after the provers; False means the attempt is not sent (None).
+        """
         scoped = self.in_scope(request.url)
         if not scoped:
-            return request, await send(request)
+            if proceed is not None and not proceed():
+                return None
+            return request
         # Retry headers never replace a payment credential: the fixed credential headers, the
         # one the Challenge names, or any header already holding a Payment credential.
         protected = set(CREDENTIAL_HEADERS)
@@ -164,14 +259,22 @@ class IdentityClient:
                 raise TypeError("Prover.prove must return an httpx.Request")
         for name, value in credentials:
             proved.headers[name] = value
-        return proved, await send(proved)
+        if proceed is not None and not proceed():
+            return None
+        return proved
 
 
 async def _resend_headers(
-    provers: Sequence[Prover], response: httpx.Response, request: httpx.Request
+    provers: Sequence[Prover],
+    response: httpx.Response,
+    request: httpx.Request,
+    *,
+    copy: Callable[[], httpx.Response] | None = None,
 ) -> HeaderPairs | None:
     """Ask each prover whether to resend a rejected response.
 
+    With ``copy``, each prover gets a fresh copy of the response instead of ``response``, so a hook
+    that reads or iterates it leaves the response returned to the caller readable.
     Same-named headers from several provers are combined, comma-separated, in prover order;
     payment credential headers are dropped. None when no prover asks to resend.
     """
@@ -180,7 +283,7 @@ async def _resend_headers(
     combined: dict[str, tuple[str, list[str]]] = {}
     for prover in provers:
         assert prover.retry is not None
-        decision = await prover.retry(response, context)
+        decision = await prover.retry(copy() if copy is not None else response, context)
         if decision is None:
             continue
         resend = True
@@ -191,6 +294,213 @@ async def _resend_headers(
     if not resend:
         return None
     return tuple((name, ", ".join(values)) for name, values in combined.values())
+
+
+def _can_resend(paid: bool, response: httpx.Response, expires: datetime | None) -> bool:
+    """Whether a rejected response may be resent.
+
+    An unpaid attempt after any non-402 rejection. A paid attempt only after a 401, which never
+    follows settlement, that carries no receipt or other settlement header, while its Challenge
+    has not expired. A 403 can follow a settled payment, so a paid one is never resent.
+    """
+    if not paid:
+        return response.status_code >= 400 and response.status_code != 402
+    if response.status_code != 401 or expires is None:
+        return False
+    if any(name in response.headers for name in _SETTLEMENT_HEADERS):
+        return False
+    return _unexpired(expires)
+
+
+def _unexpired(expires: datetime) -> bool:
+    """Whether ``expires`` is still in the future."""
+    return expires.timestamp() > time.time()
+
+
+def _parse_expires(expires: str | None) -> datetime | None:
+    if not expires:
+        return None
+    try:
+        return datetime.fromisoformat(expires.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _resendable_expiry(request: httpx.Request, challenge: Challenge | None) -> datetime | None:
+    """The expiry of the Challenge a paid attempt may be resent for, if any.
+
+    That is ``challenge`` (or, without one, the Challenge of the request's Payment credential),
+    when a header holds a Payment credential for it. A request carrying an x402 credential
+    header is never resent, nor one whose Payment credential answers another Challenge, nor
+    one whose Challenge has no ``expires``.
+    """
+    if any(name.lower() in _X402_HEADERS for name in request.headers):
+        return None
+    echoes: list[ChallengeEcho] = []
+    for value in request.headers.values():
+        for part in value.split(","):
+            if not part.strip().lower().startswith("payment "):
+                continue
+            try:
+                echoes.append(parse_authorization(part).challenge)
+            except Exception:  # noqa: BLE001 - an unreadable credential is never resent
+                continue
+    if challenge is not None:
+        if any(echo.id == challenge.id for echo in echoes):
+            return _parse_expires(challenge.expires)
+        return None
+    return _parse_expires(echoes[0].expires) if echoes else None
+
+
+async def _detached(response: httpx.Response) -> Callable[[], httpx.Response]:
+    """Read a rejected response within a size and time bound, release it, and return a
+    function that makes a fresh, unread copy of it on each call.
+
+    A body larger than 64 KiB, or still arriving after 2 seconds, is cut off to what arrived (or
+    dropped if it is encoded, since a partial encoding cannot be decoded reliably), marked with
+    an ``Mppx-Body-Truncated: true`` header.
+    """
+    chunks: list[bytes] = []
+    received = 0
+    truncated = True
+    decoded = False
+    try:
+        if response.is_stream_consumed:
+            # The body was already read and decoded: the copy holds the decoded bytes.
+            decoded = True
+            chunks.append(response.content)
+            received = len(response.content)
+            truncated = received > _MAX_FALLBACK_BYTES
+        else:
+            with anyio.move_on_after(_FALLBACK_TIMEOUT):
+                async for chunk in response.aiter_raw():
+                    chunks.append(chunk)
+                    received += len(chunk)
+                    if received > _MAX_FALLBACK_BYTES:
+                        break
+                else:
+                    truncated = False
+    except Exception:  # noqa: BLE001 - a failed read keeps what arrived
+        truncated = True
+    finally:
+        await response.aclose()
+    headers = httpx.Headers(response.headers)
+    if decoded:
+        # The decoded body no longer matches the encoding or length the server sent.
+        headers.pop("content-encoding", None)
+        headers.pop("content-length", None)
+    if truncated:
+        if headers.pop("content-encoding", "identity").lower() != "identity":
+            # A cut-off encoded body cannot be decoded reliably, so it is dropped.
+            chunks.clear()
+        headers.pop("content-length", None)
+        headers["Mppx-Body-Truncated"] = "true"
+    body = b"".join(chunks)[:_MAX_FALLBACK_BYTES]
+    encoding = headers.get("content-encoding", "identity")
+    if encoding.lower() != "identity":
+        # Decode a complete encoded body once, within the same 64 KiB bound as a plain one, so
+        # every copy shares the decoded bytes instead of inflating the body on each read.
+        # A body in an encoding it cannot decode is dropped, never handed back still encoded,
+        # since HTTPX would inflate it again, without the bound, on each copy's read.
+        body, cut = _decode_bounded(body, encoding) or (b"", True)
+        headers.pop("content-encoding", None)
+        headers.pop("content-length", None)
+        if cut:
+            headers["Mppx-Body-Truncated"] = "true"
+    try:
+        request: httpx.Request | None = response.request
+    except RuntimeError:  # the transport sets no request
+        request = None
+
+    def copy() -> httpx.Response:
+        fresh = httpx.Response(
+            response.status_code,
+            headers=headers,
+            stream=httpx.ByteStream(body),
+            extensions=dict(response.extensions),
+        )
+        if request is not None:
+            fresh.request = request
+        return fresh
+
+    return copy
+
+
+def _decode_bounded(body: bytes, encoding: str) -> tuple[bytes, bool] | None:
+    """Decode ``body`` by its ``Content-Encoding``, keeping at most 64 KiB of each layer.
+
+    Returns the decoded bytes and whether they were cut off, or None when any coding is other
+    than gzip, deflate, or a ``br`` or ``zstd`` coding whose decoder is installed, or the body
+    does not decode.
+    """
+    data = body
+    cut = False
+    for coding in reversed([part.strip().lower() for part in encoding.split(",")]):
+        if coding in ("", "identity"):
+            continue
+        if coding in ("gzip", "x-gzip"):
+            options = (zlib.MAX_WBITS | 16,)
+        elif coding == "deflate":
+            # A zlib stream, or raw deflate as some servers send it.
+            options = (zlib.MAX_WBITS, -zlib.MAX_WBITS)
+        elif coding in ("br", "zstd"):
+            # HTTPX decodes these when their optional decoder is installed, so they are decoded
+            # here too, within the same bound, and dropped only where HTTPX could not either.
+            decoded = _decode_optional(data, coding)
+            if decoded is None:
+                return None
+            if len(decoded) > _MAX_FALLBACK_BYTES:
+                cut = True
+            data = decoded[:_MAX_FALLBACK_BYTES]
+            continue
+        else:
+            return None
+        for wbits in options:
+            try:
+                decoded = zlib.decompressobj(wbits).decompress(data, _MAX_FALLBACK_BYTES + 1)
+            except zlib.error:
+                continue
+            break
+        else:
+            return None
+        if len(decoded) > _MAX_FALLBACK_BYTES:
+            cut = True
+        data = decoded[:_MAX_FALLBACK_BYTES]
+    return data, cut
+
+
+def _decode_optional(data: bytes, coding: str) -> bytes | None:
+    """Decode a ``br`` or ``zstd`` body to at most 64 KiB and one byte more, with the decoder
+    HTTPX uses for it, or return None when that decoder is not installed or the body does not
+    decode.
+    """
+    limit = _MAX_FALLBACK_BYTES + 1
+    try:
+        if coding == "br":
+            brotli = _brotli()
+            if brotli is None:
+                return None
+            decompressor = brotli.Decompressor()
+            # Older Brotli releases take no output limit, so they could inflate without bound.
+            decoded = bytes(decompressor.process(data, output_buffer_limit=limit))
+            if len(decoded) < limit and not decompressor.is_finished():
+                return None
+            return decoded
+        zstandard: Any = importlib.import_module("zstandard")
+        with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
+            return bytes(reader.read(limit))
+    except Exception:  # noqa: BLE001 - a missing, too old or failing decoder drops the body
+        return None
+
+
+def _brotli() -> Any:
+    """Return the module HTTPX decodes ``br`` with: ``brotli``, else ``brotlicffi``, else None."""
+    for name in ("brotli", "brotlicffi"):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            continue
+    return None
 
 
 def _merge(previous: HeaderPairs, next: HeaderPairs) -> HeaderPairs:

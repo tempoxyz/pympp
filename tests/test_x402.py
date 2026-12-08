@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import gzip
+import hashlib
 import json
 import sys
 from collections.abc import AsyncIterator
@@ -16,7 +17,7 @@ import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
-from mpp import ChallengeEcho, Credential, Receipt
+from mpp import Challenge, ChallengeEcho, Credential, Receipt
 from mpp._canonical import canonical_b64url
 from mpp.server import PaymentVerified
 from mpp.server.decorator import get_request_url, x402_input
@@ -40,6 +41,7 @@ from mpp.x402 import (
 from mpp.x402._header import MAX_HEADER_SIZE
 from mpp.x402._server import (
     ROUTE_BINDING_SCHEMA,
+    challenge_route_extensions,
     challenges_payment_required_header,
     route_extensions,
     route_nonce,
@@ -590,6 +592,35 @@ class TestRouteBinding:
         }
         assert extensions["mppx"]["schema"] == ROUTE_BINDING_SCHEMA
         assert route_extensions(http_method="GET")["mppx"]["info"] == {"method": "GET"}
+
+    def test_challenge_route_extensions_carry_the_colonless_digest(self) -> None:
+        encoded = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        challenge = Challenge(
+            id="c",
+            method="tempo",
+            intent="charge",
+            request={"amount": "1"},
+            realm="api.example.com",
+            digest=f"sha-256=:{encoded}:",
+        )
+        info = challenge_route_extensions(challenge, "post")["mppx"]["info"]
+        assert info["digest"] == f"sha-256={encoded}"
+        assert (
+            info
+            == route_extensions(http_method="POST", digest=f"sha-256={encoded}")["mppx"]["info"]
+        )
+
+    def test_a_binding_matches_either_digest_form(self) -> None:
+        from mpp.x402._server import _contains_extensions  # pyright: ignore[reportPrivateUsage]
+
+        encoded = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        colon = route_extensions(http_method="POST", digest=f"sha-256=:{encoded}:")
+        bare = route_extensions(http_method="POST", digest=f"sha-256={encoded}")
+        other = route_extensions(http_method="POST", digest="sha-256=:AAAA:")
+        # mppx servers bind the byte-sequence form: a payment signed against either verifies.
+        assert _contains_extensions(bare, colon)
+        assert _contains_extensions(colon, bare)
+        assert not _contains_extensions(other, colon)
 
     def test_route_requires_binding(self) -> None:
         assert not route_requires_binding()

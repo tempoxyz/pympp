@@ -6,6 +6,7 @@ for structured error responses.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from typing import Any, Literal
@@ -63,6 +64,25 @@ class PaymentError(Exception):
             cls.title = _to_title(cls.__name__)
 
     type: str = f"{_BASE_URI}/payment-error"
+
+    _retry_after: int | None = None
+
+    @property
+    def retry_after(self) -> int | None:
+        """Seconds after which the client may retry, sent as the HTTP ``Retry-After`` header
+        on the response that carries this error, as mppx's ``retryAfter`` is. ``None`` sends
+        no header. It is never a problem details member.
+
+        Setting it rounds up to whole, non-negative seconds (RFC 9110); ``None``, NaN or
+        infinity clear it.
+        """
+        return self._retry_after
+
+    @retry_after.setter
+    def retry_after(self, value: float | None) -> None:
+        self._retry_after = (
+            max(0, math.ceil(value)) if value is not None and math.isfinite(value) else None
+        )
 
     def to_problem_details(self, challenge_id: str | None = None) -> dict[str, Any]:
         """Convert to RFC 9457 Problem Details format."""
@@ -293,12 +313,16 @@ class VerificationFailedError(PaymentError):
         reason: str | None = None,
         *,
         details: dict[str, Any] | None = None,
+        retry_after: float | None = None,
     ) -> None:
+        """``retry_after`` is the seconds after which the client may retry when the failure is
+        temporary (such as a settlement still in progress), sent as ``Retry-After``."""
         msg = (
             f"Payment verification failed: {reason}." if reason else "Payment verification failed."
         )
         super().__init__(msg)
         self.details = details
+        self.retry_after = retry_after
 
 
 class InternalPaymentError(PaymentError):
@@ -353,6 +377,21 @@ class BadRequestError(PaymentError):
         super().__init__(msg)
 
 
+class MultipleCredentialsError(BadRequestError):
+    """A request carries more than one Payment credential.
+
+    Servers answer with 400 and no challenge (draft-httpauth-payment), counting
+    Payment credentials across ``Authorization`` and ``Payment-Authorization`` and
+    within a comma-joined field, as mppx does.
+    """
+
+    type = BadRequestError.type
+    title = BadRequestError.title
+
+    def __init__(self) -> None:
+        super().__init__("request carries more than one Payment credential")
+
+
 class PaymentInsufficientError(PaymentError):
     """Payment amount is insufficient (too low)."""
 
@@ -401,9 +440,12 @@ class VerificationError(VerificationFailedError):
         message: str = "Payment verification failed.",
         *,
         details: dict[str, Any] | None = None,
+        retry_after: float | None = None,
     ) -> None:
+        """``retry_after`` is as for :class:`VerificationFailedError`."""
         PaymentError.__init__(self, message)
         self.details = details
+        self.retry_after = retry_after
 
 
 class PaymentSimulationError(VerificationError):
@@ -504,6 +546,49 @@ class InsufficientBalanceError(PaymentError):
         super().__init__(f"Insufficient balance: {reason}." if reason else "Insufficient balance.")
 
 
+class PaymentLimitExceededError(Exception):
+    """The client's spending options refused a payment, so no credential was created.
+
+    ``reason`` is ``amount`` (over ``max_payment``), ``asset`` (no limit names the payment's
+    network and asset, or the challenge names no amount and currency) or ``intent`` (spending
+    options accept only charges). An ``authorize`` hook raises its own error instead. Matches
+    mppx's ``PaymentLimitExceededError``.
+    """
+
+    reason: str
+    """Why the payment was refused: ``amount``, ``asset`` or ``intent``."""
+    limit: str
+    """The option that refused it: ``max_payment`` or ``authorize``."""
+
+    def __init__(self, reason: str, *, limit: str = "max_payment") -> None:
+        messages = {
+            "amount": f"Payment exceeds {limit}, so no credential was created.",
+            "intent": (
+                f"Payment intent cannot be checked against {limit}: spending options accept "
+                "only charges, so no credential was created."
+            ),
+        }
+        super().__init__(
+            messages.get(
+                reason,
+                f"Payment asset cannot be checked against {limit}: no limit names it. "
+                "No credential was created.",
+            )
+        )
+        self.reason = reason
+        self.limit = limit
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Rebuild with ``limit`` too, so the message keeps naming the option that refused.
+        return (_payment_limit_exceeded, (type(self), self.reason, self.limit), self.__dict__)
+
+
+def _payment_limit_exceeded(
+    cls: type[PaymentLimitExceededError], reason: str, limit: str
+) -> PaymentLimitExceededError:
+    return cls(reason, limit=limit)
+
+
 class SpendingLimitExceededError(Exception):
     """The access key that signs a Tempo payment has less spending limit left than it needs.
 
@@ -540,15 +625,14 @@ class CredentialReplayedError(VerificationError):
     the credential was consumed by an earlier request, is being settled by a
     concurrent one, or its transfer is bound to a different challenge.
 
-    Servers answer with 403 and no challenge (the payment was valid, but
-    policy denies access), because a fresh 402 challenge would invite an
-    auto-paying client to pay again. The problem type stays
-    ``verification-failed``.
+    Like mppx, servers answer with a 402 ``invalid-challenge`` problem and a fresh
+    challenge (draft-httpauth-payment, replay protection). Clients never pay a
+    new challenge after a pushed payment, so it cannot be paid twice.
     """
 
-    status = 403
-    type = VerificationFailedError.type
-    title = VerificationFailedError.title
+    status = 402
+    type = InvalidChallengeError.type
+    title = InvalidChallengeError.title
 
     def __init__(
         self,

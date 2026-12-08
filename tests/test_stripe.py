@@ -586,7 +586,7 @@ class TestChargeIntent:
                 {**SAMPLE_REQUEST, "externalId": "server-order-123"},
             )
 
-        assert excinfo.value.type == "https://paymentauth.org/problems/verification-failed"
+        assert excinfo.value.type == "https://paymentauth.org/problems/invalid-challenge"
 
     @pytest.mark.asyncio
     async def test_verify_expired_challenge(self):
@@ -1011,8 +1011,9 @@ async def test_cached_stripe_success_never_issues_replacement_challenge(backend,
 
     with pytest.raises(PaymentError) as caught:
         await verify_or_challenge(authorization=credential.to_authorization(), **options)
-    assert caught.value.status == (403 if status == "succeeded" else 402)
-    assert caught.value.retry_challenge is None
+    assert caught.value.status == 402
+    # A replayed success is an invalid challenge answered with a fresh one, as in mppx.
+    assert (caught.value.retry_challenge is not None) is (status == "succeeded")
 
 
 @pytest.mark.parametrize("backend", ["sdk", "http"])
@@ -1126,3 +1127,148 @@ async def test_invalid_sdk_amount_fails_before_submission():
     with pytest.raises(VerificationFailedError, match="parameters"):
         await intent.verify(_make_credential(), {**SAMPLE_REQUEST, "amount": "1.5"})
     client.payment_intents.create_async.assert_not_called()
+
+
+class TestStripeChallengeBinding:
+    @staticmethod
+    def _mock_client() -> tuple[Any, list[dict[str, Any]]]:
+        calls: list[dict[str, Any]] = []
+
+        class Intents:
+            def create(self, body: dict[str, Any], **kwargs: Any) -> FakePaymentIntent:
+                del kwargs
+                calls.append(body)
+                return FakePaymentIntent(id=f"pi_mock_{len(calls)}", status="succeeded")
+
+        class Client:
+            payment_intents = Intents()
+
+        return Client(), calls
+
+    @pytest.mark.asyncio
+    async def test_rejects_credential_for_different_network_id(self) -> None:
+        from mpp.server import PaymentRequired
+
+        client, calls = self._mock_client()
+        secret = "s" * 32
+        issuer = Mpp(
+            methods=stripe_server.charge(
+                client=client, network_id="profile_other", payment_method_types=["card"]
+            ),
+            realm="api.example.com",
+            secret_key=secret,
+        )
+        verifier = Mpp(
+            methods=stripe_server.charge(
+                client=client, network_id="internal", payment_method_types=["card"]
+            ),
+            realm="api.example.com",
+            secret_key=secret,
+        )
+        [issued] = challenges(await issuer.charge(amount="1", currency="usd")(http_request()))
+        cred = Credential(challenge=issued.to_echo(), payload={"spt": "spt_test_token"})
+        result = await verifier.charge(amount="1", currency="usd")(
+            http_request(authorization=cred.to_authorization())
+        )
+        assert isinstance(result, PaymentRequired)
+        assert calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("issue_meta", "route_meta"),
+        [
+            ({"plan": "free"}, {"plan": "pro"}),
+            (None, {"plan": "pro"}),
+            ({"plan": "pro"}, None),
+        ],
+    )
+    async def test_rejects_credential_with_mismatched_metadata(
+        self, issue_meta: dict[str, str] | None, route_meta: dict[str, str] | None
+    ) -> None:
+        from mpp.server import PaymentRequired
+
+        client, calls = self._mock_client()
+        server = Mpp(
+            methods=stripe_server.charge(
+                client=client, network_id="internal", payment_method_types=["card"]
+            ),
+            realm="api.example.com",
+            secret_key="s" * 32,
+        )
+        issue_kwargs: dict[str, Any] = {"amount": "1", "currency": "usd"}
+        if issue_meta is not None:
+            issue_kwargs["metadata"] = issue_meta
+        route_kwargs: dict[str, Any] = {"amount": "1", "currency": "usd"}
+        if route_meta is not None:
+            route_kwargs["metadata"] = route_meta
+
+        [issued] = challenges(await server.charge(**issue_kwargs)(http_request()))
+        cred = Credential(challenge=issued.to_echo(), payload={"spt": "spt_test_token"})
+        result = await server.charge(**route_kwargs)(
+            http_request(authorization=cred.to_authorization())
+        )
+        assert isinstance(result, PaymentRequired)
+        assert calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "offers",
+        [
+            [None, {"plan": "pro"}],
+            [{"plan": "pro"}, None],
+        ],
+    )
+    async def test_composed_twin_offers_differing_only_in_metadata(
+        self, offers: list[dict[str, str] | None]
+    ) -> None:
+        from mpp.server import PaymentVerified
+
+        client, calls = self._mock_client()
+        method = stripe_server.charge(
+            client=client, network_id="internal", payment_method_types=["card"]
+        )
+        server = Mpp(methods=method, realm="api.example.com", secret_key="s" * 32)
+        composed = server.compose(
+            *[
+                (
+                    method,
+                    {
+                        "amount": "1",
+                        "currency": "usd",
+                        **({"metadata": m} if m is not None else {}),
+                    },
+                )
+                for m in offers
+            ]
+        )
+        issued = challenges(await composed(http_request()))
+        assert [c.request.get("methodDetails", {}).get("metadata") for c in issued] == offers
+        for item in issued:
+            cred = Credential(challenge=item.to_echo(), payload={"spt": f"spt_{item.id}"})
+            paid = await composed(http_request(authorization=cred.to_authorization()))
+            assert isinstance(paid, PaymentVerified)
+        assert len(calls) == 2
+
+    @pytest.mark.asyncio
+    async def test_accepts_metadata_with_reordered_keys(self) -> None:
+        from mpp.server import PaymentVerified
+
+        client, calls = self._mock_client()
+        server = Mpp(
+            methods=stripe_server.charge(
+                client=client, network_id="internal", payment_method_types=["card"]
+            ),
+            realm="api.example.com",
+            secret_key="s" * 32,
+        )
+        [issued] = challenges(
+            await server.charge(
+                amount="1", currency="usd", metadata={"order": "order_123", "plan": "pro"}
+            )(http_request())
+        )
+        cred = Credential(challenge=issued.to_echo(), payload={"spt": "spt_test_token"})
+        paid = await server.charge(
+            amount="1", currency="usd", metadata={"plan": "pro", "order": "order_123"}
+        )(http_request(authorization=cred.to_authorization()))
+        assert isinstance(paid, PaymentVerified)
+        assert len(calls) == 1

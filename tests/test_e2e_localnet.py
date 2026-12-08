@@ -173,8 +173,9 @@ async def _push(
 
 
 def _refused(response: httpx.Response) -> None:
-    """A spent credential is refused with 403 and no receipt."""
-    assert response.status_code == 403, response.text
+    """A spent credential is refused as an invalid challenge (402, mppx) with no receipt."""
+    assert response.status_code == 402, response.text
+    assert response.json()["type"] == "https://paymentauth.org/problems/invalid-challenge"
     assert "Payment-Receipt" not in response.headers
 
 
@@ -512,6 +513,10 @@ async def test_shared_redis_store_refuses_replay_across_servers(
             paid = await http.get(f"{second_url}/paid", headers=headers)
             assert _receipt(paid).reference == tx_hash
             _refused(await http.get(f"{first_url}/paid", headers=headers))
+            # A copy for the request it paid recovers its Receipt once, as after a lost
+            # response, without settling again; later copies are refused.
+            recovered = await http.get(f"{second_url}/paid", headers=headers)
+            assert _receipt(recovered).reference == tx_hash
             _refused(await http.get(f"{second_url}/paid", headers=headers))
             assert await redis.keys(f"{prefix}*")
     finally:

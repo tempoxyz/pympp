@@ -15,7 +15,7 @@ from mpp.methods.tempo._attribution import encode
 from mpp.methods.tempo.intents import TRANSFER_WITH_MEMO_TOPIC, ChargeIntent
 from mpp.server.verify import verify_or_challenge
 from mpp.stores.sqlite import SQLiteStore
-from tests import make_bound_credential
+from tests import TEST_NONCE, make_bound_credential
 
 REQUEST = {
     "amount": "1000",
@@ -36,6 +36,7 @@ async def test_valid_payment_stays_consumed_after_store_ttl(ttl):
         realm=REALM,
         secret_key=SECRET,
         expires=expires,
+        meta={"_mpp_nonce": TEST_NONCE},
     )
     memo = encode(challenge_id=credential.challenge.id, server_id=REALM)
     receipt = {

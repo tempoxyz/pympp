@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mpp.store import ExpiringStore, MemoryStore
+from mpp.store import ExpiringPutStore, ExpiringStore, MemoryStore
 from mpp.stores.redis import RedisStore
 from mpp.stores.sqlite import SQLiteStore
 
@@ -110,3 +110,50 @@ async def test_memory_store_prunes_only_expired_keys():
         assert await store.get("live-0") is None
         assert await store.get("made-permanent") == "receipt"
         assert store._expiry_heap == []
+
+
+async def test_put_until_expires_and_a_later_put_replaces_the_expiry(expiring_store):
+    store = expiring_store
+    assert isinstance(store, ExpiringPutStore)
+    with patch("time.time", return_value=1000):
+        await store.put_until("k", "value", 1100)
+        await store.put_until("replaced", "first", 1100)
+        await store.put("replaced", "second")
+    with patch("time.time", return_value=1099):
+        assert await store.get("k") == "value"
+        assert not await store.put_if_absent("k", "other")
+    with patch("time.time", return_value=1100):
+        assert await store.get("k") is None
+        assert await store.put_if_absent("k", "other")
+        assert await store.get("k") == "other"
+    if not isinstance(store, SQLiteStore) or store._ttl is None:
+        with patch("time.time", return_value=5000):
+            assert await store.get("replaced") == "second"
+
+
+async def test_put_until_replaces_a_live_value_and_its_expiry(expiring_store):
+    store = expiring_store
+    with patch("time.time", return_value=1000):
+        await store.put_until("k", "first", 1100)
+        await store.put_until("k", "second", 1200)
+    with patch("time.time", return_value=1150):
+        assert await store.get("k") == "second"
+    with patch("time.time", return_value=1200):
+        assert await store.get("k") is None
+
+
+@pytest.mark.parametrize("deadline", [1000, 999, float("nan"), float("inf")])
+async def test_put_until_rejects_invalid_expiry(expiring_store, deadline):
+    with patch("time.time", return_value=1000):
+        with pytest.raises(ValueError, match="finite future"):
+            await expiring_store.put_until("invalid", "value", deadline)
+        assert await expiring_store.get("invalid") is None
+
+
+async def test_redis_put_until_sets_an_absolute_deadline_over_default_ttl():
+    client = AsyncMock()
+    store = RedisStore(client, ttl_seconds=1)
+    assert isinstance(store, ExpiringPutStore)
+    with patch("time.time", return_value=1000):
+        await store.put_until("recovery", "raw", 1100.0001)
+    client.set.assert_awaited_once_with("mpp:recovery", "raw", pxat=1100001)

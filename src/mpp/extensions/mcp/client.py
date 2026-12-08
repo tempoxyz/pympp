@@ -37,7 +37,12 @@ from mpp._challenge_identity import same_challenge
 from mpp._parsing import is_payment_authorization_header
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict, is_list
-from mpp.errors import NoMethodFoundError, ZoneSettlementPendingError, ZoneWithdrawalBouncedError
+from mpp.errors import (
+    InvalidChallengeError,
+    NoMethodFoundError,
+    ZoneSettlementPendingError,
+    ZoneWithdrawalBouncedError,
+)
 from mpp.errors import PaymentOutcomeUnknownError as PaymentOutcomeUnknownError
 from mpp.extensions.mcp.constants import (
     CODE_PAYMENT_REQUIRED,
@@ -360,6 +365,9 @@ class McpClient:
                         # An x402 or evm/charge authorization stays spendable after a
                         # refusal: paying a new challenge could pay twice (as over HTTP).
                         and not _stays_spendable(core_challenge)
+                        # invalid-challenge can answer a replay of a credential that
+                        # already paid: a new challenge could pay twice (mppx McpClient).
+                        and not _is_invalid_challenge(exc)
                     ):
                         try:
                             selected = await self._select_challenge(exc)
@@ -380,12 +388,22 @@ class McpClient:
                                     AttemptOutcome(status="rejected", challenges=replacements),
                                 )
                             raise
+                    # A push payment moved funds before the server answered: its transaction
+                    # hash is what the caller reconciles (mppx McpClient).
+                    pushed = _is_pushed(core_credential)
+                    pushed_credential = core_credential if pushed else None
+                    pushed_hash = _pushed_hash(method, core_credential) if pushed else None
                     if selected is None:
                         # No payable challenge: the server's final answer to this credential.
                         await _settle_attempt(
                             attempt, AttemptOutcome(status="rejected", challenges=replacements)
                         )
-                        raise PaymentOutcomeUnknownError(challenge, exc) from exc
+                        raise PaymentOutcomeUnknownError(
+                            challenge,
+                            exc,
+                            credential=pushed_credential,
+                            transaction_hash=pushed_hash,
+                        ) from exc
                     same = selected[1] is method and same_challenge(
                         selected[0].to_core(), core_challenge
                     )
@@ -403,9 +421,14 @@ class McpClient:
                         # The method still holds this credential (a session voucher or open):
                         # resend it rather than sign another (mppx ``canReusePrevious``).
                         continue
-                    if _is_pushed(core_credential):
+                    if pushed:
                         # A payment already on chain: paying again could pay twice.
-                        raise PaymentOutcomeUnknownError(challenge, exc) from exc
+                        raise PaymentOutcomeUnknownError(
+                            challenge,
+                            exc,
+                            credential=pushed_credential,
+                            transaction_hash=pushed_hash,
+                        ) from exc
                     refused = (challenge, exc)
                     challenge, method = selected
                     break
@@ -519,10 +542,35 @@ def _stays_spendable(challenge: CoreChallenge) -> bool:
     )
 
 
+def _is_invalid_challenge(error: Exception) -> bool:
+    """Whether a refusal carries an ``invalid-challenge`` problem: as ``problem.type`` (mppx)
+    or as pympp's ``failure.reason``."""
+    data = _error_data(error)
+    if not is_dict(data):
+        return False
+    problem, failure = data.get("problem"), data.get("failure")
+    return (is_dict(problem) and problem.get("type") == InvalidChallengeError.type) or (
+        is_dict(failure) and failure.get("reason") == InvalidChallengeError.type.rsplit("/", 1)[-1]
+    )
+
+
 def _is_pushed(credential: CoreCredential) -> bool:
     """Whether the credential reports a payment the client already broadcast."""
     payload = credential.payload
     return is_dict(payload) and payload.get("type") in ("hash", "zone")
+
+
+def _pushed_hash(method: ClientMethod, credential: CoreCredential) -> str | None:
+    """The hash of the payment the client broadcast for a pushed credential."""
+    try:
+        derive = method.transaction_hash
+        derived = None if derive is None else derive(credential)
+    except Exception:  # noqa: BLE001 - reconciliation data never masks the outcome
+        derived = None
+    if derived is not None:
+        return derived
+    hash_ = credential.payload.get("hash") if is_dict(credential.payload) else None
+    return hash_ if isinstance(hash_, str) else None
 
 
 def _core_challenges(challenges: Sequence[MCPChallenge]) -> tuple[CoreChallenge, ...]:

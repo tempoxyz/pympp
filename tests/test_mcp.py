@@ -1713,7 +1713,7 @@ async def test_decorator_explicitly_separates_factory_tools() -> None:
     intent.verify.assert_not_awaited()
 
 
-async def test_terminal_replay_does_not_issue_mcp_challenge() -> None:
+async def test_replay_issues_a_fresh_mcp_challenge() -> None:
     from unittest.mock import AsyncMock
 
     from mpp.errors import CredentialReplayedError
@@ -1730,8 +1730,9 @@ async def test_terminal_replay_does_not_issue_mcp_challenge() -> None:
             meta=MCPCredential(challenge=challenge, payload={}).to_meta(),
         )
     data = raised.value.to_jsonrpc_error()["data"]
-    assert data["httpStatus"] == 403
-    assert data["challenges"] == []
+    # Like mppx, a replayed credential is an invalid challenge answered with a fresh one.
+    assert data["httpStatus"] == 402
+    assert len(data["challenges"]) == 1
 
 
 def test_unnamed_decorated_handlers_require_explicit_identity() -> None:

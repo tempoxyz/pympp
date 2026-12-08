@@ -30,7 +30,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
-from mpp import ChallengeEcho, Credential, canonical_b64url
+from mpp import ChallengeEcho, Credential, _body_digest, canonical_b64url
 from mpp._parsing import ParseError, _b64_decode
 from mpp._typing import is_mapping
 from mpp.errors import MalformedCredentialError, VerificationFailedError
@@ -152,10 +152,13 @@ def challenge_route_extensions(challenge: Any, http_method: str) -> dict[str, An
     """Return the route extensions of an issued challenge."""
     request = getattr(challenge, "request", None)
     scope = request.get("_mppx_scope") if is_mapping(request) else None
+    digest = getattr(challenge, "digest", None)
     return route_extensions(
         http_method=http_method,
         scope=scope,
-        digest=getattr(challenge, "digest", None),
+        # x402 bindings carry the colonless digest, which mppx clients sign and
+        # verify_x402 rebuilds, whatever form the Challenge itself carries.
+        digest=_body_digest.canonical(digest) if isinstance(digest, str) else digest,
         meta=getattr(challenge, "opaque", None),
     )
 
@@ -189,9 +192,20 @@ def _contains_extensions(actual: Any, expected: Mapping[str, Any]) -> bool:
         )
         if not _json_equal(extension.get("schema"), expected_extension["schema"]):
             return False
-        if not _json_equal(stripped, expected_extension["info"]):
+        if not _json_equal(
+            _canonical_digest(stripped), _canonical_digest(expected_extension["info"])
+        ):
             return False
     return True
+
+
+def _canonical_digest(info: Mapping[str, Any]) -> Mapping[str, Any]:
+    # Both forms of one digest bind the same body, so a payment signed against either
+    # verifies (the nonce keeps the signed bytes).
+    digest = info.get("digest")
+    if not isinstance(digest, str):
+        return info
+    return {**info, "digest": _body_digest.canonical(digest)}
 
 
 def is_x402_credential(credential: Credential) -> bool:

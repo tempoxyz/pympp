@@ -12,6 +12,9 @@ from tests.network import TEMPO
 
 # Default secret used by tests when calling verify_or_challenge
 TEST_SECRET = "test-secret"
+# A fixed per-issuance nonce: Tempo charge accepts push and proof credentials only for a
+# challenge that carries one.
+TEST_NONCE = "AAECAwQFBgcICQoLDA0ODw"
 TEST_REALM = "test.example.com"
 
 INTEGRATION = pytest.mark.skipif(
@@ -29,8 +32,12 @@ def make_credential(
     request: str = "e30",
     source: str | None = None,
     expires: str | None = None,
+    nonce: str | None = TEST_NONCE,
 ) -> Credential:
-    """Create a Credential with a ChallengeEcho for testing."""
+    """Create a Credential with a ChallengeEcho for testing.
+
+    The echo's opaque carries the issuance nonce unless nonce is None.
+    """
     echo = ChallengeEcho(
         id=challenge_id,
         realm=realm,
@@ -38,6 +45,7 @@ def make_credential(
         intent=intent,
         request=request,
         expires=expires,
+        opaque=None if nonce is None else canonical_b64url({"_mpp_nonce": nonce}),
     )
     return Credential(challenge=echo, payload=payload, source=source)
 

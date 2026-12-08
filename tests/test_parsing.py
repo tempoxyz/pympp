@@ -85,6 +85,52 @@ class TestChallenge:
         with pytest.raises(ParseError, match="Missing 'realm' field"):
             Challenge.from_www_authenticate(header)
 
+    def test_empty_realm_roundtrips(self) -> None:
+        """Like mppx and mpp-rs, realm="" is a valid value, kept as received."""
+        header = 'Payment id="test", realm="", method="tempo", intent="charge", request="e30"'
+        assert Challenge.from_www_authenticate(header).realm == ""
+
+        challenge = Challenge(id="test", method="tempo", intent="charge", request={})
+        assert Challenge.from_www_authenticate(challenge.to_www_authenticate("")).realm == ""
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            'Basic realm="x", Payment id="x", realm="api.example.com", method="tempo", '
+            'intent="charge", request="e30"',
+            'Payment id="x", realm="api.example.com", method="tempo", intent="charge", '
+            'request="e30", Bearer realm="y"',
+            'Bearer error_description="Payment id=\\"y\\"", Payment id="x", '
+            'realm="api.example.com", method="tempo", intent="charge", request="e30", Basic',
+            'Payment id="x", realm="api.example.com", method="tempo", intent="charge", '
+            'request="e30", Payment id="y", realm="other.example.com", method="stripe", '
+            'intent="charge", request="e30"',
+        ],
+        ids=["scheme-before", "scheme-after", "quoted-decoy", "first-of-several"],
+    )
+    def test_parse_finds_payment_among_challenges(self, header: str) -> None:
+        """Like mppx, the first Payment challenge in the value is read (RFC 9110 §11.6.1)."""
+        challenge = Challenge.from_www_authenticate(header)
+
+        assert (challenge.id, challenge.realm, challenge.method) == (
+            "x",
+            "api.example.com",
+            "tempo",
+        )
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            'Basic realm="x"',
+            'Bearer error_description="Payment id=\\"x\\""',
+            'Basic Payment id="x", realm="r", method="tempo", intent="charge", request="e30"',
+            'Paymentx id="x", realm="r", method="tempo", intent="charge", request="e30"',
+        ],
+    )
+    def test_parse_rejects_value_without_payment_challenge(self, header: str) -> None:
+        with pytest.raises(ParseError, match="Expected 'Payment' authentication scheme"):
+            Challenge.from_www_authenticate(header)
+
     def test_parse_invalid_base64(self) -> None:
         """Should reject invalid base64 in request field."""
         header = (
@@ -707,6 +753,92 @@ class TestCredential:
         with pytest.raises(ParseError, match="Credential challenge must be an object"):
             Credential.from_authorization(header)
 
+    @pytest.mark.parametrize("payload", [[{"": None}, []], "x", 1, None])
+    def test_parse_rejects_non_object_payload(self, payload: object) -> None:
+        """mppx's Credential.deserialize requires the payload to be an object."""
+        data = {
+            "challenge": {
+                "id": "0",
+                "realm": "api.example.com",
+                "method": "a",
+                "intent": "a",
+                "request": "e30",
+            },
+            "payload": payload,
+        }
+        with pytest.raises(ParseError, match="Credential payload must be an object"):
+            Credential.from_authorization("Payment " + _b64_json(data))
+
+    @pytest.mark.parametrize("source", [None, {}, {"amount": None}, 1, True])
+    def test_parse_rejects_non_string_source(self, source: object) -> None:
+        """mppx's Credential.deserialize requires a present source to be a string."""
+        data = {
+            "challenge": {
+                "id": "0",
+                "realm": "api.example.com",
+                "method": "a",
+                "intent": "a",
+                "request": "e30",
+            },
+            "payload": {},
+            "source": source,
+        }
+        with pytest.raises(ParseError, match="Credential source must be a string"):
+            Credential.from_authorization("Payment " + _b64_json(data))
+
+    def test_parse_drops_empty_source(self) -> None:
+        data = {
+            "challenge": {
+                "id": "0",
+                "realm": "api.example.com",
+                "method": "a",
+                "intent": "a",
+                "request": "e30",
+            },
+            "payload": {},
+            "source": "",
+        }
+        assert Credential.from_authorization("Payment " + _b64_json(data)).source is None
+
+    def test_format_matches_mppx_key_order(self) -> None:
+        """Keys follow mppx's Credential.serialize: request last, payload as given."""
+        credential = Credential(
+            challenge=ChallengeEcho(
+                id="0",
+                realm="r",
+                method="a",
+                intent="a",
+                request="eyJhIjoyLCJiIjoxfQ",
+                expires="2030-01-01T00:00:00Z",
+                digest="sha-256=:x:",
+                opaque="e30",
+                description="d",
+            ),
+            payload={"z": 1, "a": 2},
+            source="did:x",
+        )
+        token = credential.to_authorization().removeprefix("Payment ")
+        decoded = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+        assert decoded == (
+            '{"challenge":{"id":"0","realm":"r","method":"a","intent":"a","description":"d",'
+            '"digest":"sha-256=:x:","expires":"2030-01-01T00:00:00Z","opaque":"e30",'
+            '"request":"eyJhIjoyLCJiIjoxfQ"},"payload":{"z":1,"a":2},"source":"did:x"}'
+        )
+
+    def test_format_keeps_object_source_like_mppx(self) -> None:
+        """mppx emits any source JavaScript reads as true, an empty object included."""
+        credential = Credential(
+            challenge=ChallengeEcho(
+                id="0", realm="api.example.com", method="a", intent="a", request="e30"
+            ),
+            payload={},
+            source={},  # pyright: ignore[reportArgumentType]
+        )
+        assert credential.to_authorization() == (
+            "Payment eyJjaGFsbGVuZ2UiOnsiaWQiOiIwIiwicmVhbG0iOiJhcGkuZXhhbXBsZS5jb20iLCJtZXRob2Qi"
+            "OiJhIiwiaW50ZW50IjoiYSIsInJlcXVlc3QiOiJlMzAifSwicGF5bG9hZCI6e30sInNvdXJjZSI6e319"
+        )
+
     def test_parse_challenge_missing_id(self) -> None:
         data = {
             "challenge": {
@@ -744,6 +876,84 @@ class TestCredential:
 
         with pytest.raises(ParseError, match="Credential challenge (missing required )?field"):
             Credential.from_authorization(header)
+
+    @pytest.mark.parametrize("field", ["expires", "digest", "description"])
+    @pytest.mark.parametrize("value", [True, False, 0, 1.5, [], ["x"], {}, {"x": "y"}])
+    def test_parse_rejects_non_string_optional_echo_fields(self, field: str, value: object) -> None:
+        """Like mppx's Challenge schema, optional echo fields are strings when present."""
+        challenge: dict[str, object] = {
+            "id": "test-id",
+            "realm": "api.example.com",
+            "method": "tempo",
+            "intent": "charge",
+            "request": "e30",
+            field: value,
+        }
+        header = "Payment " + _b64_json({"challenge": challenge, "payload": {}})
+
+        with pytest.raises(
+            ParseError, match=f"Credential challenge field {field} must be a string"
+        ):
+            Credential.from_authorization(header)
+
+    @pytest.mark.parametrize("value", [True, 0, 1.5, [], ["x"], {"x": 1}, {"x": None}, {"x": {}}])
+    def test_parse_rejects_invalid_opaque_echo(self, value: object) -> None:
+        """Like mppx, opaque is a string or a legacy object of strings."""
+        challenge: dict[str, object] = {
+            "id": "test-id",
+            "realm": "api.example.com",
+            "method": "tempo",
+            "intent": "charge",
+            "request": "e30",
+            "opaque": value,
+        }
+        header = "Payment " + _b64_json({"challenge": challenge, "payload": {}})
+
+        with pytest.raises(
+            ParseError,
+            match="Credential challenge field opaque must be a string or an object of strings",
+        ):
+            Credential.from_authorization(header)
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ({"pi": "pi_123"}, "eyJwaSI6InBpXzEyMyJ9"),
+            ({"z": "1", "a": "2"}, "eyJhIjoiMiIsInoiOiIxIn0"),
+            ({}, "e30"),
+        ],
+    )
+    def test_parse_normalizes_legacy_object_opaque(self, value: object, expected: str) -> None:
+        """Older mppx clients echoed opaque as an object; mppx normalizes it to base64url."""
+        challenge: dict[str, object] = {
+            "id": "test-id",
+            "realm": "api.example.com",
+            "method": "tempo",
+            "intent": "charge",
+            "request": "e30",
+            "opaque": value,
+        }
+        header = "Payment " + _b64_json({"challenge": challenge, "payload": {}})
+
+        credential = Credential.from_authorization(header)
+
+        assert credential.challenge.opaque == expected
+        reparsed = Credential.from_authorization(credential.to_authorization())
+        assert reparsed.challenge.opaque == expected
+
+    @pytest.mark.parametrize("field", ["expires", "digest", "description", "opaque"])
+    def test_parse_reads_null_optional_echo_field_as_absent(self, field: str) -> None:
+        challenge: dict[str, object] = {
+            "id": "test-id",
+            "realm": "api.example.com",
+            "method": "tempo",
+            "intent": "charge",
+            "request": "e30",
+            field: None,
+        }
+        header = "Payment " + _b64_json({"challenge": challenge, "payload": {}})
+
+        assert getattr(Credential.from_authorization(header).challenge, field) is None
 
     @pytest.mark.parametrize(
         "mutate",
@@ -866,6 +1076,13 @@ class TestAuthorizationSizeLimit:
         parsed = Credential.from_authorization(header)
 
         assert parsed.challenge.id == credential.challenge.id
+
+    def test_skips_a_header_without_payment(self) -> None:
+        header = "Bearer " + "x" * (MAX_AUTHORIZATION_SIZE - len("Bearer "))
+
+        assert _extract_payment_scheme(header) is None
+        assert _extract_payment_scheme('Bearer a, Basic realm="PAYMENT x"') is None
+        assert _extract_payment_scheme("Bearer a, pAyMeNt tok") == "pAyMeNt tok"
 
 
 class TestReceipt:
@@ -1697,3 +1914,39 @@ class TestFormattedDescription:
     )
     def test_unescape_text_edge_cases(self, raw: str, expected: str) -> None:
         assert _unescape_quoted_text(raw) == expected
+
+
+@pytest.mark.parametrize("expires", ["15 January 2025", "2025-01-15T00:00:00", "1736899200"])
+def test_format_refuses_a_non_rfc3339_expires(expires: str) -> None:
+    challenge = Challenge(id="ch", method="tempo", intent="charge", request={}, expires=expires)
+    with pytest.raises(ValueError, match="expires"):
+        challenge.to_www_authenticate("api.example.com")
+
+
+@pytest.mark.parametrize("status", ["failed", "pending", ""])
+def test_format_refuses_a_receipt_that_is_not_success(status: str) -> None:
+    receipt = Receipt(
+        status=status,  # pyright: ignore[reportArgumentType]
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        reference="0xabc",
+        method="tempo",
+    )
+    with pytest.raises(ValueError, match="status"):
+        receipt.to_payment_receipt()
+
+
+@pytest.mark.parametrize("method", ["tempo", "not a method id"])
+def test_a_settled_receipt_that_is_not_success_is_still_sent(method: str) -> None:
+    """After settlement the header carries the method's receipt as returned, as in mppx."""
+    from mpp._parsing import payment_receipt_header
+
+    receipt = Receipt(
+        status="pending",  # pyright: ignore[reportArgumentType]
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        reference="0xabc",
+        method=method,
+    )
+    header = payment_receipt_header(receipt, "tempo")
+    decoded = json.loads(base64.urlsafe_b64decode(header + "=" * (-len(header) % 4)))
+    assert decoded["status"] == "pending"
+    assert decoded["method"] == "tempo"

@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.30.0 (2026-12-08)
+
+### Minor Changes
+
+- `BodyDigest.compute` and server Challenges now issue body digests in the RFC 9530 byte-sequence form (`sha-256=:<base64>:`), matching mppx. Compare digests with `BodyDigest.verify` or `BodyDigest.canonical` rather than as strings. (by @brendanjryan, [#513](https://github.com/tempoxyz/pympp/pull/513))
+
+## 0.29.0 (2026-12-07)
+
+### Minor Changes
+
+- Changed routes that bind no body to check a Credential's digest against the HTTP request's own body, as mppx does, instead of refusing every digest; `validate_credential`, `broadcast_credential` and the `pay` decorator do this when given `http_request` without `body`, so a route that binds another value with `body=` must pass it to both `validate_credential` and `broadcast_credential`. Servers keep issuing colonless digests and accept the RFC 9530 form (`sha-256=:<base64>:`) that mppx issues, in Challenges and x402 bindings. (by @brendanjryan, [#509](https://github.com/tempoxyz/pympp/pull/509))
+
+## 0.28.1 (2026-12-07)
+
+### Patch Changes
+
+- Changed the Tempo client to pay a charge's 32-byte `methodDetails.memo` on the primary transfer in place of the attribution memo and to send memo-less splits as plain transfers, as mppx clients do. Servers accept such payments without the attribution memo only for fee-sponsored charges without a body digest, as the mppx server does, and refuse to issue a server-memo charge that is unsponsored, bound to a request body or whose memo is not 32 bytes of hex. (by @brendanjryan, [#500](https://github.com/tempoxyz/pympp/pull/500))
+- Fixed Credential payload and source validation to match mppx's `Credential.deserialize` behavior, rejecting non-object payloads and non-string sources. Updated `format_authorization` to follow mppx's `Credential.serialize` key ordering and truthy-source logic. (by @brendanjryan, [#508](https://github.com/tempoxyz/pympp/pull/508))
+
+## 0.28.0 (2026-12-04)
+
+### Minor Changes
+
+- Changed `CredentialReplayedError` to respond with 402 `invalid-challenge` and a fresh challenge instead of 403 `verification-failed`, as mppx does. The HTTP and MCP clients now treat an `invalid-challenge` answer to a credential they sent as final and never pay again, and a request whose `Authorization` header carries a payment credential beside another scheme is never paid again either. Clients from earlier pympp releases pay that fresh challenge, so upgrade clients before servers. (by @brendanjryan, [#487](https://github.com/tempoxyz/pympp/pull/487))
+
+### Patch Changes
+
+- Added secret key rotation: `Mpp` and `verify_or_challenge` accept `secret_key=[current, *previous]`, issuing Challenges with the first key and verifying them with any. (by @brendanjryan, [#490](https://github.com/tempoxyz/pympp/pull/490))
+- Added a new `MultipleCredentialsError` public exception class and exposed it via `mpp` and `mpp.server` package namespaces. The server now returns a 400 Bad Request response when a request carries more than one Payment credential across `Authorization` and `Payment-Authorization` headers or within a comma-joined field. (by @brendanjryan, [#488](https://github.com/tempoxyz/pympp/pull/488))
+- Added `max_payment` and `authorize` spending options to `PaymentTransport` and `Mpp`, which check any payment method's charge before a credential is created and raise `PaymentLimitExceededError` when they refuse it. (by @brendanjryan, [#494](https://github.com/tempoxyz/pympp/pull/494))
+- Fixed Tempo charges that set a server memo: servers no longer offer push for them and reject hash credentials, and clients pay them by pull. Push payments now require the primary transfer to carry the Challenge's attribution memo and skip transfers bound to other Challenges. (by @brendanjryan, [#469](https://github.com/tempoxyz/pympp/pull/469))
+- Updated package metadata to add keywords and link to the mpp.dev homepage, documentation, repository, and changelog URLs. (by @brendanjryan, [#479](https://github.com/tempoxyz/pympp/pull/479))
+- Fixed validation of challenge metadata to reject non-string keys or values, raising a `ValueError` when `meta` is not a dictionary of strings to strings. (by @brendanjryan, [#466](https://github.com/tempoxyz/pympp/pull/466))
+- Reformatted a docstring in `TempoMethod` to improve line wrapping and readability, with no functional or API changes. (by @brendanjryan, [#468](https://github.com/tempoxyz/pympp/pull/468))
+- Fixed expired and invalid challenges raising errors instead of silently returning their 402 responses to the caller. A `PaymentExpiredError` or `InvalidChallengeError` is now raised when the initial unpaid request receives an expired or invalid challenge, consistent with mppx behavior. (by @brendanjryan, [#493](https://github.com/tempoxyz/pympp/pull/493))
+- Patched viem's transitive `ws` dependency to version 8.23.0 in the mppx test fixtures to address CVE-2026-140009 (GHSA-37g9-w4hg-h9qr). (by Shane da Silva, [#498](https://github.com/tempoxyz/pympp/pull/498))
+- Fixed unquoted auth-param value parsing to strictly enforce RFC 9110 token rules (`1*tchar`), rejecting non-token characters (e.g. backslashes, slashes) and empty token values with a `ParseError`. (by @brendanjryan, [#464](https://github.com/tempoxyz/pympp/pull/464))
+- Bumped `yarl` dependency from `1.24.5` to `1.25.1` across `tempo`, `stripe`, and `mcp` extras. (by Parv Ahuja, [#443](https://github.com/tempoxyz/pympp/pull/443))
+- Added a `digest=True` route option to `charge()` that binds each issued Challenge to the incoming request body, mirroring mppx's `digest` route option. Zone clients now resume a withdrawal whether a server's digest is colonless or in the RFC 9530 byte-sequence form. (by @brendanjryan, [#491](https://github.com/tempoxyz/pympp/pull/491))
+- The Tempo charge refused push payments for sponsored (`feePayer`) challenges on both client and server, and rejected charge requests naming zero or more than ten splits, as mppx does. (by @brendanjryan, [#496](https://github.com/tempoxyz/pympp/pull/496))
+- Stopped a 403 identity rejection from saying that no payment was settled when the request carried a Payment Credential, as mppx does. (by @brendanjryan, [#497](https://github.com/tempoxyz/pympp/pull/497))
+- Composed routes now order and filter their Payment offers by the client's `Accept-Payment` header. (by @brendanjryan, [#489](https://github.com/tempoxyz/pympp/pull/489))
+- Fixed a test assertion in the split memo strictness tests to handle potentially `None` memo values by coercing them to empty strings before sorting. (by @brendanjryan, [#476](https://github.com/tempoxyz/pympp/pull/476))
+- Fixed 402 responses to include the specific reason a credential was rejected (e.g. `malformed-credential`, `invalid-challenge`, `payment-expired`) rather than always returning the generic `payment-required` problem type. The internal `verify_or_challenge` logic was refactored to propagate rejection errors through a private `_verify_or_challenge` helper, with no changes to the public API. (by @brendanjryan, [#486](https://github.com/tempoxyz/pympp/pull/486))
+- Fixed `format_www_authenticate` to raise `ValueError` when given a non-RFC 3339 `expires` value, and fixed `format_payment_receipt` to raise `ValueError` when the receipt status is not `"success"`. A settled payment's `Payment-Receipt` is still sent with the status its method returned, as in mppx. (by @brendanjryan, [#495](https://github.com/tempoxyz/pympp/pull/495))
+- Added HTTPS-only mode to both the server and client. The server can now be configured (via `require_https` parameter or the `MPP_REQUIRE_HTTPS` environment variable) to return a 400 error instead of a payment challenge for non-HTTPS requests, and the client can be configured to refuse sending credentials to non-HTTPS URLs on non-loopback hosts. (by @brendanjryan, [#492](https://github.com/tempoxyz/pympp/pull/492))
+- Fixed 403 identity rejection responses to return an `application/problem+json` access-denied Problem Details body (RFC 9457) instead of plain text, aligning with mppx behavior. (by @brendanjryan, [#485](https://github.com/tempoxyz/pympp/pull/485))
+
 ## 0.27.1 (2026-11-30)
 
 ### Patch Changes

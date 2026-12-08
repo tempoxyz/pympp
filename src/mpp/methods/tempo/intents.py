@@ -29,6 +29,7 @@ from mpp._validation import Validation
 from mpp.errors import (
     CredentialReplayedError,
     InternalPaymentError,
+    InvalidChallengeError,
     PaymentExpiredError,
     PaymentSimulationError,
     VerificationError,
@@ -40,6 +41,7 @@ from mpp.methods.tempo._rpc import RpcError, _rpc_call, _tip20_balance
 from mpp.methods.tempo.fee_payer_policy import MIN_REMAINING_VALIDITY_SECONDS, get_policy
 from mpp.methods.tempo.remote_fee_payer import RemoteFeePayer
 from mpp.methods.tempo.schemas import (
+    MAX_SPLITS,
     ChargeRequest,
     CredentialPayload,
     HashCredentialPayload,
@@ -128,7 +130,6 @@ ACCOUNT_KEYCHAIN = "0xaAAAaaAA00000000000000000000000000000000"
 GET_KEY_SELECTOR = "bc298553"
 STABLECOIN_DEX = "0xdec0000000000000000000000000000000000000"
 
-MAX_SPLITS = 10
 MAX_TRANSFERS = MAX_SPLITS + 1
 # Broadcast errors meaning the node already holds this transaction.
 ALREADY_KNOWN_TRANSACTION_RE = re.compile(r"\b(?:already ?known|known transaction)\b", re.I)
@@ -540,6 +541,44 @@ class _UnpaddedSponsoredSimulation(dict[str, Any]):
 
 _SimulationRequest = dict[str, Any] | Callable[[], dict[str, Any]]
 """An ``eth_call`` request, or a callable that builds one once earlier simulations passed."""
+
+
+_MEMO_NOT_BOUND = "Payment verification failed: memo is not bound to this challenge."
+"""A payment's attribution memo is missing, or names another realm or challenge (mppx)."""
+
+
+def _memo_not_bound(push: bool) -> VerificationError:
+    """The error for a payment whose attribution memo doesn't bind it to this challenge.
+
+    A push payment (hash or Zone credential) fails verification, as in mppx. A pull
+    payment keeps answering as a replayed credential.
+    """
+    if push:
+        return VerificationError(_MEMO_NOT_BOUND)
+    return CredentialReplayedError("memo is not bound to this challenge")
+
+
+_CHALLENGE_NONCE_KEYS = ("_mpp_nonce", "_mppx_nonce")
+"""Opaque keys of the per-issuance nonce: the current one and earlier mppx releases'."""
+
+
+def _has_challenge_nonce(opaque: str | None) -> bool:
+    """Whether a credential's challenge carries a per-issuance nonce in its opaque metadata.
+
+    Reads the base64url opaque value the challenge HMAC covers, like mppx's
+    ChallengeMeta.hasNonce. Anything unreadable has no nonce.
+    """
+    from mpp._parsing import ParseError, _b64_decode
+
+    if opaque is None:
+        return False
+    try:
+        meta: object = _b64_decode(opaque)
+    except (ParseError, ValueError, TypeError):
+        return False
+    if not is_dict(meta):
+        return False
+    return any(isinstance(meta.get(key), str) for key in _CHALLENGE_NONCE_KEYS)
 
 
 def _is_ambiguous_broadcast_error(
@@ -975,7 +1014,8 @@ class ChargeIntent:
         fee_token: str | None = None,
         allowed_fee_tokens: Sequence[str] | None = None,
         sponsor_budget: _sponsor_budget.SponsorBudget | Literal[False] | None = None,
-        zone_credential_grace: float = 0.0,
+        zone_credential_grace: float | None = None,
+        credential_grace: float | None = None,
     ) -> None:
         """Initialize the charge intent.
 
@@ -1014,29 +1054,33 @@ class ChargeIntent:
             sponsor_budget: Caps the fees ``fee_payer`` has in flight (default:
                 :class:`~mpp.methods.tempo.sponsor_budget.SponsorBudget` on the
                 replay store). Pass ``False`` only when it is enforced elsewhere.
-            zone_credential_grace: Seconds after its challenge expires that a ``zone``
-                credential is still accepted (default: 0, at most 300), when its
-                withdrawal settled on Tempo before the expiry: a client that waited for
-                a slow settlement can still redeem it. No other credential gets a grace.
-                Equivalent to mppx's ``zoneCredentialGraceMs``.
+            zone_credential_grace: Deprecated; use ``credential_grace``, which this sets
+                when ``credential_grace`` is not given.
+            credential_grace: Seconds after its challenge expires that a ``hash`` or
+                ``zone`` credential is still accepted (default: 0, at most 300), when its
+                transaction or withdrawal settled on Tempo before the expiry: a client whose
+                payment settled late can still redeem it instead of paying again. No other
+                credential gets a grace. Equivalent to mppx's ``credentialGraceMs``.
 
         Raises:
-            ValueError: If ``zone_credential_grace`` is not a finite number of seconds
+            ValueError: If ``credential_grace`` is not a finite number of seconds
                 from 0 to 300.
         """
         from mpp.methods.tempo._zone import REDEMPTION_GRACE
 
+        if credential_grace is None:
+            credential_grace = 0.0 if zone_credential_grace is None else zone_credential_grace
         if (
-            isinstance(zone_credential_grace, bool)
-            or not isinstance(zone_credential_grace, (int, float))
-            or not math.isfinite(zone_credential_grace)
-            or not 0 <= zone_credential_grace <= REDEMPTION_GRACE
+            isinstance(credential_grace, bool)
+            or not isinstance(credential_grace, (int, float))
+            or not math.isfinite(credential_grace)
+            or not 0 <= credential_grace <= REDEMPTION_GRACE
         ):
             raise ValueError(
-                "zone_credential_grace must be a finite number of seconds "
+                "credential_grace must be a finite number of seconds "
                 f"from 0 to {REDEMPTION_GRACE:g}."
             )
-        self._zone_credential_grace = float(zone_credential_grace)
+        self._grace_seconds = float(credential_grace)
         if sponsor_budget is not None and sponsor_budget is not False:
             if not isinstance(sponsor_budget, _sponsor_budget.SponsorBudget):
                 raise TypeError("sponsor_budget must be a SponsorBudget, False or None")
@@ -1066,28 +1110,29 @@ class ChargeIntent:
     def _credential_grace(self, credential: Credential) -> float:
         """Seconds past its challenge's expiry this intent accepts ``credential``.
 
-        Only a ``zone`` credential gets ``zone_credential_grace``: its settlement block
-        proves the payment completed before the expiry (:meth:`_validate_zone`). And only
+        Only a ``hash`` or ``zone`` credential gets ``credential_grace``: its block proves
+        the payment completed before the expiry (:meth:`_assert_settled_before`). And only
         for a challenge issued with the grace on, which carries the expiry grace marker in its
-        HMAC-bound opaque metadata: one issued without it (by an earlier release, or with no
-        grace) gets none (mppx).
+        HMAC-bound opaque metadata: one issued without it (with no grace, or by an earlier
+        release, whose replay claims end at the expiry) gets none. A ``hash`` credential gets
+        none for a challenge whose marker an earlier release issued either (mppx).
         """
-        from mpp._credential_expiry import has_expiry_grace
+        from mpp._credential_expiry import has_expiry_grace, has_hash_expiry_grace
 
         payload = credential.payload
-        if (
-            self._zone_credential_grace > 0
-            and is_dict(payload)
-            and payload.get("type") == "zone"
-            and has_expiry_grace(credential.challenge)
-        ):
-            return self._zone_credential_grace
+        if self._grace_seconds <= 0 or not is_dict(payload):
+            return 0.0
+        kind = payload.get("type")
+        if kind == "zone" and has_expiry_grace(credential.challenge):
+            return self._grace_seconds
+        if kind == "hash" and has_hash_expiry_grace(credential.challenge):
+            return self._grace_seconds
         return 0.0
 
     @property
     def _issue_expiry_grace(self) -> bool:
         """Whether challenges issued for this intent carry the expiry grace marker."""
-        return self._zone_credential_grace > 0
+        return self._grace_seconds > 0
 
     def _challenge_expired(self, credential: Credential, expires: str) -> bool:
         """Whether a challenge expired, past any grace its credential gets."""
@@ -1190,6 +1235,16 @@ class ChargeIntent:
             raise VerificationError("Zero-amount challenges require a proof credential.")
         if is_proof and not is_zero_amount:
             raise VerificationError("Proof credentials are only valid for zero-amount challenges.")
+        splits = req.methodDetails.splits
+        # As mppx's charge request schema: one to ten splits (req-tempo-charge-010/042).
+        if splits is not None and not 1 <= len(splits) <= MAX_SPLITS:
+            raise VerificationError("Invalid splits")
+        # A sponsored charge is paid by pull: the fee payer co-signs a transaction, which a
+        # pushed hash never offers (req-tempo-charge-031).
+        if isinstance(payload, HashCredentialPayload) and req.methodDetails.feePayer:
+            raise VerificationError(
+                "Hash credentials are not supported for a sponsored (feePayer) challenge."
+            )
         if is_proof and req.methodDetails.splits:
             # mppx never issues these (splits must total less than the amount); a
             # proof pays no one, so it can't satisfy the splits either.
@@ -1214,6 +1269,16 @@ class ChargeIntent:
         # identity to it: refuse one rather than pass it on unverified.
         if isinstance(payload, ZoneCredentialPayload) and credential.source:
             raise VerificationError("Zone credentials must not include a source.")
+        # Push (hash, Zone) and proof credentials are bound only to the challenge ID. Without
+        # a per-issuance nonce, every requester of the route holds that ID and could redeem
+        # someone else's payment, so only pull (transaction) credentials are accepted (mppx).
+        if not isinstance(payload, TransactionCredentialPayload) and not _has_challenge_nonce(
+            credential.challenge.opaque
+        ):
+            raise InvalidChallengeError(
+                credential.challenge.id,
+                f"{payload_data['type']} credentials need a challenge with a nonce",
+            )
 
         return req, payload
 
@@ -1301,6 +1366,7 @@ class ChargeIntent:
                 challenge_id=credential.challenge.id,
                 realm=credential.challenge.realm,
                 source=credential.source,
+                expires=credential.challenge.expires,
             )
             payer = receipt.payer
             details: dict[str, Any] = {
@@ -1315,6 +1381,7 @@ class ChargeIntent:
                     legs,
                     challenge_id=credential.challenge.id,
                     realm=credential.challenge.realm,
+                    required=self._requires_bound_memo(req, credential.challenge.digest),
                 )
             payer = self._transaction_payer(
                 payload.signature, credential.source, req.methodDetails.chainId
@@ -1401,6 +1468,7 @@ class ChargeIntent:
                     challenge_id=credential.challenge.id,
                     realm=credential.challenge.realm,
                     source=credential.source,
+                    expires=credential.challenge.expires,
                 )
             except (Exception, asyncio.CancelledError):
                 if store_key is not None and self._store is not None:
@@ -1420,6 +1488,7 @@ class ChargeIntent:
             realm=credential.challenge.realm,
             source=credential.source,
             expires=credential.challenge.expires,
+            digest=credential.challenge.digest,
         )
         funding_currency = _funding_currency(payload.signature, req)
         if funding_currency is None:
@@ -1523,7 +1592,7 @@ class ChargeIntent:
         under a memo bound to this challenge (the event carries no memo).
 
         A credential presented after its challenge's ``expires`` (within
-        ``zone_credential_grace``) must have settled in a block from before it.
+        ``credential_grace``) must have settled in a block from before it.
 
         Raises:
             PaymentExpiredError: If the challenge expired and the withdrawal settled
@@ -1587,6 +1656,7 @@ class ChargeIntent:
             [MatchedTransferLog(kind="memo", memo=withdrawal.memo)],
             challenge_id=challenge_id,
             realm=realm,
+            push=True,
         )
         # Presented after expiry, within the grace: only a settlement from before the
         # expiry pays this challenge.
@@ -1598,7 +1668,10 @@ class ChargeIntent:
     async def _assert_settled_before(
         self, client: httpx.AsyncClient, receipt: dict[str, Any], expires: str
     ) -> None:
-        """Refuse a settlement whose block is not from before a challenge's expiry."""
+        """Refuse a payment whose block is not from before a challenge's expiry.
+
+        Shared by late ``hash`` and ``zone`` credentials; see ``credential_grace``.
+        """
         expires_ms = datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp() * 1000
         block_number = receipt.get("blockNumber")
         try:
@@ -1783,6 +1856,7 @@ class ChargeIntent:
         challenge_id: str,
         realm: str,
         source: str | None = None,
+        expires: str | None = None,
     ) -> Receipt:
         """Validate a transaction hash without consuming its replay key.
 
@@ -1790,7 +1864,7 @@ class ChargeIntent:
         or ``None`` if they came from different senders.
         """
         receipt, _ = await self._validate_hash_and_sender(
-            payload, request, challenge_id=challenge_id, realm=realm, source=source
+            payload, request, challenge_id=challenge_id, realm=realm, source=source, expires=expires
         )
         return receipt
 
@@ -1801,11 +1875,18 @@ class ChargeIntent:
         challenge_id: str,
         realm: str,
         source: str | None = None,
+        expires: str | None = None,
     ) -> tuple[Receipt, str | None]:
         """Validate a transaction hash and return its receipt and expected sender.
 
         The expected sender is the credential source's address, or else the
-        transaction receipt's ``from``, as in mppx.
+        transaction receipt's ``from``, as in mppx. A credential presented after its
+        challenge's ``expires`` (within ``credential_grace``) must name a transaction
+        mined in a block from before it.
+
+        Raises:
+            PaymentExpiredError: If the challenge expired and the transaction was mined
+                at or after its expiry.
         """
         source_address = self._parse_hash_credential_source(source, request.methodDetails.chainId)
 
@@ -1822,6 +1903,10 @@ class ChargeIntent:
             validate_sender=self._validate_sender,
             push=True,
         )
+        # Presented after expiry, within the grace: only a transaction mined before the
+        # expiry pays this challenge.
+        if expires is not None and _challenge_expired(expires):
+            await self._assert_settled_before(client, receipt_data, expires)
 
         senders = {matched_log.sender for matched_log in matched_logs}
         payer = senders.pop() if len(senders) == 1 else None
@@ -1829,12 +1914,34 @@ class ChargeIntent:
         sender = source_address or (receipt_from if isinstance(receipt_from, str) else None)
         return replace(Receipt.success(payload.hash), payer=payer), sender
 
+    def _requires_bound_memo(
+        self,
+        request: ChargeRequest,
+        digest: str | None = None,
+    ) -> bool:
+        """Return whether a pull transaction must carry this challenge's attribution memo.
+
+        Sponsored pull charges (feePayer=True with a configured fee payer)
+        without a body digest may carry a server-specified memo instead of an
+        attribution memo, matching mppx. Unsponsored pull charges, body-bound
+        challenges, and all push charges require a challenge-bound memo.
+        """
+        if digest is not None:
+            return True
+        return not (
+            request.methodDetails.feePayer
+            and (self.fee_payer is not None or self.remote_fee_payer is not None)
+        )
+
     def _assert_challenge_bound_memo(
         self,
         matched_logs: list[MatchedTransferLog],
         challenge_id: str,
         realm: str,
         is_bound: Callable[[str], bool] | None = None,
+        push: bool = False,
+        *,
+        required: bool = True,
     ) -> None:
         """Require a challenge-bound memo and reject conflicting attribution.
 
@@ -1855,12 +1962,12 @@ class ChargeIntent:
             if is_bound is None:
                 is_bound = bound_memo_matcher(challenge_id, realm)
             if not is_bound(memo):
-                raise CredentialReplayedError("memo is not bound to this challenge")
+                raise _memo_not_bound(push)
             bound = True
-        if not bound:
+        if required and not bound:
             # The transfer already settled to the recipient, so another payment
             # would not help this credential.
-            raise CredentialReplayedError("memo is not bound to this challenge")
+            raise _memo_not_bound(push)
 
     async def _fetch_transaction_receipt(self, client: Any, tx_hash: str) -> dict[str, Any]:
         receipt_data = await self._get_transaction_receipt(client, tx_hash)
@@ -1897,6 +2004,8 @@ class ChargeIntent:
         realm: str,
         deadline: float,
         error: Exception,
+        *,
+        bound_memo_required: bool = True,
     ) -> Receipt:
         """Verify a broadcast transaction whose outcome is unknown.
 
@@ -1940,7 +2049,12 @@ class ChargeIntent:
             raise error
 
         return self._verify_recovered_receipt(
-            receipt_data, tx_hash, request, challenge_id=challenge_id, realm=realm
+            receipt_data,
+            tx_hash,
+            request,
+            challenge_id=challenge_id,
+            realm=realm,
+            bound_memo_required=bound_memo_required,
         )
 
     async def _lookup_broadcast_receipt(
@@ -1952,6 +2066,8 @@ class ChargeIntent:
         realm: str,
         deadline: float,
         error: Exception,
+        *,
+        bound_memo_required: bool = True,
     ) -> Receipt:
         """Verify a transaction whose broadcast returned a definitive-looking error.
 
@@ -1972,7 +2088,12 @@ class ChargeIntent:
             raise error
 
         return self._verify_recovered_receipt(
-            receipt_data, tx_hash, request, challenge_id=challenge_id, realm=realm
+            receipt_data,
+            tx_hash,
+            request,
+            challenge_id=challenge_id,
+            realm=realm,
+            bound_memo_required=bound_memo_required,
         )
 
     def _verify_recovered_receipt(
@@ -1982,6 +2103,8 @@ class ChargeIntent:
         request: ChargeRequest,
         challenge_id: str,
         realm: str,
+        *,
+        bound_memo_required: bool = True,
     ) -> Receipt:
         """Verify a receipt found after a failed broadcast belongs to ``tx_hash``."""
         receipt_tx_hash = receipt_data.get("transactionHash")
@@ -1993,6 +2116,7 @@ class ChargeIntent:
             request,
             challenge_id=challenge_id,
             realm=realm,
+            bound_memo_required=bound_memo_required,
         )
         return Receipt.success(tx_hash)
 
@@ -2006,6 +2130,7 @@ class ChargeIntent:
         source_address: str | None = None,
         validate_sender: ValidateSender | None = None,
         push: bool = False,
+        bound_memo_required: bool = True,
     ) -> list[MatchedTransferLog]:
         """Match the receipt's transfers to the request and check their attribution.
 
@@ -2045,6 +2170,8 @@ class ChargeIntent:
             challenge_id=challenge_id,
             realm=realm,
             is_bound=bound_memo,
+            push=push,
+            required=bound_memo_required,
         )
 
         # A neutral leg cannot be assigned to one of several challenges in a
@@ -2406,7 +2533,7 @@ class ChargeIntent:
 
             if not found:
                 if unbound:
-                    raise CredentialReplayedError("memo is not bound to this challenge")
+                    raise _memo_not_bound(push)
                 return []
 
         return all_matches
@@ -2419,6 +2546,7 @@ class ChargeIntent:
         realm: str,
         source: str | None = None,
         expires: str | None = None,
+        digest: str | None = None,
     ) -> Receipt:
         """Verify and submit a signed transaction.
 
@@ -2431,10 +2559,16 @@ class ChargeIntent:
         limits: the signature it returns is broadcastable independently of
         this SDK. For regular transactions, submits directly.
         """
+        bound_memo_required = self._requires_bound_memo(request, digest)
         legs = self._validate_transaction_payload(payload.signature, request)
         if legs is not None:
             # Reject unbound or conflicting MPP memos before any funds move.
-            self._assert_challenge_bound_memo(legs, challenge_id=challenge_id, realm=realm)
+            self._assert_challenge_bound_memo(
+                legs,
+                challenge_id=challenge_id,
+                realm=realm,
+                required=bound_memo_required,
+            )
         sender = self._transaction_payer(payload.signature, source, request.methodDetails.chainId)
 
         client = await self._get_client()
@@ -2716,6 +2850,7 @@ class ChargeIntent:
                     realm,
                     reconcile=True,
                     legacy_record=legacy_record,
+                    bound_memo_required=bound_memo_required,
                 )
                 if prior is not None:
                     verified = True
@@ -2836,6 +2971,7 @@ class ChargeIntent:
                     realm=realm,
                     deadline=deadline,
                     error=send_error,
+                    bound_memo_required=bound_memo_required,
                 )
                 verified = True
                 await self._clear_broadcast_marker(broadcast_key)
@@ -2857,6 +2993,7 @@ class ChargeIntent:
                         realm=realm,
                         deadline=deadline,
                         error=rpc_error,
+                        bound_memo_required=bound_memo_required,
                     )
                     verified = True
                     await self._clear_broadcast_marker(broadcast_key)
@@ -2870,6 +3007,7 @@ class ChargeIntent:
                     realm=realm,
                     deadline=deadline,
                     error=rpc_error,
+                    bound_memo_required=bound_memo_required,
                 )
                 verified = True
                 await self._clear_broadcast_marker(broadcast_key)
@@ -2888,6 +3026,7 @@ class ChargeIntent:
                 request,
                 challenge_id=challenge_id,
                 realm=realm,
+                bound_memo_required=bound_memo_required,
             )
 
             receipt_tx_hash = receipt_data.get("transactionHash")
@@ -3057,6 +3196,7 @@ class ChargeIntent:
         *,
         reconcile: bool = False,
         legacy_record: bool = False,
+        bound_memo_required: bool = True,
     ) -> Receipt | None:
         """Apply the sponsored validity floor before a first submission.
 
@@ -3112,7 +3252,11 @@ class ChargeIntent:
         if not isinstance(receipt_tx_hash, str) or receipt_tx_hash.lower() != tx_hash.lower():
             raise VerificationError("Receipt transaction hash does not match submitted transaction")
         self._verify_receipt_transfers(
-            receipt_data, request, challenge_id=challenge_id, realm=realm
+            receipt_data,
+            request,
+            challenge_id=challenge_id,
+            realm=realm,
+            bound_memo_required=bound_memo_required,
         )
         return Receipt.success(tx_hash)
 

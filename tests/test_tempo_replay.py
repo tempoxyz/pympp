@@ -1,4 +1,4 @@
-"""Spent Tempo payments get a final 403, not a payable challenge."""
+"""Spent Tempo payments get a 402 invalid-challenge, and clients never pay it again."""
 
 import asyncio
 import json
@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
-from mpp import Challenge, Credential
+from mpp import Challenge, Credential, PaymentOutcomeUnknownError
 from mpp.client import PaymentTransport
 from mpp.methods.tempo import CHAIN_ID, ChargeIntent
 from mpp.methods.tempo import server as tempo
@@ -131,9 +131,9 @@ Scenario = Callable[[Route, str], Awaitable[Any]]
 @pytest.mark.parametrize(
     ("receipt_case", "scenario", "status", "challenged"),
     [
-        ("ok", _replayed, 403, False),
-        ("ok", _in_flight, 403, False),
-        ("memo", _once, 403, False),
+        ("ok", _replayed, 402, True),
+        ("ok", _in_flight, 402, True),
+        ("memo", _once, 402, True),
         ("amount", _once, 402, True),
         ("reverted", _once, 402, True),
     ],
@@ -150,7 +150,13 @@ async def test_hash_credential_failure_response(
     actual, headers, body = _response_parts(result)
     assert actual == status
     assert body["status"] == status
-    assert body["type"] == "https://paymentauth.org/problems/verification-failed"
+    # A spent payment is an invalid challenge (mppx CredentialReplayedError); a payment
+    # without this challenge's memo fails verification, as in mppx.
+    assert body["type"] == (
+        "https://paymentauth.org/problems/verification-failed"
+        if receipt_case in ("memo", "amount", "reverted")
+        else "https://paymentauth.org/problems/invalid-challenge"
+    )
     assert headers["Cache-Control"] == "no-store"
     assert ("WWW-Authenticate" in headers) is challenged
 
@@ -190,16 +196,16 @@ class RouteTransport(httpx.AsyncBaseTransport):
 @pytest.mark.parametrize(
     ("receipt_case", "consumed", "status", "payments"),
     [
-        ("ok", True, 403, 1),
-        ("memo", False, 403, 1),
-        # A pushed payment is already on chain: a 402 answering it is final, so the
-        # client never broadcasts again for the same request.
-        ("amount", False, 402, 1),
+        ("ok", True, 402, 1),
+        # A pushed payment is already on chain: the client never broadcasts again for
+        # the same request. A misbound memo fails verification like a wrong amount.
+        ("memo", False, None, 1),
+        ("amount", False, None, 1),
     ],
     ids=["replay", "memo", "amount"],
 )
 async def test_client_does_not_pay_again_for_spent_payment(
-    receipt_case: str, consumed: bool, status: int, payments: int
+    receipt_case: str, consumed: bool, status: int | None, payments: int
 ) -> None:
     route = Route(receipt_case)
     if consumed:
@@ -208,9 +214,15 @@ async def test_client_does_not_pay_again_for_spent_payment(
     transport = PaymentTransport(methods=[method.client], inner=RouteTransport(route))
 
     async with httpx.AsyncClient(transport=transport) as client:
-        response = await client.get("https://api.example.com/paid")
+        if status is None:
+            # A new Challenge answering it raises with the hash to reconcile (mppx Fetch).
+            with pytest.raises(PaymentOutcomeUnknownError) as raised:
+                await client.get("https://api.example.com/paid")
+            assert raised.value.transaction_hash == TX_HASH
+        else:
+            response = await client.get("https://api.example.com/paid")
+            assert response.status_code == status
 
-    assert response.status_code == status
     assert len(method.challenges) == payments
 
 
@@ -227,5 +239,5 @@ async def test_shared_store_rejects_a_replay_on_another_instance(
 
     assert await _once(first, authorization) == {"reference": TX_HASH}
     status, _, body = _response_parts(await _once(second, authorization))
-    assert status == 403
-    assert body["type"] == "https://paymentauth.org/problems/verification-failed"
+    assert status == 402
+    assert body["type"] == "https://paymentauth.org/problems/invalid-challenge"
