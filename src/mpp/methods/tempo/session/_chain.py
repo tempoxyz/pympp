@@ -1110,6 +1110,7 @@ async def broadcast_open_transaction(
     challenge_expires: str | None = None,
     before_broadcast: Callable[[ValidatedOpenTransaction], Awaitable[None] | None] | None = None,
     client: httpx.AsyncClient | None = None,
+    before_sponsor_exposure: Callable[[], Awaitable[None]] | None = None,
 ) -> BroadcastOpenResult:
     """Validate, broadcast and verify a client-signed `open` transaction.
 
@@ -1148,6 +1149,7 @@ async def broadcast_open_transaction(
         allowed_fee_tokens=allowed_fee_tokens,
         challenge_expires=challenge_expires,
         client=client,
+        before_sponsor_exposure=before_sponsor_exposure,
     )
     opened = get_channel_event(
         receipt, "ChannelOpened", expected_channel_id, escrow=escrow_contract
