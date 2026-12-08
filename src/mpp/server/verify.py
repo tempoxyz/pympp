@@ -745,7 +745,9 @@ def _extract_payment_scheme(header: str) -> str | None:
     """
     if len(header) > MAX_AUTHORIZATION_SIZE:
         return None
-    if "payment" not in header.lower():
+    # Search for the scheme name case-insensitively rather than lowercasing a copy of the whole
+    # field: only the first Payment member is ever read.
+    if _PAYMENT_NAME_RE.search(header) is None:
         return None
     if '"' not in header:
         # No quoted strings, so every comma separates members: find the first Payment member
@@ -761,6 +763,8 @@ def _extract_payment_scheme(header: str) -> str | None:
 # The scheme name, case-insensitively. Spelled out rather than with re.IGNORECASE, which makes
 # every other character class in the pattern case-fold each character it reads.
 _PAYMENT = "".join(f"[{c.upper()}{c}]" for c in "payment")
+# The scheme name anywhere in a field value, found without lowercasing a copy of the value.
+_PAYMENT_NAME_RE = re.compile(_PAYMENT)
 # A complete quoted string; a backslash escapes the next character.
 _QUOTED = r'"[^"\\]*+(?:\\[\s\S][^"\\]*+)*+"'
 # The first ``Payment <token>`` member (group 1) of a comma-joined credential field value, read
@@ -791,7 +795,7 @@ def _payment_credential_count(headers: Any) -> int:  # pyright: ignore[reportUnu
         if isinstance(value := headers.get(name), str) and len(value) <= MAX_AUTHORIZATION_SIZE
     ]
     # Most requests carry no Payment scheme at all: skip the split.
-    if not any("payment" in value.lower() for value in values):
+    if not any(_PAYMENT_NAME_RE.search(value) for value in values):
         return 0
     return sum(count_payment_credentials(value) for value in values)
 

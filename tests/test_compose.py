@@ -758,6 +758,21 @@ def test_the_credential_read_is_the_first_payment_member_of_a_long_value() -> No
     assert _extract_payment_scheme("Basic a," * 8000 + " PAYMENT tok") == "PAYMENT tok"
 
 
+class _NoLowerStr(str):
+    """A field value that fails if anything lowercases a copy of the whole value."""
+
+    def lower(self) -> str:
+        raise AssertionError("the whole field value was lowercased")
+
+
+def test_a_long_suffix_after_the_payment_member_is_not_case_converted() -> None:
+    suffix = ', Digest realm="' + "ß" * 60000 + '"'
+    header = _NoLowerStr("Payment !" + suffix)
+    assert _extract_payment_scheme(header) == "Payment !"
+    assert _extract_payment_scheme(_NoLowerStr("Bearer x, PAYMENT tok" + suffix)) == "PAYMENT tok"
+    assert _extract_payment_scheme(_NoLowerStr("Bearer x" + suffix)) is None
+
+
 @pytest.mark.parametrize(
     "header",
     [
