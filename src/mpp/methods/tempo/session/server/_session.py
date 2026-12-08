@@ -26,6 +26,7 @@ from mpp._units import parse_units
 from mpp._validation import Validation
 from mpp.errors import VerificationFailedError
 from mpp.methods.tempo.session._protocol import (
+    OpenPayload,
     SessionReceipt,
     definition,
     serialize_session_receipt,
@@ -33,6 +34,7 @@ from mpp.methods.tempo.session._protocol import (
 from mpp.methods.tempo.session.server._bootstrap import handle_bootstrap_preflight
 from mpp.methods.tempo.session.server._request_state import (
     FEE_PAYER_DISABLED,
+    RequestProbe,
     SnapshotPaymentFields,
     capture_request_probe,
     is_session_content_request,
@@ -192,6 +194,20 @@ def _reusable_binding(request: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _require_content_request_for_sponsored_open(
+    payload: Any,
+    probe: RequestProbe | None,
+    fee_payer: TempoAccount | None,
+) -> None:
+    if (
+        isinstance(payload, OpenPayload)
+        and fee_payer is not None
+        and probe is not None
+        and not is_session_content_request(probe)
+    ):
+        raise VerificationFailedError("Sponsored session opens require a content request")
+
+
 def session(
     *,
     account: TempoAccount | None = None,
@@ -250,9 +266,10 @@ def session(
         fee_payer: Account that sponsors open/top-up and server settle/close fees; ``True``
             makes ``account`` the fee payer.
         fee_payer_policy: Overrides of the fee-payer policy (``max_gas``, ...).
-        top_up_sponsorship_limit: Rolling sponsored top-up limits; default five per payer and 100
-            aggregate attempts per 24 hours, subject to the aggregate maximum-fee budget.
-            The limit is operator-owned and cannot be overridden by a route request.
+        top_up_sponsorship_limit: Rolling sponsored session transaction limits (opens, top-ups, and
+            zero-capture closes); default five per payer and 100 aggregate attempts per 24 hours,
+            subject to the aggregate maximum-fee budget. The limit is operator-owned and cannot be
+            overridden by a route request.
         fee_token: Fee token clients use for open/top-up and the server for settle/close.
         min_voucher_delta: Minimum voucher increase (decimal string, default "0").
         settlement_schedule: Server-owned automatic settlement cadence.
@@ -463,7 +480,7 @@ def session(
             escrow=verification.escrow,
             rpc_url=resolved_rpc_url,
             store=channel_store(),
-            top_up_sponsorship_limit=top_up_sponsorship_limit or SessionSponsorshipLimit(),
+            top_up_sponsorship_limit=top_up_sponsorship_limit,
             account=account,
             http_client=http_client,
             channel_state_ttl=channel_state_ttl,
@@ -492,11 +509,12 @@ def session(
                 "channelId": normalize_channel_id(payload.channel_id),
             }
         else:
-            validation = await validate_credential_payload(
-                credential_context(
-                    context, payload, allow_pending_close=context.operation == "broadcast"
-                )
+            validate_context = credential_context(
+                context, payload, allow_pending_close=context.operation == "broadcast"
             )
+            probe = capture_request_probe(context.input) if context.input is not None else None
+            _require_content_request_for_sponsored_open(payload, probe, validate_context.fee_payer)
+            validation = await validate_credential_payload(validate_context)
             details = {"action": validation.action, "channelId": validation.channel_id}
         return Validation(
             credential=credential,
@@ -546,6 +564,7 @@ def session(
                 request=probe, payload_action=payload.action
             ),
         )
+        _require_content_request_for_sponsored_open(payload, probe, verify_context.fee_payer)
         unit_type = context.request.get("unit_type", context.challenge.request.get("unitType"))
         charge_amount = (
             route_amount(context)

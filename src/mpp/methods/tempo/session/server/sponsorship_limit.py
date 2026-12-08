@@ -1,4 +1,4 @@
-"""Rolling limits for sponsored session top-ups, shared across server instances."""
+"""Rolling limits for sponsored session transactions, shared across server instances."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ __all__ = ["SessionSponsorshipLimit"]
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SessionSponsorshipLimit:
-    """Bound top-up sponsorship over a rolling window.
+    """Bound session fee sponsorship over a rolling window.
 
     Reservations consume the maximum permitted envelope fee for the entire window,
     including failed or uncertain attempts. This conservatively bounds fees without
@@ -26,11 +26,11 @@ class SessionSponsorshipLimit:
     """
 
     per_payer: int = 5
-    """Maximum sponsored top-ups per payer across all its channels in the window."""
+    """Maximum sponsored session transactions per payer across all its channels in the window."""
     max_total_fee: int = DEFAULT_POLICY.max_total_fee * 100
     """Aggregate maximum permitted fees across all payers, in attodollars."""
     max_transactions: int = 100
-    """Aggregate top-up attempts; also bounds the retained rolling-window history."""
+    """Aggregate sponsored attempts; also bounds the retained rolling-window history."""
     window_seconds: int = 86_400
     """Rolling window duration, default 24 hours."""
     store: CompareAndSetStore | None = None
@@ -58,7 +58,21 @@ class _Usage(BaseModel):
     entries: list[_Entry]
 
 
-async def reserve_top_up(
+DEFAULT_OPEN_MAX_TRANSACTIONS = 1_000
+LIFECYCLE_SPONSORSHIP_SCOPE = "lifecycle"
+
+
+def default_open_sponsorship_limit() -> SessionSponsorshipLimit:
+    """Default rolling allowance for sponsored opens and zero-capture closes."""
+    return SessionSponsorshipLimit(
+        per_payer=5,
+        max_total_fee=DEFAULT_POLICY.max_total_fee * DEFAULT_OPEN_MAX_TRANSACTIONS,
+        max_transactions=DEFAULT_OPEN_MAX_TRANSACTIONS,
+        window_seconds=86_400,
+    )
+
+
+async def reserve_sponsorship(
     *,
     limit: SessionSponsorshipLimit,
     store: CompareAndSetStore,
@@ -67,9 +81,12 @@ async def reserve_top_up(
     payer: str,
     maximum_fee: int,
     transaction_id: str,
+    exhausted_message: str = "Session sponsorship allowance exhausted",
+    scope: str | None = None,
 ) -> None:
     """Atomically consume a payer allowance and aggregate fee allowance before broadcast."""
-    key = f"mpp:session:sponsorship:{chain_id}:{sponsor.lower()}"
+    prefix = f"mpp:session:sponsorship:{scope}" if scope else "mpp:session:sponsorship"
+    key = f"{prefix}:{chain_id}:{sponsor.lower()}"
     payer = payer.lower()
     transaction_id = transaction_id.lower()
     if maximum_fee < 0:
@@ -91,7 +108,7 @@ async def reserve_top_up(
             or len(entries) >= limit.max_transactions
             or sum(entry.fee for entry in entries) + maximum_fee > limit.max_total_fee
         ):
-            raise VerificationFailedError("Session top-up sponsorship allowance exhausted")
+            raise VerificationFailedError(exhausted_message)
         entries.append(_Entry(at=now, payer=payer, fee=maximum_fee, transaction_id=transaction_id))
         value = json.dumps(_Usage(entries=entries).model_dump(), separators=(",", ":"))
         if await store.compare_and_set(key, raw, value):
@@ -99,3 +116,26 @@ async def reserve_top_up(
         if isinstance(raw, bytes) and await store.compare_and_set(key, raw.decode(), value):
             return
     raise VerificationFailedError("Sponsorship reservation contention exceeded retry limit")
+
+
+async def reserve_top_up(
+    *,
+    limit: SessionSponsorshipLimit,
+    store: CompareAndSetStore,
+    chain_id: int,
+    sponsor: str,
+    payer: str,
+    maximum_fee: int,
+    transaction_id: str,
+) -> None:
+    """Atomically consume a payer allowance and aggregate fee allowance before a top-up."""
+    await reserve_sponsorship(
+        limit=limit,
+        store=store,
+        chain_id=chain_id,
+        sponsor=sponsor,
+        payer=payer,
+        maximum_fee=maximum_fee,
+        transaction_id=transaction_id,
+        exhausted_message="Session top-up sponsorship allowance exhausted",
+    )

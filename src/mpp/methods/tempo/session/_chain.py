@@ -17,6 +17,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
+from eth_hash.auto import keccak
+
 from mpp._defaults import DEFAULT_CONFIRMATION_TIMEOUT, DEFAULT_TIMEOUT
 from mpp._typing import is_dict, is_list
 from mpp.errors import BadRequestError, PaymentSimulationError, VerificationFailedError
@@ -1110,6 +1112,7 @@ async def broadcast_open_transaction(
     challenge_expires: str | None = None,
     before_broadcast: Callable[[ValidatedOpenTransaction], Awaitable[None] | None] | None = None,
     client: httpx.AsyncClient | None = None,
+    before_sponsor_exposure: Callable[[], Awaitable[None]] | None = None,
 ) -> BroadcastOpenResult:
     """Validate, broadcast and verify a client-signed `open` transaction.
 
@@ -1148,6 +1151,7 @@ async def broadcast_open_transaction(
         allowed_fee_tokens=allowed_fee_tokens,
         challenge_expires=challenge_expires,
         client=client,
+        before_sponsor_exposure=before_sponsor_exposure,
     )
     opened = get_channel_event(
         receipt, "ChannelOpened", expected_channel_id, escrow=escrow_contract
@@ -1544,6 +1548,7 @@ async def _send_precompile_transaction(
     candidate_fee_tokens: Sequence[str] | None,
     valid_before: int | None,
     client: httpx.AsyncClient | None,
+    before_sponsor_exposure: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """Sign and send one escrow call from `account`, sponsored by `fee_payer` when given."""
     from mpp.methods.tempo._defaults import fee_tokens_for_chain
@@ -1586,7 +1591,10 @@ async def _send_precompile_transaction(
         if signed.gas_limit * signed.max_fee_per_gas > policy.max_total_fee:
             raise BadRequestError("fee-payer policy maxTotalFee exceeded")
         signed = signed.sign(fee_payer.private_key, for_fee_payer=True)
-    tx_hash = await send_raw_transaction(rpc_url, "0x" + signed.encode().hex(), client=client)
+    raw = signed.encode()
+    if before_sponsor_exposure is not None:
+        await before_sponsor_exposure("0x" + keccak(raw).hex())
+    tx_hash = await send_raw_transaction(rpc_url, "0x" + raw.hex(), client=client)
     if sponsored:
         try:
             await wait_for_successful_receipt(rpc_url, tx_hash, client=client)
@@ -1646,6 +1654,7 @@ async def close_on_chain(
     candidate_fee_tokens: Sequence[str] | None = None,
     valid_before: int | None = None,
     client: httpx.AsyncClient | None = None,
+    before_sponsor_exposure: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """Send the payee's `close(descriptor, cumulativeAmount, captureAmount, signature)`."""
     return await _send_precompile_transaction(
@@ -1660,6 +1669,7 @@ async def close_on_chain(
         candidate_fee_tokens=candidate_fee_tokens,
         valid_before=valid_before,
         client=client,
+        before_sponsor_exposure=before_sponsor_exposure,
     )
 
 

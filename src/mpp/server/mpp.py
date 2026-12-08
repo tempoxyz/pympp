@@ -737,7 +737,9 @@ class Mpp:
                 f"{method.intent} does not support non-mutating credential validation"
             )
         result = await method.validate(
-            ValidateContext(credential=prepared, request=input, challenge=challenge)
+            ValidateContext(
+                credential=prepared, request=input, challenge=challenge, input=http_request
+            )
         )
         if not isinstance(result, Validation):
             raise VerificationFailedError("Intent returned an invalid validation result")
@@ -837,7 +839,9 @@ class Mpp:
         }
         try:
             receipt, _ = await method.settle(
-                VerifyContext(credential=prepared, request=input, challenge=challenge)
+                VerifyContext(
+                    credential=prepared, request=input, challenge=challenge, input=http_request
+                )
             )
         except Exception as error:
             await self._events.emit(PAYMENT_FAILED, {**context, "error": error})
