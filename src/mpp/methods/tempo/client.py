@@ -1567,6 +1567,19 @@ class TempoMethod:
         # with these terms doesn't stand in its way.
         for earlier_key, _, state in same_terms:
             if challenge.id in state.resumed_by:
+                # Settled and kept for the issuing origin, which alone learns its sender
+                # tag: any other caller is told it settled, and pays nothing again for this
+                # Challenge, which it resumed.
+                if state.settled_late and (origin is None or origin != state.origin):
+                    earlier = state.challenge
+                    assert earlier is not None
+                    raise ZoneSettlementPendingError(
+                        challenge_id=earlier.id,
+                        zone_id=zone_id,
+                        challenge=earlier,
+                        redeemed_late=True,
+                        redeemable=False,
+                    )
                 return earlier_key
         for earlier_key, task, state in same_terms:
             earlier = state.challenge
@@ -1792,6 +1805,9 @@ class TempoMethod:
             # learns its sender tag once; any other caller pays afresh when it can.
             entry = self._zone_withdrawals.get(key)
             if trusted and entry is not None and entry[1] is state:
+                # With every caller gone, it stays for the next one.
+                if not wanted():
+                    raise report(None)
                 del self._zone_withdrawals[key]
                 raise report(state.sender_tag)
             if can_pay_afresh():
@@ -1833,9 +1849,11 @@ class TempoMethod:
         sender_tag = settled.payload["senderTag"]
         entry = self._zone_withdrawals.get(key)
         current = entry is not None and entry[0] is task
-        if current and trusted:
+        if current and trusted and wanted():
             del self._zone_withdrawals[key]
             raise report(sender_tag)
+        # Its report reaches no caller of the issuing origin now (every one was cancelled,
+        # or the caller is of another origin), so it is kept, untagged, until one returns.
         if current and not state.settled_late:
             state.settled_late = True
             state.sender_tag = sender_tag
@@ -1902,21 +1920,34 @@ class TempoMethod:
         receipt: object = None
         cause: Exception | None = None
         if tx_hash is not None and sender is not None:
+            # Past its ``valid_before``, the transaction can no longer be included, but a
+            # Zone node that lags behind may not have seen the block it landed in. So the
+            # Zone's tip is read first: only a node whose latest block is at or past the
+            # ``valid_before`` (which is exclusive) has seen every block that could hold it.
+            synced = False
+            expired = state.valid_before is not None and time.time() > state.valid_before
             try:
+                if expired:
+                    latest = await asyncio.wait_for(
+                        _rpc_call(zone.rpc_url, "eth_getBlockByNumber", ["latest", False], **rpc),
+                        _ZONE_LATE_TAG_LOOKUP,
+                    )
+                    timestamp = latest.get("timestamp") if is_dict(latest) else None
+                    synced = (
+                        isinstance(timestamp, str)
+                        and state.valid_before is not None
+                        and int(timestamp, 16) >= state.valid_before
+                    )
                 receipt = await asyncio.wait_for(
                     _rpc_call(zone.rpc_url, "eth_getTransactionReceipt", [tx_hash], **rpc),
                     _ZONE_LATE_TAG_LOOKUP,
                 )
             except Exception as error:
                 cause = error
-            # No receipt once the transaction can no longer be included: it never landed
-            # and moved nothing. A failed read still fails closed.
-            if (
-                cause is None
-                and receipt is None
-                and state.valid_before is not None
-                and time.time() > state.valid_before
-            ):
+            # No receipt from a node that has seen every block that could include it: it
+            # never landed and moved nothing. A failed read, or a node behind the
+            # ``valid_before``, still fails closed.
+            if cause is None and receipt is None and synced:
                 return None
         if sender is None or not is_dict(receipt):
             raise PaymentOutcomeUnknownError(
@@ -2231,6 +2262,15 @@ class TempoMethod:
         )
         rpc_url = zone.rpc_url
         rpc: dict[str, Any] = {} if zone.http_client is None else {"client": zone.http_client}
+        # Where its settlement search starts is pinned before it is sent, so a lookup long
+        # after (once its callers were cancelled, or its send's outcome was lost) still
+        # covers a settlement right after the send. Read beside the preparation; a failed
+        # read sends nothing, since a later search would have no start from before then.
+        pin = asyncio.ensure_future(
+            self._pin_zone_search_start(request, state, _zone_time_left(challenge.expires))
+        )
+        _ZONE_BACKGROUND_READS.add(pin)
+        pin.add_done_callback(_ZONE_BACKGROUND_READS.discard)
         chain_id = await self._get_zone_chain_id(zone)
 
         # The outbox pulls the amount plus its withdrawal fee.
@@ -2313,6 +2353,11 @@ class TempoMethod:
         # The signed transaction fixes its hash, so a lost send response can still be
         # recovered from the Zone.
         tx_hash = "0x" + keccak(bytes.fromhex(raw_tx[2:])).hex()
+        await pin
+        if state.search_from is None:
+            raise TransactionError(
+                "Tempo's latest block could not be read, so the Zone withdrawal was not sent."
+            )
         # Every caller was cancelled while the withdrawal was prepared: sending
         # it now would pay with no one left to receive the credential.
         if not state.wanted():
@@ -2324,15 +2369,6 @@ class TempoMethod:
         state.valid_before = valid_before
         if state.on_submission is not None:
             state.on_submission(raw_tx)
-        # Where its settlement search starts is pinned as it is sent, so a lookup long
-        # after (once its callers were cancelled, or its send's outcome was lost) still
-        # covers a settlement right after the send. Read beside the send without holding
-        # it up; a settlement search that starts first records its own start instead.
-        pin = asyncio.ensure_future(
-            self._pin_zone_search_start(request, state, _zone_time_left(challenge.expires))
-        )
-        _ZONE_BACKGROUND_READS.add(pin)
-        pin.add_done_callback(_ZONE_BACKGROUND_READS.discard)
         try:
             receipt = await _rpc_call(rpc_url, "eth_sendRawTransactionSync", [raw_tx], **rpc)
         except Exception as cause:
