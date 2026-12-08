@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import sys
 import zlib
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -742,6 +743,48 @@ async def test_a_paid_401_in_an_optional_coding_is_decoded_when_its_decoder_is_i
     copy = (await _detached(large))()
     assert copy.headers["Mppx-Body-Truncated"] == "true"
     assert await copy.aread() == b"x" * (64 * 1024)
+
+
+async def test_a_br_paid_401_is_decoded_with_brotlicffi_when_brotli_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # HTTPX falls back to brotlicffi when brotli is missing, so the copy does too. The installed
+    # brotli module stands in for brotlicffi, which has the same Decompressor API.
+    module = pytest.importorskip("brotli")
+    monkeypatch.setitem(sys.modules, "brotli", None)
+    monkeypatch.setitem(sys.modules, "brotlicffi", module)
+    rejected = httpx.Response(
+        401,
+        headers={"Content-Encoding": "br"},
+        stream=httpx.ByteStream(module.compress(b"denied")),
+    )
+    copy = (await _detached(rejected))()
+    assert "Mppx-Body-Truncated" not in copy.headers
+    assert await copy.aread() == b"denied"
+
+    large = httpx.Response(
+        401,
+        headers={"Content-Encoding": "br"},
+        stream=httpx.ByteStream(module.compress(b"x" * (8 * 1024 * 1024))),
+    )
+    copy = (await _detached(large))()
+    assert copy.headers["Mppx-Body-Truncated"] == "true"
+    assert await copy.aread() == b"x" * (64 * 1024)
+
+
+async def test_a_br_paid_401_is_dropped_when_no_brotli_module_is_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "brotli", None)
+    monkeypatch.setitem(sys.modules, "brotlicffi", None)
+    rejected = httpx.Response(
+        401,
+        headers={"Content-Encoding": "br"},
+        stream=httpx.ByteStream(b"\x0b\x02\x80denied\x03"),
+    )
+    copy = (await _detached(rejected))()
+    assert copy.headers["Mppx-Body-Truncated"] == "true"
+    assert await copy.aread() == b""
 
 
 async def test_a_truncated_encoded_paid_401_is_copied_without_its_partial_body() -> None:

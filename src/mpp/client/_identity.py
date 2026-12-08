@@ -477,7 +477,9 @@ def _decode_optional(data: bytes, coding: str) -> bytes | None:
     limit = _MAX_FALLBACK_BYTES + 1
     try:
         if coding == "br":
-            brotli: Any = importlib.import_module("brotli")
+            brotli = _brotli()
+            if brotli is None:
+                return None
             decompressor = brotli.Decompressor()
             # Older Brotli releases take no output limit, so they could inflate without bound.
             decoded = bytes(decompressor.process(data, output_buffer_limit=limit))
@@ -489,6 +491,16 @@ def _decode_optional(data: bytes, coding: str) -> bytes | None:
             return bytes(reader.read(limit))
     except Exception:  # noqa: BLE001 - a missing, too old or failing decoder drops the body
         return None
+
+
+def _brotli() -> Any:
+    """Return the module HTTPX decodes ``br`` with: ``brotli``, else ``brotlicffi``, else None."""
+    for name in ("brotli", "brotlicffi"):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            continue
+    return None
 
 
 def _merge(previous: HeaderPairs, next: HeaderPairs) -> HeaderPairs:
