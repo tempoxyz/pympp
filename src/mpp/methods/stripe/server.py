@@ -79,12 +79,12 @@ def charge(
     fixed: dict[str, Any] = {
         "network_id": network_id,
         "payment_method_types": list(payment_method_types or ["card"]),
-        "metadata": metadata,
     }
     defaults = {
         "decimals": decimals,
         "recipient": recipient,
         "external_id": external_id,
+        "metadata": metadata,
     }
 
     def resolve_request(context: RequestContext) -> dict[str, Any]:

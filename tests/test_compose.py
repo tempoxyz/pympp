@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, field_validator, model_serializer
 from mpp import Challenge, Credential, Receipt
 from mpp._parsing import count_payment_credentials
 from mpp._units import parse_units
+from mpp.errors import PaymentError, VerificationError
 from mpp.methods import Method
 from mpp.server import (
     Mpp,
@@ -804,3 +805,71 @@ async def test_one_payment_credential_beside_other_schemes_is_verified() -> None
         paid = credential(challenges(await configured(http_request()))[0]).to_authorization()
         assert isinstance(await configured(http_request(f"{other}, {paid}")), PaymentVerified)
     assert first.settlements == 2
+
+
+class FailingMethod(MockMethod):
+    """A method whose verification fails with the given error."""
+
+    def __init__(self, name: str, error: Exception) -> None:
+        super().__init__(name)
+        self.error = error
+
+    async def verify(self, context: VerifyContext) -> Receipt:
+        del context
+        raise self.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "retry_after"),
+    [
+        (VerificationError("settlement pending", retry_after=5), "5"),
+        (VerificationError("amount mismatch"), None),
+    ],
+)
+async def test_challenge_response_sends_retry_after_when_the_error_sets_it(
+    error: Exception, retry_after: str | None
+) -> None:
+    method = FailingMethod("first", error)
+    server = Mpp(methods=method.server, realm="api.example.com", secret_key="secret")
+    route = server.compose((server.methods[0], {"amount": "1"}))
+    unpaid = await route(http_request())
+    [issued] = challenges(unpaid)
+    assert isinstance(unpaid, PaymentRequired)
+    assert "retry-after" not in unpaid.challenge.headers
+
+    result = await route(http_request(credential(issued).to_authorization()))
+
+    # The rejected credential is answered with a challenge and, when set, Retry-After.
+    assert len(challenges(result)) == 1
+    assert isinstance(result, PaymentRequired)
+    assert result.challenge.headers.get("retry-after") == retry_after
+
+
+class SettlementPendingError(PaymentError):
+    """A 403 the method raises when the payment is valid but cannot pay for this request yet."""
+
+    status = 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after", [5, None])
+async def test_forbidden_response_sends_retry_after_when_the_error_sets_it(
+    retry_after: int | None,
+) -> None:
+    error = SettlementPendingError("settlement pending")
+    error.retry_after = retry_after
+    method = FailingMethod("first", error)
+    server = Mpp(methods=method.server, realm="api.example.com", secret_key="secret")
+    route = server.compose((server.methods[0], {"amount": "1"}))
+    [issued] = challenges(await route(http_request()))
+
+    result = await route(http_request(credential(issued).to_authorization()))
+
+    # The final 403 problem response carries no challenge and, when set, Retry-After.
+    assert isinstance(result, PaymentRequired)
+    assert result.challenge.status == 403
+    assert "www-authenticate" not in result.challenge.headers
+    assert result.challenge.headers.get("retry-after") == (
+        None if retry_after is None else str(retry_after)
+    )

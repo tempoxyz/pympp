@@ -104,9 +104,9 @@ def _validate_expires(expires: str) -> None:
         raise ValueError(f"Invalid expires format: {expires!r}")
 
 
-def _b64_encode(data: dict[str, Any]) -> str:
+def _b64_encode(data: dict[str, Any], *, sort_keys: bool = True) -> str:
     """Encode dict as URL-safe base64 JSON (compact, no padding)."""
-    compact_json = json.dumps(data, separators=(",", ":"), sort_keys=True)
+    compact_json = json.dumps(data, separators=(",", ":"), sort_keys=sort_keys)
     encoded = base64.urlsafe_b64encode(compact_json.encode()).decode()
     return encoded.rstrip("=")
 
@@ -418,6 +418,60 @@ def assert_not_legacy_unicode_escaped(challenge: object) -> None:
         raise LegacyUnicodeEscapedChallengeError([challenge])
 
 
+_PAYMENT_SCHEME = "payment"
+_TRAILING_SEPARATOR_RE = re.compile(r",\s*\Z")
+
+
+def _payment_scheme_starts(value: str) -> list[int]:
+    """Indexes where a Payment challenge begins in a WWW-Authenticate value.
+
+    Like mppx's findSchemeStarts: the scheme token, matched case-insensitively and
+    followed by whitespace, at the start of the value or after a comma, outside
+    quoted-strings.
+    """
+    starts: list[int] = []
+    length = len(_PAYMENT_SCHEME)
+    quoted = escaped = False
+    for index, character in enumerate(value):
+        if quoted:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = False
+            continue
+        if character == '"':
+            quoted = True
+            continue
+        if (
+            value[index : index + length].lower() != _PAYMENT_SCHEME
+            or not value[index + length : index + length + 1].isspace()
+        ):
+            continue
+        boundary = value[:index].rstrip()
+        if boundary and boundary[-1] != ",":
+            continue
+        starts.append(index)
+    return starts
+
+
+def split_payment_challenges(value: str) -> list[str]:
+    """Split a WWW-Authenticate value into its Payment challenges, as mppx does.
+
+    Each challenge runs from its Payment scheme to the next one, without the
+    separating comma. Other schemes between them stay in the slice, since
+    :func:`parse_www_authenticate` stops reading auth-params where one begins.
+    """
+    starts = _payment_scheme_starts(value)
+    if not starts:
+        return []
+    return [
+        _TRAILING_SEPARATOR_RE.sub("", value[start:end])
+        for start, end in zip(starts, [*starts[1:], len(value)], strict=True)
+    ]
+
+
 def parse_www_authenticate(header: str) -> Challenge:
     """Parse a WWW-Authenticate header into a Challenge.
 
@@ -430,13 +484,14 @@ def parse_www_authenticate(header: str) -> Challenge:
 
     if len(header) > MAX_AUTHORIZATION_SIZE:
         raise ParseError("WWW-Authenticate header exceeds maximum size")
-    header = header.strip()
 
-    # Case-insensitive scheme matching
-    if not header.lower().startswith("payment "):
+    # The value may hold several challenges (RFC 9110 §11.6.1). Like mppx, read the
+    # first Payment challenge: its auth-params end where the next scheme begins.
+    starts = _payment_scheme_starts(header)
+    if not starts:
         raise ParseError("Expected 'Payment' authentication scheme")
 
-    params_str = header[8:].strip()
+    params_str = header[starts[0] + len(_PAYMENT_SCHEME) :].strip()
     quoted_raw: dict[str, str] = {}
     params = _parse_auth_params(params_str, quoted_raw=quoted_raw)
 
@@ -445,8 +500,9 @@ def parse_www_authenticate(header: str) -> Challenge:
     if not id_:
         raise ParseError("Missing 'id' field")
 
+    # An empty realm is a valid value (mppx, mpp-rs); only a missing one is rejected.
     realm = params.get("realm")
-    if not realm:
+    if realm is None:
         raise ParseError("Missing 'realm' field")
 
     method = params.get("method")
@@ -559,6 +615,20 @@ def format_www_authenticate(challenge: Challenge, realm: str) -> str:
     return "Payment " + ", ".join(parts)
 
 
+def _received_credential_opaque(value: object) -> str | None:
+    """Read a credential challenge echo's opaque as mppx's Credential.deserialize does.
+
+    The spec form is a base64url string. Older mppx clients echoed opaque as an
+    object of strings; like mppx, accept that legacy form and normalize it to the
+    canonical base64url string. Reject every other type.
+    """
+    if value is None or isinstance(value, str):
+        return value
+    if is_dict(value) and all(isinstance(entry, str) for entry in value.values()):
+        return canonical_b64url(value)
+    raise ParseError("Credential challenge field opaque must be a string or an object of strings")
+
+
 def parse_authorization(header: str) -> Credential:
     """Parse an Authorization header into a Credential.
 
@@ -589,6 +659,12 @@ def parse_authorization(header: str) -> Credential:
         raise ParseError("Credential missing required field: challenge")
     if "payload" not in data:
         raise ParseError("Credential missing required field: payload")
+    # Match mppx's Credential.deserialize: the payload is a JSON object and the
+    # source, when present, a string.
+    if not is_dict(data["payload"]):
+        raise ParseError("Credential payload must be an object")
+    if "source" in data and not isinstance(data["source"], str):
+        raise ParseError("Credential source must be a string")
 
     challenge_data = data["challenge"]
     if not is_dict(challenge_data):
@@ -607,11 +683,15 @@ def parse_authorization(header: str) -> Credential:
         challenge_data.get("header"), present="header" in challenge_data
     )
 
-    description = (
-        str(challenge_data["description"])
-        if challenge_data.get("description") is not None
-        else None
-    )
+    # Like mppx's Challenge schema, the optional echo fields are strings when present.
+    # A JSON null still reads as absent.
+    for field in ("expires", "digest", "description"):
+        value = challenge_data.get(field)
+        if value is not None and not isinstance(value, str):
+            raise ParseError(f"Credential challenge field {field} must be a string")
+    opaque = _received_credential_opaque(challenge_data.get("opaque"))
+
+    description: str | None = challenge_data.get("description")
     if description is not None:
         # A retry can reflect this unsigned display field into WWW-Authenticate.
         _escape_quoted_text(description)
@@ -627,9 +707,9 @@ def parse_authorization(header: str) -> Credential:
         method=method,
         intent=challenge_data["intent"],
         request=challenge_data["request"],
-        expires=str(challenge_data["expires"]) if challenge_data.get("expires") else None,
-        digest=str(challenge_data["digest"]) if challenge_data.get("digest") else None,
-        opaque=str(challenge_data["opaque"]) if challenge_data.get("opaque") else None,
+        expires=challenge_data.get("expires") or None,
+        digest=challenge_data.get("digest") or None,
+        opaque=opaque or None,
         header=credential_header,
         description=description,
     )
@@ -637,7 +717,7 @@ def parse_authorization(header: str) -> Credential:
     return Credential(
         challenge=echo,
         payload=data["payload"],
-        source=str(data["source"]) if data.get("source") else None,
+        source=data.get("source") or None,
     )
 
 
@@ -651,33 +731,39 @@ def format_authorization(credential: Credential) -> str:
         - challenge: ChallengeEcho with id, realm, method, intent, request, expires
         - payload: Method-specific credential data
         - source: Optional payer DID
+
+    Keys follow mppx's Credential.serialize: the challenge's fields in the order
+    mppx's Challenge.from gives them, then opaque, then request, and the payload
+    and source as given.
     """
     challenge_dict: dict[str, Any] = {
         "id": credential.challenge.id,
         "realm": credential.challenge.realm,
         "method": credential.challenge.method,
         "intent": credential.challenge.intent,
-        "request": credential.challenge.request,
     }
-    if credential.challenge.expires:
-        challenge_dict["expires"] = credential.challenge.expires
+    if credential.challenge.description is not None:
+        challenge_dict["description"] = credential.challenge.description
     if credential.challenge.digest:
         challenge_dict["digest"] = credential.challenge.digest
+    if credential.challenge.expires:
+        challenge_dict["expires"] = credential.challenge.expires
     # Echo the challenge's spelling unchanged: the challenge ID binds it.
     if credential.challenge.header:
         challenge_dict["header"] = credential.challenge.header
     if credential.challenge.opaque is not None:
         challenge_dict["opaque"] = credential.challenge.opaque
-    if credential.challenge.description is not None:
-        challenge_dict["description"] = credential.challenge.description
+    challenge_dict["request"] = credential.challenge.request
 
     payload: dict[str, Any] = {
         "challenge": challenge_dict,
         "payload": credential.payload,
     }
-    if credential.source:
-        payload["source"] = credential.source
-    encoded = _b64_encode(payload)
+    source: Any = credential.source
+    # mppx keeps any source that JavaScript reads as true.
+    if source is not None and source is not False and source != "" and source != 0:
+        payload["source"] = source
+    encoded = _b64_encode(payload, sort_keys=False)
     return f"Payment {encoded}"
 
 

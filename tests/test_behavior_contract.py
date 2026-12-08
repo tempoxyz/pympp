@@ -440,7 +440,7 @@ class TestDigestRouteOption:
             [issued] = offers(await c.post("/upload", content=b"hello"))
             [bodiless] = offers(await c.get("/upload"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
         assert bodiless.digest is None
 
     async def test_a_credential_pays_only_with_the_body_it_binds(self) -> None:
@@ -452,6 +452,99 @@ class TestDigestRouteOption:
         assert tampered.status_code == 402
         assert paid.status_code == 200
         assert len(method.settled) == 1
+
+    async def test_a_route_without_digest_checks_a_digest_against_the_request_body(self) -> None:
+        # Like mppx: a route that binds no body takes a credential whose digest matches the
+        # request's own body, and refuses one whose digest doesn't.
+        method = ContractMethod()
+        server = make_server(method)
+        # One server issues from the route with digest=True, then serves it without.
+        async with http(app({"/upload": server.charge(amount="1", digest=True)})) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+        route = server.charge(amount="1")
+        url = "http://testserver/upload"
+
+        def post(body: bytes) -> Request:
+            return Request("POST", url, headers=authorization(issued), body=body, route="/upload")
+
+        tampered = await route(post(b"tampered"))
+        assert isinstance(tampered, PaymentRequired)
+        paid = await route(post(b"hello"))
+        assert not isinstance(paid, PaymentRequired)
+        assert len(method.settled) == 1
+
+    async def test_validate_credential_checks_a_digest_against_the_http_request(self) -> None:
+        method = ContractMethod()
+        server = make_server(method)
+        application = app({"/upload": server.charge(amount="1", digest=True)})
+        async with http(application) as c:
+            [issued] = offers(await c.post("/upload", content=b"hello"))
+        header = authorization(issued)["Authorization"]
+        url = "http://testserver/upload"
+        hello = Request("POST", url, body=b"hello", route="/upload")
+        tampered = Request("POST", url, body=b"x", route="/upload")
+        # The digest matches, so validation gets past it to the method, which can't validate.
+        with pytest.raises(VerificationFailedError, match="non-mutating"):
+            await server.validate_credential(header, request={"amount": "1"}, http_request=hello)
+        with pytest.raises(InvalidChallengeError, match="does not match the challenge digest"):
+            await server.validate_credential(header, request={"amount": "1"}, http_request=tampered)
+        with pytest.raises(InvalidChallengeError, match="request body was not provided"):
+            await server.validate_credential(header, request={"amount": "1"})
+        # Without a route context, the digest still binds the request's own body, and the
+        # error tells a caller whose route binds another value to pass body=.
+        with pytest.raises(InvalidChallengeError, match="digest; pass body= when the route binds"):
+            await server.validate_credential(header, http_request=tampered)
+
+    async def test_a_composed_body_bound_offer_outranks_an_unbound_one(self) -> None:
+        method = ContractMethod()
+        server = make_server(method)
+        [plain] = method.server
+        handler = server.compose((plain, {"amount": "1", "digest": True}), (plain, {"amount": "1"}))
+        async with http(app({"/upload": handler})) as c:
+            [bound, _unbound] = offers(await c.post("/upload", content=b"hello"))
+            assert bound.digest is not None
+            paid = await c.post("/upload", content=b"hello", headers=authorization(bound))
+        assert paid.status_code == 200
+        assert len(method.settled) == 1
+
+    async def test_offer_selection_hashes_the_body_once_and_never_for_a_forged_echo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib
+        import types
+
+        from mpp import _body_digest  # pyright: ignore[reportPrivateUsage]
+
+        compose = importlib.import_module("mpp.server.compose")
+
+        scans: list[object] = []
+
+        def verify(digest: str, body: Any) -> bool:
+            scans.append(body)
+            return _body_digest.verify(digest, body)
+
+        counting = types.SimpleNamespace(**vars(_body_digest))
+        counting.verify = verify
+        monkeypatch.setattr(compose, "_body_digest", counting)
+        method = ContractMethod()
+        server = make_server(method)
+        [plain] = method.server
+        # The bound offer makes the route read the body for the unbound ones too.
+        handler = server.compose(
+            (plain, {"amount": "2", "digest": True}),
+            *[(plain, {"amount": "1", "description": str(i)}) for i in range(4)],
+        )
+        digest = _body_digest.compute(b"hello")
+        async with http(app({"/upload": handler})) as c:
+            [bound, first, *_] = offers(await c.post("/upload", content=b"hello"))
+            assert first.digest is None
+            forged = replace(first, id="forged", digest=digest)
+            rejected = await c.post("/upload", content=b"hello", headers=authorization(forged))
+            assert rejected.status_code == 402
+            assert scans == []
+            paid = await c.post("/upload", content=b"hello", headers=authorization(bound))
+        assert paid.status_code == 200
+        assert len(scans) == 1
 
     async def test_the_unpadded_and_colonless_forms_also_verify(self) -> None:
         from mpp import _body_digest  # pyright: ignore[reportPrivateUsage]
@@ -507,7 +600,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_an_output_only_digest_alias_keeps_body_binding(self) -> None:
         from pydantic import Field
@@ -525,7 +618,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_a_nested_digest_alias_path_keeps_body_binding(self) -> None:
         from pydantic import AliasPath, Field
@@ -543,7 +636,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_a_disabled_digest_alias_keeps_body_binding(self) -> None:
         from pydantic import Field
@@ -565,7 +658,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_a_field_named_digest_without_name_validation_keeps_body_binding(
         self,
@@ -587,7 +680,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_pay_raises_when_a_bound_body_cannot_be_read(self) -> None:
         from starlette.requests import ClientDisconnect

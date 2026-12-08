@@ -109,6 +109,18 @@ class SQLiteStore:
         )
         await self._db.commit()
 
+    async def put_until(self, key: str, value: Any, expires_at: float) -> None:
+        """Write with an absolute expiry, overriding the default TTL."""
+        _validate_expiry(expires_at)
+        await self._prune_expired(time.time())
+        await self._db.execute(
+            "INSERT INTO kv (key, value, expires_at) VALUES (?, ?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
+            " expires_at = excluded.expires_at",
+            (key, value, expires_at),
+        )
+        await self._db.commit()
+
     async def delete(self, key: str) -> None:
         await self._db.execute("DELETE FROM kv WHERE key = ?", (key,))
         await self._db.commit()

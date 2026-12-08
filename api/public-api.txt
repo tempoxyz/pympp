@@ -215,6 +215,7 @@ module mpp.errors
         details: dict[str, Any] | None = None
         retry_challenge: Any | None = None
         type: str = 'https://paymentauth.org/problems/payment-error'
+        property retry_after: int | None
         def to_problem_details(self, challenge_id: str | None = None) -> dict[str, Any]
     class PaymentOutcomeUnknownError(mpp.errors.PaymentError, RuntimeError)
         def __init__(self, challenge: Any, cause: BaseException, *, credential: Any = None, request: Any = None, transaction_hash: str | None = None) -> None
@@ -251,7 +252,7 @@ module mpp.errors
         title = 'Invalid Challenge'
         type = 'https://paymentauth.org/problems/invalid-challenge'
     class VerificationFailedError(mpp.errors.PaymentError)
-        def __init__(self, reason: str | None = None, *, details: dict[str, Any] | None = None) -> None
+        def __init__(self, reason: str | None = None, *, details: dict[str, Any] | None = None, retry_after: float | None = None) -> None
         title = 'Verification Failed'
         type = 'https://paymentauth.org/problems/verification-failed'
     class InternalPaymentError(mpp.errors.PaymentError)
@@ -291,7 +292,7 @@ module mpp.errors
         title = 'Payment Action Required'
         type = 'https://paymentauth.org/problems/payment-action-required'
     class VerificationError(mpp.errors.VerificationFailedError)
-        def __init__(self, message: str = 'Payment verification failed.', *, details: dict[str, Any] | None = None) -> None
+        def __init__(self, message: str = 'Payment verification failed.', *, details: dict[str, Any] | None = None, retry_after: float | None = None) -> None
         title = 'Verification Failed'
         type = 'https://paymentauth.org/problems/verification-failed'
     class PaymentSimulationError(mpp.errors.VerificationError)
@@ -1065,7 +1066,7 @@ module mpp.methods.tempo.intents
         field source: str | None
     ValidateSender = collections.abc.Callable[[mpp.methods.tempo.intents.SenderValidation], bool]
     class ChargeIntent
-        def __init__(self, chain_id: int | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, timeout: float = 30.0, store: Store | None = None, validate_sender: ValidateSender | None = None, confirmation_timeout: float = 30.0, fee_payer: TempoAccount | RemoteFeePayer | Mapping[str, Any] | str | None = None, fee_token: str | None = None, allowed_fee_tokens: Sequence[str] | None = None, sponsor_budget: _sponsor_budget.SponsorBudget | Literal[False] | None = None, zone_credential_grace: float = 0.0) -> None
+        def __init__(self, chain_id: int | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, timeout: float = 30.0, store: Store | None = None, validate_sender: ValidateSender | None = None, confirmation_timeout: float = 30.0, fee_payer: TempoAccount | RemoteFeePayer | Mapping[str, Any] | str | None = None, fee_token: str | None = None, allowed_fee_tokens: Sequence[str] | None = None, sponsor_budget: _sponsor_budget.SponsorBudget | Literal[False] | None = None, zone_credential_grace: float | None = None, credential_grace: float | None = None) -> None
         async def aclose(self) -> None
         async def broadcast(self, credential: Credential, request: dict[str, Any]) -> Receipt
         name = 'charge'
@@ -1163,7 +1164,7 @@ module mpp.methods.tempo.schemas
     charge: mpp.methods.Method
 
 module mpp.methods.tempo.server
-    def charge(*, recipient: str | None = None, chain_id: int | None | object = <object object>, rpc_url: str | None = None, currency: str | None = None, currencies: Sequence[str] | None = None, decimals: int = 6, fee_payer: TempoAccount | RemoteFeePayer | Mapping[str, Any] | str | None = None, fee_token: str | None = None, allowed_fee_tokens: Sequence[str] | None = None, sponsor_budget: SponsorBudget | Literal[False] | None = None, store: Store | None = None, validate_sender: ValidateSender | None = None, http_client: httpx.AsyncClient | None = None, timeout: float = 30.0, confirmation_timeout: float = 30.0, relay: Relay | None = None, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None, supported_modes: Sequence[ChargeMode] | None = None, machine_token_enabled: bool = False, zones: Sequence[int] | Literal[True] | None = None, zone_credential_grace_ms: float = 0) -> list[ServerMethod]
+    def charge(*, recipient: str | None = None, chain_id: int | None | object = <object object>, rpc_url: str | None = None, currency: str | None = None, currencies: Sequence[str] | None = None, decimals: int = 6, fee_payer: TempoAccount | RemoteFeePayer | Mapping[str, Any] | str | None = None, fee_token: str | None = None, allowed_fee_tokens: Sequence[str] | None = None, sponsor_budget: SponsorBudget | Literal[False] | None = None, store: Store | None = None, validate_sender: ValidateSender | None = None, http_client: httpx.AsyncClient | None = None, timeout: float = 30.0, confirmation_timeout: float = 30.0, relay: Relay | None = None, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None, supported_modes: Sequence[ChargeMode] | None = None, machine_token_enabled: bool = False, zones: Sequence[int] | Literal[True] | None = None, zone_credential_grace_ms: float | None = None, credential_grace_ms: float | None = None) -> list[ServerMethod]
     def session(*, account: TempoAccount | None = None, recipient: str | None = None, currency: str | None = None, decimals: int = 6, chain_id: int | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, escrow_contract: str | None = None, store: Store | None = None, fee_payer: TempoAccount | Literal[True] | None = None, fee_payer_policy: Mapping[str, int] | None = None, top_up_sponsorship_limit: SessionSponsorshipLimit | None = None, fee_token: str | None = None, min_voucher_delta: str | None = None, settlement_schedule: SettlementSchedule | None = None, on_session_settlement: OnSessionSettlement | None = None, on_session_settlement_failure: OnSessionSettlementFailure | None = None, channel_state_ttl: int = 5000, reusable_challenges: bool = False, voucher_state_max_age: int = 0, charge_on_acceptance: bool = False, sponsorship_limit: SponsorshipLimit | None = None, amount: str | None = None, unit_type: str | None = None, suggested_deposit: str | None = None, operator: str | None = None, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None, resolve_channel_id: ResolveSessionChannelId | None = None, bootstrap: bool = False, configurable_vouchers: bool = False) -> ServerMethod
 
 module mpp.methods.tempo.session
@@ -1730,6 +1731,8 @@ module mpp.store
         async def put_if_absent(self, key: str, value: Any) -> bool
     class ExpiringStore(mpp.store.Store, typing.Protocol)
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
+    class ExpiringPutStore(mpp.store.Store, typing.Protocol)
+        async def put_until(self, key: str, value: Any, expires_at: float) -> None
     class CompareAndSetStore(mpp.store.Store, typing.Protocol)
         async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool
     class MemoryStore
@@ -1740,6 +1743,7 @@ module mpp.store
         async def put(self, key: str, value: Any) -> None
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
+        async def put_until(self, key: str, value: Any, expires_at: float) -> None
 
 module mpp.stores
     MemoryStore -> mpp.store.MemoryStore
@@ -1753,6 +1757,7 @@ module mpp.stores.redis
         async def put(self, key: str, value: Any) -> None
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
+        async def put_until(self, key: str, value: Any, expires_at: float) -> None
 
 module mpp.stores.sql
     SQLDialect = typing.Literal['postgres', 'sqlite']
@@ -1770,6 +1775,7 @@ module mpp.stores.sql
         async def put(self, key: str, value: Any) -> None
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
+        async def put_until(self, key: str, value: Any, expires_at: float) -> None
         @classmethod def sqlite(cls, db: Any, *, table: str = 'mppx_store', create_table: bool = True) -> SQLStore
 
 module mpp.stores.sqlite
@@ -1784,6 +1790,7 @@ module mpp.stores.sqlite
         async def put(self, key: str, value: Any) -> None
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
+        async def put_until(self, key: str, value: Any, expires_at: float) -> None
 
 module mpp.x402
     EIP3009 = 'eip3009'
