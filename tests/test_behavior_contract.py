@@ -440,7 +440,7 @@ class TestDigestRouteOption:
             [issued] = offers(await c.post("/upload", content=b"hello"))
             [bodiless] = offers(await c.get("/upload"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
         assert bodiless.digest is None
 
     async def test_a_credential_pays_only_with_the_body_it_binds(self) -> None:
@@ -600,7 +600,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_an_output_only_digest_alias_keeps_body_binding(self) -> None:
         from pydantic import Field
@@ -618,7 +618,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_a_nested_digest_alias_path_keeps_body_binding(self) -> None:
         from pydantic import AliasPath, Field
@@ -636,7 +636,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_a_disabled_digest_alias_keeps_body_binding(self) -> None:
         from pydantic import Field
@@ -658,7 +658,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_a_field_named_digest_without_name_validation_keeps_body_binding(
         self,
@@ -680,7 +680,7 @@ class TestDigestRouteOption:
         async with http(app({"/upload": handler})) as c:
             [issued] = offers(await c.post("/upload", content=b"hello"))
         expected = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
-        assert issued.digest == f"sha-256={expected}"
+        assert issued.digest == f"sha-256=:{expected}:"
 
     async def test_pay_raises_when_a_bound_body_cannot_be_read(self) -> None:
         from starlette.requests import ClientDisconnect
