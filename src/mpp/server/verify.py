@@ -861,16 +861,65 @@ def _extract_payment_scheme(header: str) -> str | None:
     """Extract the Payment scheme from an Authorization header.
 
     Supports comma-separated multiple schemes per RFC 9110.
-    Returns the full ``Payment ...`` string, or None if not found.
+    Returns the first full ``Payment ...`` string, or None if not found.
     Headers longer than 64 KiB are rejected before splitting.
     """
     if len(header) > MAX_AUTHORIZATION_SIZE:
         return None
-    for scheme in header.split(","):
-        scheme = scheme.strip()
-        if scheme.lower().startswith("payment "):
-            return scheme
-    return None
+    if not _has_payment_name(header):
+        return None
+    if '"' not in header:
+        # No quoted strings, so every comma separates members: find the first Payment member
+        # with plain splits and keep the quote-aware regex for values that need it.
+        for member in header.split(","):
+            if _PAYMENT_MEMBER_START_RE.match(member):
+                return member.strip()
+        return None
+    match = _FIRST_PAYMENT_MEMBER_RE.match(header)
+    return match.group(1).strip() if match else None
+
+
+# The scheme name, case-insensitively. Spelled out rather than with re.IGNORECASE, which makes
+# every other character class in the pattern case-fold each character it reads.
+_PAYMENT = "".join(f"[{c.upper()}{c}]" for c in "payment")
+
+
+# Characters of a field value lowercased at a time while looking for the scheme name.
+_NAME_SCAN_CHUNK = 4096
+
+
+def _has_payment_name(value: str) -> bool:
+    """Whether the scheme name appears anywhere in a field value, case-insensitively.
+
+    Lowercases and searches the value a chunk at a time, each one linear C-level pass, and
+    stops at the first chunk holding the name, so a long suffix after it is never
+    case-converted. An unanchored case-insensitive regex search costs several times more on
+    long values that repeat the name's first letters without it (such as
+    ``Bearer paymenXpaymenX...``). Chunks overlap by one character less than the name, so a
+    name across a chunk boundary is still found.
+    """
+    step = _NAME_SCAN_CHUNK - (len("payment") - 1)
+    for start in range(0, max(len(value) - len("payment") + 1, 1), step):
+        if "payment" in value[start : start + _NAME_SCAN_CHUNK].lower():
+            return True
+    return False
+
+
+# A complete quoted string; a backslash escapes the next character.
+_QUOTED = r'"[^"\\]*+(?:\\[\s\S][^"\\]*+)*+"'
+# The first ``Payment <token>`` member (group 1) of a comma-joined credential field value, read
+# member by member from the start, as mppx's ``Credential.paymentSchemes`` reads them: commas
+# inside quoted strings (another scheme's auth-params) don't separate members, an auth-param
+# named Payment (``Payment = x``) is not one, and a member an unterminated quoted string
+# leaves open is unfinished, so neither it nor anything after it is read. Every repeat is
+# possessive, so the engine reads each character a bounded number of times, in one C-level
+# pass with no Python work per quoted string, and it stops at the first Payment member.
+# The start of a ``Payment <token>`` member, as the regex below reads it.
+_PAYMENT_MEMBER_START_RE = re.compile(rf"\s*+{_PAYMENT}\s++[^\s=,]")
+_FIRST_PAYMENT_MEMBER_RE = re.compile(
+    rf'(?:(?!\s*+{_PAYMENT}\s++[^\s=,])(?:[^",]++|{_QUOTED})*+,)*+'
+    rf'\s*+({_PAYMENT}\s++(?=[^\s=,])(?:[^",]++|{_QUOTED})*+)(?=,|\Z)'
+)
 
 
 def _payment_credential_count(headers: Any) -> int:  # pyright: ignore[reportUnusedFunction]
@@ -886,7 +935,7 @@ def _payment_credential_count(headers: Any) -> int:  # pyright: ignore[reportUnu
         if isinstance(value := headers.get(name), str) and len(value) <= MAX_AUTHORIZATION_SIZE
     ]
     # Most requests carry no Payment scheme at all: skip the split.
-    if not any("payment" in value.lower() for value in values):
+    if not any(_has_payment_name(value) for value in values):
         return 0
     return sum(count_payment_credentials(value) for value in values)
 

@@ -1077,6 +1077,13 @@ class TestAuthorizationSizeLimit:
 
         assert parsed.challenge.id == credential.challenge.id
 
+    def test_skips_a_header_without_payment(self) -> None:
+        header = "Bearer " + "x" * (MAX_AUTHORIZATION_SIZE - len("Bearer "))
+
+        assert _extract_payment_scheme(header) is None
+        assert _extract_payment_scheme('Bearer a, Basic realm="PAYMENT x"') is None
+        assert _extract_payment_scheme("Bearer a, pAyMeNt tok") == "pAyMeNt tok"
+
 
 class TestReceipt:
     def test_format_naive_timestamp_as_utc(self) -> None:
