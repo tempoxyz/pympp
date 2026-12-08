@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.30.0 (2026-12-08)
+
+### Minor Changes
+
+- `BodyDigest.compute` and server Challenges now issue body digests in the RFC 9530 byte-sequence form (`sha-256=:<base64>:`), matching mppx. Compare digests with `BodyDigest.verify` or `BodyDigest.canonical` rather than as strings. (by @brendanjryan, [#513](https://github.com/tempoxyz/pympp/pull/513))
+
 ## 0.29.0 (2026-12-07)
 
 ### Minor Changes
