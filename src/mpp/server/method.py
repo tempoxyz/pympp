@@ -143,6 +143,13 @@ class ServerMethod:
             ``preflight``). A returned :class:`~mpp.server.Response` fully handles the request:
             the route handler returns it as :class:`~mpp.server.PaymentRequired`, so the route
             doesn't run. ``None`` continues with the normal payment flow.
+        rebuild_challenge_on_failure: Runs `resolve_request` again, without the credential, to
+            build the retry challenge after verification fails, so the retry reflects state
+            that verification changed (such as a retired single-use recipient), as mppx's
+            ``rebuildChallengeOnFailure`` does. A rebuild that fails or takes longer than 2
+            seconds falls back to the original challenge, which methods that leave it unset
+            always reuse. A failure after settlement returned a receipt (in ``respond``) keeps
+            the original challenge, so the client resends the same payment.
     """
 
     method: Method[Any, Any]
@@ -181,6 +188,7 @@ class ServerMethod:
     respond: RespondFn | None = None
     stable_binding: StableBindingFn | None = None
     preflight: PreflightFn | None = None
+    rebuild_challenge_on_failure: bool = False
 
     def __post_init__(self) -> None:
         if self.verify is None and self.broadcast is None:
