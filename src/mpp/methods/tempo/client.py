@@ -396,9 +396,6 @@ class _ZoneSend:
     # of another origin. It is then kept only until the origin that issued its Challenge
     # learns its sender tag; every other caller pays afresh.
     settled_late: bool = False
-    # The transaction's ``valid_before`` (Unix seconds), once sent: past it, a transaction
-    # with no receipt can never be included.
-    valid_before: int | None = None
     # For a withdrawal whose receipt left the outbox's event out: whether a derivation
     # of its sender tags started (the first uses the send's receipt, later ones look the
     # receipt up again), and the hash of the last Zone block whose tags were derived,
@@ -1759,14 +1756,14 @@ class TempoMethod:
         redeemed, before ``challenge`` pays anything.
 
         Expiry doesn't prove the withdrawal paid nothing, so it is looked up once. If it
-        bounced, or its transaction reverted (or has no receipt past its ``valid_before``),
-        it paid nothing and is forgotten, so ``challenge`` pays afresh when it still can. If
-        it settled, it paid the merchant: it is reported once, to the caller whose lookup
-        found it, so the payment can be reconciled instead of paid twice, and other callers
-        pay afresh when they can. Found by a caller of the issuing origin, it is forgotten;
-        found by one of another origin, it is kept until the issuing origin returns and
-        learns its sender tag. Otherwise its outcome stays unknown and every retry fails
-        closed.
+        bounced, or its transaction reverted, it paid nothing and is forgotten, so
+        ``challenge`` pays afresh when it still can. If it settled, it paid the merchant:
+        it is reported once, to the caller whose lookup found it, so the payment can be
+        reconciled instead of paid twice, and other callers pay afresh when they can.
+        Found by a caller of the issuing origin, it is forgotten; found by one of another
+        origin, it is kept until the issuing origin returns and learns its sender tag.
+        Otherwise (its receipt is missing or can't be read, or its settlement can't be
+        read) its outcome stays unknown and every retry fails closed.
 
         ``trusted`` is whether the caller's origin may resume the withdrawal (the server
         that issued its Challenge). Any other caller learns no sender tag: an outcome that
@@ -1875,17 +1872,31 @@ class TempoMethod:
         """Look up whether a kept withdrawal for the unredeemable ``challenge`` settled.
 
         A withdrawal whose send outcome was never read (its task was cancelled, or failed,
-        after the transaction was sent) is first read from its transaction's receipt on
-        the Zone and kept as read, so its settlement is looked up like any other. Returns
-        the task kept for it with the settled credential, or ``None`` when its
-        transaction moved nothing, in which case it is forgotten.
+        after the transaction was sent), or is still not read after a short wait, is first
+        read from its transaction's receipt on the Zone and kept as read, so its settlement
+        is looked up like any other. Returns the task kept for it with the settled
+        credential, or ``None`` when its transaction moved nothing, in which case it is
+        forgotten.
 
         Raises:
-            PaymentOutcomeUnknownError: If its receipt can't be read.
+            PaymentOutcomeUnknownError: If its receipt can't be read, or its send is still
+                waiting and its transaction hash is unknown.
             ZoneSettlementPendingError: If its settlement can't be read.
             ZoneWithdrawalBouncedError: If it bounced.
         """
-        if task.cancelled() or (task.done() and task.exception() is not None):
+        # A send still waiting on the Zone's response holds no deadline once the Challenge
+        # can no longer be redeemed, so it is waited on only briefly. Its transaction's
+        # receipt is then read by hash instead, as for a send whose outcome was never read.
+        if not task.done():
+            await asyncio.wait({task}, timeout=_ZONE_LATE_TAG_LOOKUP)
+        running = not task.done()
+        if running and (state.tx_hash is None or state.sender is None):
+            raise PaymentOutcomeUnknownError(
+                challenge,
+                TransactionError("Zone withdrawal is still being sent, so its outcome is unknown."),
+                transaction_hash=state.tx_hash,
+            )
+        if running or task.cancelled() or task.exception() is not None:
             withdrawal = await self._look_up_zone_withdrawal(challenge, state)
             entry = self._zone_withdrawals.get(key)
             if withdrawal is None:
@@ -1905,12 +1916,14 @@ class TempoMethod:
         self, challenge: Challenge, state: _ZoneSend
     ) -> _ZoneWithdrawal | None:
         """Read a sent withdrawal from its transaction's receipt on the Zone, or return
-        ``None`` when the transaction reverted, or has no receipt past its
-        ``valid_before``, and so moved nothing.
+        ``None`` when the transaction reverted, and so moved nothing.
+
+        A missing receipt never proves the transaction moved nothing: the node answering
+        may not have seen the block that included it yet.
 
         Raises:
-            PaymentOutcomeUnknownError: If the receipt can't be read, or names neither the
-                outbox's event nor a block to derive the sender tag from.
+            PaymentOutcomeUnknownError: If the receipt can't be read or is missing, or names
+                neither the outbox's event nor a block to derive the sender tag from.
         """
         assert self.zone is not None
         zone = self.zone
@@ -1920,35 +1933,13 @@ class TempoMethod:
         receipt: object = None
         cause: Exception | None = None
         if tx_hash is not None and sender is not None:
-            # Past its ``valid_before``, the transaction can no longer be included, but a
-            # Zone node that lags behind may not have seen the block it landed in. So the
-            # Zone's tip is read first: only a node whose latest block is at or past the
-            # ``valid_before`` (which is exclusive) has seen every block that could hold it.
-            synced = False
-            expired = state.valid_before is not None and time.time() > state.valid_before
             try:
-                if expired:
-                    latest = await asyncio.wait_for(
-                        _rpc_call(zone.rpc_url, "eth_getBlockByNumber", ["latest", False], **rpc),
-                        _ZONE_LATE_TAG_LOOKUP,
-                    )
-                    timestamp = latest.get("timestamp") if is_dict(latest) else None
-                    synced = (
-                        isinstance(timestamp, str)
-                        and state.valid_before is not None
-                        and int(timestamp, 16) >= state.valid_before
-                    )
                 receipt = await asyncio.wait_for(
                     _rpc_call(zone.rpc_url, "eth_getTransactionReceipt", [tx_hash], **rpc),
                     _ZONE_LATE_TAG_LOOKUP,
                 )
             except Exception as error:
                 cause = error
-            # No receipt from a node that has seen every block that could include it: it
-            # never landed and moved nothing. A failed read, or a node behind the
-            # ``valid_before``, still fails closed.
-            if cause is None and receipt is None and synced:
-                return None
         if sender is None or not is_dict(receipt):
             raise PaymentOutcomeUnknownError(
                 challenge,
@@ -2366,7 +2357,6 @@ class TempoMethod:
         state.raw_tx = raw_tx
         state.tx_hash = tx_hash
         state.sender = sender
-        state.valid_before = valid_before
         if state.on_submission is not None:
             state.on_submission(raw_tx)
         try:
