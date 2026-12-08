@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
@@ -121,7 +122,10 @@ async def verify_or_challenge(
 ) -> Challenge | tuple[Credential, Receipt]:
     """Verify a payment credential or generate a new challenge.
 
-    Set ``unique_challenges=False`` only for a verifier-first rolling upgrade.
+    Set ``unique_challenges=False`` only for a verifier-first rolling upgrade. Tempo charge
+    then accepts only pull (transaction) credentials, so set its ``supported_modes`` to
+    ``["pull"]``. A zero-amount Tempo charge accepts only proof credentials, so it needs
+    ``unique_challenges=True``.
 
     This is the core server-side function for handling payment authentication.
     It checks for an Authorization header, verifies the credential if present,
@@ -672,7 +676,7 @@ def _create_challenge(
     if meta is not None and "_mpp_nonce" in meta:
         raise ValueError("_mpp_nonce is reserved for challenge issuance")
     issued_meta = (
-        {**(meta or {}), "_mpp_nonce": secrets.token_hex(32)} if unique_challenges else meta
+        {**(meta or {}), "_mpp_nonce": _new_challenge_nonce()} if unique_challenges else meta
     )
 
     return Challenge.create(
@@ -804,6 +808,11 @@ def _assert_sponsored_challenge_lifetime(request: dict[str, Any], expires: str) 
             f"{MIN_REMAINING_VALIDITY_SECONDS} seconds after issuance; "
             "increase expires or expires_in"
         )
+
+
+def _new_challenge_nonce() -> str:
+    """16 random bytes, base64url without padding: the per-issuance nonce (mppx)."""
+    return base64.urlsafe_b64encode(secrets.token_bytes(16)).rstrip(b"=").decode("ascii")
 
 
 def _body_digest_error(

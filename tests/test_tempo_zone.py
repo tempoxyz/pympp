@@ -395,7 +395,7 @@ class TestServerZoneCredentials:
         _, memo_a = await issue(server)
         b, _ = await issue(server)
         fixture[:] = [Fixture(TAG_A, memo_a)]
-        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+        with pytest.raises(VerificationError, match="memo is not bound to this challenge"):
             await server.broadcast_credential(zone_credential(b, TAG_A))
 
     @pytest.mark.asyncio
@@ -404,7 +404,7 @@ class TestServerZoneCredentials:
         server = setup(lambda: fixture)
         issued, _ = await issue(server)
         fixture[:] = [Fixture(TAG_A, "0x" + "00" * 32)]
-        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+        with pytest.raises(VerificationError, match="memo is not bound to this challenge"):
             await server.broadcast_credential(zone_credential(issued, TAG_A))
 
     @pytest.mark.asyncio

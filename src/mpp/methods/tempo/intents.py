@@ -29,6 +29,7 @@ from mpp._validation import Validation
 from mpp.errors import (
     CredentialReplayedError,
     InternalPaymentError,
+    InvalidChallengeError,
     PaymentExpiredError,
     PaymentSimulationError,
     VerificationError,
@@ -540,6 +541,44 @@ class _UnpaddedSponsoredSimulation(dict[str, Any]):
 
 _SimulationRequest = dict[str, Any] | Callable[[], dict[str, Any]]
 """An ``eth_call`` request, or a callable that builds one once earlier simulations passed."""
+
+
+_MEMO_NOT_BOUND = "Payment verification failed: memo is not bound to this challenge."
+"""A payment's attribution memo is missing, or names another realm or challenge (mppx)."""
+
+
+def _memo_not_bound(push: bool) -> VerificationError:
+    """The error for a payment whose attribution memo doesn't bind it to this challenge.
+
+    A push payment (hash or Zone credential) fails verification, as in mppx. A pull
+    payment keeps answering as a replayed credential.
+    """
+    if push:
+        return VerificationError(_MEMO_NOT_BOUND)
+    return CredentialReplayedError("memo is not bound to this challenge")
+
+
+_CHALLENGE_NONCE_KEYS = ("_mpp_nonce", "_mppx_nonce")
+"""Opaque keys of the per-issuance nonce: the current one and earlier mppx releases'."""
+
+
+def _has_challenge_nonce(opaque: str | None) -> bool:
+    """Whether a credential's challenge carries a per-issuance nonce in its opaque metadata.
+
+    Reads the base64url opaque value the challenge HMAC covers, like mppx's
+    ChallengeMeta.hasNonce. Anything unreadable has no nonce.
+    """
+    from mpp._parsing import ParseError, _b64_decode
+
+    if opaque is None:
+        return False
+    try:
+        meta: object = _b64_decode(opaque)
+    except (ParseError, ValueError, TypeError):
+        return False
+    if not is_dict(meta):
+        return False
+    return any(isinstance(meta.get(key), str) for key in _CHALLENGE_NONCE_KEYS)
 
 
 def _is_ambiguous_broadcast_error(
@@ -1230,6 +1269,16 @@ class ChargeIntent:
         # identity to it: refuse one rather than pass it on unverified.
         if isinstance(payload, ZoneCredentialPayload) and credential.source:
             raise VerificationError("Zone credentials must not include a source.")
+        # Push (hash, Zone) and proof credentials are bound only to the challenge ID. Without
+        # a per-issuance nonce, every requester of the route holds that ID and could redeem
+        # someone else's payment, so only pull (transaction) credentials are accepted (mppx).
+        if not isinstance(payload, TransactionCredentialPayload) and not _has_challenge_nonce(
+            credential.challenge.opaque
+        ):
+            raise InvalidChallengeError(
+                credential.challenge.id,
+                f"{payload_data['type']} credentials need a challenge with a nonce",
+            )
 
         return req, payload
 
@@ -1607,6 +1656,7 @@ class ChargeIntent:
             [MatchedTransferLog(kind="memo", memo=withdrawal.memo)],
             challenge_id=challenge_id,
             realm=realm,
+            push=True,
         )
         # Presented after expiry, within the grace: only a settlement from before the
         # expiry pays this challenge.
@@ -1889,6 +1939,7 @@ class ChargeIntent:
         challenge_id: str,
         realm: str,
         is_bound: Callable[[str], bool] | None = None,
+        push: bool = False,
         *,
         required: bool = True,
     ) -> None:
@@ -1911,12 +1962,12 @@ class ChargeIntent:
             if is_bound is None:
                 is_bound = bound_memo_matcher(challenge_id, realm)
             if not is_bound(memo):
-                raise CredentialReplayedError("memo is not bound to this challenge")
+                raise _memo_not_bound(push)
             bound = True
         if required and not bound:
             # The transfer already settled to the recipient, so another payment
             # would not help this credential.
-            raise CredentialReplayedError("memo is not bound to this challenge")
+            raise _memo_not_bound(push)
 
     async def _fetch_transaction_receipt(self, client: Any, tx_hash: str) -> dict[str, Any]:
         receipt_data = await self._get_transaction_receipt(client, tx_hash)
@@ -2119,6 +2170,7 @@ class ChargeIntent:
             challenge_id=challenge_id,
             realm=realm,
             is_bound=bound_memo,
+            push=push,
             required=bound_memo_required,
         )
 
@@ -2481,7 +2533,7 @@ class ChargeIntent:
 
             if not found:
                 if unbound:
-                    raise CredentialReplayedError("memo is not bound to this challenge")
+                    raise _memo_not_bound(push)
                 return []
 
         return all_matches

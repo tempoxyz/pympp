@@ -8075,7 +8075,7 @@ class TestSplitLogMemoStrictness:
             ),
             self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.SPLIT_RECIPIENT, 300000, bound),
         ]
-        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+        with pytest.raises(VerificationError, match="memo is not bound to this challenge"):
             self._push(logs)
 
     @pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
@@ -8113,7 +8113,7 @@ class TestSplitLogMemoStrictness:
             self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, 700000, bound),
             self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.SPLIT_RECIPIENT, 300000, other),
         ]
-        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+        with pytest.raises(VerificationError, match="memo is not bound to this challenge"):
             self._push(logs)
 
     def test_push_rejects_plain_split_when_batch_pays_another_realm(self) -> None:
