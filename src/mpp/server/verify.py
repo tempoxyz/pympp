@@ -279,11 +279,12 @@ async def _verify_or_challenge(
             f"{method_name}.{intent.name}", f"{type(intent).__name__}(store=...)"
         )
 
-    async def new_challenge() -> Challenge:
+    async def new_challenge(offered: dict[str, Any] | None = None) -> Challenge:
+        offered = request if offered is None else offered
         challenge = _create_challenge(
             method_name,
             intent.name,
-            request,
+            offered,
             realm,
             secret_key,
             description,
@@ -301,7 +302,7 @@ async def _verify_or_challenge(
                     "challenge": challenge,
                     "intent": intent.name,
                     "method": method_name,
-                    "request": request,
+                    "request": offered,
                 },
             )
         return challenge
@@ -513,10 +514,16 @@ async def _verify_or_challenge(
         # 403 means the payment was valid but cannot pay for this request, so a
         # fresh challenge would only invite the client to pay again.
         if error.status != 403:
+            retry_request = getattr(error, "retry_request", None)
             error.retry_challenge = (
-                await new_challenge()
-                # A spent challenge cannot be paid again, and errors signaling refreshed
-                # route hints (such as sponsorship exhaustion) must issue a fresh challenge.
+                # Errors signaling refreshed route hints (such as sponsorship exhaustion)
+                # offer a fresh challenge with the hints they change.
+                await new_challenge(
+                    cast("dict[str, Any]", retry_request(request))
+                    if callable(retry_request)
+                    else None
+                )
+                # A spent challenge cannot be paid again.
                 if isinstance(
                     error, (InvalidPayloadError, PaymentExpiredError, CredentialReplayedError)
                 )

@@ -2576,7 +2576,7 @@ async def test_broadcast_credential_accepts_self_paid_open_without_http_request(
     assert (await life.channel()).spent == 0
 
 
-async def test_exhausted_aggregate_sponsorship_omits_fee_payer_and_allows_self_paid_opens(
+async def test_exhausted_sponsorship_keeps_fee_payer_and_retries_open_self_paid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import time as stdlib_time
@@ -2595,19 +2595,14 @@ async def test_exhausted_aggregate_sponsorship_omits_fee_payer_and_allows_self_p
     )
 
     first = await Lifecycle().build(salt="0x" + "51" * 32, fee_payer=True)
-    server = make_server(
-        first,
-        chain_id=CHAIN_ID,
-        fee_payer=SPONSOR,
-        top_up_sponsorship_limit=limit,
-    )
-    handler = server.session(amount="0.0001", unit_type="request")
+    handler = make_server(
+        first, chain_id=CHAIN_ID, fee_payer=SPONSOR, top_up_sponsorship_limit=limit
+    ).session(amount="0.0001", unit_type="request")
 
-    # Capture a challenge before aggregate budget exhaustion.
     earlier_challenge = await challenge_for(handler, Request("GET", URL))
     assert earlier_challenge.request["methodDetails"]["feePayer"] is True
 
-    # First payer consumes the single aggregate sponsored slot.
+    # The first payer consumes the single aggregate sponsored slot.
     first.rpc.logs = [opened_log(first.descriptor, first.channel_id)]
     first_result = await handler(
         Request("GET", URL, headers=authorize(earlier_challenge, first.open_payload(100).to_wire()))
@@ -2615,88 +2610,88 @@ async def test_exhausted_aggregate_sponsorship_omits_fee_payer_and_allows_self_p
     assert isinstance(first_result, PaymentVerified), first_result
     assert sent_call(first.rpc, -1)[3] is True
 
-    # Existing sessions holding an earlier feePayer=true challenge still process vouchers cleanly.
+    # Exhaustion doesn't strip feePayer from challenges: top-ups, settlements and closes of
+    # open channels keep their sponsor.
+    exhausted_challenge = await challenge_for(handler, Request("GET", URL))
+    assert exhausted_challenge.request["methodDetails"]["feePayer"] is True
     voucher_result = await handler(
         Request(
-            "GET", URL, headers=authorize(earlier_challenge, first.voucher_payload(200).to_wire())
+            "GET", URL, headers=authorize(exhausted_challenge, first.voucher_payload(200).to_wire())
         )
     )
     assert isinstance(voucher_result, PaymentVerified), voucher_result
-    assert (await first.channel()).spent == 200
 
-    # Once aggregate sponsorship is exhausted, new challenges stop advertising feePayer.
-    degraded_challenge = await challenge_for(handler, Request("GET", URL))
-    assert "feePayer" not in degraded_challenge.request["methodDetails"]
-
-    # A new user opens cleanly with a self-paid 0x76 transaction against the degraded challenge.
-    self_paid = await Lifecycle().build(salt="0x" + "52" * 32, fee_payer=False)
-    self_paid_server = make_server(
-        self_paid,
-        chain_id=CHAIN_ID,
-        fee_payer=SPONSOR,
-        top_up_sponsorship_limit=limit,
+    # A sponsored open over the allowance is refused before broadcast, and the 402 offers a
+    # challenge without feePayer, as mppx's limitFeePayer does.
+    blocked = await Lifecycle().build(salt="0x" + "54" * 32, fee_payer=True)
+    blocked_handler = make_server(
+        blocked, chain_id=CHAIN_ID, fee_payer=SPONSOR, top_up_sponsorship_limit=limit
+    ).session(amount="0.0001", unit_type="request")
+    blocked_result = await blocked_handler(
+        Request(
+            "GET", URL, headers=authorize(exhausted_challenge, blocked.open_payload(100).to_wire())
+        )
     )
-    self_paid_handler = self_paid_server.session(amount="0.0001", unit_type="request")
-    self_paid_challenge = await challenge_for(self_paid_handler, Request("GET", URL))
-    assert "feePayer" not in self_paid_challenge.request["methodDetails"]
+    assert isinstance(blocked_result, PaymentRequired)
+    assert "allowance" in (blocked_result.challenge.body or b"").decode()
+    assert not blocked.rpc.sent
+    retry_challenge = Challenge.from_www_authenticate(
+        blocked_result.challenge.headers["WWW-Authenticate"]
+    )
+    assert "feePayer" not in retry_challenge.request["methodDetails"]
+
+    # The payer retries self-paid on that challenge, and the open lands without the sponsor.
+    self_paid = await Lifecycle().build(salt="0x" + "54" * 32, fee_payer=False)
+    self_paid_handler = make_server(
+        self_paid, chain_id=CHAIN_ID, fee_payer=SPONSOR, top_up_sponsorship_limit=limit
+    ).session(amount="0.0001", unit_type="request")
     self_paid.rpc.logs = [opened_log(self_paid.descriptor, self_paid.channel_id)]
     self_paid_result = await self_paid_handler(
         Request(
-            "GET",
-            URL,
-            headers=authorize(self_paid_challenge, self_paid.open_payload(100).to_wire()),
+            "GET", URL, headers=authorize(retry_challenge, self_paid.open_payload(100).to_wire())
         )
     )
     assert isinstance(self_paid_result, PaymentVerified), self_paid_result
     assert sent_call(self_paid.rpc, -1)[3] is False
     assert (await self_paid.channel()).spent == 100
 
-    # Even with an earlier feePayer=true challenge, a client submitting a self-paid 0x76 open
-    # succeeds without requiring sponsor capacity.
-    self_paid_old = await Lifecycle().build(salt="0x" + "53" * 32, fee_payer=False)
-    self_paid_old_server = make_server(
-        self_paid_old,
-        chain_id=CHAIN_ID,
-        fee_payer=SPONSOR,
-        top_up_sponsorship_limit=limit,
-    )
-    self_paid_old_handler = self_paid_old_server.session(amount="0.0001", unit_type="request")
-    self_paid_old.rpc.logs = [opened_log(self_paid_old.descriptor, self_paid_old.channel_id)]
-    self_paid_old_result = await self_paid_old_handler(
-        Request(
-            "GET",
-            URL,
-            headers=authorize(earlier_challenge, self_paid_old.open_payload(100).to_wire()),
-        )
-    )
-    assert isinstance(self_paid_old_result, PaymentVerified), self_paid_old_result
-    assert sent_call(self_paid_old.rpc, -1)[3] is False
-    assert (await self_paid_old.channel()).spent == 100
 
-    # A sponsored 0x78 open with an earlier feePayer=true challenge is still refused, and the
-    # 402 response carries a fresh challenge omitting feePayer.
-    blocked = await Lifecycle().build(salt="0x" + "54" * 32, fee_payer=True)
-    blocked_server = make_server(
-        blocked,
-        chain_id=CHAIN_ID,
-        fee_payer=SPONSOR,
-        top_up_sponsorship_limit=limit,
-    )
-    blocked_handler = blocked_server.session(amount="0.0001", unit_type="request")
-    blocked_result = await blocked_handler(
-        Request(
-            "GET", URL, headers=authorize(earlier_challenge, blocked.open_payload(100).to_wire())
-        )
-    )
-    assert isinstance(blocked_result, PaymentRequired)
-    assert "allowance" in (blocked_result.challenge.body or b"").decode()
-    assert not blocked.rpc.sent
-    fresh_challenge = blocked_result.challenge.headers["WWW-Authenticate"]
-    assert (
-        "feePayer" not in Challenge.from_www_authenticate(fresh_challenge).request["methodDetails"]
-    )
+async def test_sponsored_challenge_requires_compare_and_set_store() -> None:
+    class PlainStore:
+        def __init__(self) -> None:
+            self.values: dict[str, Any] = {}
 
-    # Once the rolling window expires, new challenges resume advertising feePayer.
-    now[0] += 61.0
-    recovered_challenge = await challenge_for(handler, Request("GET", URL))
-    assert recovered_challenge.request["methodDetails"]["feePayer"] is True
+        async def get(self, key: str) -> Any | None:
+            return self.values.get(key)
+
+        async def put(self, key: str, value: Any) -> None:
+            self.values[key] = value
+
+        async def delete(self, key: str) -> None:
+            self.values.pop(key, None)
+
+        async def put_if_absent(self, key: str, value: Any) -> bool:
+            if key in self.values:
+                return False
+            self.values[key] = value
+            return True
+
+    life = await Lifecycle().build(fee_payer=True)
+    method = tempo_server.session(
+        account=PAYEE,
+        currency=CURRENCY,
+        rpc_url=RPC,
+        http_client=life.rpc.client,
+        store=PlainStore(),
+        chain_id=CHAIN_ID,
+    )
+    server = Mpp(methods=[method], realm="api.test", secret_key="secret")
+    # Without sponsorship the plain store serves challenges.
+    assert isinstance(
+        await server.session(amount="0.0001", unit_type="request")(Request("GET", URL)),
+        PaymentRequired,
+    )
+    # A route's own fee payer can't reserve sponsorship against it, so it fails at challenge.
+    handler = server.session(amount="0.0001", unit_type="request", fee_payer=SPONSOR)
+    with pytest.raises(TypeError, match="compare-and-set sponsorship store"):
+        await handler(Request("GET", URL))

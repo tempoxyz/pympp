@@ -25,7 +25,6 @@ from mpp import Receipt
 from mpp._units import parse_units
 from mpp._validation import Validation
 from mpp.errors import VerificationFailedError
-from mpp.methods.tempo.fee_payer_policy import get_policy
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._protocol import (
     OpenPayload,
@@ -36,7 +35,6 @@ from mpp.methods.tempo.session._protocol import (
 from mpp.methods.tempo.session.server._bootstrap import handle_bootstrap_preflight
 from mpp.methods.tempo.session.server._request_state import (
     FEE_PAYER_DISABLED,
-    ROUTE_FEE_PAYER,
     RequestProbe,
     SnapshotPaymentFields,
     capture_request_probe,
@@ -99,10 +97,7 @@ if TYPE_CHECKING:
 __all__ = ["SessionPaymentReceipt", "charge", "credit", "session"]
 
 from mpp.methods.tempo.session.server.sponsorship_limit import (
-    LIFECYCLE_SPONSORSHIP_SCOPE,
     SessionSponsorshipLimit,
-    default_open_sponsorship_limit,
-    is_aggregate_sponsorship_exhausted,
 )
 
 logger = logging.getLogger(__name__)
@@ -416,24 +411,15 @@ def session(
             else None
         )
         if sponsor_for_challenge is not None:
-            open_limit = top_up_sponsorship_limit or default_open_sponsorship_limit()
-            budget_store = open_limit.store
-            if budget_store is None:
-                raw_store = channel_store().store
-                if isinstance(raw_store, CompareAndSetStore):
-                    budget_store = raw_store
-            resolved_chain_id = int(resolved["chain_id"])
-            if budget_store is not None and await is_aggregate_sponsorship_exhausted(
-                limit=open_limit,
-                store=budget_store,
-                chain_id=resolved_chain_id,
-                sponsor=sponsor_for_challenge.address,
-                maximum_fee=get_policy(resolved_chain_id, fee_payer_policy).max_total_fee,
-                scope=LIFECYCLE_SPONSORSHIP_SCOPE,
+            # Sponsored opens and top-ups reserve allowance atomically before broadcast, so
+            # refuse to advertise sponsorship a store cannot reserve against.
+            budget_store = (
+                top_up_sponsorship_limit.store if top_up_sponsorship_limit is not None else None
+            )
+            if not isinstance(budget_store, CompareAndSetStore) and not isinstance(
+                channel_store().store, CompareAndSetStore
             ):
-                resolved.pop("fee_payer", None)
-                if resolved_fee_payer_value is not True:
-                    resolved[ROUTE_FEE_PAYER] = sponsor_for_challenge
+                raise TypeError("Sponsored sessions require a compare-and-set sponsorship store")
         resolved.setdefault("decimals", decimals)
         snapshot = await resolve_request_snapshot(context, resolved)
         if snapshot is not None:
@@ -508,7 +494,7 @@ def session(
             request_fee_payer=(
                 False
                 if context.request.get(FEE_PAYER_DISABLED)
-                else context.request.get("fee_payer", context.request.get(ROUTE_FEE_PAYER))
+                else context.request.get("fee_payer")
             ),
         )
         return CredentialContext(
