@@ -397,13 +397,13 @@ async def _detached(response: httpx.Response) -> Callable[[], httpx.Response]:
     if encoding.lower() != "identity":
         # Decode a complete encoded body once, within the same 64 KiB bound as a plain one, so
         # every copy shares the decoded bytes instead of inflating the body on each read.
-        bounded = _decode_bounded(body, encoding)
-        if bounded is not None:
-            body, cut = bounded
-            headers.pop("content-encoding", None)
-            headers.pop("content-length", None)
-            if cut:
-                headers["Mppx-Body-Truncated"] = "true"
+        # A body in an encoding it cannot decode is dropped, never handed back still encoded,
+        # since HTTPX would inflate it again, without the bound, on each copy's read.
+        body, cut = _decode_bounded(body, encoding) or (b"", True)
+        headers.pop("content-encoding", None)
+        headers.pop("content-length", None)
+        if cut:
+            headers["Mppx-Body-Truncated"] = "true"
     try:
         request: httpx.Request | None = response.request
     except RuntimeError:  # the transport sets no request
@@ -426,8 +426,8 @@ async def _detached(response: httpx.Response) -> Callable[[], httpx.Response]:
 def _decode_bounded(body: bytes, encoding: str) -> tuple[bytes, bool] | None:
     """Decode ``body`` by its ``Content-Encoding``, keeping at most 64 KiB of each layer.
 
-    Returns the decoded bytes and whether they were cut off, or None for an encoding other than
-    gzip or deflate, or a body that does not decode (it is then copied as it arrived).
+    Returns the decoded bytes and whether they were cut off, or None when any coding is other
+    than gzip or deflate, or the body does not decode.
     """
     data = body
     cut = False

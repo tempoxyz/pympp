@@ -688,16 +688,34 @@ async def test_a_deflate_paid_401_is_decoded_once() -> None:
     assert await copy.aread() == b"denied"
 
 
-async def test_an_undecodable_paid_401_keeps_its_encoding() -> None:
+async def test_an_undecodable_paid_401_is_copied_without_its_body() -> None:
     rejected = httpx.Response(
         401,
         headers={"Content-Encoding": "gzip"},
         stream=httpx.ByteStream(b"not gzip"),
     )
     copy = (await _detached(rejected))()
-    assert copy.headers["content-encoding"] == "gzip"
-    with pytest.raises(httpx.DecodingError):
-        await copy.aread()
+    assert "content-encoding" not in copy.headers
+    assert copy.headers["Mppx-Body-Truncated"] == "true"
+    assert await copy.aread() == b""
+
+
+@pytest.mark.parametrize("encoding", ["gzip, audit-unknown", "audit-unknown, gzip", "br"])
+async def test_a_paid_401_with_an_unsupported_coding_is_copied_without_its_body(
+    encoding: str,
+) -> None:
+    body = gzip.compress(b"x" * (8 * 1024 * 1024))
+    rejected = httpx.Response(
+        401,
+        headers={"Content-Encoding": encoding, "Content-Length": str(len(body))},
+        stream=httpx.ByteStream(body),
+    )
+    copy = await _detached(rejected)
+    for fresh in (copy(), copy()):
+        assert "content-encoding" not in fresh.headers
+        assert "content-length" not in fresh.headers
+        assert fresh.headers["Mppx-Body-Truncated"] == "true"
+        assert await fresh.aread() == b""
 
 
 async def test_a_truncated_encoded_paid_401_is_copied_without_its_partial_body() -> None:
