@@ -267,17 +267,30 @@ class _ScopeLock(asyncio.Lock):
         self._owner = owner
         self._key = key
         self._users = 0
+        self._holder: asyncio.Task[Any] | None = None
 
     async def acquire(self) -> Literal[True]:
+        task = _current_task()
+        if self.locked() and task is not None and self._holder is task:
+            # The task holding the lock (such as across a deferred open, until its outcome
+            # settles) would wait on itself forever: a request it makes before releasing it,
+            # such as from an identity prover's retry hook, fails instead.
+            raise RuntimeError(
+                "Session channel lock is already held by this task; a request made before "
+                "the pending session payment settles cannot pay the same channel."
+            )
         self._users += 1
         try:
-            return await super().acquire()
+            await super().acquire()
         except BaseException:
             self._users -= 1
             self._prune()
             raise
+        self._holder = task
+        return True
 
     def release(self) -> None:
+        self._holder = None
         super().release()
         self._users -= 1
         self._prune()
@@ -285,6 +298,18 @@ class _ScopeLock(asyncio.Lock):
     def _prune(self) -> None:
         if self._users == 0 and self._owner.get(self._key) is self:
             del self._owner[self._key]
+
+
+def _current_task() -> asyncio.Task[Any] | None:
+    """The running asyncio task, or None under another event loop (such as Trio).
+
+    asyncio.current_task raises without a running asyncio loop, while an uncontended
+    asyncio.Lock acquires without one.
+    """
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
 
 
 def store_lock(store: ChannelStore, key: str) -> asyncio.Lock:
