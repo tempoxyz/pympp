@@ -418,6 +418,60 @@ def assert_not_legacy_unicode_escaped(challenge: object) -> None:
         raise LegacyUnicodeEscapedChallengeError([challenge])
 
 
+_PAYMENT_SCHEME = "payment"
+_TRAILING_SEPARATOR_RE = re.compile(r",\s*\Z")
+
+
+def _payment_scheme_starts(value: str) -> list[int]:
+    """Indexes where a Payment challenge begins in a WWW-Authenticate value.
+
+    Like mppx's findSchemeStarts: the scheme token, matched case-insensitively and
+    followed by whitespace, at the start of the value or after a comma, outside
+    quoted-strings.
+    """
+    starts: list[int] = []
+    length = len(_PAYMENT_SCHEME)
+    quoted = escaped = False
+    for index, character in enumerate(value):
+        if quoted:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = False
+            continue
+        if character == '"':
+            quoted = True
+            continue
+        if (
+            value[index : index + length].lower() != _PAYMENT_SCHEME
+            or not value[index + length : index + length + 1].isspace()
+        ):
+            continue
+        boundary = value[:index].rstrip()
+        if boundary and boundary[-1] != ",":
+            continue
+        starts.append(index)
+    return starts
+
+
+def split_payment_challenges(value: str) -> list[str]:
+    """Split a WWW-Authenticate value into its Payment challenges, as mppx does.
+
+    Each challenge runs from its Payment scheme to the next one, without the
+    separating comma. Other schemes between them stay in the slice, since
+    :func:`parse_www_authenticate` stops reading auth-params where one begins.
+    """
+    starts = _payment_scheme_starts(value)
+    if not starts:
+        return []
+    return [
+        _TRAILING_SEPARATOR_RE.sub("", value[start:end])
+        for start, end in zip(starts, [*starts[1:], len(value)], strict=True)
+    ]
+
+
 def parse_www_authenticate(header: str) -> Challenge:
     """Parse a WWW-Authenticate header into a Challenge.
 
@@ -430,13 +484,14 @@ def parse_www_authenticate(header: str) -> Challenge:
 
     if len(header) > MAX_AUTHORIZATION_SIZE:
         raise ParseError("WWW-Authenticate header exceeds maximum size")
-    header = header.strip()
 
-    # Case-insensitive scheme matching
-    if not header.lower().startswith("payment "):
+    # The value may hold several challenges (RFC 9110 §11.6.1). Like mppx, read the
+    # first Payment challenge: its auth-params end where the next scheme begins.
+    starts = _payment_scheme_starts(header)
+    if not starts:
         raise ParseError("Expected 'Payment' authentication scheme")
 
-    params_str = header[8:].strip()
+    params_str = header[starts[0] + len(_PAYMENT_SCHEME) :].strip()
     quoted_raw: dict[str, str] = {}
     params = _parse_auth_params(params_str, quoted_raw=quoted_raw)
 
@@ -445,8 +500,9 @@ def parse_www_authenticate(header: str) -> Challenge:
     if not id_:
         raise ParseError("Missing 'id' field")
 
+    # An empty realm is a valid value (mppx, mpp-rs); only a missing one is rejected.
     realm = params.get("realm")
-    if not realm:
+    if realm is None:
         raise ParseError("Missing 'realm' field")
 
     method = params.get("method")
@@ -613,11 +669,14 @@ def parse_authorization(header: str) -> Credential:
         challenge_data.get("header"), present="header" in challenge_data
     )
 
-    description = (
-        str(challenge_data["description"])
-        if challenge_data.get("description") is not None
-        else None
-    )
+    # Like mppx's Challenge schema, the optional echo fields are strings when present.
+    # A JSON null still reads as absent.
+    for field in ("expires", "digest", "description", "opaque"):
+        value = challenge_data.get(field)
+        if value is not None and not isinstance(value, str):
+            raise ParseError(f"Credential challenge field {field} must be a string")
+
+    description: str | None = challenge_data.get("description")
     if description is not None:
         # A retry can reflect this unsigned display field into WWW-Authenticate.
         _escape_quoted_text(description)
@@ -633,9 +692,9 @@ def parse_authorization(header: str) -> Credential:
         method=method,
         intent=challenge_data["intent"],
         request=challenge_data["request"],
-        expires=str(challenge_data["expires"]) if challenge_data.get("expires") else None,
-        digest=str(challenge_data["digest"]) if challenge_data.get("digest") else None,
-        opaque=str(challenge_data["opaque"]) if challenge_data.get("opaque") else None,
+        expires=challenge_data.get("expires") or None,
+        digest=challenge_data.get("digest") or None,
+        opaque=challenge_data.get("opaque") or None,
         header=credential_header,
         description=description,
     )

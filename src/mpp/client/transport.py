@@ -40,6 +40,7 @@ from mpp._parsing import (
     ParseError,
     _b64_decode,
     count_payment_credentials,
+    split_payment_challenges,
 )
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict
@@ -1300,31 +1301,4 @@ def _payment_challenges(value: str) -> list[str]:
     """Return Payment challenges, preserving quoted commas and escapes."""
     if len(value) > MAX_AUTHORIZATION_SIZE:
         return []
-    fields: list[str] = []
-    start = 0
-    quoted = escaped = False
-    for index, character in enumerate(value):
-        if escaped:
-            escaped = False
-        elif quoted and character == "\\":
-            escaped = True
-        elif character == '"':
-            quoted = not quoted
-        elif character == "," and not quoted:
-            fields.append(value[start:index])
-            start = index + 1
-    fields.append(value[start:])
-
-    challenges: list[str] = []
-    current: list[str] | None = None
-    for field in map(str.strip, fields):
-        scheme, _, remainder = field.partition(" ")
-        if "=" not in scheme and not remainder.lstrip().startswith("="):
-            if current:
-                challenges.append(", ".join(current))
-            current = [field] if scheme.lower() == "payment" else None
-        elif current:
-            current.append(field)
-    if current:
-        challenges.append(", ".join(current))
-    return challenges
+    return split_payment_challenges(value)

@@ -85,6 +85,52 @@ class TestChallenge:
         with pytest.raises(ParseError, match="Missing 'realm' field"):
             Challenge.from_www_authenticate(header)
 
+    def test_empty_realm_roundtrips(self) -> None:
+        """Like mppx and mpp-rs, realm="" is a valid value, kept as received."""
+        header = 'Payment id="test", realm="", method="tempo", intent="charge", request="e30"'
+        assert Challenge.from_www_authenticate(header).realm == ""
+
+        challenge = Challenge(id="test", method="tempo", intent="charge", request={})
+        assert Challenge.from_www_authenticate(challenge.to_www_authenticate("")).realm == ""
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            'Basic realm="x", Payment id="x", realm="api.example.com", method="tempo", '
+            'intent="charge", request="e30"',
+            'Payment id="x", realm="api.example.com", method="tempo", intent="charge", '
+            'request="e30", Bearer realm="y"',
+            'Bearer error_description="Payment id=\\"y\\"", Payment id="x", '
+            'realm="api.example.com", method="tempo", intent="charge", request="e30", Basic',
+            'Payment id="x", realm="api.example.com", method="tempo", intent="charge", '
+            'request="e30", Payment id="y", realm="other.example.com", method="stripe", '
+            'intent="charge", request="e30"',
+        ],
+        ids=["scheme-before", "scheme-after", "quoted-decoy", "first-of-several"],
+    )
+    def test_parse_finds_payment_among_challenges(self, header: str) -> None:
+        """Like mppx, the first Payment challenge in the value is read (RFC 9110 §11.6.1)."""
+        challenge = Challenge.from_www_authenticate(header)
+
+        assert (challenge.id, challenge.realm, challenge.method) == (
+            "x",
+            "api.example.com",
+            "tempo",
+        )
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            'Basic realm="x"',
+            'Bearer error_description="Payment id=\\"x\\""',
+            'Basic Payment id="x", realm="r", method="tempo", intent="charge", request="e30"',
+            'Paymentx id="x", realm="r", method="tempo", intent="charge", request="e30"',
+        ],
+    )
+    def test_parse_rejects_value_without_payment_challenge(self, header: str) -> None:
+        with pytest.raises(ParseError, match="Expected 'Payment' authentication scheme"):
+            Challenge.from_www_authenticate(header)
+
     def test_parse_invalid_base64(self) -> None:
         """Should reject invalid base64 in request field."""
         header = (
@@ -830,6 +876,39 @@ class TestCredential:
 
         with pytest.raises(ParseError, match="Credential challenge (missing required )?field"):
             Credential.from_authorization(header)
+
+    @pytest.mark.parametrize("field", ["expires", "digest", "description", "opaque"])
+    @pytest.mark.parametrize("value", [True, False, 0, 1.5, [], ["x"], {}, {"x": "y"}])
+    def test_parse_rejects_non_string_optional_echo_fields(self, field: str, value: object) -> None:
+        """Like mppx's Challenge schema, optional echo fields are strings when present."""
+        challenge: dict[str, object] = {
+            "id": "test-id",
+            "realm": "api.example.com",
+            "method": "tempo",
+            "intent": "charge",
+            "request": "e30",
+            field: value,
+        }
+        header = "Payment " + _b64_json({"challenge": challenge, "payload": {}})
+
+        with pytest.raises(
+            ParseError, match=f"Credential challenge field {field} must be a string"
+        ):
+            Credential.from_authorization(header)
+
+    @pytest.mark.parametrize("field", ["expires", "digest", "description", "opaque"])
+    def test_parse_reads_null_optional_echo_field_as_absent(self, field: str) -> None:
+        challenge: dict[str, object] = {
+            "id": "test-id",
+            "realm": "api.example.com",
+            "method": "tempo",
+            "intent": "charge",
+            "request": "e30",
+            field: None,
+        }
+        header = "Payment " + _b64_json({"challenge": challenge, "payload": {}})
+
+        assert getattr(Credential.from_authorization(header).challenge, field) is None
 
     @pytest.mark.parametrize(
         "mutate",
