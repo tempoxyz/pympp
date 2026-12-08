@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.31.0 (2026-12-08)
+
+### Minor Changes
+
+- Added a requirement that push (hash, Zone) and proof credentials must present a challenge carrying a per-issuance nonce; without one, `InvalidChallengeError` is raised, matching mppx's `challengeNonce: false` behavior. Changed the nonce format to 16 random bytes encoded as base64url, and updated misbound-memo errors on push payments to raise `VerificationError` instead of `CredentialReplayedError`. (by @brendanjryan, [#505](https://github.com/tempoxyz/pympp/pull/505))
+- Added `credential_grace` / `credential_grace_ms` parameters to `ChargeIntent` and `charge()`, extending the late-credential grace period to `hash` credentials (not just `zone`), and deprecated the narrower `zone_credential_grace` / `zone_credential_grace_ms` parameters. Fixed the push-payment client flow to raise `PaymentOutcomeUnknownError` with the transaction hash instead of silently returning a 402, so callers can reconcile an on-chain payment that the server rejected. (by @brendanjryan, [#506](https://github.com/tempoxyz/pympp/pull/506))
+
+### Patch Changes
+
+- Added `ServerMethod.rebuild_challenge_on_failure`, which builds the retry Challenge after a failed verification from a fresh `resolve_request` call, as mppx's `rebuildChallengeOnFailure` does. (by @brendanjryan, [#507](https://github.com/tempoxyz/pympp/pull/507))
+- Added `ExpiringPutStore` protocol and `put_until` method to `MemoryStore`, `RedisStore`, `SQLStore`, and `SQLiteStore`, enabling writes with an absolute expiry deadline that replaces any existing value and its prior expiry. (by @brendanjryan, [#502](https://github.com/tempoxyz/pympp/pull/502))
+- Paid requests rejected with a 401 that carries no receipt are now resent once with refreshed identity headers and the same Payment credential while the Challenge has not expired. (by @brendanjryan, [#463](https://github.com/tempoxyz/pympp/pull/463))
+- Changed the Stripe charge method to treat `metadata` as a per-route default rather than a fixed field, so each route can set its own Stripe `metadata`. (by @brendanjryan, [#501](https://github.com/tempoxyz/pympp/pull/501))
+- Added recovery of a paid Tempo charge whose response was lost: sending the same `Credential` again for the same request returns the original `Receipt` once without settling again. (by @brendanjryan, [#504](https://github.com/tempoxyz/pympp/pull/504))
+- Fixed normalization of high-s secp256k1 signatures when signing configurable account vouchers. Signatures from KMS/HSM backends that return the high-s form are now converted to their low-s equivalent (with flipped parity) before submission, matching the behavior expected by Tempo. (by @brendanjryan, [#503](https://github.com/tempoxyz/pympp/pull/503))
+- Sponsored session opens now required a content request and counted against a rolling sponsorship allowance shared with zero-capture closes. An open over the allowance got a challenge without `feePayer` so the client could retry self-paid, and a close over it fell back to unsponsored. (by @brendanjryan, [#518](https://github.com/tempoxyz/pympp/pull/518))
+- Fixed challenge parsing to match mppx: `parse_www_authenticate` finds the `Payment` challenge in a multi-scheme `WWW-Authenticate` value, accepts an empty `realm`, and rejects non-string echo fields instead of coercing them. (by @brendanjryan, [#515](https://github.com/tempoxyz/pympp/pull/515))
+- Added `retry_after` to `PaymentError`, `VerificationFailedError` and `VerificationError`, which servers send as a `Retry-After` header when a payment fails. (by @brendanjryan, [#481](https://github.com/tempoxyz/pympp/pull/481))
+- Fixed the server reading a Payment credential from inside another scheme's quoted parameters: commas in quoted strings no longer split the field, so the server reads the same Payment credential it counts. (by @brendanjryan, [#480](https://github.com/tempoxyz/pympp/pull/480))
+- Fixed the order of mode validation checks in the Tempo client so that an explicit `push` request against a challenge with a memo reports the correct refusal reason regardless of the `supportedModes` list. (by @brendanjryan, [#478](https://github.com/tempoxyz/pympp/pull/478))
+
 ## 0.30.0 (2026-12-08)
 
 ### Minor Changes
