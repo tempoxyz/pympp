@@ -615,6 +615,20 @@ def format_www_authenticate(challenge: Challenge, realm: str) -> str:
     return "Payment " + ", ".join(parts)
 
 
+def _received_credential_opaque(value: object) -> str | None:
+    """Read a credential challenge echo's opaque as mppx's Credential.deserialize does.
+
+    The spec form is a base64url string. Older mppx clients echoed opaque as an
+    object of strings; like mppx, accept that legacy form and normalize it to the
+    canonical base64url string. Reject every other type.
+    """
+    if value is None or isinstance(value, str):
+        return value
+    if is_dict(value) and all(isinstance(entry, str) for entry in value.values()):
+        return canonical_b64url(value)
+    raise ParseError("Credential challenge field opaque must be a string or an object of strings")
+
+
 def parse_authorization(header: str) -> Credential:
     """Parse an Authorization header into a Credential.
 
@@ -671,10 +685,11 @@ def parse_authorization(header: str) -> Credential:
 
     # Like mppx's Challenge schema, the optional echo fields are strings when present.
     # A JSON null still reads as absent.
-    for field in ("expires", "digest", "description", "opaque"):
+    for field in ("expires", "digest", "description"):
         value = challenge_data.get(field)
         if value is not None and not isinstance(value, str):
             raise ParseError(f"Credential challenge field {field} must be a string")
+    opaque = _received_credential_opaque(challenge_data.get("opaque"))
 
     description: str | None = challenge_data.get("description")
     if description is not None:
@@ -694,7 +709,7 @@ def parse_authorization(header: str) -> Credential:
         request=challenge_data["request"],
         expires=challenge_data.get("expires") or None,
         digest=challenge_data.get("digest") or None,
-        opaque=challenge_data.get("opaque") or None,
+        opaque=opaque or None,
         header=credential_header,
         description=description,
     )

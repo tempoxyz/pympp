@@ -877,7 +877,7 @@ class TestCredential:
         with pytest.raises(ParseError, match="Credential challenge (missing required )?field"):
             Credential.from_authorization(header)
 
-    @pytest.mark.parametrize("field", ["expires", "digest", "description", "opaque"])
+    @pytest.mark.parametrize("field", ["expires", "digest", "description"])
     @pytest.mark.parametrize("value", [True, False, 0, 1.5, [], ["x"], {}, {"x": "y"}])
     def test_parse_rejects_non_string_optional_echo_fields(self, field: str, value: object) -> None:
         """Like mppx's Challenge schema, optional echo fields are strings when present."""
@@ -895,6 +895,51 @@ class TestCredential:
             ParseError, match=f"Credential challenge field {field} must be a string"
         ):
             Credential.from_authorization(header)
+
+    @pytest.mark.parametrize("value", [True, 0, 1.5, [], ["x"], {"x": 1}, {"x": None}, {"x": {}}])
+    def test_parse_rejects_invalid_opaque_echo(self, value: object) -> None:
+        """Like mppx, opaque is a string or a legacy object of strings."""
+        challenge: dict[str, object] = {
+            "id": "test-id",
+            "realm": "api.example.com",
+            "method": "tempo",
+            "intent": "charge",
+            "request": "e30",
+            "opaque": value,
+        }
+        header = "Payment " + _b64_json({"challenge": challenge, "payload": {}})
+
+        with pytest.raises(
+            ParseError,
+            match="Credential challenge field opaque must be a string or an object of strings",
+        ):
+            Credential.from_authorization(header)
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ({"pi": "pi_123"}, "eyJwaSI6InBpXzEyMyJ9"),
+            ({"z": "1", "a": "2"}, "eyJhIjoiMiIsInoiOiIxIn0"),
+            ({}, "e30"),
+        ],
+    )
+    def test_parse_normalizes_legacy_object_opaque(self, value: object, expected: str) -> None:
+        """Older mppx clients echoed opaque as an object; mppx normalizes it to base64url."""
+        challenge: dict[str, object] = {
+            "id": "test-id",
+            "realm": "api.example.com",
+            "method": "tempo",
+            "intent": "charge",
+            "request": "e30",
+            "opaque": value,
+        }
+        header = "Payment " + _b64_json({"challenge": challenge, "payload": {}})
+
+        credential = Credential.from_authorization(header)
+
+        assert credential.challenge.opaque == expected
+        reparsed = Credential.from_authorization(credential.to_authorization())
+        assert reparsed.challenge.opaque == expected
 
     @pytest.mark.parametrize("field", ["expires", "digest", "description", "opaque"])
     def test_parse_reads_null_optional_echo_field_as_absent(self, field: str) -> None:
