@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import importlib
+import io
 import re
 import time
 import zlib
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
+from typing import Any
 
 import anyio
 import httpx
@@ -427,7 +430,8 @@ def _decode_bounded(body: bytes, encoding: str) -> tuple[bytes, bool] | None:
     """Decode ``body`` by its ``Content-Encoding``, keeping at most 64 KiB of each layer.
 
     Returns the decoded bytes and whether they were cut off, or None when any coding is other
-    than gzip or deflate, or the body does not decode.
+    than gzip, deflate, or a ``br`` or ``zstd`` coding whose decoder is installed, or the body
+    does not decode.
     """
     data = body
     cut = False
@@ -439,6 +443,16 @@ def _decode_bounded(body: bytes, encoding: str) -> tuple[bytes, bool] | None:
         elif coding == "deflate":
             # A zlib stream, or raw deflate as some servers send it.
             options = (zlib.MAX_WBITS, -zlib.MAX_WBITS)
+        elif coding in ("br", "zstd"):
+            # HTTPX decodes these when their optional decoder is installed, so they are decoded
+            # here too, within the same bound, and dropped only where HTTPX could not either.
+            decoded = _decode_optional(data, coding)
+            if decoded is None:
+                return None
+            if len(decoded) > _MAX_FALLBACK_BYTES:
+                cut = True
+            data = decoded[:_MAX_FALLBACK_BYTES]
+            continue
         else:
             return None
         for wbits in options:
@@ -453,6 +467,28 @@ def _decode_bounded(body: bytes, encoding: str) -> tuple[bytes, bool] | None:
             cut = True
         data = decoded[:_MAX_FALLBACK_BYTES]
     return data, cut
+
+
+def _decode_optional(data: bytes, coding: str) -> bytes | None:
+    """Decode a ``br`` or ``zstd`` body to at most 64 KiB and one byte more, with the decoder
+    HTTPX uses for it, or return None when that decoder is not installed or the body does not
+    decode.
+    """
+    limit = _MAX_FALLBACK_BYTES + 1
+    try:
+        if coding == "br":
+            brotli: Any = importlib.import_module("brotli")
+            decompressor = brotli.Decompressor()
+            # Older Brotli releases take no output limit, so they could inflate without bound.
+            decoded = bytes(decompressor.process(data, output_buffer_limit=limit))
+            if len(decoded) < limit and not decompressor.is_finished():
+                return None
+            return decoded
+        zstandard: Any = importlib.import_module("zstandard")
+        with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
+            return bytes(reader.read(limit))
+    except Exception:  # noqa: BLE001 - a missing, too old or failing decoder drops the body
+        return None
 
 
 def _merge(previous: HeaderPairs, next: HeaderPairs) -> HeaderPairs:
