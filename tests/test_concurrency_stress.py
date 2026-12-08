@@ -204,8 +204,9 @@ class TestTempoSettlement:
         results = await asyncio.gather(*(route.pay(authorization) for _ in range(replays)))
 
         paid = [result for result in results if isinstance(result, PaymentVerified)]
-        assert len(paid) == 1
-        assert paid[0].receipt.reference == _tx_hash(1)
+        # One copy settles; one later copy may recover its receipt without settling again.
+        assert 1 <= len(paid) <= 2
+        assert {result.receipt.reference for result in paid} == {_tx_hash(1)}
         rejected = [result for result in results if not isinstance(result, PaymentVerified)]
         assert {result.status for result in rejected} == {402}
         assert len(route.successes) == 1
@@ -235,7 +236,8 @@ class TestTempoSettlement:
             *(replicas[index % len(replicas)].pay(authorization) for index in range(40))
         )
 
-        assert sum(isinstance(result, PaymentVerified) for result in results) == 1
+        # One copy settles; one later copy may recover its receipt without settling again.
+        assert 1 <= sum(isinstance(result, PaymentVerified) for result in results) <= 2
         assert sum(len(replica.successes) for replica in replicas) == 1
 
 

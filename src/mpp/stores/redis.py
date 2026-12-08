@@ -87,6 +87,14 @@ class RedisStore:
             return
         await self._redis.set(self._key(key), value, ex=self._ttl)
 
+    async def put_until(self, key: str, value: Any, expires_at: float) -> None:
+        """Write with an absolute expiry, overriding the default TTL, using ``SET PXAT``.
+
+        Requires Redis server >= 6.2.
+        """
+        _validate_expiry(expires_at)
+        await self._redis.set(self._key(key), value, pxat=math.ceil(expires_at * 1000))
+
     async def delete(self, key: str) -> None:
         await self._redis.delete(self._key(key))
 

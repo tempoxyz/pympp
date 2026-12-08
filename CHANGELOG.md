@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.30.0 (2026-12-08)
+
+### Minor Changes
+
+- `BodyDigest.compute` and server Challenges now issue body digests in the RFC 9530 byte-sequence form (`sha-256=:<base64>:`), matching mppx. Compare digests with `BodyDigest.verify` or `BodyDigest.canonical` rather than as strings. (by @brendanjryan, [#513](https://github.com/tempoxyz/pympp/pull/513))
+
+## 0.29.0 (2026-12-07)
+
+### Minor Changes
+
+- Changed routes that bind no body to check a Credential's digest against the HTTP request's own body, as mppx does, instead of refusing every digest; `validate_credential`, `broadcast_credential` and the `pay` decorator do this when given `http_request` without `body`, so a route that binds another value with `body=` must pass it to both `validate_credential` and `broadcast_credential`. Servers keep issuing colonless digests and accept the RFC 9530 form (`sha-256=:<base64>:`) that mppx issues, in Challenges and x402 bindings. (by @brendanjryan, [#509](https://github.com/tempoxyz/pympp/pull/509))
+
+## 0.28.1 (2026-12-07)
+
+### Patch Changes
+
+- Changed the Tempo client to pay a charge's 32-byte `methodDetails.memo` on the primary transfer in place of the attribution memo and to send memo-less splits as plain transfers, as mppx clients do. Servers accept such payments without the attribution memo only for fee-sponsored charges without a body digest, as the mppx server does, and refuse to issue a server-memo charge that is unsponsored, bound to a request body or whose memo is not 32 bytes of hex. (by @brendanjryan, [#500](https://github.com/tempoxyz/pympp/pull/500))
+- Fixed Credential payload and source validation to match mppx's `Credential.deserialize` behavior, rejecting non-object payloads and non-string sources. Updated `format_authorization` to follow mppx's `Credential.serialize` key ordering and truthy-source logic. (by @brendanjryan, [#508](https://github.com/tempoxyz/pympp/pull/508))
+
 ## 0.28.0 (2026-12-04)
 
 ### Minor Changes

@@ -34,9 +34,10 @@ FIRST_SCAN_TIMEOUT = 10.0
 """Seconds the first search for a settled Zone withdrawal may take, whatever the timeout."""
 
 REDEMPTION_GRACE = 300.0
-"""Most seconds after its Challenge expires that a server accepts a ``zone`` credential.
+"""Most seconds after its Challenge expires that a server accepts a ``zone`` or ``hash``
+credential.
 
-The upper bound of the Tempo charge server's ``zone_credential_grace_ms`` (mppx
+The upper bound of the Tempo charge server's ``credential_grace_ms`` (mppx
 ``Zone.redemptionGraceMs``). Past it no server redeems a withdrawal, so a client never
 resumes waiting for one.
 """

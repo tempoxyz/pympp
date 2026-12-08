@@ -105,12 +105,14 @@ class _SQLiteDriver:
 class SQLStore:
     """Atomic key-value store on a SQL database, shared by every process using the table.
 
-    Implements :class:`~mpp.store.ExpiringStore` and :class:`~mpp.store.CompareAndSetStore`.
+    Implements :class:`~mpp.store.ExpiringStore`, :class:`~mpp.store.ExpiringPutStore` and
+    :class:`~mpp.store.CompareAndSetStore`.
     Keys written by ``put``, ``put_if_absent`` and ``compare_and_set`` never expire;
-    ``put_if_absent_until`` claims expire at their deadline, after which ``get`` reports
-    them missing and the next claim replaces them in the same statement. Expiring claims
-    also purge expired rows, at most once a minute per store, so the table stays bounded
-    although replay keys are rarely written twice; :meth:`purge_expired` purges on demand.
+    ``put_until`` values and ``put_if_absent_until`` claims expire at their deadline, after
+    which ``get`` reports them missing and the next claim replaces them in the same statement.
+    Expiring writes also purge expired rows, at most once a minute per store, so the table
+    stays bounded although replay keys are rarely written twice; :meth:`purge_expired` purges
+    on demand.
 
     Args:
         driver: Runs the statements; see :meth:`postgres` and :meth:`sqlite`.
@@ -210,10 +212,19 @@ class SQLStore:
         return rows[0][0] if rows else None
 
     async def put(self, key: str, value: Any) -> None:
+        await self._upsert(key, value, None)
+
+    async def put_until(self, key: str, value: Any, expires_at: float) -> None:
+        """Write expiring at *expires_at*, replacing any value and expiry, in one statement."""
+        _validate_expiry(expires_at)
+        await self._upsert(key, value, expires_at * 1000)
+        await self._purge_periodically()
+
+    async def _upsert(self, key: str, value: Any, expires: float | None) -> None:
         await self._query(
-            f"INSERT INTO {self._quoted} (key, value, expires) VALUES (?, ?, NULL) "
-            "ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = NULL",
-            [key, value],
+            f"INSERT INTO {self._quoted} (key, value, expires) VALUES (?, ?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires = excluded.expires",
+            [key, value, expires],
         )
 
     async def delete(self, key: str) -> None:

@@ -1034,9 +1034,13 @@ class TestPaymentTransport:
         assert failed == []
 
     @pytest.mark.asyncio
-    async def test_never_pays_again_after_a_pushed_payment_is_refused(self) -> None:
-        """A hash credential reports a payment already on chain: a 402 answering it is
-        final, so the client must not sign and broadcast a second payment."""
+    @pytest.mark.parametrize("payload_type", ["hash", "zone"])
+    async def test_never_pays_again_after_a_pushed_payment_is_refused(
+        self, payload_type: str
+    ) -> None:
+        """A hash or zone credential reports a payment already on chain: a 402 with a new
+        Challenge answering it raises with the transaction hash to reconcile, and the
+        client never signs and broadcasts a second payment (mppx Fetch)."""
         challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
         offer = {"www-authenticate": challenge.to_www_authenticate("example.com")}
         fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
@@ -1048,6 +1052,31 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
+        credential = make_credential(
+            payload={"type": payload_type, "hash": "0x" + "ab" * 32}, challenge_id="test-id"
+        )
+        method.create_credential.return_value = credential
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+        failed: list[dict[str, object]] = []
+        transport.on_payment_failed(failed.append)
+
+        with pytest.raises(PaymentOutcomeUnknownError) as raised:
+            await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert raised.value.challenge.id == "test-id"
+        assert raised.value.credential == credential
+        assert raised.value.transaction_hash == "0x" + "ab" * 32
+        assert method.create_credential.await_count == 1
+        assert len(inner.requests) == 2
+        assert [event["error"] for event in failed] == [raised.value]
+
+    @pytest.mark.asyncio
+    async def test_returns_a_402_without_a_new_challenge_after_a_pushed_payment(self) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        offer = {"www-authenticate": challenge.to_www_authenticate("example.com")}
+        settled = httpx.Response(402, headers={"payment-receipt": "receipt"}, content=b"settled")
+        inner = MockTransport([httpx.Response(402, headers=offer), settled])
+        method = MockMethod()
         method.create_credential.return_value = make_credential(
             payload={"type": "hash", "hash": "0x" + "ab" * 32}, challenge_id="test-id"
         )
@@ -1056,9 +1085,9 @@ class TestPaymentTransport:
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
         assert response.status_code == 402
-        assert await response.aread() == b"payment refused"
+        assert response.headers["payment-receipt"] == "receipt"
+        assert await response.aread() == b"settled"
         assert method.create_credential.await_count == 1
-        assert len(inner.requests) == 2
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

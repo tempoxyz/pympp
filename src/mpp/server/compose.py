@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
+import anyio
 from pydantic import ValidationError
 
 from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest, _https
@@ -31,6 +32,7 @@ from mpp.errors import (
 from mpp.events import PAYMENT_FAILED
 from mpp.identity import _EMPTY_ROUTE, PaymentCheck, PaymentCheckInput, Rejected, Results, Route
 from mpp.identity import _requirements as identity_requirements
+from mpp.server import _payment_replay
 from mpp.server._accept_payment import negotiate
 from mpp.server._identity import (
     PAYER_MISMATCH,
@@ -125,8 +127,14 @@ class _MethodIntent:
         self._gate = gate
         # The management response the method's ``respond`` hook returned, if any.
         self.response: Response | None = None
+        # Set once settlement returned a receipt, so a later failure (the payer match or the
+        # ``respond`` hook) is known to follow a payment that may have landed.
+        self.settled = False
+        # The payer match the payment check returned for this Credential, once it passed.
+        self._match: _PayerMatch | None = None
 
-    async def verify(self, credential: Credential, request: dict[str, Any]) -> Receipt:
+    def _context(self, credential: Credential, request: dict[str, Any]) -> VerifyContext:
+        """The verify context of ``credential``, its payload parsed by the method's model."""
         try:
             payload = self._method.method.parse_payload(credential.payload)
         except ValidationError as error:
@@ -143,7 +151,7 @@ class _MethodIntent:
                 echoed = _b64_decode(echo.request)
                 if is_dict(echoed):
                     request = echoed
-        context = VerifyContext(
+        return VerifyContext(
             credential=replace(credential, payload=payload),
             request=self._input,
             challenge=_challenge_from_echo(
@@ -151,10 +159,63 @@ class _MethodIntent:
             ),
             input=self._http_request,
         )
+
+    async def recover_settled(self, credential: Credential, *, take: bool) -> Receipt | None:
+        """The Receipt ``credential`` already settled for this request, if it may be recovered.
+
+        With ``take``, uses the one replay the payment allows, and only after the route's
+        payment check passed for this Credential and its vetted payer (if any) matches the
+        recovered Receipt's payer, as a new settlement would be held to. A mismatch raises
+        and leaves the record in place. Store errors recover nothing.
+        """
+        recover = self._method._recover
+        request = self._http_request
+        if recover is None or request is None:
+            return None
+        if not _payment_replay.applies(request, credential.challenge):
+            return None
+        match = self._match
+        # Taken only once the payment check passed for this Credential (``verify`` or
+        # ``recover_expired`` sets the match).
+        if take and match is None:
+            return None
+        try:
+            receipt = await recover(request, credential, False)
+        except Exception:  # noqa: BLE001 - a failing lookup recovers nothing
+            return None
+        if receipt is None or not take:
+            return receipt
+        assert match is not None
+        match.after_settle(receipt)
+        try:
+            return await recover(request, credential, True)
+        except Exception:  # noqa: BLE001 - a failing lookup recovers nothing
+            return None
+
+    async def recover_expired(
+        self, credential: Credential, request: dict[str, Any]
+    ) -> Receipt | None:
+        """Recover the payment of an expired Challenge's Credential after its checks pass.
+
+        The payload is validated and the route's payment check runs first, so a failed check
+        leaves the one replay for a retry.
+        """
+        context = self._context(credential, request)
+        self._match = (
+            await self._gate(context.credential, context.challenge)
+            if self._gate is not None
+            else _PayerMatch()
+        )
+        return await self.recover_settled(credential, take=True)
+
+    async def verify(self, credential: Credential, request: dict[str, Any]) -> Receipt:
+        context = self._context(credential, request)
         match = _PayerMatch()
         if self._gate is not None:
             match = await self._gate(context.credential, context.challenge)
+        self._match = match
         receipt, _ = await self._method.settle(context, before_broadcast=match.before_broadcast)
+        self.settled = True
         match.after_settle(receipt)
         if self._method.respond is not None:
             # Like mppx, after verification and before ``payment.success``.
@@ -273,6 +334,10 @@ class _PreparedOffer:
     header: str | None = None
     # Why this offer rejected the request's credential, when a fresh Challenge answered it.
     rejection: Exception | None = None
+    # The HTTP request's own body, which a credential's digest must match when the offer binds
+    # no body, as in mppx. None (an MCP tool call, or a body the integration didn't read) can't
+    # prove a digest.
+    http_body: bytes | None = None
 
     async def is_available(self) -> bool:
         """Return whether the method wants to advertise this prepared offer."""
@@ -318,6 +383,7 @@ class _PreparedOffer:
             x402=x402,
             stable_binding=self.offer.method.stable_binding,
             rejections=rejections,
+            http_body=self.http_body,
         )
         if rejections:
             self.rejection = rejections[0]
@@ -460,7 +526,8 @@ async def _prepare_offer(
             value = await value
         call.bodies[key] = value
     # MCP tool calls carry credentials in _meta, not an HTTP field: bind no header.
-    header = None if request.url.startswith(MCP_URL_PREFIX) else offer.server.credential_header
+    mcp = request.url.startswith(MCP_URL_PREFIX)
+    header = None if mcp else offer.server.credential_header
     prepared = _PreparedOffer(
         offer,
         _intent(method, input, request, call.gate(offer, request)),
@@ -468,9 +535,62 @@ async def _prepare_offer(
         expires,
         call.bodies[key],
         header,
+        http_body=None if mcp else request.body,
     )
     call.prepared.append(prepared)
     return prepared
+
+
+_RETRY_CHALLENGE_TIMEOUT = 2.0
+"""Longest wait, in seconds, for a ``rebuild_challenge_on_failure`` rebuild of the retry challenge.
+
+The failed-verification 402 waits on it, so a ``resolve_request`` hook that stays pending can
+delay it by at most this long before the original challenge is used (mppx
+``retryChallengeTimeoutMs``).
+"""
+
+
+async def _rebuild_retry_challenge(
+    offer: _Offer, request: Request, call: _Call
+) -> Challenge | None:
+    """Issue the challenge a fresh 402 would after verification fails, or None when the
+    rebuild fails or outlasts :data:`_RETRY_CHALLENGE_TIMEOUT`.
+
+    Verification can retire what ``resolve_request`` offered (a single-use recipient, a
+    quote), so the rebuild runs it again without the credential. It reuses the call's body,
+    so the challenge keeps the request's body digest.
+    """
+
+    async def rebuild() -> Challenge | None:
+        prepared = await _prepare_offer(offer, request, None, call)
+        result = await prepared.verify(None)
+        return result if isinstance(result, Challenge) else None
+
+    try:
+        # anyio, not asyncio.wait_for, so the bound also holds under trio.
+        with anyio.fail_after(_RETRY_CHALLENGE_TIMEOUT):
+            return await rebuild()
+    except Exception:
+        return None
+
+
+async def _rebuild_failed_retry_challenge(
+    prepared: _PreparedOffer, error: PaymentError, request: Request, call: _Call
+) -> None:
+    """Replace a failed verification's retry challenge when the offer's method opts in.
+
+    Like mppx, only a failure before settlement returned a receipt is rebuilt: after it (the
+    ``respond`` hook), the original challenge stays so the client resends the same payment
+    instead of making a second one.
+    """
+    if (
+        prepared.offer.method.rebuild_challenge_on_failure
+        and isinstance(error.retry_challenge, Challenge)
+        and not prepared.intent.settled
+    ):
+        rebuilt = await _rebuild_retry_challenge(prepared.offer, request, call)
+        if rebuilt is not None:
+            error.retry_challenge = rebuilt
 
 
 def _offer_expires(offer: _Offer) -> str | None:
@@ -642,13 +762,16 @@ class ComposedHandler:
                     self._challenge_response(request, (error.retry_challenge,), error, call)
                 )
             if error.status == 403:
+                headers = {
+                    "Cache-Control": "no-store",
+                    "Content-Type": "application/problem+json",
+                }
+                if error.retry_after is not None:
+                    headers["Retry-After"] = str(error.retry_after)
                 return PaymentRequired(
                     Response(
                         status=error.status,
-                        headers={
-                            "Cache-Control": "no-store",
-                            "Content-Type": "application/problem+json",
-                        },
+                        headers=headers,
                         body=json.dumps(error.to_problem_details()),
                     )
                 )
@@ -752,6 +875,9 @@ class ComposedHandler:
             for challenge in challenges
         ]
         headers += [("Cache-Control", "no-store"), ("Content-Type", "application/problem+json")]
+        # Tells the client when it may retry a temporary failure (core spec, Retry Behavior).
+        if problem.retry_after is not None:
+            headers.append(("Retry-After", str(problem.retry_after)))
         # Matched by terms, not request: a retained session Challenge may carry an older
         # request, and offers with the same terms share their payment check.
         requirements = identity_requirements.merge(
@@ -823,7 +949,11 @@ class ComposedHandler:
                     challenges.append(result)
                 return ComposedChallenges(tuple(challenges))
             if selected_offer is not None:
-                result = await selected_offer.verify(authorization)
+                try:
+                    result = await selected_offer.verify(authorization)
+                except PaymentError as error:
+                    await _rebuild_failed_retry_challenge(selected_offer, error, request, call)
+                    raise
                 if isinstance(result, Challenge):
                     # Like mppx, the 402 names why the credential was rejected.
                     return ComposedChallenges(
@@ -1039,7 +1169,11 @@ class ComposedHandler:
                     if offer.offer.identity.payment is not None:
                         # An x402 payment names no Challenge a proof could bind to.
                         raise IdentityRejectedError("payment", X402_REJECTED)
-                    result = await offer.verify(None, x402)
+                    try:
+                        result = await offer.verify(None, x402)
+                    except PaymentError as error:
+                        await _rebuild_failed_retry_challenge(offer, error, request, call)
+                        raise
                     if isinstance(result, Challenge):
                         return ComposedChallenges((result,))
                     call.settled = offer
@@ -1092,17 +1226,46 @@ class ComposedHandler:
             if _requests_match(echoed_request, offer.request, offer.offer.method.stable_binding)
         ]
         digest = credential.challenge.digest
-        binding_matches = [
+        # Offers share the request's body, so hash each body at most once per credential.
+        digest_checks: dict[int, bool] = {}
+
+        def digest_matches(body: Any) -> bool:
+            if digest is None:
+                return False
+            key = id(body)
+            if key not in digest_checks:
+                digest_checks[key] = _body_digest.verify(digest, body)
+            return digest_checks[key]
+
+        meta_matches = [
             offer
             for offer in request_matches
-            if (
-                digest is None
-                if offer.body is None
-                else digest is not None and _body_digest.verify(digest, offer.body)
-            )
-            and _application_meta(echoed_meta) == _application_meta(offer.offer.meta)
+            if _application_meta(echoed_meta) == _application_meta(offer.offer.meta)
         ]
-        authenticated_matches = [offer for offer in binding_matches if offer.offer.owns(credential)]
+        # Authenticate the echo before hashing a body, so a forged echo costs no body scan.
+        owned = {id(offer) for offer in meta_matches if offer.offer.owns(credential)}
+        binding_matches = [
+            offer
+            for offer in meta_matches
+            if (
+                # An offer that binds no body takes a digest that matches the request's own body.
+                digest is None
+                or (
+                    id(offer) in owned
+                    and offer.http_body is not None
+                    and digest_matches(offer.http_body)
+                )
+                if offer.body is None
+                else digest_matches(offer.body)
+            )
+        ]
+        authenticated_matches = [offer for offer in binding_matches if id(offer) in owned]
+        if digest is not None:
+            # An offer that binds the digest's body outranks one that only matches the
+            # request's own body, so composing a method with and without digest=True stays
+            # unambiguous.
+            bound = [offer for offer in authenticated_matches if offer.body is not None]
+            authenticated_matches = bound or authenticated_matches
         if len(authenticated_matches) > 1:
             # Like mppx, offers matched by stable binding (reusable challenges) may differ only
             # in unbound fields such as the quoted amount: the first configured one pays.

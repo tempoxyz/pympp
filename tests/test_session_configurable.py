@@ -89,6 +89,7 @@ CONFIG = ConfigurableAccountConfig(
 # ox: AccountConfig.update(config, {threshold: 1, owners: [lowest owner]}).
 ROTATED = ConfigurableAccountConfig(salt=SALT, threshold=1, owners=(CONFIG.owners[0],), version=1)
 CHANNEL_ID = "0x" + "c1" * 32
+SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 
 
 def configurable(config: ConfigurableAccountConfig = CONFIG) -> ConfigurableAccount:
@@ -240,6 +241,37 @@ class TestVerifyVoucher:
         assert not verify(ordered)  # an approval the threshold does not need
         stranger = TempoAccount.from_key("0x" + "55" * 32)
         assert not verify([ordered[0], stranger.sign_hash(digest)])
+
+    def test_normalizes_high_s_owner_approvals(self) -> None:
+        class HighSOwner:
+            """Returns the high-s twin of each approval, as some KMS backends do."""
+
+            def __init__(self, key: TempoAccount) -> None:
+                self.address = key.address
+                self._key = key
+
+            def sign_hash(self, msg_hash: bytes) -> bytes:
+                signature = self._key.sign_hash(msg_hash)
+                s = int.from_bytes(signature[32:64], "big")
+                v = signature[64] + 27 if signature[64] in (0, 1) else signature[64]
+                return signature[:32] + (SECP256K1_N - s).to_bytes(32, "big") + bytes([55 - v])
+
+        high_s = ConfigurableAccount(
+            address=ACCOUNT, config=CONFIG, owners=[HighSOwner(key) for key in KEYS]
+        )
+        digest = configurable_account_digest(PAYLOAD, ACCOUNT, 0)
+        raw = HighSOwner(KEYS[0]).sign_hash(digest)
+        assert int.from_bytes(raw[32:64], "big") > SECP256K1_N // 2
+
+        signed = voucher(high_s)
+        assert signed.signature == voucher(configurable()).signature
+        assert check(signed, configurable=True, opening_commitment=COMMITMENT)
+
+        # The high-s approvals themselves are rejected.
+        by_owner = {key.address.lower(): HighSOwner(key).sign_hash(digest) for key in KEYS}
+        approvals = tuple(by_owner[owner.owner] for owner in CONFIG.owners[:2])
+        envelope = "0x" + ConfigurableAccountSignature(ACCOUNT, CONFIG, approvals).encode().hex()
+        assert not verify_configurable_signature(envelope, PAYLOAD, ACCOUNT, COMMITMENT)
 
     def test_rejects_malformed_envelopes(self) -> None:
         assert not verify_configurable_signature("0x05", PAYLOAD, ACCOUNT)

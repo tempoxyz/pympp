@@ -740,7 +740,7 @@ class TestPushSafety:
                 seen.append(request)
                 return Receipt.success("0x" + "cd" * 32)
 
-        details: dict[str, Any] = {"chainId": CHAIN, "memo": "0x" + "ab" * 32}
+        details: dict[str, Any] = {"chainId": CHAIN, "feePayer": True, "memo": "0x" + "ab" * 32}
         if modes is not None:
             details["supportedModes"] = modes
         options: dict[str, Any] = {
@@ -778,6 +778,66 @@ class TestPushSafety:
         )
         assert isinstance(issued, Challenge)
         assert issued.request == request
+
+    @pytest.mark.parametrize(
+        ("details", "body", "error"),
+        [
+            ({"memo": "0x" + "ab" * 32}, None, "feePayer: true"),
+            ({"feePayer": False, "memo": "0x" + "ab" * 32}, None, "feePayer: true"),
+            ({"feePayer": True, "memo": "0x" + "ab" * 32}, {"q": 1}, "request body"),
+            ({"feePayer": True, "memo": ""}, None, "32 bytes of hex"),
+            ({"feePayer": True, "memo": "0x1234"}, None, "32 bytes of hex"),
+            ({"feePayer": True, "memo": "0x" + "ab" * 31 + "  "}, None, "32 bytes of hex"),
+            ({"feePayer": True, "memo": 7}, None, "32 bytes of hex"),
+        ],
+    )
+    async def test_server_refuses_a_memo_charge_clients_cannot_pay(
+        self, details: dict[str, Any], body: dict[str, Any] | None, error: str
+    ) -> None:
+        """Clients pay a server memo in place of the attribution memo (as mppx), which
+        verification needs unless the server co-signs for a Challenge without a body digest."""
+        from mpp.server.verify import verify_or_challenge
+
+        with pytest.raises(ValueError, match=error):
+            await verify_or_challenge(
+                authorization=None,
+                intent=ChargeIntent(rpc_url="https://rpc.test", store=MemoryStore()),
+                request=_request("1000", **details),
+                realm=REALM,
+                secret_key="test-secret",
+                body=body,
+            )
+
+    def test_server_memo_helpers_skip_what_they_cannot_read(self) -> None:
+        """A malformed memo falls back to attribution on the client, and a request whose
+        amount isn't a number is left for request validation to refuse."""
+        from mpp.methods.tempo.client import _server_memo  # pyright: ignore[reportPrivateUsage]
+        from mpp.server.verify import (
+            _refuse_unpayable_server_memo,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        memo = "0x" + "AB" * 32
+        assert _server_memo({"memo": memo}) == memo.lower()
+        assert _server_memo(None) is None
+        assert _server_memo({"memo": "0x1234"}) is None
+        assert _server_memo({"memo": "0x" + "zz" * 32}) is None
+        _refuse_unpayable_server_memo(
+            {"amount": "not a number", "methodDetails": {"memo": memo}}, None
+        )
+
+    async def test_server_refuses_an_attribution_format_memo(self) -> None:
+        from mpp.methods.tempo._attribution import encode as encode_attribution
+        from mpp.server.verify import verify_or_challenge
+
+        memo = encode_attribution(challenge_id="other", server_id=REALM)
+        with pytest.raises(ValueError, match="attribution memo format"):
+            await verify_or_challenge(
+                authorization=None,
+                intent=ChargeIntent(rpc_url="https://rpc.test", store=MemoryStore()),
+                request=_request("1000", feePayer=True, memo=memo),
+                realm=REALM,
+                secret_key="test-secret",
+            )
 
     async def test_server_refuses_a_push_only_memo_charge(self) -> None:
         from mpp.server.verify import verify_or_challenge

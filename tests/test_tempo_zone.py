@@ -395,7 +395,7 @@ class TestServerZoneCredentials:
         _, memo_a = await issue(server)
         b, _ = await issue(server)
         fixture[:] = [Fixture(TAG_A, memo_a)]
-        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+        with pytest.raises(VerificationError, match="memo is not bound to this challenge"):
             await server.broadcast_credential(zone_credential(b, TAG_A))
 
     @pytest.mark.asyncio
@@ -404,7 +404,7 @@ class TestServerZoneCredentials:
         server = setup(lambda: fixture)
         issued, _ = await issue(server)
         fixture[:] = [Fixture(TAG_A, "0x" + "00" * 32)]
-        with pytest.raises(CredentialReplayedError, match="memo is not bound to this challenge"):
+        with pytest.raises(VerificationError, match="memo is not bound to this challenge"):
             await server.broadcast_credential(zone_credential(issued, TAG_A))
 
     @pytest.mark.asyncio
@@ -2536,21 +2536,43 @@ class TestServerZoneCredentialGrace:
         assert "eth_getTransactionReceipt" not in rpc_methods
 
     @pytest.mark.asyncio
-    async def test_gives_a_hash_credential_no_grace(self) -> None:
+    async def test_gives_a_transaction_credential_no_grace(self) -> None:
         now = time.time()
         rpc_methods: list[str] = []
-        server = setup(rpc_methods=rpc_methods, zone_credential_grace_ms=60_000)
+        server = setup(rpc_methods=rpc_methods, credential_grace_ms=60_000)
         issued, _ = await issue(server, expires=iso(now - 1))
-        hash_credential = Credential(
-            challenge=issued.to_echo(), payload={"type": "hash", "hash": SETTLEMENT_HASH}
+        transaction = Credential(
+            challenge=issued.to_echo(), payload={"type": "transaction", "signature": "0x76"}
         )
         with pytest.raises(PaymentExpiredError):
-            await server.broadcast_credential(hash_credential)
-        assert "eth_getTransactionReceipt" not in rpc_methods
+            await server.broadcast_credential(transaction)
+        assert rpc_methods == []
+
+    @pytest.mark.asyncio
+    async def test_accepts_a_challenge_marked_by_an_earlier_release(self) -> None:
+        # Earlier releases issued marker "1"; a zone credential keeps its grace for it.
+        now = time.time()
+        fixture: list[Fixture] = []
+        server = setup(lambda: fixture, settled_at=lambda: now - 31, credential_grace_ms=60_000)
+        issued, _ = await issue(server, expires=iso(now - 1))
+        assert issued.opaque is not None
+        earlier = Challenge.create(
+            secret_key=SECRET,
+            realm=issued.realm,
+            method=issued.method,
+            intent=issued.intent,
+            request=issued.request,
+            expires=issued.expires,
+            meta={**issued.opaque, "_mppx_expiry_grace": "1"},
+        )
+        memo = encode_attribution(challenge_id=earlier.id, server_id=earlier.realm)
+        fixture[:] = [Fixture(TAG_A, memo)]
+        receipt = await server.broadcast_credential(zone_credential(earlier, TAG_A))
+        assert receipt.reference == SETTLEMENT_HASH
 
     @pytest.mark.parametrize("grace", [-1, math.nan, math.inf, 300_001])
     def test_refuses_an_invalid_grace(self, grace: float) -> None:
-        with pytest.raises(ValueError, match="zone_credential_grace_ms"):
+        with pytest.raises(ValueError, match="credential_grace_ms must be"):
             tempo_server.charge(
                 recipient=MERCHANT,
                 currencies=[CURRENCY],
@@ -2577,7 +2599,7 @@ class TestServerZoneExpiryGraceMarker:
         marked, _ = await issue(setup(zone_credential_grace_ms=60_000))
         unmarked, _ = await issue(setup())
         assert marked.opaque is not None
-        assert marked.opaque.get("_mppx_expiry_grace") == "1"
+        assert marked.opaque.get("_mppx_expiry_grace") == "2"
         assert "_mppx_expiry_grace" not in (unmarked.opaque or {})
 
     @pytest.mark.asyncio
