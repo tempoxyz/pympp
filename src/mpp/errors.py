@@ -121,10 +121,14 @@ class ZoneSettlementPendingError(PaymentError, RuntimeError):
     The settlement can also be found by ``sender_tag`` (or one of ``sender_tags``) on
     the Zone's portal. The error that ended the wait is its ``__cause__``.
 
-    With ``redeemed_late``, the withdrawal settled and its credential was returned
-    after its challenge expired, so the server may still accept or refuse it: only a
-    retry with ``challenge`` gets that credential again, and a new challenge for the
-    same payment raises this error until the redemption window ends.
+    With ``redeemed_late``, the withdrawal settled after (or without) its challenge being
+    redeemed in time, so it may have paid without a server accepting its credential:
+    reconcile it by ``sender_tag``. Within the redemption window only a retry with
+    ``challenge`` gets that credential again, and a new challenge for the same payment
+    raises this error. Past the window, a withdrawal whose outcome is unknown is looked up
+    once more before a new challenge pays: one that bounced is forgotten and the new
+    challenge pays afresh, one that settled raises this error once and is then forgotten,
+    and one whose outcome still can't be read keeps raising this error.
     """
 
     def __init__(

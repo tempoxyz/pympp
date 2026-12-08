@@ -381,7 +381,7 @@ class _ZoneSend:
     # Whether its credential was returned after its Challenge expired. Only a retry of
     # that Challenge may get the credential again; until a server accepts it or its
     # redemption window ends, a Challenge with the same terms fails closed, since the
-    # server may have redeemed or refused it (mppx).
+    # server may have redeemed or refused it (mppx). After that it is forgotten.
     redeemed_late: bool = False
     # Sender tag of a withdrawal whose credential was returned after its Challenge expired.
     sender_tag: str | None = None
@@ -1518,13 +1518,18 @@ class TempoMethod:
         payment intent. One that another caller still waits on belongs to that caller's
         request, so a concurrent request with the same terms pays its own (mppx). An entry
         stays until a caller takes its credential, so a late retry fails closed instead of
-        paying again. Expiry does not prove payment failure, so unresolved withdrawals
-        remain blocked even after their credentials can no longer be redeemed.
+        paying again. Once its own Challenge can no longer be redeemed, one whose outcome
+        is known (it was never sent, or it settled and returned its credential) is
+        dropped (mppx). A sent one whose outcome is unknown is returned instead, so
+        :meth:`_create_zone_credential` looks up whether it settled or bounced before
+        anything is withdrawn again: expiry alone doesn't prove it paid nothing.
 
         Raises:
-            ZoneSettlementPendingError: If an earlier withdrawal has an unresolved
-                outcome past redemption, or returned its credential after expiry.
-                The error identifies the original payment for reconciliation.
+            ZoneSettlementPendingError: If a withdrawal for these terms returned its
+                credential after its Challenge expired and that Challenge can still be
+                redeemed: the server may have accepted or refused it, so neither sending it
+                again nor withdrawing again is safe. The error names the Challenge the
+                withdrawal paid, whose retry gets its credential.
         """
         key = _zone_withdrawal_key(challenge)
         if key in self._zone_withdrawals:
@@ -1532,25 +1537,38 @@ class TempoMethod:
         terms = _zone_terms(challenge, zone_id)
         if terms is None:
             return None
-        for earlier_key, (task, state) in list(self._zone_withdrawals.items()):
-            if state.terms != terms:
-                continue
+        same_terms = [
+            (earlier_key, task, state)
+            for earlier_key, (task, state) in self._zone_withdrawals.items()
+            if state.terms == terms
+        ]
+        # A Challenge that resumed a withdrawal before retries it again: its own attempt
+        # counts as a waiter, so ``wanted`` can't tell it apart, and another withdrawal
+        # with these terms doesn't stand in its way.
+        for earlier_key, _, state in same_terms:
+            if challenge.id in state.resumed_by:
+                return earlier_key
+        for earlier_key, task, state in same_terms:
             earlier = state.challenge
-            if earlier is None:
-                raise RuntimeError("Zone withdrawal has no challenge; payment outcome unknown")
-            # Credential expiry does not establish whether the withdrawal paid the merchant.
-            if state.redeemed_late or _zone_past_redemption(earlier.expires):
+            assert earlier is not None
+            if _zone_past_redemption(earlier.expires):
+                # Sent with its outcome unknown: it may have paid, so it is resolved
+                # before anything is withdrawn again.
+                if state.sent and not state.redeemed_late:
+                    return earlier_key
+                # Never sent (its transaction is no longer valid), or settled with its
+                # credential returned: no server accepts its credential any more, so it
+                # can't pay this Challenge.
+                del self._zone_withdrawals[earlier_key]
+                continue
+            if state.redeemed_late:
                 raise ZoneSettlementPendingError(
                     challenge_id=earlier.id,
                     sender_tags=_zone_sender_tags(task, state),
                     zone_id=zone_id,
                     challenge=earlier,
-                    redeemed_late=state.redeemed_late,
+                    redeemed_late=True,
                 )
-            # A Challenge that resumed it before retries it again: its own attempt
-            # counts as a waiter, so ``wanted`` can't tell it apart.
-            if challenge.id in state.resumed_by:
-                return earlier_key
             # ``wanted`` is true while any caller still awaits the withdrawal: it is
             # another payment in flight, not one this Challenge retries.
             if not state.wanted():
@@ -1644,14 +1662,6 @@ class TempoMethod:
                 raise ZoneSettlementPendingError(
                     challenge_id=earlier.id, zone_id=zone_id, challenge=earlier
                 )
-            # No server redeems its credential any more: fail closed, never withdraw again.
-            if _zone_past_redemption(earlier.expires):
-                raise ZoneSettlementPendingError(
-                    challenge_id=earlier.id,
-                    sender_tags=_zone_sender_tags(task, state),
-                    zone_id=zone_id,
-                    challenge=earlier,
-                )
             if task.cancelled():
                 # Cancelled after it was sent (it is forgotten otherwise): it may
                 # have paid, so report that rather than withdraw again.
@@ -1659,6 +1669,18 @@ class TempoMethod:
                     earlier,
                     TransactionError("Zone withdrawal was cancelled after it was sent."),
                     transaction_hash=state.tx_hash,
+                )
+            # No server redeems its credential any more, so it can't pay this Challenge.
+            if _zone_past_redemption(earlier.expires):
+                return await self._resolve_unredeemable_zone_withdrawal(
+                    challenge,
+                    zone_id,
+                    key,
+                    task,
+                    state,
+                    origin=origin,
+                    wanted=wanted,
+                    on_submission=on_submission,
                 )
             if not same:
                 state.resumed_by.add(challenge.id)
@@ -1671,6 +1693,59 @@ class TempoMethod:
             if state.raw_tx is not None and on_submission is not None:
                 on_submission(state.raw_tx)
         return await self._settle_zone_withdrawal(challenge, zone_id, key, task, state, wanted)
+
+    async def _resolve_unredeemable_zone_withdrawal(
+        self,
+        challenge: Challenge,
+        zone_id: int,
+        key: str,
+        task: asyncio.Task[_ZoneWithdrawal],
+        state: _ZoneSend,
+        *,
+        origin: str | None,
+        wanted: Callable[[], bool],
+        on_submission: Callable[[str], None] | None,
+    ) -> Credential:
+        """Settle the outcome of a kept withdrawal whose Challenge can no longer be
+        redeemed, before ``challenge`` pays anything.
+
+        Expiry doesn't prove the withdrawal paid nothing, so it is looked up once. If it
+        bounced, it paid nothing and is forgotten, so ``challenge`` pays afresh when it
+        still can. If it settled, it paid the merchant: it is forgotten and reported once,
+        so the payment can be reconciled instead of paid twice. Otherwise its outcome stays
+        unknown and every retry fails closed.
+
+        Raises:
+            ZoneSettlementPendingError: If the withdrawal settled (``redeemed_late``), or
+                its outcome can't be read.
+            ZoneWithdrawalBouncedError: If it bounced and ``challenge`` can't be paid
+                afresh (it is the bounced withdrawal's own, or can't settle in time).
+        """
+        assert self.zone is not None
+        earlier = state.challenge
+        assert earlier is not None
+        try:
+            settled = await self._settle_zone_withdrawal(
+                earlier, zone_id, key, task, state, lambda: False
+            )
+        except ZoneWithdrawalBouncedError:
+            if earlier.id == challenge.id or not _zone_settles_before_expiry(
+                challenge.expires, self.zone.settlement_timeout
+            ):
+                raise
+            return await self._create_zone_credential(
+                challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
+            )
+        entry = self._zone_withdrawals.get(key)
+        if entry is not None and entry[0] is task:
+            del self._zone_withdrawals[key]
+        raise ZoneSettlementPendingError(
+            challenge_id=earlier.id,
+            sender_tag=settled.payload["senderTag"],
+            zone_id=zone_id,
+            challenge=earlier,
+            redeemed_late=True,
+        )
 
     async def _pin_zone_search_start(
         self, request: dict[str, Any], state: _ZoneSend, time_left: float | None
