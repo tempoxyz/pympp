@@ -141,10 +141,20 @@ class ZoneSettlementPendingError(PaymentError, RuntimeError):
     The settlement can also be found by ``sender_tag`` (or one of ``sender_tags``) on
     the Zone's portal. The error that ended the wait is its ``__cause__``.
 
-    With ``redeemed_late``, the withdrawal settled and its credential was returned
-    after its challenge expired, so the server may still accept or refuse it: only a
-    retry with ``challenge`` gets that credential again, and a new challenge for the
-    same payment raises this error until the redemption window ends.
+    With ``redeemed_late``, the withdrawal settled after (or without) its challenge being
+    redeemed in time, so it may have paid without a server accepting its credential:
+    reconcile it by ``sender_tag``. Within the redemption window only a retry with
+    ``challenge`` gets that credential again, and a new challenge for the same payment
+    raises this error. Past the window, a withdrawal whose outcome is unknown is looked up
+    once more before a new challenge pays, whatever its origin: one that bounced (or whose
+    transaction reverted, or has no receipt past its ``valid_before``) is forgotten and the
+    new challenge pays afresh, one that settled raises this error once, with ``redeemable``
+    false (no retry gets a credential), and one whose outcome still can't be read keeps
+    raising this error. One whose send outcome was never read (its caller was cancelled,
+    or it failed after being sent) is first read from its transaction's receipt. Only the
+    origin that issued ``challenge_id`` is told its sender tag: a settlement another origin's
+    lookup found is kept until that origin returns. That settled report is final: HTTP and
+    MCP clients raise it without retrying, since retrying would pay again.
     """
 
     def __init__(
@@ -156,12 +166,18 @@ class ZoneSettlementPendingError(PaymentError, RuntimeError):
         challenge: Any = None,
         redeemed_late: bool = False,
         sender_tags: Sequence[str] | None = None,
+        redeemable: bool = True,
     ) -> None:
         self.challenge = challenge
         """The pending Challenge (``mpp.Challenge``): retry with it to resume the wait."""
         self.redeemed_late = redeemed_late
-        """Whether the withdrawal settled and its credential was returned after its
-        challenge expired."""
+        """Whether the withdrawal settled after its challenge expired: its credential was
+        returned late, or (without ``redeemable``) the challenge could no longer be
+        redeemed."""
+        self.redeemable = redeemable
+        """Whether a retry with ``challenge`` can still get a credential. False for a
+        withdrawal that settled after its challenge could no longer be redeemed: reconcile
+        it by sender tag, and don't retry or pay again."""
         self.challenge_id = challenge_id
         """ID of the challenge the withdrawal pays."""
         # A bare string is one tag, not a sequence of characters.
@@ -185,7 +201,14 @@ class ZoneSettlementPendingError(PaymentError, RuntimeError):
             withdrawal = f"with sender tag {' or '.join(tags)} "
         else:
             withdrawal = ""
-        if redeemed_late:
+        if redeemed_late and not redeemable:
+            message = (
+                f"Zone {zone_id} withdrawal {withdrawal}for challenge {challenge_id!r} "
+                "settled after the challenge could no longer be redeemed, so no credential "
+                "pays it. Reconcile the payment by its sender tag instead of retrying or "
+                "paying again."
+            )
+        elif redeemed_late:
             message = (
                 f"Zone {zone_id} withdrawal {withdrawal}for challenge {challenge_id!r} "
                 "settled, and its credential was returned after the challenge expired. "
