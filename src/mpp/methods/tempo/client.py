@@ -366,6 +366,8 @@ class _ZoneSend:
     sent: bool = False
     raw_tx: str | None = None
     tx_hash: str | None = None
+    # Address the withdrawal is sent from, so its receipt can be read again later.
+    sender: str | None = None
     wanted: Callable[[], bool] = lambda: True
     on_submission: Callable[[str], None] | None = None
     # First Tempo block its settlement search covered, so later searches start there.
@@ -1656,9 +1658,31 @@ class TempoMethod:
             same = key == _zone_withdrawal_key(challenge)
             # Only the server that issued the withdrawal's challenge can redeem its
             # credential, so another (or an unknown) origin never resumes it.
-            if (not same and (origin is None or origin != state.origin)) or (
-                same and origin is not None and state.origin is not None and origin != state.origin
-            ):
+            trusted = not (
+                (not same and (origin is None or origin != state.origin))
+                or (
+                    same
+                    and origin is not None
+                    and state.origin is not None
+                    and origin != state.origin
+                )
+            )
+            # No server redeems its credential any more, so it can't pay this Challenge.
+            # Its outcome is settled for any origin, so a withdrawal that bounced or
+            # settled never blocks these terms for good.
+            if _zone_past_redemption(earlier.expires):
+                return await self._resolve_unredeemable_zone_withdrawal(
+                    challenge,
+                    zone_id,
+                    key,
+                    task,
+                    state,
+                    trusted=trusted,
+                    origin=origin,
+                    wanted=wanted,
+                    on_submission=on_submission,
+                )
+            if not trusted:
                 raise ZoneSettlementPendingError(
                     challenge_id=earlier.id, zone_id=zone_id, challenge=earlier
                 )
@@ -1669,18 +1693,6 @@ class TempoMethod:
                     earlier,
                     TransactionError("Zone withdrawal was cancelled after it was sent."),
                     transaction_hash=state.tx_hash,
-                )
-            # No server redeems its credential any more, so it can't pay this Challenge.
-            if _zone_past_redemption(earlier.expires):
-                return await self._resolve_unredeemable_zone_withdrawal(
-                    challenge,
-                    zone_id,
-                    key,
-                    task,
-                    state,
-                    origin=origin,
-                    wanted=wanted,
-                    on_submission=on_submission,
                 )
             if not same:
                 state.resumed_by.add(challenge.id)
@@ -1702,6 +1714,7 @@ class TempoMethod:
         task: asyncio.Task[_ZoneWithdrawal],
         state: _ZoneSend,
         *,
+        trusted: bool,
         origin: str | None,
         wanted: Callable[[], bool],
         on_submission: Callable[[str], None] | None,
@@ -1710,14 +1723,20 @@ class TempoMethod:
         redeemed, before ``challenge`` pays anything.
 
         Expiry doesn't prove the withdrawal paid nothing, so it is looked up once. If it
-        bounced, it paid nothing and is forgotten, so ``challenge`` pays afresh when it
-        still can. If it settled, it paid the merchant: it is forgotten and reported once,
-        so the payment can be reconciled instead of paid twice. Otherwise its outcome stays
-        unknown and every retry fails closed.
+        bounced, or its transaction reverted, it paid nothing and is forgotten, so
+        ``challenge`` pays afresh when it still can. If it settled, it paid the merchant:
+        it is forgotten and reported once, so the payment can be reconciled instead of paid
+        twice. Otherwise its outcome stays unknown and every retry fails closed.
+
+        ``trusted`` is whether the caller's origin may resume the withdrawal (the server
+        that issued its Challenge). Any other caller learns no sender tag: an outcome that
+        can't be read reaches it as a bare :class:`~mpp.errors.ZoneSettlementPendingError`.
 
         Raises:
             ZoneSettlementPendingError: If the withdrawal settled (``redeemed_late``), or
                 its outcome can't be read.
+            PaymentOutcomeUnknownError: If a trusted caller's withdrawal was sent but its
+                receipt can't be read.
             ZoneWithdrawalBouncedError: If it bounced and ``challenge`` can't be paid
                 afresh (it is the bounced withdrawal's own, or can't settle in time).
         """
@@ -1725,27 +1744,132 @@ class TempoMethod:
         earlier = state.challenge
         assert earlier is not None
         try:
-            settled = await self._settle_zone_withdrawal(
-                earlier, zone_id, key, task, state, lambda: False
+            task, settled = await self._look_up_unredeemable_zone_withdrawal(
+                earlier, zone_id, key, task, state
             )
         except ZoneWithdrawalBouncedError:
             if earlier.id == challenge.id or not _zone_settles_before_expiry(
                 challenge.expires, self.zone.settlement_timeout
             ):
-                raise
+                if trusted:
+                    raise
+                raise ZoneSettlementPendingError(
+                    challenge_id=earlier.id, zone_id=zone_id, challenge=earlier
+                ) from None
             return await self._create_zone_credential(
                 challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
             )
+        except (ZoneSettlementPendingError, PaymentOutcomeUnknownError):
+            if trusted:
+                raise
+            raise ZoneSettlementPendingError(
+                challenge_id=earlier.id, zone_id=zone_id, challenge=earlier
+            ) from None
+        if settled is None:
+            # Its transaction reverted: it moved nothing and is forgotten.
+            return await self._create_zone_credential(
+                challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
+            )
+        # Forgotten in the same step the lookup returns in, with no await between, so
+        # the settlement is reported to exactly one caller.
         entry = self._zone_withdrawals.get(key)
         if entry is not None and entry[0] is task:
             del self._zone_withdrawals[key]
         raise ZoneSettlementPendingError(
             challenge_id=earlier.id,
-            sender_tag=settled.payload["senderTag"],
+            sender_tag=settled.payload["senderTag"] if trusted else None,
             zone_id=zone_id,
             challenge=earlier,
             redeemed_late=True,
         )
+
+    async def _look_up_unredeemable_zone_withdrawal(
+        self,
+        challenge: Challenge,
+        zone_id: int,
+        key: str,
+        task: asyncio.Task[_ZoneWithdrawal],
+        state: _ZoneSend,
+    ) -> tuple[asyncio.Task[_ZoneWithdrawal], Credential | None]:
+        """Look up whether a kept withdrawal for the unredeemable ``challenge`` settled.
+
+        A withdrawal whose send outcome was never read (its task was cancelled, or failed,
+        after the transaction was sent) is first read from its transaction's receipt on
+        the Zone and kept as read, so its settlement is looked up like any other. Returns
+        the task kept for it with the settled credential, or ``None`` when its
+        transaction reverted, in which case it is forgotten.
+
+        Raises:
+            PaymentOutcomeUnknownError: If its receipt can't be read.
+            ZoneSettlementPendingError: If its settlement can't be read.
+            ZoneWithdrawalBouncedError: If it bounced.
+        """
+        if task.cancelled() or (task.done() and task.exception() is not None):
+            withdrawal = await self._look_up_zone_withdrawal(challenge, state)
+            entry = self._zone_withdrawals.get(key)
+            if withdrawal is None:
+                if entry is not None and entry[0] is task:
+                    del self._zone_withdrawals[key]
+                return task, None
+            found = asyncio.ensure_future(_zone_withdrawal_read(withdrawal))
+            if entry is not None and entry[0] is task:
+                self._zone_withdrawals[key] = (found, state)
+            task = found
+        settled = await self._settle_zone_withdrawal(
+            challenge, zone_id, key, task, state, lambda: False
+        )
+        return task, settled
+
+    async def _look_up_zone_withdrawal(
+        self, challenge: Challenge, state: _ZoneSend
+    ) -> _ZoneWithdrawal | None:
+        """Read a sent withdrawal from its transaction's receipt on the Zone, or return
+        ``None`` when the transaction reverted and moved nothing.
+
+        Raises:
+            PaymentOutcomeUnknownError: If the receipt can't be read, or names neither the
+                outbox's event nor a block to derive the sender tag from.
+        """
+        assert self.zone is not None
+        zone = self.zone
+        tx_hash = state.tx_hash
+        sender = state.sender
+        rpc: dict[str, Any] = {} if zone.http_client is None else {"client": zone.http_client}
+        receipt: object = None
+        cause: Exception | None = None
+        if tx_hash is not None and sender is not None:
+            try:
+                receipt = await asyncio.wait_for(
+                    _rpc_call(zone.rpc_url, "eth_getTransactionReceipt", [tx_hash], **rpc),
+                    _ZONE_LATE_TAG_LOOKUP,
+                )
+            except Exception as error:
+                cause = error
+        if sender is None or not is_dict(receipt):
+            raise PaymentOutcomeUnknownError(
+                challenge,
+                TransactionError(
+                    f"Zone withdrawal transaction {tx_hash} was sent, but its receipt "
+                    "could not be read from the Zone."
+                ),
+                transaction_hash=tx_hash,
+            ) from cause
+        receipt_hash = receipt.get("transactionHash")
+        receipt_hash = receipt_hash if isinstance(receipt_hash, str) else tx_hash
+        assert receipt_hash is not None
+        if receipt.get("status") == "0x0":
+            return None
+        withdrawal = _zone_withdrawal_from_receipt(receipt, sender, receipt_hash)
+        if withdrawal is None:
+            raise PaymentOutcomeUnknownError(
+                challenge,
+                TransactionError(
+                    "Zone withdrawal request did not emit WithdrawalRequested, and its receipt "
+                    "names no block to derive its sender tag from."
+                ),
+                transaction_hash=receipt_hash,
+            )
+        return withdrawal
 
     async def _pin_zone_search_start(
         self, request: dict[str, Any], state: _ZoneSend, time_left: float | None
@@ -2012,7 +2136,7 @@ class TempoMethod:
         when the Zone RPC redacts that event.
         """
         # pytempo ships no type information.
-        from eth_abi.abi import decode, encode
+        from eth_abi.abi import encode
         from eth_hash.auto import keccak
         from pytempo import Call, TempoTransaction  # pyright: ignore[reportMissingTypeStubs]
 
@@ -2123,6 +2247,7 @@ class TempoMethod:
         state.sent = True
         state.raw_tx = raw_tx
         state.tx_hash = tx_hash
+        state.sender = sender
         if state.on_submission is not None:
             state.on_submission(raw_tx)
         try:
@@ -2158,46 +2283,9 @@ class TempoMethod:
         if receipt.get("status") == "0x0":
             state.sent = False
             raise TransactionError(f"Zone withdrawal transaction {receipt_hash} reverted.")
-        block_hash = _zone_block_hash(receipt.get("blockHash"))
-        logs = receipt.get("logs")
-        for log in logs if is_list(logs) else []:
-            topics = log.get("topics") if is_dict(log) else None
-            data = log.get("data") if is_dict(log) else None
-            if (
-                not is_list(topics)
-                or len(topics) != 3
-                or not isinstance(topics[0], str)
-                or topics[0].lower() != _zones.WITHDRAWAL_REQUESTED_TOPIC
-                or not isinstance(topics[2], str)
-                or not isinstance(data, str)
-                or str(log.get("address", "")).lower() != _zones.ZONE_OUTBOX
-            ):
-                continue
-            try:
-                fields = decode(list(_zones.REQUESTED_DATA_TYPES), bytes.fromhex(data[2:]))
-            except Exception:
-                continue
-            return _ZoneWithdrawal(
-                block_hash=block_hash,
-                sender=sender,
-                transaction_hash=receipt_hash,
-                sender_tags=(
-                    _zones.sender_tag(
-                        sender="0x" + topics[2][-40:],
-                        transaction_hash=receipt_hash,
-                        fallback_nonce=int(fields[6]),
-                    ),
-                ),
-            )
-        # A Zone RPC that redacts logs leaves the outbox's event out of the payer's
-        # receipt: its sender tag is derived from the outbox's ``lastFallbackNonce``.
-        if block_hash is not None:
-            return _ZoneWithdrawal(
-                block_hash=block_hash,
-                sender=sender,
-                transaction_hash=receipt_hash,
-                sender_tags=None,
-            )
+        withdrawal = _zone_withdrawal_from_receipt(receipt, sender, receipt_hash)
+        if withdrawal is not None:
+            return withdrawal
         # It went through but its sender tag can't be read, so it may still pay.
         raise PaymentOutcomeUnknownError(
             challenge,
@@ -2232,6 +2320,61 @@ class TempoMethod:
         if not all(c in "0123456789abcdefABCDEF" for c in memo_clean):
             raise ValueError("memo must be hex-encoded")
         return f"0x{selector}{to_padded}{amount_padded}{memo_clean.lower()}"
+
+
+def _zone_withdrawal_from_receipt(
+    receipt: dict[str, Any], sender: str, receipt_hash: str
+) -> _ZoneWithdrawal | None:
+    """Read a withdrawal from its transaction's successful receipt, or return ``None``
+    when the receipt names neither the outbox's event nor a block."""
+    from eth_abi.abi import decode
+
+    block_hash = _zone_block_hash(receipt.get("blockHash"))
+    logs = receipt.get("logs")
+    for log in logs if is_list(logs) else []:
+        topics = log.get("topics") if is_dict(log) else None
+        data = log.get("data") if is_dict(log) else None
+        if (
+            not is_list(topics)
+            or len(topics) != 3
+            or not isinstance(topics[0], str)
+            or topics[0].lower() != _zones.WITHDRAWAL_REQUESTED_TOPIC
+            or not isinstance(topics[2], str)
+            or not isinstance(data, str)
+            or str(log.get("address", "")).lower() != _zones.ZONE_OUTBOX
+        ):
+            continue
+        try:
+            fields = decode(list(_zones.REQUESTED_DATA_TYPES), bytes.fromhex(data[2:]))
+        except Exception:
+            continue
+        return _ZoneWithdrawal(
+            block_hash=block_hash,
+            sender=sender,
+            transaction_hash=receipt_hash,
+            sender_tags=(
+                _zones.sender_tag(
+                    sender="0x" + topics[2][-40:],
+                    transaction_hash=receipt_hash,
+                    fallback_nonce=int(fields[6]),
+                ),
+            ),
+        )
+    # A Zone RPC that redacts logs leaves the outbox's event out of the payer's
+    # receipt: its sender tag is derived from the outbox's ``lastFallbackNonce``.
+    if block_hash is not None:
+        return _ZoneWithdrawal(
+            block_hash=block_hash,
+            sender=sender,
+            transaction_hash=receipt_hash,
+            sender_tags=None,
+        )
+    return None
+
+
+async def _zone_withdrawal_read(withdrawal: _ZoneWithdrawal) -> _ZoneWithdrawal:
+    """Return a withdrawal read after its send, so it is kept like one just sent."""
+    return withdrawal
 
 
 def _zone_withdrawal_key(challenge: Challenge) -> str:

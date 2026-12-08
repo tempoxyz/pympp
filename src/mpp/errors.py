@@ -126,9 +126,14 @@ class ZoneSettlementPendingError(PaymentError, RuntimeError):
     reconcile it by ``sender_tag``. Within the redemption window only a retry with
     ``challenge`` gets that credential again, and a new challenge for the same payment
     raises this error. Past the window, a withdrawal whose outcome is unknown is looked up
-    once more before a new challenge pays: one that bounced is forgotten and the new
-    challenge pays afresh, one that settled raises this error once and is then forgotten,
-    and one whose outcome still can't be read keeps raising this error.
+    once more before a new challenge pays, whatever its origin: one that bounced (or whose
+    transaction reverted) is forgotten and the new challenge pays afresh, one that settled
+    raises this error once and is then forgotten, and one whose outcome still can't be read
+    keeps raising this error. One whose send outcome was never read (its caller was
+    cancelled, or it failed after being sent) is first read from its transaction's receipt.
+    Only the origin that issued ``challenge_id`` is told its sender tag. That settled
+    report is final: HTTP and MCP clients raise it without retrying, since retrying would
+    pay again.
     """
 
     def __init__(

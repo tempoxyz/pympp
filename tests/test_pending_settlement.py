@@ -51,6 +51,17 @@ class TestResume:
         assert create.await_count == 1
 
     @pytest.mark.asyncio
+    async def test_raises_a_late_settlement_at_once(self) -> None:
+        # The method forgets a settled withdrawal once it reports it, so another
+        # attempt would withdraw again and pay twice.
+        late = ZoneSettlementPendingError(challenge_id="abc", zone_id=3, redeemed_late=True)
+        create = AsyncMock(side_effect=[late, "credential"])
+        with pytest.raises(ZoneSettlementPendingError) as raised:
+            await resume(create, 3)
+        assert raised.value is late
+        assert create.await_count == 1
+
+    @pytest.mark.asyncio
     async def test_stops_when_cancelled(self) -> None:
         attempts = 0
         started = asyncio.Event()
