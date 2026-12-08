@@ -515,10 +515,12 @@ async def _verify_or_challenge(
         if error.status != 403:
             error.retry_challenge = (
                 await new_challenge()
-                # A spent challenge cannot be paid again: issue a fresh one.
+                # A spent challenge cannot be paid again, and errors signaling refreshed
+                # route hints (such as sponsorship exhaustion) must issue a fresh challenge.
                 if isinstance(
                     error, (InvalidPayloadError, PaymentExpiredError, CredentialReplayedError)
                 )
+                or getattr(error, "_refresh_challenge", False)
                 else submitted_challenge
             )
         await emit_failure(error, submitted_challenge, credential)

@@ -487,8 +487,10 @@ in-memory store protects only one process. The policy is operator-owned: route
 inputs cannot increase its limits. Reaching a limit rejects the sponsored
 transaction before broadcast. Raising the count does not raise the separate fee
 allowance; configure `max_total_fee` explicitly when needed. The aggregate cap is a
-sponsor-wide availability limit: once exhausted, new sponsored transactions in that
-bucket are rejected for every payer until capacity returns. Payers can submit their
-own fee-paying transactions through an unsponsored route. A signed `0x78`
-sponsorship envelope cannot be automatically converted to a payer-funded
-transaction without a new payer signature.
+sponsor-wide availability limit: once exhausted for opens, new challenges omit
+`feePayer` and valid self-paid (`0x76`) open transactions remain accepted on
+sponsored routes until capacity returns. Co-sponsored zero-capture closes fall back
+to unsponsored closes paid by the payee account when the allowance is exhausted,
+while same-account closes (`fee_payer=True`) do not use sponsorship quota. A
+signed `0x78` sponsorship envelope cannot be automatically converted to a
+payer-funded transaction without a new payer signature.

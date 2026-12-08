@@ -738,7 +738,10 @@ class Mpp:
             )
         result = await method.validate(
             ValidateContext(
-                credential=prepared, request=input, challenge=challenge, input=http_request
+                credential=prepared,
+                request=input,
+                challenge=challenge,
+                _http_request=http_request,
             )
         )
         if not isinstance(result, Validation):
@@ -840,7 +843,10 @@ class Mpp:
         try:
             receipt, _ = await method.settle(
                 VerifyContext(
-                    credential=prepared, request=input, challenge=challenge, input=http_request
+                    credential=prepared,
+                    request=input,
+                    challenge=challenge,
+                    _http_request=http_request,
                 )
             )
         except Exception as error:

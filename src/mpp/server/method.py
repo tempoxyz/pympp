@@ -61,6 +61,7 @@ class VerifyContext:
     request: dict[str, Any]
     challenge: Challenge
     input: Request | None = None
+    _http_request: Request | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -242,6 +243,7 @@ class ServerMethod:
                     request=context.request,
                     challenge=context.challenge,
                     input=context.input,
+                    _http_request=context._http_request,
                     operation="broadcast",
                 )
             )
