@@ -113,6 +113,59 @@ async def test_permanent_contention_is_bounded():
         await reserve(BusyStore(), SessionSponsorshipLimit())
 
 
+async def test_default_open_allowance_exceeds_top_up_cap_and_isolates_buckets():
+    from mpp.methods.tempo.fee_payer_policy import DEFAULT_POLICY
+    from mpp.methods.tempo.session.server.sponsorship_limit import (
+        LIFECYCLE_SPONSORSHIP_SCOPE,
+        default_open_sponsorship_limit,
+        reserve_sponsorship,
+    )
+
+    store = MemoryStore()
+    open_limit = default_open_sponsorship_limit()
+    assert open_limit.per_payer == 5
+    assert open_limit.max_transactions == 1_000
+
+    for index in range(101):
+        await reserve_sponsorship(
+            limit=open_limit,
+            store=store,
+            chain_id=4217,
+            sponsor="0xsponsor",
+            payer=f"0xpayer-{index}",
+            maximum_fee=DEFAULT_POLICY.max_total_fee,
+            transaction_id=f"0xopen-{index}",
+            scope=LIFECYCLE_SPONSORSHIP_SCOPE,
+        )
+
+    # Single payer is still bounded to 5 opens/closes per rolling window.
+    for index in range(4):
+        await reserve_sponsorship(
+            limit=open_limit,
+            store=store,
+            chain_id=4217,
+            sponsor="0xsponsor",
+            payer="0xpayer-0",
+            maximum_fee=DEFAULT_POLICY.max_total_fee,
+            transaction_id=f"0xopen-extra-{index}",
+            scope=LIFECYCLE_SPONSORSHIP_SCOPE,
+        )
+    with pytest.raises(VerificationFailedError, match="allowance"):
+        await reserve_sponsorship(
+            limit=open_limit,
+            store=store,
+            chain_id=4217,
+            sponsor="0xsponsor",
+            payer="0xpayer-0",
+            maximum_fee=DEFAULT_POLICY.max_total_fee,
+            transaction_id="0xopen-overflow",
+            scope=LIFECYCLE_SPONSORSHIP_SCOPE,
+        )
+
+    # The top-up bucket is unaffected by opens in the lifecycle bucket.
+    await reserve(store, SessionSponsorshipLimit(), payer="0xpayer-0", transaction_id="0xtopup-1")
+
+
 def test_configured_budget_store_requires_atomic_compare_and_set():
     with pytest.raises(TypeError, match="compare_and_set"):
         SessionSponsorshipLimit(store=object())  # pyright: ignore[reportArgumentType]

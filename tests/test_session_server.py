@@ -2043,3 +2043,655 @@ async def test_sponsored_simulation_reserves_before_exposure(life: Lifecycle, fa
         assert len(exposed) == 1
         assert not life.rpc.sent[1:]
     assert int(exposed[0]["gas"], 16) == 145_000
+
+
+@pytest.mark.parametrize(
+    ("method", "headers"),
+    [
+        ("POST", {}),
+        ("POST", {"content-length": "0"}),
+        ("HEAD", {}),
+    ],
+)
+async def test_sponsored_open_rejects_non_content_requests(
+    method: str, headers: dict[str, str]
+) -> None:
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+
+    life = await Lifecycle().build(fee_payer=True)
+    budget = MemoryStore()
+    server = make_server(
+        life,
+        chain_id=CHAIN_ID,
+        fee_payer=SPONSOR,
+        top_up_sponsorship_limit=SessionSponsorshipLimit(store=budget),
+    )
+    handler = server.session(amount="0.0001", unit_type="request")
+    challenge = await challenge_for(handler, Request(method, URL, headers=headers))
+    life.rpc.logs = [opened_log(life.descriptor, life.channel_id)]
+    result = await handler(
+        Request(
+            method,
+            URL,
+            headers={**headers, **authorize(challenge, life.open_payload(100).to_wire())},
+        )
+    )
+    assert isinstance(result, PaymentRequired) and result.status == 402
+    assert "content request" in json.loads(result.challenge.body or b"")["detail"]
+    assert not life.rpc.sent
+    assert not life.rpc.methods("eth_call")
+    assert not budget._data
+    assert await life.store.get_channel(life.channel_id) is None
+
+
+async def test_sponsored_open_accepts_content_post_and_unsponsored_allows_bare_post() -> None:
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+
+    sponsored = await Lifecycle().build(fee_payer=True)
+    budget = MemoryStore()
+    server = make_server(
+        sponsored,
+        chain_id=CHAIN_ID,
+        fee_payer=SPONSOR,
+        top_up_sponsorship_limit=SessionSponsorshipLimit(store=budget),
+    )
+    handler = server.session(amount="0.0001", unit_type="request")
+    challenge = await challenge_for(handler, Request("POST", URL, body=b"{}"))
+    sponsored.rpc.logs = [opened_log(sponsored.descriptor, sponsored.channel_id)]
+    result = await handler(
+        Request(
+            "POST",
+            URL,
+            headers=authorize(challenge, sponsored.open_payload(100).to_wire()),
+            body=b"{}",
+        )
+    )
+    assert isinstance(result, PaymentVerified), result
+    assert result.response is None
+    assert (await sponsored.channel()).spent == 100
+    assert budget._data
+
+    unsponsored = await Lifecycle().build(fee_payer=False)
+    plain_handler = make_server(unsponsored, chain_id=CHAIN_ID).session(
+        amount="0.0001", unit_type="request"
+    )
+    plain_challenge = await challenge_for(plain_handler, Request("POST", URL))
+    unsponsored.rpc.logs = [opened_log(unsponsored.descriptor, unsponsored.channel_id)]
+    plain_result = await plain_handler(
+        Request(
+            "POST", URL, headers=authorize(plain_challenge, unsponsored.open_payload(100).to_wire())
+        )
+    )
+    assert isinstance(plain_result, PaymentVerified), plain_result
+    assert plain_result.response is not None and plain_result.response.status == 204
+    assert (await unsponsored.channel()).spent == 0
+
+
+async def test_sponsored_opens_stop_before_broadcast_after_allowance() -> None:
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+
+    budget = MemoryStore()
+    limit = SessionSponsorshipLimit(per_payer=1, store=budget)
+    first = await Lifecycle().build(salt="0x" + "11" * 32, fee_payer=True)
+    second = await Lifecycle().build(salt="0x" + "22" * 32, fee_payer=True)
+    first.rpc.logs = [opened_log(first.descriptor, first.channel_id)]
+    first_handler = make_server(
+        first, chain_id=CHAIN_ID, fee_payer=SPONSOR, top_up_sponsorship_limit=limit
+    ).session(amount="0.0001", unit_type="request")
+    first_challenge = await challenge_for(first_handler, Request("GET", URL))
+    opened_first = await first_handler(
+        Request("GET", URL, headers=authorize(first_challenge, first.open_payload(100).to_wire()))
+    )
+    assert isinstance(opened_first, PaymentVerified), opened_first
+    assert (await first.channel()).spent == 100
+
+    # Retrying the same signed open transaction reuses its original reservation.
+    first.rpc.logs = [opened_log(first.descriptor, first.channel_id)]
+    await verification.broadcast_credential_payload(
+        first.context(first.open_payload(100), fee_payer=SPONSOR, top_up_sponsorship_limit=limit)
+    )
+
+    # A second distinct open from the same payer stops before sponsor exposure or broadcast.
+    second.rpc.logs = [opened_log(second.descriptor, second.channel_id)]
+    second_handler = make_server(
+        second, chain_id=CHAIN_ID, fee_payer=SPONSOR, top_up_sponsorship_limit=limit
+    ).session(amount="0.0001", unit_type="request")
+    second_challenge = await challenge_for(second_handler, Request("GET", URL))
+    sends: list[str] = []
+    token = chain.sponsored_sends.set(sends)
+    try:
+        rejected = await second_handler(
+            Request(
+                "GET",
+                URL,
+                headers=authorize(second_challenge, second.open_payload(100).to_wire()),
+            )
+        )
+    finally:
+        chain.sponsored_sends.reset(token)
+    assert isinstance(rejected, PaymentRequired) and rejected.status == 402
+    assert "allowance" in json.loads(rejected.challenge.body or b"")["detail"]
+    assert sends == []
+    assert not second.rpc.sent
+    assert await second.store.get_channel(second.channel_id) is None
+
+
+async def test_sponsored_open_reserves_before_signed_simulation_exposure() -> None:
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+    from tests.test_session_chain import RpcError
+
+    budget = MemoryStore()
+    limit = SessionSponsorshipLimit(per_payer=1, store=budget)
+    exposed: list[dict[str, Any]] = []
+
+    # A sender-only simulation failure does not consume sponsorship allowance.
+    sender_fail = await Lifecycle().build(salt="0x" + "31" * 32, fee_payer=True)
+
+    def fail_sender_sim(params: Any) -> Any:
+        if params[0].get("calls"):
+            raise RpcError("execution reverted")
+        return sender_fail.rpc._call(params)
+
+    sender_fail.rpc.overrides["eth_call"] = fail_sender_sim
+    with pytest.raises(VerificationFailedError):
+        await verification.broadcast_credential_payload(
+            sender_fail.context(
+                sender_fail.open_payload(100), fee_payer=SPONSOR, top_up_sponsorship_limit=limit
+            )
+        )
+    assert not budget._data
+
+    # Once the signed simulation exposes a sponsor signature, the allowance slot is retained.
+    for index, salt in enumerate(["0x" + "32" * 32, "0x" + "33" * 32]):
+        life = await Lifecycle().build(salt=salt, fee_payer=True)
+
+        def simulate(params: Any, rpc: Any = life.rpc) -> Any:
+            if params[0].get("feePayerSignature"):
+                assert budget._data
+                exposed.append(params[0])
+                raise RpcError("execution reverted")
+            return rpc._call(params)
+
+        life.rpc.overrides["eth_call"] = simulate
+        sends: list[str] = []
+        token = chain.sponsored_sends.set(sends)
+        try:
+            with pytest.raises(VerificationFailedError):
+                await verification.broadcast_credential_payload(
+                    life.context(
+                        life.open_payload(100), fee_payer=SPONSOR, top_up_sponsorship_limit=limit
+                    )
+                )
+        finally:
+            chain.sponsored_sends.reset(token)
+        assert bool(sends) is (index == 0)
+        assert len(exposed) == 1
+        assert not life.rpc.sent
+
+
+async def test_zero_capture_close_falls_back_when_exhausted_while_spent_stays_sponsored() -> None:
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+    from tests.test_session_chain import sent_call
+
+    budget = MemoryStore()
+    limit = SessionSponsorshipLimit(per_payer=1, store=budget)
+
+    first = await Lifecycle().build(salt="0x" + "41" * 32)
+    await opened(first, 100, spent=0, units=0)
+    first.rpc.logs = [closed_log(first.descriptor, first.channel_id, 0, DEPOSIT)]
+    receipt = await verification.broadcast_credential_payload(
+        first.context(first.close_payload(0), fee_payer=SPONSOR, top_up_sponsorship_limit=limit)
+    )
+    assert receipt.tx_hash is not None
+    assert (await first.channel()).finalized
+    assert sent_call(first.rpc, -1)[3] is True
+    budget_snapshot = dict(budget._data)
+
+    # A second zero-capture close after allowance exhaustion falls back to an unsponsored close
+    # paid by the payee account instead of rejecting the close.
+    second = await Lifecycle().build(salt="0x" + "42" * 32)
+    await opened(second, 100, spent=0, units=0)
+    second.rpc.logs = [closed_log(second.descriptor, second.channel_id, 0, DEPOSIT)]
+    fallback_receipt = await verification.broadcast_credential_payload(
+        second.context(second.close_payload(0), fee_payer=SPONSOR, top_up_sponsorship_limit=limit)
+    )
+    assert fallback_receipt.tx_hash is not None
+    assert (await second.channel()).finalized
+    assert sent_call(second.rpc, -1)[3] is False
+    assert dict(budget._data) == budget_snapshot
+
+    # A close settling positive spend remains co-sponsored when the zero-capture allowance is full.
+    paid = await Lifecycle().build(salt="0x" + "43" * 32)
+    await opened(paid, 100, spent=100, units=1)
+    paid.rpc.logs = [closed_log(paid.descriptor, paid.channel_id, 100, DEPOSIT - 100)]
+    paid_receipt = await verification.broadcast_credential_payload(
+        paid.context(paid.close_payload(100), fee_payer=SPONSOR, top_up_sponsorship_limit=limit)
+    )
+    assert paid_receipt.tx_hash is not None
+    assert (await paid.channel()).finalized
+    assert sent_call(paid.rpc, -1)[3] is True
+
+
+async def test_sponsored_open_requires_compare_and_set_budget_store() -> None:
+    from mpp.methods.tempo.session.server._store import ChannelStore
+
+    class PlainChannelStore(ChannelStore):
+        async def get_channel(self, channel_id: str) -> Any:
+            return None
+
+        async def update_channel(self, channel_id: str, fn: Any) -> Any:
+            return fn(None)
+
+    life = await Lifecycle().build(fee_payer=True)
+    context = life.context(life.open_payload(100), fee_payer=SPONSOR, store=PlainChannelStore())
+    with pytest.raises(VerificationFailedError, match="compare-and-set store"):
+        await verification.broadcast_credential_payload(context)
+
+
+async def test_reverted_zero_capture_close_falls_back_for_distinct_tx_and_reuses_identical_tx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+    from tests.test_session_chain import sent_call
+
+    now = [1_800_000_000]
+    monkeypatch.setattr(verification.time, "time", lambda: now[0])
+
+    # Distinct signed close after a mined revert sees the exhausted allowance and falls back
+    # to an unsponsored close instead of consuming another sponsor slot.
+    budget = MemoryStore()
+    limit = SessionSponsorshipLimit(per_payer=1, store=budget)
+    life = await Lifecycle().build(salt="0x" + "44" * 32)
+    await opened(life, 100, spent=0, units=0)
+    sent_before = len(life.rpc.sent)
+    life.rpc.overrides["eth_getTransactionReceipt"] = lambda params: {
+        "status": "0x0",
+        "transactionHash": params[0],
+        "logs": [],
+    }
+    with pytest.raises(VerificationFailedError, match="reverted"):
+        await verification.broadcast_credential_payload(
+            life.context(life.close_payload(0), fee_payer=SPONSOR, top_up_sponsorship_limit=limit)
+        )
+    assert len(life.rpc.sent) == sent_before + 1
+    assert sent_call(life.rpc, -1)[3] is True
+    assert (await life.channel()).close_requested_at == 0
+
+    # Advancing the clock changes valid_before, producing a distinct signed close transaction.
+    now[0] += 1
+    life.rpc.overrides.pop("eth_getTransactionReceipt", None)
+    life.rpc.logs = [closed_log(life.descriptor, life.channel_id, 0, DEPOSIT)]
+    fallback_receipt = await verification.broadcast_credential_payload(
+        life.context(life.close_payload(0), fee_payer=SPONSOR, top_up_sponsorship_limit=limit)
+    )
+    assert fallback_receipt.tx_hash is not None
+    assert (await life.channel()).finalized
+    assert len(life.rpc.sent) == sent_before + 2
+    assert sent_call(life.rpc, -1)[3] is False
+
+    # Rebroadcasting the exact same signed close transaction reuses its existing reservation.
+    same_tx_budget = MemoryStore()
+    same_tx_limit = SessionSponsorshipLimit(per_payer=1, store=same_tx_budget)
+    retry = await Lifecycle().build(salt="0x" + "45" * 32)
+    await opened(retry, 100, spent=0, units=0)
+    retry_before = len(retry.rpc.sent)
+    retry.rpc.overrides["eth_getTransactionReceipt"] = lambda params: {
+        "status": "0x0",
+        "transactionHash": params[0],
+        "logs": [],
+    }
+    with pytest.raises(VerificationFailedError, match="reverted"):
+        await verification.broadcast_credential_payload(
+            retry.context(
+                retry.close_payload(0), fee_payer=SPONSOR, top_up_sponsorship_limit=same_tx_limit
+            )
+        )
+    assert len(retry.rpc.sent) == retry_before + 1
+    assert sent_call(retry.rpc, -1)[3] is True
+    retry.rpc.overrides.pop("eth_getTransactionReceipt", None)
+    retry.rpc.logs = [closed_log(retry.descriptor, retry.channel_id, 0, DEPOSIT)]
+    receipt = await verification.broadcast_credential_payload(
+        retry.context(
+            retry.close_payload(0), fee_payer=SPONSOR, top_up_sponsorship_limit=same_tx_limit
+        )
+    )
+    assert receipt.tx_hash is not None
+    assert len(retry.rpc.sent) == retry_before + 2
+    assert sent_call(retry.rpc, -1)[3] is True
+    assert retry.rpc.sent[-2] == retry.rpc.sent[-1]
+    assert (await retry.channel()).finalized
+
+
+async def test_same_account_zero_capture_close_skips_sponsorship_quota() -> None:
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+    from tests.test_session_chain import sent_call
+
+    budget = MemoryStore()
+    limit = SessionSponsorshipLimit(per_payer=1, max_transactions=1, store=budget)
+
+    # Same-account fee_payer=PAYEE (equivalent to fee_payer=True) sends unsponsored closes
+    # and never consumes lifecycle sponsorship quota.
+    first = await Lifecycle().build(salt="0x" + "46" * 32)
+    await opened(first, 100, spent=0, units=0)
+    first.rpc.logs = [closed_log(first.descriptor, first.channel_id, 0, DEPOSIT)]
+    receipt = await verification.broadcast_credential_payload(
+        first.context(first.close_payload(0), fee_payer=PAYEE, top_up_sponsorship_limit=limit)
+    )
+    assert receipt.tx_hash is not None
+    assert (await first.channel()).finalized
+    assert sent_call(first.rpc, -1)[3] is False
+    assert not budget._data
+
+    # Even after PAYEE's lifecycle allowance is exhausted by a sponsored open, a same-account
+    # zero-capture close still succeeds unsponsored without touching the quota.
+    opened_life = await Lifecycle().build(salt="0x" + "47" * 32, fee_payer=True)
+    opened_life.rpc.logs = [opened_log(opened_life.descriptor, opened_life.channel_id)]
+    await verification.broadcast_credential_payload(
+        opened_life.context(
+            opened_life.open_payload(100), fee_payer=PAYEE, top_up_sponsorship_limit=limit
+        )
+    )
+    budget_snapshot = dict(budget._data)
+    assert budget_snapshot
+
+    second = await Lifecycle().build(salt="0x" + "48" * 32)
+    await opened(second, 100, spent=0, units=0)
+    second.rpc.logs = [closed_log(second.descriptor, second.channel_id, 0, DEPOSIT)]
+    second_receipt = await verification.broadcast_credential_payload(
+        second.context(second.close_payload(0), fee_payer=PAYEE, top_up_sponsorship_limit=limit)
+    )
+    assert second_receipt.tx_hash is not None
+    assert (await second.channel()).finalized
+    assert sent_call(second.rpc, -1)[3] is False
+    assert dict(budget._data) == budget_snapshot
+
+
+async def test_zero_capture_close_does_not_reserve_allowance_when_gas_estimate_fails() -> None:
+    from mpp.methods.tempo._rpc import RpcError as TempoRpcError
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+    from tests.test_session_chain import RpcError
+
+    budget = MemoryStore()
+    limit = SessionSponsorshipLimit(per_payer=1, store=budget)
+    life = await Lifecycle().build(salt="0x" + "49" * 32)
+    await opened(life, 100, spent=0, units=0)
+    sent_before = list(life.rpc.sent)
+
+    def fail_estimate(_params: Any) -> Any:
+        raise RpcError("gas estimation failed")
+
+    life.rpc.overrides["eth_estimateGas"] = fail_estimate
+    with pytest.raises(TempoRpcError, match="gas estimation failed"):
+        await verification.broadcast_credential_payload(
+            life.context(life.close_payload(0), fee_payer=SPONSOR, top_up_sponsorship_limit=limit)
+        )
+    assert life.rpc.sent == sent_before
+    assert not budget._data
+
+
+async def test_default_sponsored_open_and_top_up_use_separate_buckets() -> None:
+    life = await Lifecycle().build(fee_payer=True)
+    life.rpc.logs = [opened_log(life.descriptor, life.channel_id)]
+    await verification.broadcast_credential_payload(
+        life.context(life.open_payload(100), fee_payer=SPONSOR)
+    )
+    lifecycle_key = f"mpp:session:sponsorship:lifecycle:{CHAIN_ID}:{SPONSOR.address.lower()}"
+    top_up_key = f"mpp:session:sponsorship:{CHAIN_ID}:{SPONSOR.address.lower()}"
+    assert lifecycle_key in life.raw._data
+    assert top_up_key not in life.raw._data
+
+    payload = await life.top_up_payload(500)
+    transaction = await chain.build_top_up_transaction(
+        PAYER,
+        life.descriptor,
+        500,
+        rpc_url=RPC,
+        fee_payer=True,
+        client=life.rpc.client,
+    )
+    payload = payload.model_copy(update={"transaction": transaction})
+    life.rpc.logs = [top_up_log(life.descriptor, life.channel_id, 500, DEPOSIT + 500)]
+    life.rpc.states[life.channel_id] = (0, DEPOSIT + 500, 0)
+    await verification.broadcast_credential_payload(life.context(payload, fee_payer=SPONSOR))
+    assert top_up_key in life.raw._data
+
+
+@pytest.mark.parametrize("method", ["POST", "HEAD"])
+async def test_credential_helpers_enforce_sponsored_open_content_request_for_http_request(
+    method: str,
+) -> None:
+    from mpp import Credential
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+
+    life = await Lifecycle().build(fee_payer=True)
+    budget = MemoryStore()
+    server = make_server(
+        life,
+        chain_id=CHAIN_ID,
+        fee_payer=SPONSOR,
+        top_up_sponsorship_limit=SessionSponsorshipLimit(store=budget),
+    )
+    handler = server.session(amount="0.0001", unit_type="request")
+    bare_request = Request(method, URL)
+    challenge = await challenge_for(handler, bare_request)
+    credential = Credential(
+        challenge=challenge.to_echo(), payload=life.open_payload(100).to_wire(), source=SOURCE
+    )
+    life.rpc.logs = [opened_log(life.descriptor, life.channel_id)]
+
+    with pytest.raises(VerificationFailedError, match="content request"):
+        await server.validate_credential(credential, http_request=bare_request)
+    with pytest.raises(VerificationFailedError, match="content request"):
+        await server.broadcast_credential(credential, http_request=bare_request)
+    assert not life.rpc.sent
+    assert not life.rpc.methods("eth_call")
+    assert not budget._data
+
+    # Sponsored opens without an HTTP content request (http_request=None) also fail closed.
+    with pytest.raises(VerificationFailedError, match="content request"):
+        await server.validate_credential(credential)
+    with pytest.raises(VerificationFailedError, match="content request"):
+        await server.broadcast_credential(credential)
+    assert not life.rpc.sent
+    assert not life.rpc.methods("eth_call")
+    assert not budget._data
+
+
+@pytest.mark.parametrize("charge_on_acceptance", [False, True])
+async def test_broadcast_credential_with_get_request_binds_route_without_http_accounting(
+    charge_on_acceptance: bool,
+) -> None:
+    from mpp import Credential
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+
+    life = await Lifecycle().build(fee_payer=True)
+    budget = MemoryStore()
+    server = make_server(
+        life,
+        chain_id=CHAIN_ID,
+        fee_payer=SPONSOR,
+        top_up_sponsorship_limit=SessionSponsorshipLimit(store=budget),
+        charge_on_acceptance=charge_on_acceptance,
+    )
+    handler = server.session(amount="0.0001", unit_type="request")
+    get_request = Request("GET", URL)
+    challenge = await challenge_for(handler, get_request)
+    open_credential = Credential(
+        challenge=challenge.to_echo(), payload=life.open_payload(100).to_wire(), source=SOURCE
+    )
+    life.rpc.logs = [opened_log(life.descriptor, life.channel_id)]
+
+    validation = await server.validate_credential(open_credential, http_request=get_request)
+    assert validation.details["action"] == "open"
+    open_receipt = await server.broadcast_credential(open_credential, http_request=get_request)
+    assert open_receipt.status == "success"
+    assert budget._data
+
+    # Programmatic broadcast_credential must NOT apply HTTP content accounting or bill spent.
+    channel = await life.channel()
+    assert channel.highest_voucher_amount == 100
+    assert channel.spent == 0
+    assert channel.units == 0
+
+    voucher_credential = Credential(
+        challenge=challenge.to_echo(), payload=life.voucher_payload(200).to_wire(), source=SOURCE
+    )
+    voucher_receipt = await server.broadcast_credential(
+        voucher_credential, http_request=get_request
+    )
+    assert voucher_receipt.status == "success"
+    updated = await life.channel()
+    assert updated.highest_voucher_amount == 200
+    assert updated.spent == 0
+    assert updated.units == 0
+
+
+async def test_broadcast_credential_accepts_self_paid_open_without_http_request() -> None:
+    from mpp import Credential
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+    from tests.test_session_chain import sent_call
+
+    life = await Lifecycle().build(fee_payer=False)
+    budget = MemoryStore()
+    server = make_server(
+        life,
+        chain_id=CHAIN_ID,
+        fee_payer=SPONSOR,
+        top_up_sponsorship_limit=SessionSponsorshipLimit(store=budget),
+    )
+    handler = server.session(amount="0.0001", unit_type="request")
+    challenge = await challenge_for(handler, Request("GET", URL))
+    assert challenge.request["methodDetails"]["feePayer"] is True
+
+    credential = Credential(
+        challenge=challenge.to_echo(), payload=life.open_payload(100).to_wire(), source=SOURCE
+    )
+    life.rpc.logs = [opened_log(life.descriptor, life.channel_id)]
+    validation = await server.validate_credential(credential)
+    assert validation.details["action"] == "open"
+    receipt = await server.broadcast_credential(credential)
+    assert receipt.status == "success"
+    assert sent_call(life.rpc, -1)[3] is False
+    assert not budget._data
+    assert (await life.channel()).spent == 0
+
+
+async def test_exhausted_sponsorship_keeps_fee_payer_and_retries_open_self_paid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as stdlib_time
+
+    from mpp import Challenge
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+    from mpp.methods.tempo.session.server import sponsorship_limit as sl
+    from tests.test_session_chain import sent_call
+
+    now = [stdlib_time.time()]
+    monkeypatch.setattr(sl.time, "time", lambda: now[0])
+
+    budget = MemoryStore()
+    limit = SessionSponsorshipLimit(
+        per_payer=5, max_transactions=1, window_seconds=60, store=budget
+    )
+
+    first = await Lifecycle().build(salt="0x" + "51" * 32, fee_payer=True)
+    handler = make_server(
+        first, chain_id=CHAIN_ID, fee_payer=SPONSOR, top_up_sponsorship_limit=limit
+    ).session(amount="0.0001", unit_type="request")
+
+    earlier_challenge = await challenge_for(handler, Request("GET", URL))
+    assert earlier_challenge.request["methodDetails"]["feePayer"] is True
+
+    # The first payer consumes the single aggregate sponsored slot.
+    first.rpc.logs = [opened_log(first.descriptor, first.channel_id)]
+    first_result = await handler(
+        Request("GET", URL, headers=authorize(earlier_challenge, first.open_payload(100).to_wire()))
+    )
+    assert isinstance(first_result, PaymentVerified), first_result
+    assert sent_call(first.rpc, -1)[3] is True
+
+    # Exhaustion doesn't strip feePayer from challenges: top-ups, settlements and closes of
+    # open channels keep their sponsor.
+    exhausted_challenge = await challenge_for(handler, Request("GET", URL))
+    assert exhausted_challenge.request["methodDetails"]["feePayer"] is True
+    voucher_result = await handler(
+        Request(
+            "GET", URL, headers=authorize(exhausted_challenge, first.voucher_payload(200).to_wire())
+        )
+    )
+    assert isinstance(voucher_result, PaymentVerified), voucher_result
+
+    # A sponsored open over the allowance is refused before broadcast, and the 402 offers a
+    # challenge without feePayer, as mppx's limitFeePayer does.
+    blocked = await Lifecycle().build(salt="0x" + "54" * 32, fee_payer=True)
+    blocked_handler = make_server(
+        blocked, chain_id=CHAIN_ID, fee_payer=SPONSOR, top_up_sponsorship_limit=limit
+    ).session(amount="0.0001", unit_type="request")
+    blocked_result = await blocked_handler(
+        Request(
+            "GET", URL, headers=authorize(exhausted_challenge, blocked.open_payload(100).to_wire())
+        )
+    )
+    assert isinstance(blocked_result, PaymentRequired)
+    assert "allowance" in (blocked_result.challenge.body or b"").decode()
+    assert not blocked.rpc.sent
+    retry_challenge = Challenge.from_www_authenticate(
+        blocked_result.challenge.headers["WWW-Authenticate"]
+    )
+    assert "feePayer" not in retry_challenge.request["methodDetails"]
+
+    # The payer retries self-paid on that challenge, and the open lands without the sponsor.
+    self_paid = await Lifecycle().build(salt="0x" + "54" * 32, fee_payer=False)
+    self_paid_handler = make_server(
+        self_paid, chain_id=CHAIN_ID, fee_payer=SPONSOR, top_up_sponsorship_limit=limit
+    ).session(amount="0.0001", unit_type="request")
+    self_paid.rpc.logs = [opened_log(self_paid.descriptor, self_paid.channel_id)]
+    self_paid_result = await self_paid_handler(
+        Request(
+            "GET", URL, headers=authorize(retry_challenge, self_paid.open_payload(100).to_wire())
+        )
+    )
+    assert isinstance(self_paid_result, PaymentVerified), self_paid_result
+    assert sent_call(self_paid.rpc, -1)[3] is False
+    assert (await self_paid.channel()).spent == 100
+
+
+async def test_sponsored_challenge_requires_compare_and_set_store() -> None:
+    class PlainStore:
+        def __init__(self) -> None:
+            self.values: dict[str, Any] = {}
+
+        async def get(self, key: str) -> Any | None:
+            return self.values.get(key)
+
+        async def put(self, key: str, value: Any) -> None:
+            self.values[key] = value
+
+        async def delete(self, key: str) -> None:
+            self.values.pop(key, None)
+
+        async def put_if_absent(self, key: str, value: Any) -> bool:
+            if key in self.values:
+                return False
+            self.values[key] = value
+            return True
+
+    life = await Lifecycle().build(fee_payer=True)
+    method = tempo_server.session(
+        account=PAYEE,
+        currency=CURRENCY,
+        rpc_url=RPC,
+        http_client=life.rpc.client,
+        store=PlainStore(),
+        chain_id=CHAIN_ID,
+    )
+    server = Mpp(methods=[method], realm="api.test", secret_key="secret")
+    # Without sponsorship the plain store serves challenges.
+    assert isinstance(
+        await server.session(amount="0.0001", unit_type="request")(Request("GET", URL)),
+        PaymentRequired,
+    )
+    # A route's own fee payer can't reserve sponsorship against it, so it fails at challenge.
+    handler = server.session(amount="0.0001", unit_type="request", fee_payer=SPONSOR)
+    with pytest.raises(TypeError, match="compare-and-set sponsorship store"):
+        await handler(Request("GET", URL))
