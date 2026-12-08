@@ -3195,6 +3195,21 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert all(entry is not state for _, entry in kept)
 
     @pytest.mark.asyncio
+    async def test_a_resumed_withdrawal_whose_hold_ended_is_forgotten_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        method, calls, _, retried = await self.cancelled_after_send(monkeypatch, None)
+        ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
+        # `retried` resumed it before, and its hold has ended.
+        state.resumed_by.add(retried.id)
+        state.held_since = time.time() - zone_lib.REDEMPTION_GRACE - 1
+        credential = await method.create_credential(retried, origin=ORIGIN)
+        assert credential.challenge.id == retried.id
+        assert calls.count("eth_sendRawTransactionSync") == 2
+        kept = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
+        assert all(entry is not state for _, entry in kept)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("receipt", ["settled", "reverted", "pending"])
     async def test_a_send_still_waiting_past_the_grace_is_read_by_its_hash(
         self, monkeypatch: pytest.MonkeyPatch, receipt: str

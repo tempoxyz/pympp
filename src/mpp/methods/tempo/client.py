@@ -1590,6 +1590,9 @@ class TempoMethod:
                     )
                 return earlier_key
         for earlier_key, task, state in same_terms:
+            # The loop above may have forgotten it already.
+            if earlier_key not in self._zone_withdrawals:
+                continue
             earlier = state.challenge
             assert earlier is not None
             if _zone_past_redemption(earlier.expires):
