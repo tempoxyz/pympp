@@ -62,6 +62,12 @@ DEFAULT_OPEN_MAX_TRANSACTIONS = 1_000
 LIFECYCLE_SPONSORSHIP_SCOPE = "lifecycle"
 
 
+class SponsorshipExhaustedError(VerificationFailedError):
+    """Raised when a rolling per-payer or aggregate sponsorship allowance is exhausted."""
+
+    _refresh_challenge: bool = True
+
+
 def default_open_sponsorship_limit() -> SessionSponsorshipLimit:
     """Default rolling allowance for sponsored opens and zero-capture closes."""
     return SessionSponsorshipLimit(
@@ -108,7 +114,7 @@ async def reserve_sponsorship(
             or len(entries) >= limit.max_transactions
             or sum(entry.fee for entry in entries) + maximum_fee > limit.max_total_fee
         ):
-            raise VerificationFailedError(exhausted_message)
+            raise SponsorshipExhaustedError(exhausted_message)
         entries.append(_Entry(at=now, payer=payer, fee=maximum_fee, transaction_id=transaction_id))
         value = json.dumps(_Usage(entries=entries).model_dump(), separators=(",", ":"))
         if await store.compare_and_set(key, raw, value):
@@ -116,6 +122,33 @@ async def reserve_sponsorship(
         if isinstance(raw, bytes) and await store.compare_and_set(key, raw.decode(), value):
             return
     raise VerificationFailedError("Sponsorship reservation contention exceeded retry limit")
+
+
+async def is_aggregate_sponsorship_exhausted(
+    *,
+    limit: SessionSponsorshipLimit,
+    store: CompareAndSetStore,
+    chain_id: int,
+    sponsor: str,
+    maximum_fee: int,
+    scope: str | None = None,
+) -> bool:
+    """Return whether the sponsor's aggregate rolling budget cannot sponsor another transaction."""
+    prefix = f"mpp:session:sponsorship:{scope}" if scope else "mpp:session:sponsorship"
+    key = f"{prefix}:{chain_id}:{sponsor.lower()}"
+    raw = await store.get(key)
+    entries: list[_Entry] = []
+    if raw is not None:
+        try:
+            usage = _Usage.model_validate_json(raw)
+        except (ValidationError, TypeError, ValueError):
+            return False
+        cutoff = time.time() - limit.window_seconds
+        entries = [entry for entry in usage.entries if entry.at > cutoff]
+    return (
+        len(entries) >= limit.max_transactions
+        or sum(entry.fee for entry in entries) + maximum_fee > limit.max_total_fee
+    )
 
 
 async def reserve_top_up(

@@ -117,6 +117,7 @@ from mpp.methods.tempo.session.server._sponsorship_limit import verified_payer
 from mpp.methods.tempo.session.server.sponsorship_limit import (
     LIFECYCLE_SPONSORSHIP_SCOPE,
     SessionSponsorshipLimit,
+    SponsorshipExhaustedError,
     default_open_sponsorship_limit,
     reserve_sponsorship,
     reserve_top_up,
@@ -130,6 +131,15 @@ def _now_ms() -> int:
 
 def _same(a: str, b: str) -> bool:
     return a.lower() == b.lower()
+
+
+def _effective_open_fee_payer(
+    fee_payer: TempoAccount | None, serialized_transaction: str
+) -> TempoAccount | None:
+    """Sponsor an open only for 0x78 envelopes; accept self-paid 0x76 opens unsponsored."""
+    if fee_payer is None or chain.is_self_paid_transaction(serialized_transaction):
+        return None
+    return fee_payer
 
 
 # --------------------------------------------------------------------------------------------
@@ -912,6 +922,7 @@ async def _validate_open(context: CredentialContext, payload: OpenPayload) -> No
         request.currency,
         operator,
     )
+    open_fee_payer = _effective_open_fee_payer(context.fee_payer, payload.transaction)
     validated = chain.validate_open_credential_transaction(
         serialized_transaction=payload.transaction,
         chain_id=context.chain_id,
@@ -923,7 +934,7 @@ async def _validate_open(context: CredentialContext, payload: OpenPayload) -> No
         expected_operator=operator,
         expected_payee=request.recipient,
         expected_payer=descriptor.payer,
-        fee_payer=context.fee_payer,
+        fee_payer=open_fee_payer,
         fee_payer_policy=context.fee_payer_policy,
         allowed_fee_tokens=_allowed_fee_tokens(request.currency, context.fee_token),
         challenge_expires=context.challenge.expires,
@@ -948,7 +959,7 @@ async def _validate_open(context: CredentialContext, payload: OpenPayload) -> No
     await chain.simulate_credential_transaction(
         context.rpc_url,
         validated.transaction,
-        fee_payer=context.fee_payer,
+        fee_payer=open_fee_payer,
         client=context.http_client,
     )
 
@@ -1344,11 +1355,12 @@ async def _handle_open(context: CredentialContext, payload: OpenPayload) -> Sess
         prepared_open.append((prepared.descriptor.payer, prepared.expiring_nonce_hash))
 
     await check_atomic_update(context.store, channel_id)
+    open_fee_payer = _effective_open_fee_payer(context.fee_payer, payload.transaction)
     before_send: Callable[[], Awaitable[None]] | None = None
-    if context.fee_payer is not None:
+    if open_fee_payer is not None:
         limit = _open_sponsorship_limit(context)
         budget_store = _sponsorship_budget_store(context, limit=limit, action="opens")
-        sponsor = context.fee_payer.address
+        sponsor = open_fee_payer.address
 
         async def reserve() -> None:
             payer, transaction_id = prepared_open[-1]
@@ -1376,7 +1388,7 @@ async def _handle_open(context: CredentialContext, payload: OpenPayload) -> Sess
         expected_operator=operator,
         expected_payee=request.recipient,
         expected_payer=descriptor.payer,
-        fee_payer=context.fee_payer,
+        fee_payer=open_fee_payer,
         fee_payer_policy=context.fee_payer_policy,
         allowed_fee_tokens=_allowed_fee_tokens(request.currency, context.fee_token),
         challenge_expires=context.challenge.expires,
@@ -1901,11 +1913,16 @@ async def _handle_close(context: CredentialContext, payload: ClosePayload) -> Se
             sender=context.account.address if context.account is not None else None,
         )
         assert context.account is not None
+        close_fee_payer = context.fee_payer
+        effectively_sponsored = close_fee_payer is not None and not _same(
+            close_fee_payer.address, context.account.address
+        )
         before_close_send: Callable[[str], Awaitable[None]] | None = None
-        if context.fee_payer is not None and capture == 0:
+        if effectively_sponsored and capture == 0:
+            assert close_fee_payer is not None
             close_limit = _open_sponsorship_limit(context)
             budget_store = _sponsorship_budget_store(context, limit=close_limit, action="closes")
-            close_sponsor = context.fee_payer.address
+            close_sponsor = close_fee_payer.address
             close_policy = get_policy(context.chain_id, context.fee_payer_policy)
 
             async def reserve_close(transaction_hash: str) -> None:
@@ -1921,22 +1938,40 @@ async def _handle_close(context: CredentialContext, payload: ClosePayload) -> Se
                 )
 
             before_close_send = reserve_close
-        tx_hash = await chain.close_on_chain(
-            context.rpc_url,
-            context.account,
-            descriptor,
-            cumulative,
-            capture,
-            payload.signature,
-            escrow=context.escrow,
-            fee_payer=context.fee_payer,
-            fee_payer_policy=context.fee_payer_policy,
-            fee_token=context.fee_token,
-            candidate_fee_tokens=[channel.token],
-            valid_before=valid_before,
-            client=tracked_client,
-            before_sponsor_exposure=before_close_send,
-        )
+        try:
+            tx_hash = await chain.close_on_chain(
+                context.rpc_url,
+                context.account,
+                descriptor,
+                cumulative,
+                capture,
+                payload.signature,
+                escrow=context.escrow,
+                fee_payer=close_fee_payer,
+                fee_payer_policy=context.fee_payer_policy,
+                fee_token=context.fee_token,
+                candidate_fee_tokens=[channel.token],
+                valid_before=valid_before,
+                client=tracked_client,
+                before_sponsor_exposure=before_close_send,
+            )
+        except SponsorshipExhaustedError:
+            tx_hash = await chain.close_on_chain(
+                context.rpc_url,
+                context.account,
+                descriptor,
+                cumulative,
+                capture,
+                payload.signature,
+                escrow=context.escrow,
+                fee_payer=None,
+                fee_payer_policy=context.fee_payer_policy,
+                fee_token=context.fee_token,
+                candidate_fee_tokens=[channel.token],
+                valid_before=valid_before,
+                client=tracked_client,
+                before_sponsor_exposure=None,
+            )
         receipt = await chain.wait_for_successful_receipt(
             context.rpc_url, tx_hash, client=context.http_client
         )

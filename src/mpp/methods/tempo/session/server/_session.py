@@ -25,6 +25,8 @@ from mpp import Receipt
 from mpp._units import parse_units
 from mpp._validation import Validation
 from mpp.errors import VerificationFailedError
+from mpp.methods.tempo.fee_payer_policy import get_policy
+from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._protocol import (
     OpenPayload,
     SessionReceipt,
@@ -34,6 +36,7 @@ from mpp.methods.tempo.session._protocol import (
 from mpp.methods.tempo.session.server._bootstrap import handle_bootstrap_preflight
 from mpp.methods.tempo.session.server._request_state import (
     FEE_PAYER_DISABLED,
+    ROUTE_FEE_PAYER,
     RequestProbe,
     SnapshotPaymentFields,
     capture_request_probe,
@@ -95,7 +98,12 @@ if TYPE_CHECKING:
 
 __all__ = ["SessionPaymentReceipt", "charge", "credit", "session"]
 
-from mpp.methods.tempo.session.server.sponsorship_limit import SessionSponsorshipLimit
+from mpp.methods.tempo.session.server.sponsorship_limit import (
+    LIFECYCLE_SPONSORSHIP_SCOPE,
+    SessionSponsorshipLimit,
+    default_open_sponsorship_limit,
+    is_aggregate_sponsorship_exhausted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -161,18 +169,21 @@ class SessionPaymentReceipt(Receipt):
 
 
 def _snapshot_free_binding(request: Mapping[str, Any]) -> dict[str, Any]:
-    """Binds a challenge to its whole request except its session snapshot.
+    """Binds a challenge to its whole request except dynamic hints (sessionSnapshot, feePayer).
 
-    The snapshot is a hint recomputed for every request (its spend moves), so, as mppx's request
-    binding does, a credential's echoed snapshot need not match the route's current one.
+    The snapshot moves as channel spend grows and feePayer stops being advertised while the
+    aggregate sponsorship allowance is exhausted, so an echoed challenge's hint values need not
+    match the route's current ones.
     """
     details: Any = request.get("methodDetails")
-    if not isinstance(details, Mapping) or "sessionSnapshot" not in details:
+    if not isinstance(details, Mapping) or (
+        "sessionSnapshot" not in details and "feePayer" not in details
+    ):
         return dict(request)
     method_details = {
         key: value
         for key, value in cast(Mapping[str, Any], details).items()
-        if key != "sessionSnapshot"
+        if key not in ("sessionSnapshot", "feePayer")
     }
     return {**request, "methodDetails": method_details}
 
@@ -202,8 +213,8 @@ def _require_content_request_for_sponsored_open(
     if (
         isinstance(payload, OpenPayload)
         and fee_payer is not None
-        and probe is not None
-        and not is_session_content_request(probe)
+        and chain.is_fee_payer_envelope(payload.transaction)
+        and (probe is None or not is_session_content_request(probe))
     ):
         raise VerificationFailedError("Sponsored session opens require a content request")
 
@@ -396,6 +407,33 @@ def session(
             fee_token=fee_token,
             configurable_vouchers=configurable_vouchers,
         )
+        resolved_fee_payer_value = resolved.get("fee_payer")
+        sponsor_for_challenge: TempoAccount | None = (
+            resolved_fee_payer
+            if resolved_fee_payer_value is True
+            else cast("TempoAccount", resolved_fee_payer_value)
+            if resolved_fee_payer_value is not None and resolved_fee_payer_value is not False
+            else None
+        )
+        if sponsor_for_challenge is not None:
+            open_limit = top_up_sponsorship_limit or default_open_sponsorship_limit()
+            budget_store = open_limit.store
+            if budget_store is None:
+                raw_store = channel_store().store
+                if isinstance(raw_store, CompareAndSetStore):
+                    budget_store = raw_store
+            resolved_chain_id = int(resolved["chain_id"])
+            if budget_store is not None and await is_aggregate_sponsorship_exhausted(
+                limit=open_limit,
+                store=budget_store,
+                chain_id=resolved_chain_id,
+                sponsor=sponsor_for_challenge.address,
+                maximum_fee=get_policy(resolved_chain_id, fee_payer_policy).max_total_fee,
+                scope=LIFECYCLE_SPONSORSHIP_SCOPE,
+            ):
+                resolved.pop("fee_payer", None)
+                if resolved_fee_payer_value is not True:
+                    resolved[ROUTE_FEE_PAYER] = sponsor_for_challenge
         resolved.setdefault("decimals", decimals)
         snapshot = await resolve_request_snapshot(context, resolved)
         if snapshot is not None:
@@ -470,7 +508,7 @@ def session(
             request_fee_payer=(
                 False
                 if context.request.get(FEE_PAYER_DISABLED)
-                else context.request.get("fee_payer")
+                else context.request.get("fee_payer", context.request.get(ROUTE_FEE_PAYER))
             ),
         )
         return CredentialContext(
@@ -512,8 +550,13 @@ def session(
             validate_context = credential_context(
                 context, payload, allow_pending_close=context.operation == "broadcast"
             )
-            probe = capture_request_probe(context.input) if context.input is not None else None
-            _require_content_request_for_sponsored_open(payload, probe, validate_context.fee_payer)
+            content_request = context.input if context.input is not None else context._http_request
+            content_probe = (
+                capture_request_probe(content_request) if content_request is not None else None
+            )
+            _require_content_request_for_sponsored_open(
+                payload, content_probe, validate_context.fee_payer
+            )
             validation = await validate_credential_payload(validate_context)
             details = {"action": validation.action, "channelId": validation.channel_id}
         return Validation(
@@ -556,31 +599,43 @@ def session(
 
     async def broadcast(context: VerifyContext) -> Receipt:
         payload = require_session_credential_payload(context.credential.payload)
-        probe = capture_request_probe(context.input) if context.input is not None else None
+        delivery_probe = capture_request_probe(context.input) if context.input is not None else None
+        content_request = context.input if context.input is not None else context._http_request
+        content_probe = (
+            capture_request_probe(content_request) if content_request is not None else None
+        )
         verify_context = credential_context(
             context,
             payload,
             require_voucher_advance=should_apply_verified_http_accounting(
-                request=probe, payload_action=payload.action
+                request=delivery_probe, payload_action=payload.action
             ),
         )
-        _require_content_request_for_sponsored_open(payload, probe, verify_context.fee_payer)
+        _require_content_request_for_sponsored_open(
+            payload, content_probe, verify_context.fee_payer
+        )
         unit_type = context.request.get("unit_type", context.challenge.request.get("unitType"))
         charge_amount = (
             route_amount(context)
             if charge_on_acceptance
             and should_charge_voucher_on_acceptance(
-                request=probe, payload_action=payload.action, unit_type=unit_type
+                request=delivery_probe, payload_action=payload.action, unit_type=unit_type
             )
             else None
         )
         accepted_charges: list[ChannelState] = []
         # Settlement keeps the fee payer the challenge allowed; only the open or top-up itself
-        # goes unsponsored over the limit.
+        # goes unsponsored over the limit. Self-paid 0x76 opens never consume sponsorship.
         fee_payer = verify_context.fee_payer
+        sponsorship_candidate = (
+            None
+            if isinstance(payload, OpenPayload)
+            and chain.is_self_paid_transaction(payload.transaction)
+            else fee_payer
+        )
         sponsor, finish_sponsorship = await limit_fee_payer(
             chain_id=verify_context.chain_id,
-            fee_payer=fee_payer,
+            fee_payer=sponsorship_candidate,
             limit=sponsorship_limit,
             payload=payload,
         )
@@ -620,7 +675,7 @@ def session(
 
         charged = await apply_verified_http_accounting(
             receipt=receipt,
-            request=probe,
+            request=delivery_probe,
             payload_action=payload.action,
             request_amount=lambda: route_amount(context),
             charge=charge_channel,

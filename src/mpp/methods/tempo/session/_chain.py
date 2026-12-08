@@ -660,6 +660,24 @@ class ParsedCredentialTransaction:
         return self.calls[-1]
 
 
+def is_fee_payer_envelope(serialized_transaction: str) -> bool:
+    """Return whether a serialized transaction starts with Tempo's 0x78 fee-payer envelope tag."""
+    try:
+        tx_bytes = bytes.fromhex(serialized_transaction.removeprefix("0x"))
+    except ValueError:
+        return False
+    return tx_bytes[:1] == b"\x78"
+
+
+def is_self_paid_transaction(serialized_transaction: str) -> bool:
+    """Return whether a serialized transaction starts with Tempo's 0x76 self-paid tag."""
+    try:
+        tx_bytes = bytes.fromhex(serialized_transaction.removeprefix("0x"))
+    except ValueError:
+        return False
+    return tx_bytes[:1] == b"\x76"
+
+
 def parse_credential_transaction(
     serialized_transaction: str,
     *,

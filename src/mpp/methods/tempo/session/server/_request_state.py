@@ -151,6 +151,9 @@ def respond_to_session_credential(
 FEE_PAYER_DISABLED = "_fee_payer_disabled"
 """Route-input key recording a route turning sponsorship off; the wire request ignores it."""
 
+ROUTE_FEE_PAYER = "_route_fee_payer"
+"""Route-input key retaining a route fee-payer account when challenges omit feePayer."""
+
 
 def resolve_request_fee_payer(
     *,
