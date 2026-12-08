@@ -3170,8 +3170,29 @@ class TestClientZoneOneWithdrawalPerIntent:
         monkeypatch.setattr(tempo_client, "time", SimpleNamespace(time=lambda: now))
         error = await error_of(method.create_credential(retried, origin=ORIGIN))
         assert isinstance(error, PaymentOutcomeUnknownError)
+        # Inside its hold, a retry still fails closed.
+        error = await error_of(method.create_credential(retried, origin=ORIGIN))
+        assert isinstance(error, PaymentOutcomeUnknownError)
         assert calls.count("eth_sendRawTransactionSync") == 1
-        assert len(method._zone_withdrawals) == 1  # pyright: ignore[reportPrivateUsage]
+        ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
+        assert state.held_since == now
+
+    @pytest.mark.asyncio
+    async def test_a_withdrawal_that_never_lands_stops_blocking_after_the_hold(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        method, calls, _, retried = await self.cancelled_after_send(monkeypatch, None)
+        error = await error_of(method.create_credential(retried, origin=ORIGIN))
+        assert isinstance(error, PaymentOutcomeUnknownError)
+        ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
+        assert state.held_since is not None
+        # Its receipt never appears; once the hold ends, the terms pay again.
+        state.held_since -= zone_lib.REDEMPTION_GRACE + 1
+        credential = await method.create_credential(retried, origin=ORIGIN)
+        assert credential.challenge.id == retried.id
+        assert calls.count("eth_sendRawTransactionSync") == 2
+        kept = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
+        assert all(entry is not state for _, entry in kept)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("receipt", ["settled", "reverted", "pending"])
