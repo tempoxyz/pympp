@@ -197,9 +197,9 @@ class RouteTransport(httpx.AsyncBaseTransport):
     ("receipt_case", "consumed", "status", "payments"),
     [
         ("ok", True, 402, 1),
-        ("memo", False, 402, 1),
         # A pushed payment is already on chain: the client never broadcasts again for
-        # the same request.
+        # the same request. A misbound memo fails verification like a wrong amount.
+        ("memo", False, None, 1),
         ("amount", False, None, 1),
     ],
     ids=["replay", "memo", "amount"],

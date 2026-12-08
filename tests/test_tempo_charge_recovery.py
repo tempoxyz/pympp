@@ -287,12 +287,14 @@ async def test_past_the_window_is_expired_and_deletes_the_record(clock: Any) -> 
 
 @pytest.mark.asyncio
 async def test_a_challenge_without_a_nonce_is_not_recoverable() -> None:
+    # Without a nonce every requester of the route gets the same Challenge, so a hash
+    # credential is refused outright (mppx#1273): nothing is recorded or replayed.
     route = Route(unique_challenges=False)
     authorization = await route.credential()
-    assert isinstance(await route.pay(authorization), PaymentVerified)
+    assert problem_type(await route.pay(authorization)) == REPLAYED
     assert route.settled_keys() == []
     assert problem_type(await route.pay(authorization)) == REPLAYED
-    assert route.route_runs == 1
+    assert route.route_runs == 0
 
 
 class _PlainStore:
