@@ -1622,6 +1622,8 @@ class TempoMethod:
         issued its Challenge, which learns its sender tag, and skipped for any other.
         Either is held for :data:`_zones.REDEMPTION_GRACE` after it was first found so,
         then dropped, so a withdrawal that never lands stops blocking its terms (mpp-rs).
+        Failing those, a sent withdrawal for other terms to the same recipient holds this
+        Challenge back (:meth:`_other_terms_zone_withdrawal`).
 
         Raises:
             ZoneSettlementPendingError: If a withdrawal for these terms returned its
@@ -1635,7 +1637,7 @@ class TempoMethod:
             return key
         terms = _zone_terms(challenge, zone_id)
         if terms is None:
-            return None
+            return self._other_terms_zone_withdrawal(challenge, zone_id, terms, origin)
         same_terms = [
             (earlier_key, task, state)
             for earlier_key, (task, state) in self._zone_withdrawals.items()
@@ -1701,6 +1703,56 @@ class TempoMethod:
             # another payment in flight, not one this Challenge retries.
             if not state.wanted():
                 return earlier_key
+        return self._other_terms_zone_withdrawal(challenge, zone_id, terms, origin)
+
+    def _other_terms_zone_withdrawal(
+        self, challenge: Challenge, zone_id: int, terms: str | None, origin: str | None
+    ) -> str | None:
+        """Return the key of a sent withdrawal for other terms to the same recipient whose
+        Challenge can no longer be redeemed and whose outcome is unknown, if any.
+
+        A retry whose Challenge changed terms (amount, metadata, digest) is still the same
+        payment to the same recipient, so it never withdraws while an earlier withdrawal
+        to that recipient may have paid (mpp-rs). One that another caller still waits on
+        is another payment in flight, and one to another recipient, or issued by another
+        known origin, is another payment. One never sent moved nothing, and one whose
+        late settlement or late credential was already reported is resolved. The key
+        returned is looked up by :meth:`_create_zone_credential`, which never resumes it
+        for this Challenge: it reports its settlement, or pays afresh once it bounced.
+
+        Raises:
+            ZoneSettlementPendingError: If such a withdrawal's Challenge can still be
+                redeemed: retrying with that Challenge gets its credential.
+        """
+        recipient = challenge.request.get("recipient")
+        if not isinstance(recipient, str):
+            return None
+        for earlier_key, (task, state) in list(self._zone_withdrawals.items()):
+            earlier = state.challenge
+            if earlier is None or (terms is not None and state.terms == terms):
+                continue
+            earlier_recipient = earlier.request.get("recipient")
+            if not isinstance(earlier_recipient, str) or earlier_recipient.lower() != (
+                recipient.lower()
+            ):
+                continue
+            if origin is not None and state.origin is not None and origin != state.origin:
+                continue
+            if not state.sent or state.redeemed_late or state.settled_late:
+                continue
+            if _zone_past_redemption(earlier.expires):
+                if _zone_hold_over(state):
+                    continue
+                return earlier_key
+            if state.wanted():
+                continue
+            trusted = origin is not None and origin == state.origin
+            raise ZoneSettlementPendingError(
+                challenge_id=earlier.id,
+                sender_tags=_zone_sender_tags(task, state) if trusted else None,
+                zone_id=zone_id,
+                challenge=earlier,
+            )
         return None
 
     def _late_zone_withdrawal(self, credential: Credential) -> str | None:

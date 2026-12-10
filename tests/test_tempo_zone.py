@@ -1662,7 +1662,7 @@ class TestClientZoneCancelledAfterSettlement:
         assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
-    async def test_a_new_challenge_for_other_terms_withdraws_again(self) -> None:
+    async def test_a_new_challenge_for_other_terms_never_withdraws_again(self) -> None:
         calls: list[str] = []
 
         async def send() -> dict[str, Any]:
@@ -1690,9 +1690,11 @@ class TestClientZoneCancelledAfterSettlement:
         other, _ = await issue(server, amount="2")
         with pytest.raises(ZoneSettlementPendingError):
             await method.create_credential(first)
-        with pytest.raises(ZoneSettlementPendingError):
+        # Another amount to the same recipient, which the first withdrawal may have paid.
+        with pytest.raises(ZoneSettlementPendingError) as pending:
             await method.create_credential(other)
-        assert calls.count("eth_sendRawTransactionSync") == 2
+        assert pending.value.challenge_id == first.id
+        assert calls.count("eth_sendRawTransactionSync") == 1
 
 
 class TestZoneCoverage:
@@ -2924,6 +2926,110 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert not method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("origin", [ORIGIN, None])
+    async def test_a_challenge_for_other_terms_to_the_same_recipient_never_withdraws_again(
+        self, origin: str | None
+    ) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        changed, _ = await issue(server, amount="2")
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        # The retry's Challenge asks for another amount, but pays the same recipient the
+        # first withdrawal may already have paid.
+        error = await error_of(method.create_credential(changed, origin=origin))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        assert not error.redeemed_late
+        assert (error.sender_tags != ()) == (origin is not None)
+        assert calls.count("eth_sendRawTransactionSync") == 1
+        # Retrying the first Challenge still resumes its withdrawal.
+        assert method._find_zone_withdrawal(first, 3) is not None  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.asyncio
+    async def test_other_terms_for_another_recipient_or_origin_pay_their_own(self) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        changed, _ = await issue(server, amount="2")
+        error = await error_of(method.create_credential(changed, origin="https://other.example"))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == changed.id
+        assert calls.count("eth_sendRawTransactionSync") == 2
+        elsewhere, _ = await issue(server, amount="3")
+        elsewhere = replace(
+            elsewhere,
+            id="other-recipient",
+            request={**elsewhere.request, "recipient": "0x" + "33" * 20},
+        )
+        error = await error_of(method.create_credential(elsewhere, origin=ORIGIN))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == elsewhere.id
+        assert calls.count("eth_sendRawTransactionSync") == 3
+
+    @pytest.mark.asyncio
+    async def test_other_terms_wait_for_an_unredeemable_withdrawal_to_be_resolved(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        settled = False
+        method = self.stalled(calls, lambda: settled)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        changed, _ = await issue(server, amount="2")
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        self.past_redemption(monkeypatch, first)
+        # Expiry doesn't prove the first withdrawal paid nothing.
+        error = await error_of(method.create_credential(changed, origin=ORIGIN))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        assert calls.count("eth_sendRawTransactionSync") == 1
+        # It settled: reported once to reconcile, then the changed terms pay afresh.
+        settled = True
+        error = await error_of(method.create_credential(changed, origin=ORIGIN))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        assert error.redeemed_late
+        assert not error.redeemable
+        credential = await method.create_credential(changed, origin=ORIGIN)
+        assert credential.challenge.id == changed.id
+        assert calls.count("eth_sendRawTransactionSync") == 2
+
+    @pytest.mark.asyncio
+    async def test_other_terms_pay_once_an_unredeemable_withdrawal_bounced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        settled = False
+        outcomes = iter([False])
+        method = self.stalled(calls, lambda: settled, lambda: next(outcomes, True))
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        changed, _ = await issue(server, amount="2")
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        settled = True
+        self.past_redemption(monkeypatch, first)
+        credential = await method.create_credential(changed, origin=ORIGIN)
+        assert credential.challenge.id == changed.id
+        assert calls.count("eth_sendRawTransactionSync") == 2
+        assert not method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.asyncio
     async def test_a_bounce_past_the_grace_fails_when_the_new_challenge_cannot_settle(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2978,9 +3084,14 @@ class TestClientZoneOneWithdrawalPerIntent:
         older, _ = await issue(server)
         first, _ = await issue(server, amount="2")
         retried, _ = await issue(server, amount="2")
-        for challenge in (older, first, retried):
+        # Issued by another origin, so its withdrawal doesn't hold back the other terms.
+        for challenge, origin in (
+            (older, "https://other.example"),
+            (first, ORIGIN),
+            (retried, ORIGIN),
+        ):
             assert isinstance(
-                await error_of(method.create_credential(challenge, origin=ORIGIN)),
+                await error_of(method.create_credential(challenge, origin=origin)),
                 ZoneSettlementPendingError,
             )
         assert calls.count("eth_sendRawTransactionSync") == 2
@@ -3602,20 +3713,6 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert error.redeemed_late
         assert not paid
         assert calls.count("eth_sendRawTransactionSync") == 1
-
-    @pytest.mark.asyncio
-    async def test_withdraws_for_a_challenge_with_another_amount(self) -> None:
-        calls: list[str] = []
-        method = self.stalled(calls, lambda: False)
-        server = setup(zones=[3])
-        first, _ = await issue(server)
-        other, _ = await issue(server, amount="2")
-        for challenge in (first, other):
-            assert isinstance(
-                await error_of(method.create_credential(challenge, origin=ORIGIN)),
-                ZoneSettlementPendingError,
-            )
-        assert calls.count("eth_sendRawTransactionSync") == 2
 
     def test_terms_leave_out_the_id_expiry_and_issuance_nonces(self) -> None:
         base = Challenge(
