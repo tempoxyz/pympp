@@ -1082,7 +1082,9 @@ class TempoMethod:
         if not challenge.expires:
             return False
         try:
-            started = self._find_zone_withdrawal(challenge, zone_id) is not None
+            # Only a withdrawal for this offer's own terms counts: one for other terms
+            # holds a Challenge back, which never makes it payable (mpp-rs).
+            started = self._find_zone_withdrawal(challenge, zone_id, other_terms=False) is not None
         except ZoneSettlementPendingError:
             # Credential creation surfaces the pending withdrawal for this offer.
             return True
@@ -1603,7 +1605,12 @@ class TempoMethod:
         return zone_id
 
     def _find_zone_withdrawal(
-        self, challenge: Challenge, zone_id: int, *, origin: str | None = None
+        self,
+        challenge: Challenge,
+        zone_id: int,
+        *,
+        origin: str | None = None,
+        other_terms: bool = True,
     ) -> str | None:
         """Return the key of the withdrawal that pays a challenge, if one was started.
 
@@ -1622,8 +1629,9 @@ class TempoMethod:
         issued its Challenge, which learns its sender tag, and skipped for any other.
         Either is held for :data:`_zones.REDEMPTION_GRACE` after it was first found so,
         then dropped, so a withdrawal that never lands stops blocking its terms (mpp-rs).
-        Failing those, a sent withdrawal for other terms to the same recipient holds this
-        Challenge back (:meth:`_other_terms_zone_withdrawal`).
+        Failing those, and unless ``other_terms`` is false, a sent withdrawal for other
+        terms to the same recipient and route holds this Challenge back
+        (:meth:`_other_terms_zone_withdrawal`).
 
         Raises:
             ZoneSettlementPendingError: If a withdrawal for these terms returned its
@@ -1637,6 +1645,8 @@ class TempoMethod:
             return key
         terms = _zone_terms(challenge, zone_id)
         if terms is None:
+            if not other_terms:
+                return None
             return self._other_terms_zone_withdrawal(challenge, zone_id, terms, origin)
         same_terms = [
             (earlier_key, task, state)
@@ -1703,22 +1713,29 @@ class TempoMethod:
             # another payment in flight, not one this Challenge retries.
             if not state.wanted():
                 return earlier_key
+        if not other_terms:
+            return None
         return self._other_terms_zone_withdrawal(challenge, zone_id, terms, origin)
 
     def _other_terms_zone_withdrawal(
         self, challenge: Challenge, zone_id: int, terms: str | None, origin: str | None
     ) -> str | None:
-        """Return the key of a sent withdrawal for other terms to the same recipient whose
-        Challenge can no longer be redeemed and whose outcome is unknown, if any.
+        """Return the key of a sent withdrawal for other terms to the same recipient and
+        route whose Challenge can no longer be redeemed and whose outcome is unknown, if
+        any.
 
         A retry whose Challenge changed terms (amount, metadata, digest) is still the same
         payment to the same recipient, so it never withdraws while an earlier withdrawal
         to that recipient may have paid (mpp-rs). One that another caller still waits on
-        is another payment in flight, and one to another recipient, or issued by another
+        is another payment in flight, and one to another recipient, for another route
+        (``_mppx_scope``, such as another resource or invoice), or issued by another
         known origin, is another payment. One never sent moved nothing, and one whose
         late settlement or late credential was already reported is resolved. The key
         returned is looked up by :meth:`_create_zone_credential`, which never resumes it
         for this Challenge: it reports its settlement, or pays afresh once it bounced.
+        Returning it starts its hold (:func:`_hold_zone_withdrawal`), so one whose outcome
+        is never found stops holding other terms back after
+        :data:`_zones.REDEMPTION_GRACE`.
 
         Raises:
             ZoneSettlementPendingError: If such a withdrawal's Challenge can still be
@@ -1727,6 +1744,7 @@ class TempoMethod:
         recipient = challenge.request.get("recipient")
         if not isinstance(recipient, str):
             return None
+        route = _zone_route(challenge)
         for earlier_key, (task, state) in list(self._zone_withdrawals.items()):
             earlier = state.challenge
             if earlier is None or (terms is not None and state.terms == terms):
@@ -1736,6 +1754,8 @@ class TempoMethod:
                 recipient.lower()
             ):
                 continue
+            if _zone_route(earlier) != route:
+                continue
             if origin is not None and state.origin is not None and origin != state.origin:
                 continue
             if not state.sent or state.redeemed_late or state.settled_late:
@@ -1743,6 +1763,7 @@ class TempoMethod:
             if _zone_past_redemption(earlier.expires):
                 if _zone_hold_over(state):
                     continue
+                _hold_zone_withdrawal(state)
                 return earlier_key
             if state.wanted():
                 continue
@@ -2698,6 +2719,16 @@ def _zone_terms(challenge: Challenge, zone_id: int) -> str | None:
         return rfc8785.dumps(terms).decode()
     except Exception:
         return None
+
+
+def _zone_route(challenge: Challenge) -> tuple[Any, Any]:
+    """The route a Challenge was issued for: the ``_mppx_scope`` its request and opaque
+    metadata bind (such as a resource or an invoice), each ``None`` when absent."""
+    opaque = challenge.opaque
+    return (
+        challenge.request.get("_mppx_scope"),
+        opaque.get("_mppx_scope") if is_dict(opaque) else None,
+    )
 
 
 def _hold_zone_withdrawal(state: _ZoneSend) -> None:

@@ -3030,6 +3030,75 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert not method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
 
     @pytest.mark.asyncio
+    async def test_other_terms_for_another_route_of_the_same_recipient_pay_their_own(
+        self,
+    ) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        # Another resource of the same merchant is another payment, not a retry.
+        other, _ = await issue(server, amount="2")
+        other = replace(
+            other,
+            id="other-route",
+            request={**other.request, "_mppx_scope": {"http_method": "GET", "resource": "/b"}},
+        )
+        error = await error_of(method.create_credential(other, origin=ORIGIN))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == other.id
+        assert calls.count("eth_sendRawTransactionSync") == 2
+
+    @pytest.mark.asyncio
+    async def test_an_unredeemable_withdrawal_never_found_holds_other_terms_back_for_the_grace(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        changed, _ = await issue(server, amount="2")
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        self.past_redemption(monkeypatch, first)
+        # Its settlement is never found: the changed terms fail closed for the hold.
+        error = await error_of(method.create_credential(changed, origin=ORIGIN))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
+        assert state.held_since is not None
+        assert calls.count("eth_sendRawTransactionSync") == 1
+        # Once the hold ends, they pay afresh.
+        state.held_since -= zone_lib.REDEMPTION_GRACE + 1
+        error = await error_of(method.create_credential(changed, origin=ORIGIN))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == changed.id
+        assert calls.count("eth_sendRawTransactionSync") == 2
+
+    @pytest.mark.asyncio
+    async def test_selection_never_counts_a_withdrawal_for_other_terms(self) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        # Too close to expiry for a fresh withdrawal: the first one, for other terms,
+        # doesn't make it payable from the Zone.
+        changed, _ = await issue(server, amount="2", expires=iso(time.time() + 5))
+        assert not method._zone_may_pay(changed)  # pyright: ignore[reportPrivateUsage]
+        retried, _ = await issue(server, expires=iso(time.time() + 5))
+        assert method._zone_may_pay(retried)  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.asyncio
     async def test_a_bounce_past_the_grace_fails_when_the_new_challenge_cannot_settle(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4738,7 +4807,7 @@ class TestZoneMayPay:
     ) -> None:
         method = payer_method(used_zone())
 
-        def pending(challenge: Challenge, zone_id: int) -> str | None:
+        def pending(challenge: Challenge, zone_id: int, **_: Any) -> str | None:
             raise ZoneSettlementPendingError(challenge_id=challenge.id, zone_id=zone_id)
 
         monkeypatch.setattr(method, "_find_zone_withdrawal", pending)
