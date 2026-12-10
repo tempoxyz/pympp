@@ -23,6 +23,7 @@ from mpp.errors import (
     CredentialReplayedError,
     PaymentError,
     PaymentExpiredError,
+    PaymentLimitExceededError,
     PaymentOutcomeUnknownError,
     VerificationError,
     ZoneSettlementPendingError,
@@ -1155,6 +1156,98 @@ class TestClientZoneWithdrawalFee:
             await error_of(method.create_credential(issued)), ZoneSettlementPendingError
         )
         assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @staticmethod
+    async def pay_with_limits(
+        method: Any, issued: Challenge, **options: Any
+    ) -> list[httpx.Request]:
+        """Request a resource that asks for ``issued``, paying under spending options."""
+        from mpp.client.transport import PaymentTransport
+
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if "Authorization" in request.headers:
+                return httpx.Response(200)
+            return httpx.Response(
+                402, headers={"WWW-Authenticate": issued.to_www_authenticate(REALM)}
+            )
+
+        transport = PaymentTransport(
+            [tempo_client._client_method(method)], inner=httpx.MockTransport(respond), **options
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            response = await client.get(f"https://{REALM}/paid")
+            assert response.status_code == 200
+        return requests
+
+    @staticmethod
+    def limit(amount: int) -> Any:
+        from mpp.client.spend import AssetLimit
+
+        return [AssetLimit(network=f"eip155:{MODERATO}", asset=CURRENCY, amount=amount)]
+
+    @pytest.mark.asyncio
+    async def test_quotes_the_withdrawal_fee_only_for_a_zone_payment(self) -> None:
+        calls: list[str] = []
+        method = payer_method(self.zone_with_fee(calls))
+        issued = await zone_challenge([3])
+        assert await method.spending_fee(issued) == 5
+        details = {k: v for k, v in issued.request["methodDetails"].items() if k != "zones"}
+        on_tempo = replace(issued, request={**issued.request, "methodDetails": details})
+        assert await method.spending_fee(on_tempo) == 0
+        assert await payer_method(None).spending_fee(issued) == 0  # pyright: ignore[reportArgumentType]
+
+    @pytest.mark.asyncio
+    async def test_max_payment_counts_the_withdrawal_fee(self) -> None:
+        calls: list[str] = []
+        method = payer_method(self.zone_with_fee(calls), settled_l1())
+        issued = await zone_challenge([3])
+        with pytest.raises(PaymentLimitExceededError) as refused:
+            await self.pay_with_limits(method, issued, max_payment=self.limit(1_000_004))
+        assert refused.value.reason == "amount"
+        assert "eth_sendRawTransactionSync" not in calls
+
+        requests = await self.pay_with_limits(method, issued, max_payment=self.limit(1_000_005))
+        assert len(requests) == 2
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
+    async def test_authorize_sees_the_amount_plus_the_withdrawal_fee(self) -> None:
+        from mpp.client.spend import Context, Plan
+
+        calls: list[str] = []
+        method = payer_method(self.zone_with_fee(calls), settled_l1())
+        issued = await zone_challenge([3])
+        amounts: list[int] = []
+
+        def authorize(plan: Plan, context: Context) -> None:
+            amounts.append(plan.requirement.amount)
+
+        await self.pay_with_limits(method, issued, authorize=authorize)
+        assert amounts == [1_000_005]
+
+    @pytest.mark.asyncio
+    async def test_refuses_a_withdrawal_fee_that_rose_after_it_was_counted(self) -> None:
+        calls: list[str] = []
+        fees = iter([5, 6])
+        zone = replace(
+            scripted_zone(
+                calls,
+                eth_call=lambda: "0x" + f"{next(fees):064x}",
+                eth_sendRawTransactionSync=sent_receipt(),
+            ),
+            settlement_timeout=0,
+        )
+        method = payer_method(zone, settled_l1())
+        issued = await zone_challenge([3])
+        with pytest.raises(PaymentLimitExceededError) as refused:
+            await self.pay_with_limits(method, issued, max_payment=self.limit(2_000_000))
+        assert refused.value.limit == "max_payment"
+        assert "eth_sendRawTransactionSync" not in calls
+        # Nothing was sent, so the same Challenge can be paid once checked again.
+        assert method._zone_withdrawals == {}  # pyright: ignore[reportPrivateUsage]
 
 
 class TestClientZoneValidBefore:

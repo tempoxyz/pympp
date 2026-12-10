@@ -43,6 +43,7 @@ from mpp._parsing import (
     split_payment_challenges,
 )
 from mpp._pending_settlement import resume as resume_pending_settlement
+from mpp._spend_fee import limit_fee
 from mpp._typing import is_dict
 from mpp.client import spend
 from mpp.client._identity import IdentityClient
@@ -516,7 +517,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             max_payment: Most a single payment may cost, per network and asset
                 (:class:`~mpp.client.spend.AssetLimit`), checked for any payment method
                 before a credential is created (mppx ``maxPayment``). A payment in an asset no
-                limit names is refused, and so are intents other than ``charge``.
+                limit names is refused, and so are intents other than ``charge``. A fee the
+                method pays on top of the amount (such as a Zone withdrawal fee) counts too.
             authorize: Approves each payment after ``max_payment`` and before its credential
                 is created, given a :class:`~mpp.client.spend.Plan` and
                 :class:`~mpp.client.spend.Context`; raise to refuse it (mppx ``authorize``).
@@ -890,12 +892,24 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     if reused is not None:
                         credential = reused
                     else:
+                        # The fee the spending options counted, which the method may not exceed.
+                        counted_fee: int | None = None
                         if self._max_payment is not None or self._authorize is not None:
                             # Only for a credential about to be created, after the 402's
                             # connection is released so the hook can make requests.
                             needed = spend.payable(
                                 challenge, max_payment=self._max_payment, authorize=self._authorize
                             )
+                            if needed is not None:
+                                # A fee paid on top of the amount (a Zone withdrawal's) is
+                                # spent too, so the options check both (mppx).
+                                quote = matched_method.spending_fee
+                                counted_fee = (
+                                    0 if quote is None else await quote(challenge, request)
+                                )
+                                needed = spend.with_fee(
+                                    needed, counted_fee, max_payment=self._max_payment
+                                )
                             if self._authorize is not None and needed is not None:
                                 authorizing = True
                                 await spend.approve(self._authorize, needed, challenge)
@@ -942,9 +956,15 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         try:
                             # A Zone withdrawal still settling is resumed for this same
                             # Challenge rather than paid again under a new one (mppx).
-                            credential = await resume_pending_settlement(
-                                create, self._max_payment_retries
-                            )
+                            if counted_fee is None:
+                                credential = await resume_pending_settlement(
+                                    create, self._max_payment_retries
+                                )
+                            else:
+                                with limit_fee(counted_fee, spend.option(self._max_payment)):
+                                    credential = await resume_pending_settlement(
+                                        create, self._max_payment_retries
+                                    )
                         except BaseException:
                             # A credential that never reaches the server is rejected, so the
                             # method releases its state, even when an event handler fails or
