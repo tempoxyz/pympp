@@ -5017,6 +5017,45 @@ class TestCosignAsFeePayer:
         assert sent["method"] == "eth_call"
         assert sent["params"] == [payload[0], "latest"]
 
+    @pytest.mark.asyncio
+    async def test_simulate_before_broadcast_http_error_leaves_out_the_rpc_url(self) -> None:
+        intent = self._make_intent()
+        payload = self._cosign_payload(intent)
+        rpc_url = "https://rpc.example/secret-key"
+        transport = httpx.MockTransport(lambda request: httpx.Response(401))
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            with pytest.raises(InternalPaymentError) as raised:
+                await intent._simulate_before_broadcast(client, payload, rpc_url)
+
+        cause = raised.value.__cause__
+        assert isinstance(cause, httpx.HTTPStatusError)
+        assert str(cause) == "RPC request failed with HTTP 401"
+
+    @pytest.mark.asyncio
+    async def test_simulate_before_broadcast_client_http_error_leaves_out_the_rpc_url(
+        self,
+    ) -> None:
+        intent = self._make_intent()
+        payload = self._cosign_payload(intent)
+
+        async def raise_for_status(response: httpx.Response) -> None:
+            response.raise_for_status()
+
+        transport = httpx.MockTransport(lambda request: httpx.Response(503))
+        async with httpx.AsyncClient(
+            transport=transport, event_hooks={"response": [raise_for_status]}
+        ) as client:
+            with pytest.raises(InternalPaymentError) as raised:
+                await intent._simulate_before_broadcast(
+                    client, payload, "https://rpc.example/secret-key"
+                )
+
+        cause = raised.value.__cause__
+        assert isinstance(cause, httpx.HTTPStatusError)
+        assert str(cause) == "RPC request failed with HTTP 503"
+        assert cause.__context__ is None
+
     # Both simulations must pass: the sender's calls, then the sponsored tx.
     @pytest.mark.asyncio
     async def test_simulate_before_broadcast_accepts_success(self) -> None:
