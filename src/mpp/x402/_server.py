@@ -361,26 +361,44 @@ def challenges_payment_required_header(
     """Build ``PAYMENT-REQUIRED`` for issued challenges, with their route binding.
 
     Offers whose route bindings differ can't share one header; like mppx, the
-    first one is kept and the error says why the rest were dropped.
+    first one is kept and the error says why the rest were dropped. An offer
+    whose requirements are already advertised loses nothing when dropped, such
+    as a same-terms twin that differs only in its route binding, so it adds no
+    error.
 
     ``siwx_for`` returns an offer's ``sign-in-with-x`` extension, if it accepts SIWX.
     Like mppx, offers' SIWX extensions merge into the first one with every offer's
     chains, since a nonce isn't tied to the offer that issued it.
+
+    Raises:
+        TypeError: When offers that can't share the header differ in whether
+            they bind the request body (``digest``): one header carries one
+            ``extensions.mppx``, so it can't advertise both (as mppx).
     """
-    accepts: list[PaymentRequirements] = []
-    extensions: dict[str, Any] | None = None
-    siwx: dict[str, Any] | None = None
-    mismatch = False
+    offers: list[tuple[Any, PaymentRequirements, dict[str, Any]]] = []
     for challenge in challenges:
         accepted = accepts_for(challenge)
         if accepted is None:
             continue
-        challenge_extensions = challenge_route_extensions(challenge, http_method)
-        if extensions is None:
-            extensions = challenge_extensions
-        elif not _json_equal(extensions, challenge_extensions):
-            mismatch = True
-            continue
+        offers.append((challenge, accepted, challenge_route_extensions(challenge, http_method)))
+    extensions = offers[0][2] if offers else None
+    compatible = [offer for offer in offers if _json_equal(offer[2], extensions)]
+    advertised = [accepted for _, accepted, _ in compatible]
+    incompatible = [
+        offer
+        for offer in offers
+        if not _json_equal(offer[2], extensions)
+        and not any(_json_equal(offer[1], other) for other in advertised)
+    ]
+    first_digest = _binding_digest(extensions)
+    if any((_binding_digest(offer[2]) is None) != (first_digest is None) for offer in incompatible):
+        raise TypeError(
+            "x402 offers advertised together in a composed route must use the same "
+            "`digest` setting."
+        )
+    accepts: list[PaymentRequirements] = []
+    siwx: dict[str, Any] | None = None
+    for challenge, accepted, _ in compatible:
         accepts.append(accepted)
         offered = siwx_for(challenge) if siwx_for is not None else None
         if offered is None:
@@ -393,7 +411,7 @@ def challenges_payment_required_header(
                 for known in siwx["supportedChains"]
             ):
                 siwx["supportedChains"].append(chain)
-    if mismatch:
+    if incompatible:
         error = "; ".join(
             part
             for part in (error, "Cannot merge x402 payment requirements with different routes.")
@@ -402,6 +420,13 @@ def challenges_payment_required_header(
     if siwx is not None and extensions is not None:
         extensions = {**extensions, SIWX_EXTENSION: siwx}
     return payment_required_header(accepts, resource_url, error, extensions)
+
+
+def _binding_digest(extensions: Mapping[str, Any] | None) -> Any:
+    """The body digest a route binding (``extensions.mppx``) carries, if any."""
+    binding = extensions.get(ROUTE_BINDING_EXTENSION) if extensions is not None else None
+    info = binding.get("info") if is_mapping(binding) else None
+    return info.get("digest") if is_mapping(info) else None
 
 
 def payment_response_header(credential: Credential, receipt: Receipt) -> str | None:
