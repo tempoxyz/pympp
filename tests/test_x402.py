@@ -663,6 +663,26 @@ class TestRouteBinding:
         assert len(decoded["accepts"]) == 1
         assert "different routes" not in decoded.get("error", "")
 
+    def test_a_twin_differing_only_in_address_case_is_dropped_silently(self) -> None:
+        from mpp import Challenge
+
+        encoded = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        digested = Challenge(
+            id="a", method="evm", intent="charge", request={}, digest=f"sha-256=:{encoded}:"
+        )
+        plain = Challenge(id="b", method="evm", intent="charge", request={})
+        offers: dict[str, Any] = {"a": requirements(), "b": requirements(payTo=PAY_TO.lower())}
+        value = challenges_payment_required_header(
+            [digested, plain],
+            lambda c: offers[c.id],
+            "https://api.example.com/paid",
+            "POST",
+        )
+        assert value is not None
+        decoded = decode_payment_required(value)
+        assert len(decoded["accepts"]) == 1
+        assert "different routes" not in decoded.get("error", "")
+
     def test_offers_that_bind_the_body_and_offers_that_do_not_cannot_share_a_header(
         self,
     ) -> None:

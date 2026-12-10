@@ -388,7 +388,7 @@ def challenges_payment_required_header(
         offer
         for offer in offers
         if not _json_equal(offer[2], extensions)
-        and not any(_json_equal(offer[1], other) for other in advertised)
+        and not any(requirements_match(offer[1], other) for other in advertised)
     ]
     first_digest = _binding_digest(extensions)
     if any((_binding_digest(offer[2]) is None) != (first_digest is None) for offer in incompatible):
