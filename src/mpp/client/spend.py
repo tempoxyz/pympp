@@ -264,20 +264,6 @@ def with_fee(
     return needed
 
 
-def fee_headroom(needed: Requirement, max_payment: Sequence[AssetLimit] | None) -> int | None:
-    """Return the most fee ``max_payment`` allows on top of ``needed``, or ``None`` when it
-    sets no limit."""
-    if max_payment is None:
-        return None
-    key = _asset_key(needed.network, needed.asset)
-    amounts = [
-        entry.amount for entry in max_payment if _asset_key(entry.network, entry.asset) == key
-    ]
-    if not amounts:
-        return 0
-    return max(min(amounts) - needed.amount, 0)
-
-
 def payable(
     challenge: Challenge,
     *,

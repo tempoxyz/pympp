@@ -259,30 +259,19 @@ async def test_transport_pays_the_first_offer_max_payment_allows() -> None:
     assert [call.args[0].id for call in paid.await_args_list] == ["within"]
 
 
-def test_fee_headroom_is_what_max_payment_leaves_above_the_amount() -> None:
-    from mpp.client.spend import Requirement, fee_headroom
-
-    needed = Requirement(
-        method="tempo", intent="charge", network="eip155:1", asset="0xAB" + "00" * 19, amount=7
-    )
-    limits = [
-        AssetLimit(network="eip155:1", asset="0xab" + "00" * 19, amount=10),
-        AssetLimit(network="eip155:1", asset="0xab" + "00" * 19, amount=9),
-    ]
-    assert fee_headroom(needed, None) is None
-    assert fee_headroom(needed, limits) == 2
-    assert fee_headroom(needed, [AssetLimit(network="eip155:2", asset="x", amount=99)]) == 0
-    assert fee_headroom(needed, [AssetLimit(network="eip155:1", asset=needed.asset, amount=3)]) == 0
-
-
-def fee_client(fees: dict[str, int | Exception]) -> tuple[ClientMethod, AsyncMock, list[str]]:
-    """A client method that quotes each challenge's fee from fees, by challenge ID."""
+def fee_client(
+    fees: dict[str, int | Exception | list[int | Exception]],
+) -> tuple[ClientMethod, AsyncMock, list[str]]:
+    """A client method that quotes each challenge's fee from fees, by challenge ID: a list
+    gives each quote in turn."""
     method, paid = tempo_client()
     quoted: list[str] = []
 
     async def spending_fee(challenge: Challenge, request: Any) -> int:
         quoted.append(challenge.id)
         fee = fees.get(challenge.id, 0)
+        if isinstance(fee, list):
+            fee = fee.pop(0)
         if isinstance(fee, Exception):
             raise fee
         return fee
@@ -309,6 +298,63 @@ async def test_transport_refuses_when_every_offer_fee_takes_it_over_max_payment(
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert refused.value.reason == "amount"
     paid.assert_not_awaited()
+
+
+async def test_transport_tries_the_next_offer_when_a_fee_quoted_on_payment_is_over() -> None:
+    # The quote fails while offers are selected, so the offer is quoted again when paid.
+    method, paid, quoted = fee_client({"zone": [RuntimeError("fee unavailable"), 5]})
+    server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["direct"]
+    assert quoted == ["zone", "zone", "direct"]
+
+
+@pytest.mark.parametrize("later", [True, False])
+async def test_transport_tries_the_next_offer_when_a_fee_rises_while_paid(later: bool) -> None:
+    # The method's fee rose after it was counted, and max_payment refuses the larger one.
+    method, paid, _ = fee_client({})
+
+    async def refuse_zone(challenge: Challenge) -> None:
+        if challenge.id == "zone":
+            raise PaymentLimitExceededError("amount")
+
+    paid.side_effect = refuse_zone
+    offers = [challenge(id="zone"), challenge(id="direct")] if later else [challenge(id="zone")]
+    server = Server(offer(*offers), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    request = httpx.Request("GET", "https://example.com")
+    if not later:
+        # With no other offer, the refusal is reported.
+        with pytest.raises(PaymentLimitExceededError):
+            await transport.handle_async_request(request)
+        assert [call.args[0].id for call in paid.await_args_list] == ["zone"]
+        return
+    response = await transport.handle_async_request(request)
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["zone", "direct"]
+    # The 402 is answered again without another request to the server.
+    assert len(server.requests) == 2
+
+
+async def test_transport_returns_a_readable_402_when_a_fee_refuses_a_paid_retry() -> None:
+    method, paid, _ = fee_client({})
+
+    async def refuse_zone(challenge: Challenge) -> None:
+        if challenge.id == "zone":
+            raise PaymentLimitExceededError("amount")
+
+    paid.side_effect = refuse_zone
+    streamed = offer(challenge(id="zone"))
+    streamed = httpx.Response(402, headers=streamed.headers, stream=Stream())
+    server = Server(offer(challenge(id="first")), streamed)
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    # After a paid retry, the 402 is the server's answer, readable once its offer is refused.
+    assert response.status_code == 402
+    assert await response.aread() == b""
+    assert [call.args[0].id for call in paid.await_args_list] == ["first", "zone"]
 
 
 async def test_transport_reports_a_fee_quote_that_fails() -> None:

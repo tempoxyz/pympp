@@ -21,11 +21,10 @@ import rfc8785
 
 from mpp import Challenge, Credential, _body_digest
 from mpp._parsing import assert_not_legacy_unicode_escaped
-from mpp._spend_fee import fee_limit, limit_new_fee
+from mpp._spend_fee import fee_limit
 from mpp._typing import is_dict, is_list
 from mpp.errors import (
     PaymentExpiredError,
-    PaymentLimitExceededError,
     PaymentOutcomeUnknownError,
     ZoneSettlementPendingError,
     ZoneWithdrawalBouncedError,
@@ -1550,8 +1549,8 @@ class TempoMethod:
         """Return what paying ``challenge`` costs on top of its amount: the Zone withdrawal fee
         when a Zone pays it, else 0.
 
-        The client's spending options count it with the amount, and a withdrawal whose fee
-        rose above the one they counted is refused before it is sent.
+        The client's spending options count it with the amount, and check again a withdrawal
+        whose fee rose above the one they counted before it is sent.
         """
         request = challenge.request
         if self.zone is None or challenge.intent != "charge" or int(request["amount"]) == 0:
@@ -1568,7 +1567,7 @@ class TempoMethod:
             # Paying it resumes a withdrawal already sent, whose fee is already paid: it
             # spends nothing new, so a fee risen since (or a failed quote) never blocks it.
             # One past its Challenge's redemption that bounced or reverted is paid afresh,
-            # held to the fee max_payment leaves room for (see limit_new_fee).
+            # and the spending options check that withdrawal's fee before it is sent.
             if self._find_zone_withdrawal(challenge, zone_id, origin=origin) is not None:
                 return 0
         except ZoneSettlementPendingError:
@@ -1845,20 +1844,17 @@ class TempoMethod:
             # Its outcome is settled for any origin, so a withdrawal that bounced or
             # settled never blocks these terms for good.
             if _zone_past_redemption(earlier.expires):
-                # The spending options counted no fee for it, as for a resume: a withdrawal
-                # it makes afresh is held to what max_payment leaves room for instead.
-                with limit_new_fee(challenge):
-                    return await self._resolve_unredeemable_zone_withdrawal(
-                        challenge,
-                        zone_id,
-                        key,
-                        task,
-                        state,
-                        trusted=trusted,
-                        origin=origin,
-                        wanted=wanted,
-                        on_submission=on_submission,
-                    )
+                return await self._resolve_unredeemable_zone_withdrawal(
+                    challenge,
+                    zone_id,
+                    key,
+                    task,
+                    state,
+                    trusted=trusted,
+                    origin=origin,
+                    wanted=wanted,
+                    on_submission=on_submission,
+                )
             if not trusted:
                 raise ZoneSettlementPendingError(
                     challenge_id=earlier.id, zone_id=zone_id, challenge=earlier
@@ -2427,11 +2423,12 @@ class TempoMethod:
             )
         if max_token is not None and amount + fee > max_token:
             raise ValueError("Tempo charge amount plus Zone withdrawal fee exceeds max_amount.")
-        # The client's spending options counted the fee quoted before signing: one that
-        # rose since is refused, nothing sent, so the payment can be checked again.
+        # The client's spending options counted the fee quoted before signing (none when
+        # this replaces a withdrawal found already sent): a larger one is checked again
+        # with them, nothing sent yet, and refused if they don't allow it.
         limit = fee_limit(challenge)
         if limit is not None and fee > limit.fee:
-            raise PaymentLimitExceededError("amount", limit=limit.option)
+            await limit.check(fee)
         approve = "0x" + APPROVE_SELECTOR + _abi_words(_zones.ZONE_OUTBOX, amount + fee)
         withdrawal = (
             "0x"

@@ -625,9 +625,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         response, carried = await self._send(request, replayable=replayable)
         # The last credential sent, until the method settles its outcome (mppx Fetch).
         sent: _SentCredential | None = None
+        # Offers of this 402 refused when paid, because the fee their method quoted then took
+        # them over max_payment: the 402 is answered again with the next offer.
+        fee_refused: list[tuple[ClientMethod, Challenge, PaymentLimitExceededError]] = []
 
         try:
-            for retry in range(self._max_payment_retries):
+            retry = 0
+            while retry < self._max_payment_retries:
                 if response.status_code != 402:
                     return response
                 # EIP-3009 authorizations remain spendable even after a 402 response.
@@ -687,7 +691,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     )
                     return response
 
-                candidates = await self._runtime.order_challenges(
+                candidates: list[ChallengeCandidate] = await self._runtime.order_challenges(
                     challenges, self._order_challenges
                 )
                 if not candidates:
@@ -750,6 +754,18 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     refusal: PaymentLimitExceededError | None = None
                     allowed: list[ChallengeCandidate] = []
                     for candidate in candidates:
+                        refused = next(
+                            (
+                                error
+                                for method, offered, error in fee_refused
+                                if method is candidate.method
+                                and same_challenge(offered, candidate.challenge)
+                            ),
+                            None,
+                        )
+                        if refused is not None:
+                            refusal = refusal or refused
+                            continue
                         try:
                             spend.limit(
                                 candidate.challenge,
@@ -803,7 +819,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     if refusal is not None and not allowed:
                         # After a paid retry, this 402 is the server's final answer.
                         if retry > 0:
-                            return response
+                            return _discarded_body(response) if fee_refused else response
                         await self._events.emit(
                             PAYMENT_FAILED,
                             _client_payment_failed_payload(
@@ -937,11 +953,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     if reused is not None:
                         credential = reused
                     else:
-                        # The fee the spending options counted, which the method may not exceed.
+                        # The fee the spending options counted, which the method may exceed
+                        # only once they allow the larger one.
                         counted_fee: int | None = None
-                        # The most fee max_payment allows on top of the amount, when no
-                        # authorize hook approved the one counted.
-                        fee_cap: int | None = None
+                        fee_check: Callable[[int], Awaitable[None]] | None = None
                         if self._max_payment is not None or self._authorize is not None:
                             # Only for a credential about to be created, after the 402's
                             # connection is released so the hook can make requests.
@@ -958,12 +973,28 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                     counted_fee = (
                                         0 if quote is None else await quote(challenge, request)
                                     )
+                                amount_only = needed
                                 needed = spend.with_fee(
                                     needed, counted_fee, max_payment=self._max_payment
                                 )
-                                headroom = spend.fee_headroom(needed, self._max_payment)
-                                if self._authorize is None and headroom is not None:
-                                    fee_cap = counted_fee + headroom
+
+                                async def check_fee(
+                                    fee: int,
+                                    amount_only: spend.Requirement = amount_only,
+                                    challenge: Challenge = challenge,
+                                ) -> None:
+                                    # The options check the amount plus a larger fee the
+                                    # method pays, such as for a Zone withdrawal made afresh.
+                                    nonlocal authorizing
+                                    larger = spend.with_fee(
+                                        amount_only, fee, max_payment=self._max_payment
+                                    )
+                                    if self._authorize is not None:
+                                        authorizing = True
+                                        await spend.approve(self._authorize, larger, challenge)
+                                        authorizing = False
+
+                                fee_check = check_fee
                             if self._authorize is not None and needed is not None:
                                 authorizing = True
                                 await spend.approve(self._authorize, needed, challenge)
@@ -1010,17 +1041,12 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         try:
                             # A Zone withdrawal still settling is resumed for this same
                             # Challenge rather than paid again under a new one (mppx).
-                            if counted_fee is None:
+                            if counted_fee is None or fee_check is None:
                                 credential = await resume_pending_settlement(
                                     create, self._max_payment_retries
                                 )
                             else:
-                                with limit_fee(
-                                    challenge,
-                                    counted_fee,
-                                    spend.option(self._max_payment),
-                                    cap=fee_cap,
-                                ):
+                                with limit_fee(challenge, counted_fee, fee_check):
                                     credential = await resume_pending_settlement(
                                         create, self._max_payment_retries
                                     )
@@ -1052,6 +1078,16 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         credential_header = challenge.credential_header
                         credential_value = credential.to_authorization()
                 except Exception as error:
+                    if (
+                        isinstance(error, PaymentLimitExceededError)
+                        and error.limit == "max_payment"
+                        and not authorizing
+                    ):
+                        # Every offer max_payment allows by amount was kept, so this is the
+                        # fee the method quoted when paid: the next offer is tried, as when
+                        # the fee is quoted while offers are selected.
+                        fee_refused.append((matched_method, challenge, error))
+                        continue
                     await self._events.emit(
                         PAYMENT_FAILED,
                         _client_payment_failed_payload(
@@ -1071,19 +1107,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         and not authorizing
                         and isinstance(error, (InvalidChallengeError, PaymentExpiredError))
                     ):
-                        if response.is_stream_consumed:
-                            return response
-                        # The matched challenge body was discarded before credential work.
-                        # Return a readable empty response rather than a closed network stream.
-                        headers = httpx.Headers(response.headers)
-                        headers.pop("content-length", None)
-                        headers.pop("content-encoding", None)
-                        return httpx.Response(
-                            response.status_code,
-                            headers=headers,
-                            content=b"",
-                            extensions=response.extensions,
-                        )
+                        return _discarded_body(response)
                     raise
 
                 headers = httpx.Headers(request.headers)
@@ -1198,6 +1222,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     except asyncio.CancelledError as cancelled:
                         # Like a cancelled paid request, surface the credential.
                         raise error from cancelled
+                retry += 1
+                fee_refused.clear()
 
             return response
         except BaseException:
@@ -1232,6 +1258,19 @@ class PaymentTransport(httpx.AsyncBaseTransport):
     async def aclose(self) -> None:
         """Close the inner transport."""
         await self._inner.aclose()
+
+
+def _discarded_body(response: httpx.Response) -> httpx.Response:
+    """A 402 whose body was discarded before credential work, as a readable empty response
+    rather than a closed network stream."""
+    if response.is_stream_consumed:
+        return response
+    headers = httpx.Headers(response.headers)
+    headers.pop("content-length", None)
+    headers.pop("content-encoding", None)
+    return httpx.Response(
+        response.status_code, headers=headers, content=b"", extensions=response.extensions
+    )
 
 
 @dataclass(slots=True, kw_only=True)
