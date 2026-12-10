@@ -1730,7 +1730,8 @@ class TempoMethod:
         is another payment in flight, and one to another recipient, for another route
         (``_mppx_scope``, such as another resource or invoice), or issued by another
         known origin, is another payment. One never sent moved nothing, and one whose
-        late settlement or late credential was already reported is resolved. The key
+        late settlement was already reported is resolved. One whose late credential was
+        returned holds this Challenge back until its redemption window ends. The key
         returned is looked up by :meth:`_create_zone_credential`, which never resumes it
         for this Challenge: it reports its settlement, or pays afresh once it bounced.
         Finding it starts no hold: one that landed on the Zone keeps holding its route back
@@ -1739,7 +1740,8 @@ class TempoMethod:
 
         Raises:
             ZoneSettlementPendingError: If such a withdrawal's Challenge can still be
-                redeemed: retrying with that Challenge gets its credential.
+                redeemed: retrying with that Challenge gets its credential, or its late
+                credential (``redeemed_late``) may still be accepted or refused.
         """
         recipient = challenge.request.get("recipient")
         if not isinstance(recipient, str):
@@ -1758,7 +1760,23 @@ class TempoMethod:
                 continue
             if origin is not None and state.origin is not None and origin != state.origin:
                 continue
-            if not state.sent or state.redeemed_late or state.settled_late:
+            if state.settled_late:
+                continue
+            trusted = origin is not None and origin == state.origin
+            if state.redeemed_late:
+                # Its credential was returned after its Challenge expired, and its server
+                # may still accept or refuse it, so these terms fail closed until its
+                # redemption window ends, as its own terms do (mppx).
+                if _zone_past_redemption(earlier.expires):
+                    continue
+                raise ZoneSettlementPendingError(
+                    challenge_id=earlier.id,
+                    sender_tags=_zone_sender_tags(task, state) if trusted else None,
+                    zone_id=zone_id,
+                    challenge=earlier,
+                    redeemed_late=True,
+                )
+            if not state.sent:
                 continue
             # A caller still waiting on it, even past its redemption window, makes it
             # another payment in flight: its lookup and report are that caller's.
@@ -1768,7 +1786,6 @@ class TempoMethod:
                 if _zone_hold_over(state):
                     continue
                 return earlier_key
-            trusted = origin is not None and origin == state.origin
             raise ZoneSettlementPendingError(
                 challenge_id=earlier.id,
                 sender_tags=_zone_sender_tags(task, state) if trusted else None,
