@@ -3164,7 +3164,7 @@ class TestClientZoneOneWithdrawalPerIntent:
         server = setup(zones=[3])
         first, _ = await issue(server)
         changed, _ = await issue(server, amount="2")
-        retried, _ = await issue(server)
+        repriced, _ = await issue(server, amount="3")
         assert isinstance(
             await error_of(method.create_credential(first, origin=ORIGIN)),
             ZoneSettlementPendingError,
@@ -3192,13 +3192,18 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert error.redeemed_late
         assert error.sender_tag is None
         assert key in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
+        assert state.settled_found
         assert not state.settled_late
         assert state.held_since is None
-        # Long after, the issuing origin's retry still finds it settled, with its sender
-        # tag, and never withdraws again.
+        # Told once: the next such caller pays afresh rather than looking it up again.
+        find = method._find_zone_withdrawal  # pyright: ignore[reportPrivateUsage]
+        assert find(changed, 3) is None
+        assert find(repriced, 3, origin="https://other.example.com") is None
+        # Long after the other-terms hold, the issuing origin, even with other terms,
+        # still finds it settled, with its sender tag, and never withdraws again.
         later = time.time() + 10 * zone_lib.REDEMPTION_GRACE
         monkeypatch.setattr(time, "time", lambda: later)
-        error = await error_of(method.create_credential(retried, origin=ORIGIN))
+        error = await error_of(method.create_credential(repriced, origin=ORIGIN))
         assert isinstance(error, ZoneSettlementPendingError)
         assert error.challenge_id == first.id
         assert error.sender_tag is not None

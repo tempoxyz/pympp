@@ -396,6 +396,10 @@ class _ZoneSend:
     # of another origin. It is then kept only until the origin that issued its Challenge
     # learns its sender tag; every other caller pays afresh.
     settled_late: bool = False
+    # Whether a caller with other terms that couldn't resume it found it settled. Its
+    # report then waits, with no time limit, for a caller of the origin that issued its
+    # Challenge; any other caller with other terms pays afresh.
+    settled_found: bool = False
     # For a withdrawal whose receipt left the outbox's event out: whether a derivation
     # of its sender tags started (the first uses the send's receipt, later ones look the
     # receipt up again), and the hash of the last Zone block whose tags were derived,
@@ -1743,7 +1747,9 @@ class TempoMethod:
         redemption window ends. The key returned is looked up by
         :meth:`_create_zone_credential`, which never resumes it for this Challenge: it
         reports its settlement, or pays afresh once it bounced; a caller that can't resume
-        it is only told its outcome, which stays for the issuing origin. Once its Challenge can no
+        it is only told its outcome, which stays for the issuing origin. One found settled
+        so (``settled_found``) is returned to a caller of that origin with no time limit,
+        and skipped for any other. Once its Challenge can no
         longer be redeemed, it holds other terms back for :data:`_zones.REDEMPTION_GRACE`
         from the first time other terms find it (``other_terms_since``), its own timer:
         the withdrawal is kept, so its own terms keep failing closed until its outcome is
@@ -1779,6 +1785,12 @@ class TempoMethod:
                 # Its settlement report reached no caller of the issuing origin, so it is
                 # kept for one: a caller of that origin gets it once, as for its own terms.
                 if trusted and not _zone_hold_over(state):
+                    return earlier_key
+                continue
+            if state.settled_found:
+                # Known to have paid, so the issuing origin is told so however long it
+                # takes to return; another caller was already told and pays afresh.
+                if trusted:
                     return earlier_key
                 continue
             if state.redeemed_late:
@@ -1989,7 +2001,8 @@ class TempoMethod:
         can't be read reaches it as a bare :class:`~mpp.errors.ZoneSettlementPendingError`.
         ``bystander`` is such a caller with other terms: it is told the outcome, but
         changes nothing kept for the issuing origin, so it starts no hold and a settlement
-        it finds is still reported, with its sender tag, to that origin.
+        it finds is still reported, with its sender tag, to that origin
+        (``settled_found``).
 
         Raises:
             ZoneSettlementPendingError: If the withdrawal settled (``redeemed_late``), or
@@ -2075,8 +2088,9 @@ class TempoMethod:
         if current and trusted and wanted():
             del self._zone_withdrawals[key]
             raise report(sender_tag)
-        # Left as it was for the issuing origin, whose own retry finds it settled.
+        # Left for the issuing origin, whose retry finds it settled, with its sender tag.
         if current and bystander:
+            state.settled_found = True
             raise report(None)
         # Its report reaches no caller of the issuing origin now (every one was cancelled,
         # or the caller is of another origin), so it is kept, untagged, until one returns.
