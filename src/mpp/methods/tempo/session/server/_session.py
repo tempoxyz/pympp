@@ -264,11 +264,12 @@ def session(
         rpc_url: RPC endpoint (default: the chain's).
         http_client: HTTP client for RPC calls, owned by the caller.
         escrow_contract: Escrow advertised to clients (default: the TIP-1034 precompile).
-        store: Channel store. Use a :class:`~mpp.store.CompareAndSetStore` (MemoryStore,
+        store: Channel store: a :class:`~mpp.store.CompareAndSetStore` (MemoryStore,
             RedisStore, SQLiteStore) shared by every instance, so channel updates are
             linearizable; defaults to the ``Mpp(store=...)`` store, or else a per-process
             in-memory store, which raises in production or on a multi-instance platform.
-            Pass ``MemoryStore()`` to accept instance-local channel state there.
+            Pass ``MemoryStore()`` to accept instance-local channel state there. A store without
+            ``compare_and_set`` raises ``TypeError``.
         fee_payer: Account that sponsors open/top-up and server settle/close fees; ``True``
             makes ``account`` the fee payer.
         fee_payer_policy: Overrides of the fee-payer policy (``max_gas``, ...).
@@ -341,12 +342,13 @@ def session(
     schedule = resolve_settlement_schedule(settlement_schedule, decimals)
 
     def checked_store(value: Store) -> StoreChannelStore:
-        if (
-            resolved_fee_payer is not None
-            and (top_up_sponsorship_limit is None or top_up_sponsorship_limit.store is None)
-            and not isinstance(value, CompareAndSetStore)
-        ):
-            raise TypeError("Sponsored sessions require a compare-and-set sponsorship store")
+        # Charges, credits and sponsorship reservations need atomic channel updates. Refuse a
+        # store without them here, before any open or top-up is broadcast against it.
+        if not isinstance(value, CompareAndSetStore):
+            raise TypeError(
+                "tempo.session() requires a compare-and-set store, such as MemoryStore, "
+                "RedisStore or SQLiteStore"
+            )
         return from_store(value)
 
     channel_stores: list[StoreChannelStore] = [checked_store(store)] if store is not None else []
@@ -402,24 +404,6 @@ def session(
             fee_token=fee_token,
             configurable_vouchers=configurable_vouchers,
         )
-        resolved_fee_payer_value = resolved.get("fee_payer")
-        sponsor_for_challenge: TempoAccount | None = (
-            resolved_fee_payer
-            if resolved_fee_payer_value is True
-            else cast("TempoAccount", resolved_fee_payer_value)
-            if resolved_fee_payer_value is not None and resolved_fee_payer_value is not False
-            else None
-        )
-        if sponsor_for_challenge is not None:
-            # Sponsored opens and top-ups reserve allowance atomically before broadcast, so
-            # refuse to advertise sponsorship a store cannot reserve against.
-            budget_store = (
-                top_up_sponsorship_limit.store if top_up_sponsorship_limit is not None else None
-            )
-            if not isinstance(budget_store, CompareAndSetStore) and not isinstance(
-                channel_store().store, CompareAndSetStore
-            ):
-                raise TypeError("Sponsored sessions require a compare-and-set sponsorship store")
         resolved.setdefault("decimals", decimals)
         snapshot = await resolve_request_snapshot(context, resolved)
         if snapshot is not None:
@@ -481,6 +465,8 @@ def session(
             resolve_channel_id=resolve_channel_id,
             store=channel_store(),
             proof_store=channel_store().store,
+            rpc_url=resolved_rpc_url,
+            http_client=http_client,
         )
 
     def credential_context(
@@ -738,8 +724,13 @@ async def credit(
     that failed and may have committed: retry with the same key. A new key raises
     ``RuntimeError`` once the channel holds ``max_markers`` live credit markers.
     """
+    channel_store = resolve_channel_store(store)
+    # A store that only serializes writes within this process lets a concurrent charge in
+    # another process overwrite the credit, or the credit overwrite the charge.
+    if getattr(channel_store, "atomic", True) is False:
+        raise RuntimeError("session credits require an atomic store")
     return await credit_channel(
-        resolve_channel_store(store),
+        channel_store,
         channel_id,
         amount,
         idempotency_key=idempotency_key,

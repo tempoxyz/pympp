@@ -1031,6 +1031,8 @@ class StoreChannelStore:
     ) -> ChannelState | None:
         def change(current: ChannelState | None) -> StoreChange[ChannelState | None]:
             next_state = fn(current)
+            if next_state is not None and next_state is current:
+                return StoreChange("noop", current)
             if next_state is not None:
                 return StoreChange("set", next_state, next_state)
             return StoreChange("delete", None)
