@@ -500,8 +500,10 @@ async def _close_at_spend(
             ),
         )
         # The close paid less than the record charged, such as a deposit that no longer
-        # covers it: report what was lost rather than a clean close.
-        if finalized is not None and settled_to_payee < finalized.spent:
+        # covers it: report what was lost rather than a clean close. Without a stored record,
+        # compare against the spend this close reserved.
+        spent = finalized.spent if finalized is not None else channel.spent
+        if settled_to_payee < spent:
             return "unrecovered", tx_hash
         return "closed", tx_hash
     except Exception as error:

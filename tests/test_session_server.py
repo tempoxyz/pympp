@@ -1119,6 +1119,21 @@ class TestSettle:
         done = await life.channel()
         assert done.settled_on_chain == 450 and done.scheduled_settlement_lease is None
 
+    async def test_scheduled_settlement_returns_its_hash_when_the_follow_up_read_fails(
+        self, life: Lifecycle, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await self._ready(life, settled=None)
+
+        async def unreadable(channel_id: str) -> ChannelState | None:
+            raise RuntimeError("down")
+
+        async def settled(*args: Any, **kwargs: Any) -> str:
+            monkeypatch.setattr(life.store, "get_channel", unreadable)
+            return "0x01"
+
+        monkeypatch.setattr(settlement, "settle", settled)
+        assert await scheduled(life, await life.channel()) == "0x01"
+
     async def test_scheduled_settlement_needs_an_account(self, life: Lifecycle) -> None:
         await self._ready(life, settled=None)
         with pytest.raises(ValueError, match="no account available"):
@@ -2706,7 +2721,7 @@ async def test_exhausted_sponsorship_keeps_fee_payer_and_retries_open_self_paid(
     assert (await self_paid.channel()).spent == 100
 
 
-async def test_sponsored_challenge_requires_compare_and_set_store() -> None:
+async def test_session_requires_a_compare_and_set_store() -> None:
     class PlainStore:
         def __init__(self) -> None:
             self.values: dict[str, Any] = {}
@@ -2726,22 +2741,17 @@ async def test_sponsored_challenge_requires_compare_and_set_store() -> None:
             self.values[key] = value
             return True
 
-    life = await Lifecycle().build(fee_payer=True)
-    method = tempo_server.session(
-        account=PAYEE,
-        currency=CURRENCY,
-        rpc_url=RPC,
-        http_client=life.rpc.client,
-        store=PlainStore(),
-        chain_id=CHAIN_ID,
-    )
-    server = Mpp(methods=[method], realm="api.test", secret_key="secret")
-    # Without sponsorship the plain store serves challenges.
-    assert isinstance(
-        await server.session(amount="0.0001", unit_type="request")(Request("GET", URL)),
-        PaymentRequired,
-    )
-    # A route's own fee payer can't reserve sponsorship against it, so it fails at challenge.
-    handler = server.session(amount="0.0001", unit_type="request", fee_payer=SPONSOR)
-    with pytest.raises(TypeError, match="compare-and-set sponsorship store"):
-        await handler(Request("GET", URL))
+    life = await Lifecycle().build()
+    options: dict[str, Any] = {
+        "account": PAYEE,
+        "currency": CURRENCY,
+        "rpc_url": RPC,
+        "http_client": life.rpc.client,
+        "chain_id": CHAIN_ID,
+    }
+    # Charges need atomic updates, so the store is refused before any open is broadcast.
+    with pytest.raises(TypeError, match="requires a compare-and-set store"):
+        tempo_server.session(store=PlainStore(), **options)
+    method = tempo_server.session(**options)
+    with pytest.raises(TypeError, match="requires a compare-and-set store"):
+        Mpp(methods=[method], store=PlainStore(), realm="api.test", secret_key="secret")
