@@ -25,6 +25,7 @@ from mpp.errors import (
     VerificationFailedError,
 )
 from mpp.methods.tempo._proof import PROOF_CLAIM_PREFIX
+from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._proof import parse_pkh_source, verify_proof
 from mpp.methods.tempo.session._protocol import ESCROW_ADDRESS
 from mpp.methods.tempo.session._snapshot import (
@@ -42,6 +43,8 @@ from mpp.methods.tempo.session.server._request_state import (
 from mpp.server.http import Response
 
 if TYPE_CHECKING:
+    import httpx
+
     from mpp import Challenge, ChallengeEcho, Credential
     from mpp.server.method import PreflightContext
     from mpp.store import Store
@@ -107,8 +110,14 @@ async def _verify_proof_credential(
     realm: str,
     secret_key: str | Sequence[str],
     store: Store,
+    rpc_url: str | None,
+    http_client: httpx.AsyncClient | None = None,
 ) -> None:
-    """Authenticate a zero-amount charge proof answering this route's bootstrap challenge."""
+    """Authenticate a zero-amount charge proof answering this route's bootstrap challenge.
+
+    A proof is signed by the source's root key, which an account that registered a config
+    (a nonzero config commitment) has retired, so the source's commitment must be zero.
+    """
     from mpp.server.verify import (
         _authenticate_echo,  # pyright: ignore[reportPrivateUsage]
     )
@@ -138,6 +147,11 @@ async def _verify_proof_credential(
         signature, account=source[0], chain_id=source[1], challenge_id=echo.id, realm=echo.realm
     ):
         raise VerificationFailedError("Proof signature does not match source")
+    if rpc_url is None:
+        raise VerificationFailedError("Proof credential source cannot be checked")
+    commitment = await chain.get_config_commitment(rpc_url, source[0], client=http_client)
+    if int(commitment, 16) != 0:
+        raise VerificationFailedError("Proof signature does not match source")
     assert echo.expires is not None
     if not await _claim_proof(store, echo.id, echo.expires):
         raise CredentialReplayedError("Proof credential has already been used")
@@ -151,11 +165,14 @@ async def handle_bootstrap_preflight(
     resolve_channel_id: ResolveSessionChannelId | None,
     store: Any,
     proof_store: Store,
+    rpc_url: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
 ) -> Response | None:
     """Answer a session route's ``HEAD`` bootstrap, or None to continue the payment flow.
 
     ``chain_id`` is the challenge chain when the route sets none; ``store`` is the channel store
-    and ``proof_store`` records used proofs so each is accepted once.
+    and ``proof_store`` records used proofs so each is accepted once. ``rpc_url`` reads the
+    proof source's config commitment; without it, proofs are rejected.
     """
     from mpp.server.verify import _create_challenge  # pyright: ignore[reportPrivateUsage]
 
@@ -195,6 +212,8 @@ async def handle_bootstrap_preflight(
             realm=context.realm,
             secret_key=context.secret_keys or context.secret_key,
             store=proof_store,
+            rpc_url=rpc_url,
+            http_client=http_client,
         )
     except PaymentError as error:
         return _respond_challenge(challenge, error)

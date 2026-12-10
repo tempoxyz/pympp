@@ -37,7 +37,13 @@ from mpp.errors import (
 from mpp.methods.tempo import _fee_payer, _machine_token, _sponsored_admission
 from mpp.methods.tempo import sponsor_budget as _sponsor_budget
 from mpp.methods.tempo._defaults import fee_tokens_for_chain, rpc_url_for_chain
-from mpp.methods.tempo._rpc import RpcError, _rpc_call, _tip20_balance
+from mpp.methods.tempo._rpc import (
+    RpcError,
+    _post,
+    _raise_for_status,
+    _rpc_call,
+    _tip20_balance,
+)
 from mpp.methods.tempo.fee_payer_policy import MIN_REMAINING_VALIDITY_SECONDS, get_policy
 from mpp.methods.tempo.remote_fee_payer import RemoteFeePayer
 from mpp.methods.tempo.schemas import (
@@ -1731,7 +1737,9 @@ class ChargeIntent:
 
         As mppx, the proof must be signed by the source account itself, or by an
         access key the source account has authorized, not revoked and not expired
-        (bare or wrapped in a Keychain envelope naming the source).
+        (bare or wrapped in a Keychain envelope naming the source). The source
+        account's own key counts only while it has no config commitment: an account
+        that registered a TIP-1107 config has retired its root key.
         """
         from eth_utils.address import is_address
 
@@ -1752,12 +1760,48 @@ class ChargeIntent:
         signer = recover_proof_signer(payload.signature, account=source.address, digest=digest)
         payer = source.address.lower()
         if signer is not None and not signer.keychain and signer.address.lower() == payer:
+            if not await self._has_no_config_commitment(source.address, chain_id):
+                raise VerificationError("Proof signature does not match source.")
             return payer
         if signer is None or not await self._is_active_access_key(
             source.address, signer.address, chain_id
         ):
             raise VerificationError("Proof signature does not match source.")
         return payer
+
+    async def _has_no_config_commitment(self, account: str, chain_id: int) -> bool:
+        """Whether ``account`` has no TIP-1107 config commitment, so its root key is active.
+
+        A chain without the configurable account precompile answers no data: no commitment.
+        A failed read is never taken to be zero: it raises
+        :class:`~mpp.errors.InternalPaymentError`, so a valid proof is not reported as a
+        bad signature while the RPC is down.
+        """
+        from mpp.methods.tempo.session._configurable import (
+            CONFIGURABLE_ACCOUNT_ADDRESS,
+            encode_get_config_commitment,
+        )
+
+        await self._assert_rpc_chain_id(chain_id)
+        try:
+            result = await _rpc_call(
+                self._get_rpc_url(),
+                "eth_call",
+                [
+                    {
+                        "to": CONFIGURABLE_ACCOUNT_ADDRESS,
+                        "data": encode_get_config_commitment(account),
+                    },
+                    "latest",
+                ],
+                client=await self._get_client(),
+            )
+            raw = bytes.fromhex(_strip_0x(str(result)))
+        except Exception as error:
+            raise InternalPaymentError() from error
+        if not raw:
+            return True
+        return len(raw) == 32 and int.from_bytes(raw, "big") == 0
 
     async def _is_active_access_key(self, account: str, access_key: str, chain_id: int) -> bool:
         """Whether ``access_key`` is an unrevoked, unexpired access key of ``account``."""
@@ -2939,18 +2983,19 @@ class ChargeIntent:
             outcome_unknown = True
             try:
                 response = await asyncio.wait_for(
-                    client.post(
+                    _post(
                         rpc_url,
-                        json={
+                        {
                             "jsonrpc": "2.0",
                             "method": "eth_sendRawTransactionSync",
                             "params": [raw_tx, send_timeout_ms],
                             "id": 1,
                         },
+                        client,
                     ),
                     send_timeout,
                 )
-                response.raise_for_status()
+                _raise_for_status(response)
                 result = response.json()
             except Exception as error:
                 send_error = error
@@ -3430,9 +3475,9 @@ class ChargeIntent:
 
         try:
             headers = await remote.resolve_headers()
-            response = await client.post(
+            response = await _post(
                 remote.url,
-                json={
+                {
                     "jsonrpc": "2.0",
                     "method": "eth_fillTransaction",
                     "params": [
@@ -3440,9 +3485,10 @@ class ChargeIntent:
                     ],
                     "id": 1,
                 },
+                client,
                 headers=headers,
             )
-            response.raise_for_status()
+            _raise_for_status(response)
             reply = response.json()
         except Exception as err:
             raise InternalPaymentError() from err
@@ -3500,16 +3546,17 @@ class ChargeIntent:
             request = entry() if callable(entry) else entry
             unpadded = isinstance(request, _UnpaddedSponsoredSimulation)
             try:
-                response = await client.post(
+                response = await _post(
                     rpc_url,
-                    json={
+                    {
                         "jsonrpc": "2.0",
                         "method": "eth_call",
                         "params": [request, "latest"],
                         "id": 1,
                     },
+                    client,
                 )
-                response.raise_for_status()
+                _raise_for_status(response)
                 result = response.json()
             except Exception as err:
                 raise InternalPaymentError() from err

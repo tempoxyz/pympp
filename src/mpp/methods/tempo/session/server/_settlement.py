@@ -183,6 +183,10 @@ async def charge_session_channel(
         InsufficientBalanceError: The accepted vouchers do not cover ``amount``.
         IdempotencyKeyConflictError: ``idempotency_key`` was recorded with another amount.
     """
+    # A store that only serializes writes within this process lets concurrent charges in other
+    # processes overwrite each other's spend.
+    if getattr(store, "atomic", True) is False:
+        raise RuntimeError("session charges require an atomic store")
     assert_idempotency_options(idempotency_key=idempotency_key, retention=retention)
     try:
         result = await deduct_from_channel(
@@ -644,4 +648,34 @@ async def maybe_settle_scheduled(
         )
     except Exception:
         await release()
+    # A close request stops new charges, so none would trigger another settlement: settle the
+    # charges this one could not include (a close found them due while its lease was held) now.
+    try:
+        latest = await store.get_channel(channel.channel_id)
+    except Exception:
+        latest = None
+    if (
+        latest is not None
+        and not latest.finalized
+        and latest.close_requested_at != 0
+        and latest.settled_on_chain > channel.settled_on_chain
+        and is_settlement_due(latest, schedule)
+    ):
+        follow_up: str | None = None
+        with contextlib.suppress(Exception):
+            follow_up = await maybe_settle_scheduled(
+                channel=latest,
+                schedule=schedule,
+                store=store,
+                account=account,
+                rpc_url=rpc_url,
+                http_client=http_client,
+                fee_payer=fee_payer,
+                fee_payer_policy=fee_payer_policy,
+                fee_token=fee_token,
+                on_session_settlement=on_session_settlement,
+                on_session_settlement_failure=on_session_settlement_failure,
+                lease_ms=lease_ms,
+            )
+        return follow_up or tx_hash
     return tx_hash
