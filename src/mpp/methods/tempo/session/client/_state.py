@@ -703,9 +703,15 @@ async def _verified_snapshot(
 
     The voucher is checked against ``descriptor``, the recovered channel's validated descriptor,
     not the descriptor the snapshot names, so only the channel's own voucher signer counts. A
-    snapshot whose voucher is missing, invalid or cannot be checked (for example on an RPC error)
-    cannot raise recovered authorization.
+    snapshot whose voucher is missing, invalid or rejected by the chain (including an RPC error
+    response) cannot raise recovered authorization.
+
+    Raises:
+        httpx.HTTPError: The RPC could not be reached, so nothing is signed or cached and a retry
+            can verify the voucher.
     """
+    import httpx
+
     from mpp.methods.tempo.session._snapshot import SessionSnapshot as FullSnapshot
     from mpp.methods.tempo.session._snapshot import verify_snapshot_voucher
 
@@ -729,6 +735,8 @@ async def _verified_snapshot(
             rpc_url=resolved.rpc_url,
             client=client,
         )
+    except httpx.HTTPError:
+        raise
     except Exception:
         return None
     return snapshot

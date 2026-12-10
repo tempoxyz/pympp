@@ -31,6 +31,7 @@ from mpp.errors import PaymentOutcomeUnknownError
 from mpp.events import CREDENTIAL_CREATED
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import client as tempo_client
+from mpp.methods.tempo._rpc import RpcError
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._channel import compute_channel_id
 from mpp.methods.tempo.session._protocol import (
@@ -854,20 +855,42 @@ class TestRecover:
         assert voucher["action"] == "voucher"
         assert voucher["cumulativeAmount"] == "200"
 
-    async def test_snapshot_voucher_check_failure_falls_back_to_settled(
+    async def test_snapshot_voucher_rejected_by_rpc_falls_back_to_settled(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         on_chain(monkeypatch, settled=100, deposit=1000)
 
-        async def unreachable(*_: Any, **__: Any) -> str:
-            raise RuntimeError("eth_call returned no data")
+        async def rejected(*_: Any, **__: Any) -> str:
+            raise RpcError({"error": {"code": 3, "message": "execution reverted"}})
 
-        monkeypatch.setattr(chain, "get_config_commitment", unreachable)
+        monkeypatch.setattr(chain, "get_config_commitment", rejected)
         previous = entry_for(cumulative=300)
         wire = snapshot_wire(previous, accepted=300, required=300, spent=250, signer=ACCOUNT)
         voucher = await pay(SessionMethod(account=ACCOUNT), make_challenge(sessionSnapshot=wire))
         assert voucher["action"] == "voucher"
         assert voucher["cumulativeAmount"] == "200"
+
+    async def test_snapshot_voucher_check_unreachable_rpc_signs_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch, settled=100, deposit=1000)
+
+        async def unreachable(*_: Any, **__: Any) -> str:
+            raise httpx.ConnectError("connection refused")
+
+        monkeypatch.setattr(chain, "get_config_commitment", unreachable)
+        previous = entry_for(cumulative=500)
+        wire = snapshot_wire(previous, accepted=500, required=600, spent=500, signer=ACCOUNT)
+        updates: list[ChannelEntry] = []
+        method = SessionMethod(account=ACCOUNT, on_channel_update=updates.append)
+        with pytest.raises(httpx.ConnectError):
+            await pay(method, make_challenge(sessionSnapshot=wire))
+        # Nothing was cached, so a retry once the RPC is back recovers from the signed voucher.
+        assert updates == []
+        on_chain(monkeypatch, settled=100, deposit=1000)
+        assert (await pay(method, make_challenge(sessionSnapshot=wire)))[
+            "cumulativeAmount"
+        ] == "600"
 
     async def test_snapshot_for_another_payer_opens_new_channel(
         self, monkeypatch: pytest.MonkeyPatch, fake_chain: Calls
