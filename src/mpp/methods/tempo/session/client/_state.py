@@ -294,15 +294,17 @@ async def resolve_confirmed_deposit(
     *,
     channel: ChannelEntry,
     reported: int,
+    required: int,
     rpc_url: str,
     client: httpx.AsyncClient | None = None,
 ) -> int:
     """The deposit to plan a voucher or top-up against (mppx ``resolveConfirmedDeposit``).
 
     The local deposit, raised to a higher deposit the server reports only as far as the
-    channel's on-chain state confirms it.
+    channel's on-chain state confirms it. The chain is read only when the local deposit cannot
+    fund ``required``.
     """
-    if reported <= channel.deposit:
+    if reported <= channel.deposit or required <= channel.deposit:
         return channel.deposit
     state = await chain.get_channel_state(
         rpc_url, channel.channel_id, escrow=channel.escrow, client=client
@@ -507,15 +509,18 @@ def resolve_recovered_cumulative(
     request_amount: int,
     settled: int,
     snapshot: SessionSnapshot | None = None,
+    min_voucher_delta: int = 0,
 ) -> int:
     """A voucher boundary that covers the resumed request.
 
     ``snapshot`` must already carry a verified signed voucher for ``accepted_cumulative``. The
-    result never exceeds the higher of that voucher and ``settled`` plus the request amount,
-    since ``required_cumulative`` and ``spent`` are not signed.
+    result never exceeds the higher of that voucher and ``settled``, plus the larger of the
+    request amount and the server's minimum voucher advance (``min_voucher_delta``), since
+    ``required_cumulative`` and ``spent`` are not signed.
     """
     if snapshot is not None:
-        ceiling = max(snapshot.accepted_cumulative, settled) + request_amount
+        advance = max(request_amount, min_voucher_delta)
+        ceiling = max(snapshot.accepted_cumulative, settled) + advance
         proposed = max(
             snapshot.accepted_cumulative,
             snapshot.required_cumulative,
@@ -691,6 +696,13 @@ async def _unsponsored_fee_headroom(
     return max(1, -(-cost // ATTODOLLARS_PER_MICRODOLLAR))
 
 
+def _read_min_voucher_delta(challenge: Challenge) -> int:
+    """The challenge's raw ``minVoucherDelta``, or 0 when absent or malformed."""
+    details = challenge.request.get("methodDetails")
+    value = details.get("minVoucherDelta") if is_dict(details) else None
+    return int(value) if isinstance(value, str) and value.isascii() and value.isdigit() else 0
+
+
 async def _verified_snapshot(
     resolved: ChallengeContext,
     channel_id: str,
@@ -822,6 +834,7 @@ async def execute_credential_plan(
             snapshot=await _verified_snapshot(
                 resolved, channel_id, descriptor, state, client=client
             ),
+            min_voucher_delta=_read_min_voucher_delta(resolved.challenge),
         )
         if cumulative > state.deposit:
             raise ValueError("recovered voucher amount exceeds on-chain channel deposit")

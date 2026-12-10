@@ -703,6 +703,9 @@ class TestContextAmounts:
         # Unsigned amounts cannot lift it past the accepted voucher plus the request.
         inflated = replace(snapshot, required_cumulative=900, spent=300)
         assert recovered(empty, 0, snapshot=inflated) == 400
+        # ...unless the server's minimum voucher advance is larger than the request.
+        assert recovered(empty, 0, snapshot=inflated, min_voucher_delta=150) == 450
+        assert recovered(empty, 0, snapshot=inflated, min_voucher_delta=50) == 400
         assert recovered(SessionContext(cumulative_amount_raw="40"), 10) == 140
         assert recovered(empty, 10) == 110
 
@@ -836,6 +839,16 @@ class TestRecover:
         wire = snapshot_wire(previous, accepted=300, required=900, spent=300, signer=ACCOUNT)
         voucher = await pay(SessionMethod(account=ACCOUNT), make_challenge(sessionSnapshot=wire))
         assert voucher["cumulativeAmount"] == "400"
+
+    async def test_signed_snapshot_recovery_advances_by_min_voucher_delta(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch, settled=0, deposit=1000)
+        previous = entry_for(cumulative=300)
+        wire = snapshot_wire(previous, accepted=300, required=450, spent=300, signer=ACCOUNT)
+        challenge = make_challenge(sessionSnapshot=wire, minVoucherDelta="150")
+        voucher = await pay(SessionMethod(account=ACCOUNT), challenge)
+        assert voucher["cumulativeAmount"] == "450"
 
     async def test_snapshot_voucher_from_another_signer_does_not_raise_recovery(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1320,19 +1333,33 @@ class TestSessionMethod:
         method = SessionMethod(account=ACCOUNT, on_channel_update=updates.append, origin=ORIGIN)
         await pay(method)
         channel = updates[-1]
-        on_chain(monkeypatch, deposit=5000)
+        reads = on_chain(monkeypatch, deposit=5000)
 
-        def challenge(required: int) -> Challenge:
-            wire = snapshot_wire(channel, required=required, deposit=5000)
+        def challenge(required: int, deposit: int = 5000) -> Challenge:
+            wire = snapshot_wire(channel, required=required, deposit=deposit)
             return make_challenge(sessionSnapshot=wire)
 
-        # Without a request to top up through, the larger server deposit still covers it.
-        assert (await pay(method, challenge(200)))["cumulativeAmount"] == "200"
+        # Without a request to top up through, an unconfirmed server deposit does not fund the
+        # voucher, and nothing is signed or stored.
+        with pytest.raises(ValueError, match="no request is available"):
+            await pay(method, challenge(200))
+        assert updates[-1] == channel
         log: list[httpx.Request] = []
-        await pay(method, challenge(300), **top_up_via(log))
+        assert (await pay(method, challenge(200), **top_up_via(log)))["cumulativeAmount"] == "200"
         assert log == []  # no top-up POST: the confirmed deposit covers the voucher
         assert updates[-1].deposit == 5000
         assert fake_chain["top_up"] == []
+
+        # Once the local deposit funds the voucher, a higher reported deposit is not read from
+        # chain, so an RPC failure cannot stop the payment.
+        async def unreachable(*_: Any, **__: Any) -> chain.ChannelState:
+            raise httpx.ConnectError("connection refused")
+
+        monkeypatch.setattr(chain, "get_channel_state", unreachable)
+        reads.clear()
+        voucher = await pay(method, challenge(300, deposit=9000), **top_up_via(log))
+        assert voucher["cumulativeAmount"] == "300"
+        assert reads == [] and log == []
 
     async def test_snapshot_deposit_the_chain_does_not_confirm_is_not_adopted(
         self, monkeypatch: pytest.MonkeyPatch, fake_chain: Calls
@@ -1354,11 +1381,14 @@ class TestSessionMethod:
         channel = entry_for(deposit=100)
         reads = on_chain(monkeypatch, deposit=300)
         confirm = _state.resolve_confirmed_deposit
-        assert await confirm(channel=channel, reported=100, rpc_url="http://rpc") == 100
+        rpc = "http://rpc"
+        assert await confirm(channel=channel, reported=100, required=200, rpc_url=rpc) == 100
         assert reads == []  # no chain read when the server reports no more
-        assert await confirm(channel=channel, reported=500, rpc_url="http://rpc") == 300
+        assert await confirm(channel=channel, reported=500, required=100, rpc_url=rpc) == 100
+        assert reads == []  # no chain read when the local deposit funds the voucher
+        assert await confirm(channel=channel, reported=500, required=200, rpc_url=rpc) == 300
         on_chain(monkeypatch, deposit=50)
-        assert await confirm(channel=channel, reported=500, rpc_url="http://rpc") == 100
+        assert await confirm(channel=channel, reported=500, required=200, rpc_url=rpc) == 100
 
     def test_automatic_top_up_checks_max_deposit_when_deposit_covers_it(self) -> None:
         with pytest.raises(ValueError, match="exceeds local maxDeposit"):

@@ -601,24 +601,24 @@ class SessionMethod:
         if snapshot is not None and snapshot.channel_id.lower() != channel.channel_id.lower():
             snapshot = None
         # Plan from local state: the snapshot's ``required_cumulative`` is not a signed voucher, and
-        # a higher deposit it reports is confirmed on chain before it is used.
+        # a higher deposit it reports is confirmed on chain only when the local deposit cannot fund
+        # the next voucher.
         required = channel.cumulative_amount + resolved.amount
-        deposit = snapshot.deposit if snapshot else channel.deposit
-        if required <= channel.deposit and deposit <= channel.deposit:
+        if required <= channel.deposit:
             return
+        deposit = snapshot.deposit if snapshot else channel.deposit
         if not can_sign_descriptor(self.account, channel.descriptor, self.voucher_signer):
             return
-        if required > deposit:
-            assert_voucher_within_local_limit(required, self.max_deposit)
+        assert_voucher_within_local_limit(required, self.max_deposit)
         request = params.request
         fetch = params.fetch
         if not isinstance(request, httpx.Request) or fetch is None:
-            if required > deposit:
-                raise ValueError(
-                    "Session deposit cannot cover the next voucher and no request is available "
-                    "to top it up."
-                )
-            return
+            # Without a request there is no top-up, and an unconfirmed reported deposit does not
+            # fund the voucher.
+            raise ValueError(
+                "Session deposit cannot cover the next voucher and no request is available "
+                "to top it up."
+            )
         authorization = request.headers.get(AUTHORIZATION_HEADER)
         send: Send = fetch
         await self.top_up_channel_if_needed(
@@ -660,10 +660,14 @@ class SessionMethod:
                     "another top-up."
                 )
             known = channel.deposit
-            if deposit > channel.deposit:
+            if deposit > channel.deposit and required_cumulative > channel.deposit:
                 rpc_url, _ = await self._resolve_rpc(channel.chain_id)
                 known = await resolve_confirmed_deposit(
-                    channel=channel, reported=deposit, rpc_url=rpc_url, client=self.http_client
+                    channel=channel,
+                    reported=deposit,
+                    required=required_cumulative,
+                    rpc_url=rpc_url,
+                    client=self.http_client,
                 )
             suggested = challenge.request.get("suggestedDeposit")
             additional = resolve_automatic_top_up(
