@@ -374,6 +374,60 @@ async def test_transport_raises_a_limit_refusal_a_method_raises(
     assert [call.args[0].id for call in paid.await_args_list] == ["zone"]
 
 
+async def test_transport_raises_a_limit_refusal_a_fee_quote_raises() -> None:
+    # A quote's own refusal is reported when the offer is paid, not taken for max_payment's.
+    method, paid, _ = fee_client({"zone": PaymentLimitExceededError("amount")})
+    server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    with pytest.raises(PaymentLimitExceededError):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    paid.assert_not_awaited()
+
+
+async def test_transport_tries_the_next_offer_when_a_payment_it_joined_is_refused() -> None:
+    # Two requests pay the same Challenge through one signing, started by the first: its fee
+    # rose over the first's max_payment, so the one that joined tries its next offer too.
+    method, paid, _ = fee_client({})
+    signing: list[asyncio.Task[None]] = []
+    joined = asyncio.Event()
+
+    async def create(challenge: Challenge) -> None:
+        if challenge.id != "zone":
+            return
+        if not signing:
+
+            async def sign() -> None:
+                await joined.wait()
+                await raise_zone_fee(challenge)
+
+            signing.append(asyncio.create_task(sign()))
+        else:
+            joined.set()
+        await signing[0]
+
+    paid.side_effect = create
+    first = PaymentTransport(
+        methods=[method], inner=Server(offer(challenge(id="zone"))), max_payment=LIMIT
+    )
+    second = PaymentTransport(
+        methods=[method],
+        inner=Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200)),
+        max_payment=LIMIT,
+    )
+    refused, response = await asyncio.wait_for(
+        asyncio.gather(
+            first.handle_async_request(httpx.Request("GET", "https://example.com")),
+            second.handle_async_request(httpx.Request("GET", "https://example.com")),
+            return_exceptions=True,
+        ),
+        5,
+    )
+    assert isinstance(refused, PaymentLimitExceededError)
+    assert isinstance(response, httpx.Response)
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["zone", "zone", "direct"]
+
+
 async def test_transport_reports_a_fee_quote_that_fails() -> None:
     method, paid, quoted = fee_client({"zone": RuntimeError("fee unavailable")})
     server = Server(offer(challenge(id="zone"), challenge(id="direct")))

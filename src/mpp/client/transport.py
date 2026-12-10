@@ -632,9 +632,6 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         # Offers of this 402 refused when paid, because the fee their method quoted then took
         # them over max_payment: the 402 is answered again with the next offer.
         fee_refused: list[tuple[ClientMethod, Challenge, PaymentLimitExceededError]] = []
-        # Refusals raised by this transport's own fee checks, which alone move to the next
-        # offer: one a method raises for its own reasons is reported as raised.
-        fee_errors: list[PaymentLimitExceededError] = []
 
         try:
             retry = 0
@@ -807,6 +804,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                 break
                             try:
                                 offer_fee = await offer_quote(first.challenge, request)
+                            except Exception:
+                                # Quoted again, and its failure reported, when it is paid.
+                                break
+                            try:
                                 base = spend.limit(
                                     first.challenge,
                                     max_payment=self._max_payment,
@@ -818,9 +819,6 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                 refusal = refusal or error
                                 del allowed[0]
                                 continue
-                            except Exception:
-                                # Quoted again, and its failure reported, when it is paid.
-                                break
                             quoted = (first.challenge, offer_fee)
                             break
                     if refusal is not None and not allowed:
@@ -982,7 +980,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                     )
                                 amount_only = needed
                                 needed = _check_fee(
-                                    amount_only, counted_fee, self._max_payment, fee_errors
+                                    challenge, amount_only, counted_fee, self._max_payment
                                 )
 
                                 async def check_fee(
@@ -994,7 +992,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                     # method pays, such as for a Zone withdrawal made afresh.
                                     nonlocal authorizing
                                     larger = _check_fee(
-                                        amount_only, fee, self._max_payment, fee_errors
+                                        challenge, amount_only, fee, self._max_payment
                                     )
                                     if self._authorize is not None:
                                         authorizing = True
@@ -1085,12 +1083,16 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         credential_header = challenge.credential_header
                         credential_value = credential.to_authorization()
                 except Exception as error:
-                    if isinstance(error, PaymentLimitExceededError) and any(
-                        error is refused for refused in fee_errors
+                    if (
+                        isinstance(error, _FeeRefusedError)
+                        and error.challenge_id == challenge.id
+                        and self._max_payment is not None
                     ):
                         # Every offer max_payment allows by amount was kept, so this is the
-                        # fee the method quoted when paid: the next offer is tried, as when
-                        # the fee is quoted while offers are selected.
+                        # fee the method quoted when paid (counted here, or by a request this
+                        # one joined paying the same Challenge): the next offer is tried, as
+                        # when the fee is quoted while offers are selected. A refusal a method
+                        # raises for its own reasons is reported as raised.
                         fee_refused.append((matched_method, challenge, error))
                         continue
                     await self._events.emit(
@@ -1265,19 +1267,29 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         await self._inner.aclose()
 
 
+class _FeeRefusedError(PaymentLimitExceededError):
+    """``max_payment`` refused the fee a method pays on top of a Challenge's amount, before
+    anything was sent: raised by a transport's own fee check, so it is told from a refusal a
+    method raises for its own reasons."""
+
+    challenge_id: str = ""
+    """ID of the Challenge whose payment was refused."""
+
+
 def _check_fee(
+    challenge: Challenge,
     needed: spend.Requirement,
     fee: int,
     max_payment: Sequence[AssetLimit] | None,
-    refusals: list[PaymentLimitExceededError],
 ) -> spend.Requirement:
-    """Count ``fee`` on top of ``needed`` under ``max_payment``, keeping a refusal in
-    ``refusals`` so the transport tells it from one a method raises."""
+    """Count ``fee`` on top of ``needed`` under ``max_payment``, raising
+    :class:`_FeeRefusedError` when it doesn't allow both."""
     try:
         return spend.with_fee(needed, fee, max_payment=max_payment)
     except PaymentLimitExceededError as error:
-        refusals.append(error)
-        raise
+        refused = _FeeRefusedError(error.reason, limit=error.limit)
+        refused.challenge_id = challenge.id
+        raise refused from None
 
 
 def _discarded_body(response: httpx.Response) -> httpx.Response:
