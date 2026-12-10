@@ -89,7 +89,9 @@ class ClientMethod:
             ``amount``, in atomic units of its currency (such as a Zone withdrawal fee), given
             the challenge and the request that received it. The client's spending options
             count it with the amount, and the method must then pay no more than it (mppx
-            ``fee`` spending hook).
+            ``fee`` spending hook). It is called while an offer is selected, so an offer whose
+            fee takes it over ``max_payment`` is skipped for the next one. A credential that
+            only resumes a payment already made quotes 0.
     """
 
     method: MethodDefinition[Any, Any]

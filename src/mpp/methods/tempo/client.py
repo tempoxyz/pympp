@@ -1563,10 +1563,14 @@ class TempoMethod:
             expected_chain_id = self.chain_id
         try:
             zone_id = await self._zone_payment(challenge, expected_chain_id, origin)
+            if zone_id is None:
+                return 0
+            # Paying it resumes a withdrawal already sent, whose fee is already paid: it
+            # spends nothing new, so a fee risen since (or a failed quote) never blocks it.
+            if self._find_zone_withdrawal(challenge, zone_id, origin=origin) is not None:
+                return 0
         except ZoneSettlementPendingError:
             # Paying it resumes a withdrawal already sent, which raises the same.
-            return 0
-        if zone_id is None:
             return 0
         return await self._zone_withdrawal_fee()
 
@@ -2420,7 +2424,7 @@ class TempoMethod:
             raise ValueError("Tempo charge amount plus Zone withdrawal fee exceeds max_amount.")
         # The client's spending options counted the fee quoted before signing: one that
         # rose since is refused, nothing sent, so the payment can be checked again.
-        limit = fee_limit()
+        limit = fee_limit(challenge)
         if limit is not None and fee > limit.fee:
             raise PaymentLimitExceededError("amount", limit=limit.option)
         approve = "0x" + APPROVE_SELECTOR + _abi_words(_zones.ZONE_OUTBOX, amount + fee)

@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added `spending_fee` method to `TempoMethod` and optional `spending_fee` field to `ClientMethod`, allowing payment methods to quote fees paid on top of a challenge's amount (such as Zone withdrawal fees). The client's spending options (`max_payment` and `authorize`) now count this fee alongside the amount, and a withdrawal whose fee rises above the quoted value is refused before being sent.
+Added `spending_fee` to `TempoMethod` and an optional `spending_fee` field to `ClientMethod`, so the client's `max_payment` and `authorize` options count a fee paid on top of a challenge's amount (such as a Zone withdrawal fee), and an offer the fee takes over `max_payment` is skipped for the next one. A withdrawal whose fee rose above the counted one is refused before it is sent, and resuming a withdrawal already sent counts no new fee.

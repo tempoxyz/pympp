@@ -1249,6 +1249,50 @@ class TestClientZoneWithdrawalFee:
         # Nothing was sent, so the same Challenge can be paid once checked again.
         assert method._zone_withdrawals == {}  # pyright: ignore[reportPrivateUsage]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("later_fee", ["0x" + f"{6:064x}", RuntimeError("fee unavailable")])
+    async def test_resuming_a_sent_withdrawal_counts_no_new_fee(self, later_fee: Any) -> None:
+        calls: list[str] = []
+        fees: list[Any] = ["0x" + f"{5:064x}"]
+        zone = replace(
+            scripted_zone(
+                calls, eth_call=lambda: fees[-1], eth_sendRawTransactionSync=sent_receipt()
+            ),
+            settlement_timeout=0,
+        )
+        settled = False
+        method = payer_method(zone, stalling_l1(lambda: settled))
+        issued = await zone_challenge([3])
+        assert isinstance(
+            await error_of(method.create_credential(issued)), ZoneSettlementPendingError
+        )
+        # The fee rose, or can't be read: resuming the withdrawal already sent pays nothing
+        # new, so neither refuses it.
+        fees.append(later_fee)
+        settled = True
+        assert await method.spending_fee(issued) == 0
+        requests = await self.pay_with_limits(method, issued, max_payment=self.limit(1_000_005))
+        assert len(requests) == 2
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
+    async def test_a_fee_limit_holds_only_the_payment_it_was_set_for(self) -> None:
+        from mpp._spend_fee import limit_fee
+
+        calls: list[str] = []
+        method = payer_method(self.zone_with_fee(calls), settled_l1())
+        issued = await zone_challenge([3])
+        with limit_fee(issued, 4, "max_payment"):
+            with pytest.raises(PaymentLimitExceededError):
+                await method.create_credential(issued)
+        assert "eth_sendRawTransactionSync" not in calls
+        # Another payment's limit, such as the one whose event handler pays this one, doesn't.
+        other = await zone_challenge([3])
+        with limit_fee(other, 0, "max_payment"):
+            credential = await method.create_credential(issued)
+        assert credential.payload["type"] == "zone"
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
 
 class TestClientZoneValidBefore:
     def test_leaves_time_to_settle_and_present_the_credential(self) -> None:

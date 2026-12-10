@@ -518,7 +518,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 (:class:`~mpp.client.spend.AssetLimit`), checked for any payment method
                 before a credential is created (mppx ``maxPayment``). A payment in an asset no
                 limit names is refused, and so are intents other than ``charge``. A fee the
-                method pays on top of the amount (such as a Zone withdrawal fee) counts too.
+                method pays on top of the amount (such as a Zone withdrawal fee) counts too,
+                and an offer it takes over the limit is skipped for the next one.
             authorize: Approves each payment after ``max_payment`` and before its credential
                 is created, given a :class:`~mpp.client.spend.Plan` and
                 :class:`~mpp.client.spend.Context`; raise to refuse it (mppx ``authorize``).
@@ -741,6 +742,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         ),
                     )
                     raise error
+                # The fee the selected offer's method quoted while it was selected.
+                quoted: tuple[Challenge, int] | None = None
                 if self._max_payment is not None or self._authorize is not None:
                     # Offers max_payment refuses are skipped, as the realm check below does;
                     # it reads the request and expiry, never the description.
@@ -757,6 +760,38 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                             refusal = refusal or error
                             continue
                         allowed.append(candidate)
+                    if self._max_payment is not None:
+                        # A fee paid on top of the amount (a Zone withdrawal's) counts too: an
+                        # offer it takes over max_payment is skipped for the next one, which
+                        # is quoted only then.
+                        while allowed:
+                            first = allowed[0]
+                            offer_quote = first.method.spending_fee
+                            if offer_quote is None or (
+                                sent is not None
+                                and first.method is sent.method
+                                and same_challenge(first.challenge, sent.challenge)
+                            ):
+                                # No fee, or the credential already sent is resent.
+                                break
+                            try:
+                                offer_fee = await offer_quote(first.challenge, request)
+                                base = spend.limit(
+                                    first.challenge,
+                                    max_payment=self._max_payment,
+                                    authorize=self._authorize,
+                                )
+                                assert base is not None
+                                spend.with_fee(base, offer_fee, max_payment=self._max_payment)
+                            except PaymentLimitExceededError as error:
+                                refusal = refusal or error
+                                del allowed[0]
+                                continue
+                            except Exception:
+                                # Quoted again, and its failure reported, when it is paid.
+                                break
+                            quoted = (first.challenge, offer_fee)
+                            break
                     if refusal is not None and not allowed:
                         # After a paid retry, this 402 is the server's final answer.
                         if retry > 0:
@@ -775,6 +810,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         )
                         raise refusal
                     candidates = allowed
+                challenge: Challenge
+                matched_method: ClientMethod
                 challenge, matched_method = candidates[0].challenge, candidates[0].method
 
                 if self._require_https and not _https.is_secure_url(str(request.url)):
@@ -904,9 +941,12 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                 # A fee paid on top of the amount (a Zone withdrawal's) is
                                 # spent too, so the options check both (mppx).
                                 quote = matched_method.spending_fee
-                                counted_fee = (
-                                    0 if quote is None else await quote(challenge, request)
-                                )
+                                if quoted is not None and same_challenge(quoted[0], challenge):
+                                    counted_fee = quoted[1]
+                                else:
+                                    counted_fee = (
+                                        0 if quote is None else await quote(challenge, request)
+                                    )
                                 needed = spend.with_fee(
                                     needed, counted_fee, max_payment=self._max_payment
                                 )
@@ -961,7 +1001,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                     create, self._max_payment_retries
                                 )
                             else:
-                                with limit_fee(counted_fee, spend.option(self._max_payment)):
+                                with limit_fee(
+                                    challenge, counted_fee, spend.option(self._max_payment)
+                                ):
                                     credential = await resume_pending_settlement(
                                         create, self._max_payment_retries
                                     )

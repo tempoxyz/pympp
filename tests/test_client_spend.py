@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -256,6 +257,52 @@ async def test_transport_pays_the_first_offer_max_payment_allows() -> None:
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert response.status_code == 200
     assert [call.args[0].id for call in paid.await_args_list] == ["within"]
+
+
+def fee_client(fees: dict[str, int | Exception]) -> tuple[ClientMethod, AsyncMock, list[str]]:
+    """A client method that quotes each challenge's fee from fees, by challenge ID."""
+    method, paid = tempo_client()
+    quoted: list[str] = []
+
+    async def spending_fee(challenge: Challenge, request: Any) -> int:
+        quoted.append(challenge.id)
+        fee = fees.get(challenge.id, 0)
+        if isinstance(fee, Exception):
+            raise fee
+        return fee
+
+    return replace(method, spending_fee=spending_fee), paid, quoted
+
+
+async def test_transport_skips_an_offer_its_fee_takes_over_max_payment() -> None:
+    method, paid, quoted = fee_client({"zone": 5})
+    server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["direct"]
+    # Each offer is quoted once, and only until one fits.
+    assert quoted == ["zone", "direct"]
+
+
+async def test_transport_refuses_when_every_offer_fee_takes_it_over_max_payment() -> None:
+    method, paid, _ = fee_client({"zone": 5})
+    server = Server(offer(challenge(id="zone")))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    with pytest.raises(PaymentLimitExceededError) as refused:
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert refused.value.reason == "amount"
+    paid.assert_not_awaited()
+
+
+async def test_transport_reports_a_fee_quote_that_fails() -> None:
+    method, paid, quoted = fee_client({"zone": RuntimeError("fee unavailable")})
+    server = Server(offer(challenge(id="zone"), challenge(id="direct")))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    with pytest.raises(RuntimeError, match="fee unavailable"):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    paid.assert_not_awaited()
+    assert quoted == ["zone", "zone"]
 
 
 async def test_transport_refuses_when_no_offer_is_allowed() -> None:
