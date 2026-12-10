@@ -34,7 +34,16 @@ async def _rpc_call(
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as c:
             resp = await c.post(rpc_url, json=payload)
 
-    resp.raise_for_status()
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as error:
+        # httpx names the request URL in this message, and an RPC URL may hold
+        # an API key in its path or query.
+        raise httpx.HTTPStatusError(
+            f"RPC request failed with HTTP {error.response.status_code}",
+            request=error.request,
+            response=error.response,
+        ) from None
     result = resp.json()
     if "error" in result:
         raise RpcError(result)
