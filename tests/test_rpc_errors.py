@@ -19,6 +19,8 @@ async def test_http_error_leaves_out_the_rpc_url() -> None:
 
     assert str(raised.value) == "RPC request failed with HTTP 401"
     assert "secret" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
     assert raised.value.response.status_code == 401
     assert str(raised.value.request.url) == RPC_URL
 
@@ -37,3 +39,4 @@ async def test_http_error_raised_by_the_client_leaves_out_the_rpc_url() -> None:
 
     assert str(raised.value) == "RPC request failed with HTTP 503"
     assert raised.value.response.status_code == 503
+    assert raised.value.__context__ is None

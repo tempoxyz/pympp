@@ -36,7 +36,26 @@ def _raise_for_status(response: Any) -> None:
     try:
         response.raise_for_status()
     except httpx.HTTPStatusError as error:
-        raise _status_error(error) from None
+        status_error = _status_error(error)
+    else:
+        return
+    # Raised outside the handler, so the original error is not kept as its context.
+    raise status_error
+
+
+async def _post(rpc_url: str, payload: dict[str, Any], client: Any | None) -> Any:
+    """POST ``payload``; an HTTP status error the client raises leaves out the URL."""
+    import httpx
+
+    try:
+        if client is not None:
+            return await client.post(rpc_url, json=payload)
+        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as c:
+            return await c.post(rpc_url, json=payload)
+    except httpx.HTTPStatusError as error:
+        # A caller's client can raise this itself, for example from a response hook.
+        status_error = _status_error(error)
+    raise status_error
 
 
 async def _rpc_call(
@@ -47,20 +66,9 @@ async def _rpc_call(
     client: Any | None = None,
 ) -> Any:
     """Make a JSON-RPC call."""
-    import httpx
-
     payload = {"jsonrpc": "2.0", "method": method, "params": params, "id": 1}
 
-    try:
-        if client is not None:
-            resp = await client.post(rpc_url, json=payload)
-        else:
-            async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as c:
-                resp = await c.post(rpc_url, json=payload)
-    except httpx.HTTPStatusError as error:
-        # A caller's client can raise this itself, for example from a response hook.
-        raise _status_error(error) from None
-
+    resp = await _post(rpc_url, payload, client)
     _raise_for_status(resp)
     result = resp.json()
     if "error" in result:
