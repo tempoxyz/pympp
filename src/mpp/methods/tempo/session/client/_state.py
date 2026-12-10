@@ -509,18 +509,15 @@ def resolve_recovered_cumulative(
     request_amount: int,
     settled: int,
     snapshot: SessionSnapshot | None = None,
-    min_voucher_delta: int = 0,
 ) -> int:
     """A voucher boundary that covers the resumed request.
 
     ``snapshot`` must already carry a verified signed voucher for ``accepted_cumulative``. The
-    result never exceeds the higher of that voucher and ``settled``, plus the larger of the
-    request amount and the server's minimum voucher advance (``min_voucher_delta``), since
-    ``required_cumulative`` and ``spent`` are not signed.
+    result never exceeds the higher of that voucher and ``settled`` plus the request amount,
+    since ``required_cumulative`` and ``spent`` are not signed.
     """
     if snapshot is not None:
-        advance = max(request_amount, min_voucher_delta)
-        ceiling = max(snapshot.accepted_cumulative, settled) + advance
+        ceiling = max(snapshot.accepted_cumulative, settled) + request_amount
         proposed = max(
             snapshot.accepted_cumulative,
             snapshot.required_cumulative,
@@ -696,13 +693,6 @@ async def _unsponsored_fee_headroom(
     return max(1, -(-cost // ATTODOLLARS_PER_MICRODOLLAR))
 
 
-def _read_min_voucher_delta(challenge: Challenge) -> int:
-    """The challenge's raw ``minVoucherDelta``, or 0 when absent or malformed."""
-    details = challenge.request.get("methodDetails")
-    value = details.get("minVoucherDelta") if is_dict(details) else None
-    return int(value) if isinstance(value, str) and value.isascii() and value.isdigit() else 0
-
-
 async def _verified_snapshot(
     resolved: ChallengeContext,
     channel_id: str,
@@ -834,7 +824,6 @@ async def execute_credential_plan(
             snapshot=await _verified_snapshot(
                 resolved, channel_id, descriptor, state, client=client
             ),
-            min_voucher_delta=_read_min_voucher_delta(resolved.challenge),
         )
         if cumulative > state.deposit:
             raise ValueError("recovered voucher amount exceeds on-chain channel deposit")

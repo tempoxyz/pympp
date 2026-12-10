@@ -613,12 +613,10 @@ class SessionMethod:
         request = params.request
         fetch = params.fetch
         if not isinstance(request, httpx.Request) or fetch is None:
-            # Without a request there is no top-up, and an unconfirmed reported deposit does not
-            # fund the voucher.
-            raise ValueError(
-                "Session deposit cannot cover the next voucher and no request is available "
-                "to top it up."
-            )
+            # Without a request there is no top-up: the voucher signs only against a deposit
+            # the chain confirms, whatever the server reports.
+            await self._confirm_deposit_without_top_up(channel, required)
+            return
         authorization = request.headers.get(AUTHORIZATION_HEADER)
         send: Send = fetch
         await self.top_up_channel_if_needed(
@@ -633,6 +631,37 @@ class SessionMethod:
             if isinstance(params.context, SessionContext)
             else None,
         )
+
+    async def _confirm_deposit_without_top_up(self, channel: ChannelEntry, required: int) -> None:
+        """Adopt the channel's on-chain deposit when it funds ``required``, or raise."""
+
+        async def run() -> None:
+            current = await store_get(self.store, entry_key(channel))
+            latest = (
+                current
+                if current is not None and current.channel_id.lower() == channel.channel_id.lower()
+                else channel
+            )
+            if required <= latest.deposit:
+                return
+            rpc_url, _ = await self._resolve_rpc(latest.chain_id)
+            known = await resolve_confirmed_deposit(
+                channel=latest,
+                reported=required,
+                required=required,
+                rpc_url=rpc_url,
+                client=self.http_client,
+            )
+            if known < required:
+                raise ValueError(
+                    "Session deposit cannot cover the next voucher and no request is available "
+                    "to top it up."
+                )
+            updated = latest.copy(deposit=known)
+            await persist_channel(self.store, updated)
+            self._notify(updated)
+
+        await with_funding_lock(self.store, entry_key(channel), run)
 
     async def top_up_channel_if_needed(
         self,
