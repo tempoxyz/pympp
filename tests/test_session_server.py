@@ -473,17 +473,27 @@ class TestClose:
             if p[0]["data"] == encode_get_config_commitment(PAYER.address)
         ]
 
-    @pytest.mark.parametrize(
-        "commitment", ["0x" + "00" * 31 + "01", "0x1234"], ids=["set", "unreadable"]
-    )
-    async def test_a_payer_that_retired_its_root_key_cannot_authorize_the_close(
-        self, commitment: str
-    ) -> None:
+    async def test_a_payer_that_retired_its_root_key_cannot_authorize_the_close(self) -> None:
         # An account with a config commitment has retired the root key a payer close
-        # authorization is signed with; a commitment that can't be read rejects it too.
+        # authorization is signed with.
         life = await self.delegated()
-        life.rpc.commitments[PAYER.address.lower()] = commitment
+        life.rpc.commitments[PAYER.address.lower()] = "0x" + "00" * 31 + "01"
         with pytest.raises(InvalidSignatureError, match="close authorization"):
+            await verification.validate_credential_payload(
+                life.context(self.delegated_close(life, PAYER))
+            )
+        # The voucher signer's own close authorization is unaffected.
+        await verification.validate_credential_payload(
+            life.context(self.delegated_close(life, SPONSOR))
+        )
+
+    async def test_an_unreadable_payer_commitment_rejects_the_close_as_a_server_error(
+        self,
+    ) -> None:
+        # A failed read is not a bad signature: the payer can retry the same close.
+        life = await self.delegated()
+        life.rpc.commitments[PAYER.address.lower()] = "0x1234"
+        with pytest.raises(ValueError, match="getConfigCommitment"):
             await verification.validate_credential_payload(
                 life.context(self.delegated_close(life, PAYER))
             )

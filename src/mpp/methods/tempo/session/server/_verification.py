@@ -1184,7 +1184,8 @@ async def _close_authorized(
     The voucher signer follows the voucher rules (TIP-1166 signatures and the opening
     commitment). A payer distinct from the voucher signer signs with its root key, which
     counts only while the payer has no config commitment, as mppx does: an account that
-    registered a config has retired its root key. A failed read rejects the close.
+    registered a config has retired its root key. A failed read raises, as it does for
+    vouchers, so the close is rejected as a server error rather than a bad signature.
     """
     if verify_close_authorization(
         context.escrow,
@@ -1201,12 +1202,9 @@ async def _close_authorized(
         context.escrow, context.chain_id, authorization, [channel.payer]
     ):
         return False
-    try:
-        commitment = await chain.get_config_commitment(
-            context.rpc_url, channel.payer, client=context.http_client
-        )
-    except Exception:
-        return False
+    commitment = await chain.get_config_commitment(
+        context.rpc_url, channel.payer, client=context.http_client
+    )
     return is_zero_hash(commitment)
 
 
