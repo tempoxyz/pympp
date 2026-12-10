@@ -523,6 +523,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             authorize: Approves each payment after ``max_payment`` and before its credential
                 is created, given a :class:`~mpp.client.spend.Plan` and
                 :class:`~mpp.client.spend.Context`; raise to refuse it (mppx ``authorize``).
+                When the fee the method pays turns out larger than the one approved (a Zone
+                withdrawal fee that rose before it is sent), it is called again for the same
+                Challenge with the larger total, which replaces the first: the payment spends
+                only that one.
                 Neither option reads a challenge's description.
         """
         if (methods is None) == (runtime is None):
@@ -628,6 +632,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         # Offers of this 402 refused when paid, because the fee their method quoted then took
         # them over max_payment: the 402 is answered again with the next offer.
         fee_refused: list[tuple[ClientMethod, Challenge, PaymentLimitExceededError]] = []
+        # Refusals raised by this transport's own fee checks, which alone move to the next
+        # offer: one a method raises for its own reasons is reported as raised.
+        fee_errors: list[PaymentLimitExceededError] = []
 
         try:
             retry = 0
@@ -974,8 +981,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                         0 if quote is None else await quote(challenge, request)
                                     )
                                 amount_only = needed
-                                needed = spend.with_fee(
-                                    needed, counted_fee, max_payment=self._max_payment
+                                needed = _check_fee(
+                                    amount_only, counted_fee, self._max_payment, fee_errors
                                 )
 
                                 async def check_fee(
@@ -986,8 +993,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                     # The options check the amount plus a larger fee the
                                     # method pays, such as for a Zone withdrawal made afresh.
                                     nonlocal authorizing
-                                    larger = spend.with_fee(
-                                        amount_only, fee, max_payment=self._max_payment
+                                    larger = _check_fee(
+                                        amount_only, fee, self._max_payment, fee_errors
                                     )
                                     if self._authorize is not None:
                                         authorizing = True
@@ -1078,10 +1085,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         credential_header = challenge.credential_header
                         credential_value = credential.to_authorization()
                 except Exception as error:
-                    if (
-                        isinstance(error, PaymentLimitExceededError)
-                        and error.limit == "max_payment"
-                        and not authorizing
+                    if isinstance(error, PaymentLimitExceededError) and any(
+                        error is refused for refused in fee_errors
                     ):
                         # Every offer max_payment allows by amount was kept, so this is the
                         # fee the method quoted when paid: the next offer is tried, as when
@@ -1258,6 +1263,21 @@ class PaymentTransport(httpx.AsyncBaseTransport):
     async def aclose(self) -> None:
         """Close the inner transport."""
         await self._inner.aclose()
+
+
+def _check_fee(
+    needed: spend.Requirement,
+    fee: int,
+    max_payment: Sequence[AssetLimit] | None,
+    refusals: list[PaymentLimitExceededError],
+) -> spend.Requirement:
+    """Count ``fee`` on top of ``needed`` under ``max_payment``, keeping a refusal in
+    ``refusals`` so the transport tells it from one a method raises."""
+    try:
+        return spend.with_fee(needed, fee, max_payment=max_payment)
+    except PaymentLimitExceededError as error:
+        refusals.append(error)
+        raise
 
 
 def _discarded_body(response: httpx.Response) -> httpx.Response:

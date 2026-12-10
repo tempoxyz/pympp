@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import pickle
 from dataclasses import replace
 from typing import Any
@@ -12,6 +13,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from mpp import Challenge, Credential
+from mpp._spend_fee import fee_limit
 from mpp.client.spend import AssetLimit, Context, Plan, Split, check, requirement
 from mpp.client.transport import PaymentTransport
 from mpp.errors import PaymentError, PaymentExpiredError, PaymentLimitExceededError
@@ -279,6 +281,14 @@ def fee_client(
     return replace(method, spending_fee=spending_fee), paid, quoted
 
 
+async def raise_zone_fee(challenge: Challenge) -> None:
+    """Pay the challenge with ID ``zone`` with a fee 1 larger than the one counted."""
+    if challenge.id == "zone":
+        limit = fee_limit(challenge)
+        assert limit is not None
+        await limit.check(limit.fee + 1)
+
+
 async def test_transport_skips_an_offer_its_fee_takes_over_max_payment() -> None:
     method, paid, quoted = fee_client({"zone": 5})
     server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
@@ -315,12 +325,7 @@ async def test_transport_tries_the_next_offer_when_a_fee_quoted_on_payment_is_ov
 async def test_transport_tries_the_next_offer_when_a_fee_rises_while_paid(later: bool) -> None:
     # The method's fee rose after it was counted, and max_payment refuses the larger one.
     method, paid, _ = fee_client({})
-
-    async def refuse_zone(challenge: Challenge) -> None:
-        if challenge.id == "zone":
-            raise PaymentLimitExceededError("amount")
-
-    paid.side_effect = refuse_zone
+    paid.side_effect = raise_zone_fee
     offers = [challenge(id="zone"), challenge(id="direct")] if later else [challenge(id="zone")]
     server = Server(offer(*offers), httpx.Response(200))
     transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
@@ -340,12 +345,7 @@ async def test_transport_tries_the_next_offer_when_a_fee_rises_while_paid(later:
 
 async def test_transport_returns_a_readable_402_when_a_fee_refuses_a_paid_retry() -> None:
     method, paid, _ = fee_client({})
-
-    async def refuse_zone(challenge: Challenge) -> None:
-        if challenge.id == "zone":
-            raise PaymentLimitExceededError("amount")
-
-    paid.side_effect = refuse_zone
+    paid.side_effect = raise_zone_fee
     streamed = offer(challenge(id="zone"))
     streamed = httpx.Response(402, headers=streamed.headers, stream=Stream())
     server = Server(offer(challenge(id="first")), streamed)
@@ -355,6 +355,23 @@ async def test_transport_returns_a_readable_402_when_a_fee_refuses_a_paid_retry(
     assert response.status_code == 402
     assert await response.aread() == b""
     assert [call.args[0].id for call in paid.await_args_list] == ["first", "zone"]
+
+
+@pytest.mark.parametrize("max_payment", [LIMIT, None])
+async def test_transport_raises_a_limit_refusal_a_method_raises(
+    max_payment: list[AssetLimit] | None,
+) -> None:
+    # Only the transport's own fee check moves to the next offer: a method's own refusal is
+    # raised, after one attempt, whatever the spending options.
+    method, paid, _ = fee_client({})
+    paid.side_effect = PaymentLimitExceededError("amount")
+    server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=max_payment)
+    with pytest.raises(PaymentLimitExceededError):
+        await asyncio.wait_for(
+            transport.handle_async_request(httpx.Request("GET", "https://example.com")), 5
+        )
+    assert [call.args[0].id for call in paid.await_args_list] == ["zone"]
 
 
 async def test_transport_reports_a_fee_quote_that_fails() -> None:
