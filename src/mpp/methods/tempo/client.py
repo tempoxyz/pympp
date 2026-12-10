@@ -21,7 +21,7 @@ import rfc8785
 
 from mpp import Challenge, Credential, _body_digest
 from mpp._parsing import assert_not_legacy_unicode_escaped
-from mpp._spend_fee import fee_limit
+from mpp._spend_fee import fee_limit, limit_new_fee
 from mpp._typing import is_dict, is_list
 from mpp.errors import (
     PaymentExpiredError,
@@ -1565,13 +1565,11 @@ class TempoMethod:
             zone_id = await self._zone_payment(challenge, expected_chain_id, origin)
             if zone_id is None:
                 return 0
-            key = self._find_zone_withdrawal(challenge, zone_id, origin=origin)
-            earlier = None if key is None else self._zone_withdrawals[key][1].challenge
             # Paying it resumes a withdrawal already sent, whose fee is already paid: it
             # spends nothing new, so a fee risen since (or a failed quote) never blocks it.
-            # Past its Challenge's redemption, one that bounced or reverted is paid afresh
-            # by a new withdrawal, whose fee counts.
-            if earlier is not None and not _zone_past_redemption(earlier.expires):
+            # One past its Challenge's redemption that bounced or reverted is paid afresh,
+            # held to the fee max_payment leaves room for (see limit_new_fee).
+            if self._find_zone_withdrawal(challenge, zone_id, origin=origin) is not None:
                 return 0
         except ZoneSettlementPendingError:
             # Paying it resumes a withdrawal already sent, which raises the same.
@@ -1847,17 +1845,20 @@ class TempoMethod:
             # Its outcome is settled for any origin, so a withdrawal that bounced or
             # settled never blocks these terms for good.
             if _zone_past_redemption(earlier.expires):
-                return await self._resolve_unredeemable_zone_withdrawal(
-                    challenge,
-                    zone_id,
-                    key,
-                    task,
-                    state,
-                    trusted=trusted,
-                    origin=origin,
-                    wanted=wanted,
-                    on_submission=on_submission,
-                )
+                # The spending options counted no fee for it, as for a resume: a withdrawal
+                # it makes afresh is held to what max_payment leaves room for instead.
+                with limit_new_fee(challenge):
+                    return await self._resolve_unredeemable_zone_withdrawal(
+                        challenge,
+                        zone_id,
+                        key,
+                        task,
+                        state,
+                        trusted=trusted,
+                        origin=origin,
+                        wanted=wanted,
+                        on_submission=on_submission,
+                    )
             if not trusted:
                 raise ZoneSettlementPendingError(
                     challenge_id=earlier.id, zone_id=zone_id, challenge=earlier

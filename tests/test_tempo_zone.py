@@ -3041,8 +3041,9 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert not method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
 
     @pytest.mark.asyncio
-    async def test_a_new_challenge_that_may_withdraw_afresh_counts_the_fee(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("cap", [5, None])
+    async def test_a_withdrawal_made_afresh_for_a_found_one_is_held_to_the_cap(
+        self, monkeypatch: pytest.MonkeyPatch, cap: int | None
     ) -> None:
         from mpp._spend_fee import limit_fee
 
@@ -3067,10 +3068,17 @@ class TestClientZoneOneWithdrawalPerIntent:
         )
         settled = True
         self.past_redemption(monkeypatch, first)
-        # The withdrawal it finds may have bounced, so paying it may withdraw again.
-        fee = await method.spending_fee(retried, origin=ORIGIN)
-        assert fee == 5
-        with limit_fee(retried, fee, "max_payment"):
+        # Paying it first looks up the withdrawal it finds, which may have settled: that
+        # spends nothing new, so no fee is counted and the offer is never refused for one.
+        assert await method.spending_fee(retried, origin=ORIGIN) == 0
+        with limit_fee(retried, 0, "max_payment", cap=cap):
+            if cap is None:
+                # An authorize hook approved no fee: the withdrawal afresh is refused.
+                with pytest.raises(PaymentLimitExceededError):
+                    await method.create_credential(retried, origin=ORIGIN)
+                assert calls.count("eth_sendRawTransactionSync") == 1
+                return
+            # It bounced: the withdrawal afresh pays a fee max_payment leaves room for.
             credential = await method.create_credential(retried, origin=ORIGIN)
         assert credential.challenge.id == retried.id
         assert calls.count("eth_sendRawTransactionSync") == 2

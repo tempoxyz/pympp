@@ -259,6 +259,22 @@ async def test_transport_pays_the_first_offer_max_payment_allows() -> None:
     assert [call.args[0].id for call in paid.await_args_list] == ["within"]
 
 
+def test_fee_headroom_is_what_max_payment_leaves_above_the_amount() -> None:
+    from mpp.client.spend import Requirement, fee_headroom
+
+    needed = Requirement(
+        method="tempo", intent="charge", network="eip155:1", asset="0xAB" + "00" * 19, amount=7
+    )
+    limits = [
+        AssetLimit(network="eip155:1", asset="0xab" + "00" * 19, amount=10),
+        AssetLimit(network="eip155:1", asset="0xab" + "00" * 19, amount=9),
+    ]
+    assert fee_headroom(needed, None) is None
+    assert fee_headroom(needed, limits) == 2
+    assert fee_headroom(needed, [AssetLimit(network="eip155:2", asset="x", amount=99)]) == 0
+    assert fee_headroom(needed, [AssetLimit(network="eip155:1", asset=needed.asset, amount=3)]) == 0
+
+
 def fee_client(fees: dict[str, int | Exception]) -> tuple[ClientMethod, AsyncMock, list[str]]:
     """A client method that quotes each challenge's fee from fees, by challenge ID."""
     method, paid = tempo_client()

@@ -939,6 +939,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     else:
                         # The fee the spending options counted, which the method may not exceed.
                         counted_fee: int | None = None
+                        # The most fee max_payment allows on top of the amount, when no
+                        # authorize hook approved the one counted.
+                        fee_cap: int | None = None
                         if self._max_payment is not None or self._authorize is not None:
                             # Only for a credential about to be created, after the 402's
                             # connection is released so the hook can make requests.
@@ -958,6 +961,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                 needed = spend.with_fee(
                                     needed, counted_fee, max_payment=self._max_payment
                                 )
+                                headroom = spend.fee_headroom(needed, self._max_payment)
+                                if self._authorize is None and headroom is not None:
+                                    fee_cap = counted_fee + headroom
                             if self._authorize is not None and needed is not None:
                                 authorizing = True
                                 await spend.approve(self._authorize, needed, challenge)
@@ -1010,7 +1016,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                 )
                             else:
                                 with limit_fee(
-                                    challenge, counted_fee, spend.option(self._max_payment)
+                                    challenge,
+                                    counted_fee,
+                                    spend.option(self._max_payment),
+                                    cap=fee_cap,
                                 ):
                                     credential = await resume_pending_settlement(
                                         create, self._max_payment_retries
