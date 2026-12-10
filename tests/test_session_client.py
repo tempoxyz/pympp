@@ -867,20 +867,59 @@ class TestRecover:
         assert voucher["action"] == "voucher"
         assert voucher["cumulativeAmount"] == "200"
 
-    async def test_snapshot_voucher_rejected_by_rpc_falls_back_to_settled(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        "verdict",
+        [False, RpcError({"error": {"code": 3, "message": "execution reverted"}})],
+        ids=["false", "revert"],
+    )
+    async def test_snapshot_voucher_rejected_by_escrow_falls_back_to_settled(
+        self, monkeypatch: pytest.MonkeyPatch, verdict: bool | RpcError
     ) -> None:
         on_chain(monkeypatch, settled=100, deposit=1000)
 
-        async def rejected(*_: Any, **__: Any) -> str:
-            raise RpcError({"error": {"code": 3, "message": "execution reverted"}})
+        async def committed(*_: Any, **__: Any) -> str:
+            return "0x" + "11" * 32
 
-        monkeypatch.setattr(chain, "get_config_commitment", rejected)
+        async def verify(*_: Any, **__: Any) -> bool:
+            if isinstance(verdict, RpcError):
+                raise verdict
+            return verdict
+
+        monkeypatch.setattr(chain, "get_config_commitment", committed)
+        monkeypatch.setattr(chain, "verify_voucher_on_chain", verify)
         previous = entry_for(cumulative=300)
         wire = snapshot_wire(previous, accepted=300, required=300, spent=250, signer=ACCOUNT)
         voucher = await pay(SessionMethod(account=ACCOUNT), make_challenge(sessionSnapshot=wire))
         assert voucher["action"] == "voucher"
         assert voucher["cumulativeAmount"] == "200"
+
+    @pytest.mark.parametrize("step", ["get_config_commitment", "verify_voucher_on_chain"])
+    async def test_snapshot_voucher_check_rpc_error_signs_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, step: str
+    ) -> None:
+        on_chain(monkeypatch, settled=100, deposit=1000)
+
+        async def committed(*_: Any, **__: Any) -> str:
+            return "0x" + "11" * 32
+
+        async def failing(*_: Any, **__: Any) -> Any:
+            raise RpcError({"error": {"code": -32000, "message": "header not found"}})
+
+        monkeypatch.setattr(chain, "get_config_commitment", committed)
+        monkeypatch.setattr(chain, step, failing)
+        previous = entry_for(cumulative=300)
+        wire = snapshot_wire(previous, accepted=300, required=300, spent=250, signer=ACCOUNT)
+        updates: list[ChannelEntry] = []
+        method = SessionMethod(account=ACCOUNT, on_channel_update=updates.append)
+        # A JSON-RPC error that is not a revert says nothing about the voucher: nothing is signed
+        # or cached, so a retry recovers from the signed voucher.
+        with pytest.raises(RpcError, match="header not found"):
+            await pay(method, make_challenge(sessionSnapshot=wire))
+        assert updates == []
+        on_chain(monkeypatch, settled=100, deposit=1000)
+        assert (await pay(method, make_challenge(sessionSnapshot=wire)))[
+            "cumulativeAmount"
+        ] == "350"  # spent plus the request, not settled plus the request (200)
 
     async def test_snapshot_voucher_check_unreachable_rpc_signs_nothing(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1362,6 +1401,26 @@ class TestSessionMethod:
         voucher = await pay(method, challenge(300, deposit=9000), **top_up_via(log))
         assert voucher["cumulativeAmount"] == "300"
         assert reads == [] and log == []
+
+    async def test_confirmed_deposit_keeps_a_voucher_saved_during_the_chain_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = create_channel_store()
+        store.set(entry_for(cumulative=1000, deposit=1000).copy(origin=ORIGIN))
+        method = SessionMethod(account=ACCOUNT, channel_store=store, origin=ORIGIN)
+
+        async def get_channel_state(*_: Any, **__: Any) -> chain.ChannelState:
+            # Another payment signs a higher voucher while the deposit is being read.
+            (saved,) = store._channels.values()  # pyright: ignore[reportPrivateUsage]
+            store.set(saved.copy(cumulative_amount=1500))
+            return chain.ChannelState(settled=0, deposit=5000, close_requested_at=0)
+
+        monkeypatch.setattr(chain, "get_channel_state", get_channel_state)
+        voucher = await pay(method)
+        (entry,) = store._channels.values()  # pyright: ignore[reportPrivateUsage]
+        assert entry.deposit == 5000
+        assert entry.cumulative_amount >= 1500
+        assert voucher["cumulativeAmount"] == str(entry.cumulative_amount)
 
     async def test_snapshot_deposit_the_chain_does_not_confirm_is_not_adopted(
         self, monkeypatch: pytest.MonkeyPatch, fake_chain: Calls

@@ -194,8 +194,12 @@ async def verify_snapshot_voucher(
     signer's signature.
 
     Raises:
-        ValueError: The voucher is missing, inconsistent or not validly signed.
+        ValueError: The voucher is missing, inconsistent or not validly signed, or the escrow's
+            verifyVoucher view rejects or reverts on it.
+        Exception: Any other error (an unreachable RPC, a JSON-RPC error other than a revert or
+            an unreadable result) means the voucher could not be checked, not that it is invalid.
     """
+    from mpp.methods.tempo._rpc import RpcError
     from mpp.methods.tempo.session import _chain as chain
     from mpp.methods.tempo.session._channel import (
         resolve_authorized_signer as resolve_descriptor_signer,
@@ -233,18 +237,40 @@ async def verify_snapshot_voucher(
     # Which of those the escrow accepts depends on the channel's opening commitment (TIP-1166),
     # which only the escrow knows: a 0x05 voucher, or any voucher of a signer that has a config
     # commitment, must pass its verifyVoucher view.
-    if not primitive or not is_zero_hash(
-        await chain.get_config_commitment(rpc_url, signer, client=client)
-    ):
-        if not await chain.verify_voucher_on_chain(
-            rpc_url,
-            descriptor,
-            signed.cumulative_amount,
-            signed.signature,
-            escrow=snapshot.escrow,
-            client=client,
-        ):
+    needs_view = not primitive
+    if primitive:
+        try:
+            commitment = await chain.get_config_commitment(rpc_url, signer, client=client)
+        except ValueError as error:
+            raise RuntimeError(f"unreadable getConfigCommitment result: {error}") from error
+        needs_view = not is_zero_hash(commitment)
+    if needs_view:
+        try:
+            accepted = await chain.verify_voucher_on_chain(
+                rpc_url,
+                descriptor,
+                signed.cumulative_amount,
+                signed.signature,
+                escrow=snapshot.escrow,
+                client=client,
+            )
+        except RpcError as error:
+            if not _is_execution_revert(error):
+                raise
+            accepted = False
+        except ValueError as error:
+            raise RuntimeError(f"unreadable verifyVoucher result: {error}") from error
+        if not accepted:
             raise ValueError("session snapshot highest voucher is not valid for its channel")
+
+
+def _is_execution_revert(error: Any) -> bool:
+    """Whether a JSON-RPC error reports an execution revert (code 3 or a revert message)."""
+    node_error = error.response.get("error") if is_dict(error.response) else None
+    if not is_dict(node_error):
+        return False
+    message = node_error.get("message")
+    return node_error.get("code") == 3 or (isinstance(message, str) and "revert" in message.lower())
 
 
 async def hydrate_session_snapshot(

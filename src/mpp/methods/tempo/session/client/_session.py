@@ -657,7 +657,11 @@ class SessionMethod:
                     "Session deposit cannot cover the next voucher and no request is available "
                     "to top it up."
                 )
-            updated = latest.copy(deposit=known)
+            # Re-read after the RPC: a voucher saved meanwhile keeps its higher cumulative.
+            current = await store_get(self.store, entry_key(channel))
+            if current is not None and current.channel_id.lower() == latest.channel_id.lower():
+                latest = current
+            updated = latest.copy(deposit=max(latest.deposit, known))
             await persist_channel(self.store, updated)
             self._notify(updated)
 
