@@ -1731,7 +1731,9 @@ class ChargeIntent:
 
         As mppx, the proof must be signed by the source account itself, or by an
         access key the source account has authorized, not revoked and not expired
-        (bare or wrapped in a Keychain envelope naming the source).
+        (bare or wrapped in a Keychain envelope naming the source). The source
+        account's own key counts only while it has no config commitment: an account
+        that registered a TIP-1107 config has retired its root key.
         """
         from eth_utils.address import is_address
 
@@ -1752,12 +1754,46 @@ class ChargeIntent:
         signer = recover_proof_signer(payload.signature, account=source.address, digest=digest)
         payer = source.address.lower()
         if signer is not None and not signer.keychain and signer.address.lower() == payer:
+            if not await self._has_no_config_commitment(source.address, chain_id):
+                raise VerificationError("Proof signature does not match source.")
             return payer
         if signer is None or not await self._is_active_access_key(
             source.address, signer.address, chain_id
         ):
             raise VerificationError("Proof signature does not match source.")
         return payer
+
+    async def _has_no_config_commitment(self, account: str, chain_id: int) -> bool:
+        """Whether ``account`` has no TIP-1107 config commitment, so its root key is active.
+
+        A chain without the configurable account precompile answers no data: no commitment.
+        A failed read is never taken to be zero.
+        """
+        from mpp.methods.tempo.session._configurable import (
+            CONFIGURABLE_ACCOUNT_ADDRESS,
+            encode_get_config_commitment,
+        )
+
+        await self._assert_rpc_chain_id(chain_id)
+        try:
+            result = await _rpc_call(
+                self._get_rpc_url(),
+                "eth_call",
+                [
+                    {
+                        "to": CONFIGURABLE_ACCOUNT_ADDRESS,
+                        "data": encode_get_config_commitment(account),
+                    },
+                    "latest",
+                ],
+                client=await self._get_client(),
+            )
+            raw = bytes.fromhex(_strip_0x(str(result)))
+        except Exception:
+            return False
+        if not raw:
+            return True
+        return len(raw) == 32 and int.from_bytes(raw, "big") == 0
 
     async def _is_active_access_key(self, account: str, access_key: str, chain_id: int) -> bool:
         """Whether ``access_key`` is an unrevoked, unexpired access key of ``account``."""

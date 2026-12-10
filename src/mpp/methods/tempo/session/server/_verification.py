@@ -1176,6 +1176,40 @@ async def _validate_voucher(context: CredentialContext, payload: VoucherPayload)
     )
 
 
+async def _close_authorized(
+    context: CredentialContext, channel: ChannelState, authorization: SignedVoucher
+) -> bool:
+    """Whether a close authorization is signed by the channel's voucher signer or its payer.
+
+    The voucher signer follows the voucher rules (TIP-1166 signatures and the opening
+    commitment). A payer distinct from the voucher signer signs with its root key, which
+    counts only while the payer has no config commitment, as mppx does: an account that
+    registered a config has retired its root key. A failed read rejects the close.
+    """
+    if verify_close_authorization(
+        context.escrow,
+        context.chain_id,
+        authorization,
+        [channel.authorized_signer],
+        configurable=context.configurable_vouchers,
+        opening_commitment=channel.opening_commitment,
+    ):
+        return True
+    if channel.payer.lower() == channel.authorized_signer.lower():
+        return False
+    if not verify_close_authorization(
+        context.escrow, context.chain_id, authorization, [channel.payer]
+    ):
+        return False
+    try:
+        commitment = await chain.get_config_commitment(
+            context.rpc_url, channel.payer, client=context.http_client
+        )
+    except Exception:
+        return False
+    return is_zero_hash(commitment)
+
+
 async def _check_close(
     context: CredentialContext, payload: ClosePayload, *, persist: bool = True
 ) -> tuple[ChannelState, chain.ChannelState, int, int, str]:
@@ -1211,16 +1245,7 @@ async def _check_close(
     authorization = SignedVoucher(
         channel_id=channel_id, cumulative_amount=cumulative, signature=payload.close_signature
     )
-    if not verify_close_authorization(
-        context.escrow, context.chain_id, authorization, [channel.payer]
-    ) and not verify_close_authorization(
-        context.escrow,
-        context.chain_id,
-        authorization,
-        [channel.authorized_signer],
-        configurable=context.configurable_vouchers,
-        opening_commitment=channel.opening_commitment,
-    ):
+    if not await _close_authorized(context, channel, authorization):
         raise InvalidSignatureError("invalid close authorization signature")
     if channel.finalized:
         raise ChannelClosedError("channel is already finalized")

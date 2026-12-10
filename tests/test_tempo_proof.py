@@ -27,6 +27,10 @@ from mpp.methods.tempo._proof import (
 from mpp.methods.tempo.client import TransactionError, _tempo_method
 from mpp.methods.tempo.intents import ACCOUNT_KEYCHAIN, GET_KEY_SELECTOR, ChargeIntent
 from mpp.methods.tempo.schemas import ChargeInput
+from mpp.methods.tempo.session._configurable import (
+    CONFIGURABLE_ACCOUNT_ADDRESS,
+    encode_get_config_commitment,
+)
 from mpp.server import Mpp
 from mpp.server.http import PaymentVerified
 from mpp.store import MemoryStore
@@ -102,13 +106,37 @@ def _intent(**kwargs: Any) -> ChargeIntent:
     return ChargeIntent(chain_id=CHAIN, rpc_url="https://rpc.test", **kwargs)
 
 
-def _keychain_rpc(intent: ChargeIntent, *, expiry: int, revoked: bool = False) -> list[dict]:
-    """Answer the intent's AccountKeychain `getKey` lookups; returns the eth_calls made."""
+ZERO_COMMITMENT = "0x" + "00" * 32
+
+
+def _keychain_rpc(
+    intent: ChargeIntent,
+    *,
+    expiry: int,
+    revoked: bool = False,
+    commitment: str | None = ZERO_COMMITMENT,
+    commitment_calls: list[dict] | None = None,
+) -> list[dict]:
+    """Answer the intent's AccountKeychain `getKey` lookups; returns the eth_calls made.
+
+    Config commitment reads answer `commitment` (`None` fails the read) and are
+    recorded in `commitment_calls`.
+    """
     calls: list[dict] = []
 
     async def post(url: str, *, json: dict) -> httpx.Response:
+        request = httpx.Request("POST", url)
         if json["method"] == "eth_chainId":
             result = hex(CHAIN)
+        elif json["params"][0]["to"] == CONFIGURABLE_ACCOUNT_ADDRESS:
+            if commitment_calls is not None:
+                commitment_calls.append(json["params"][0])
+            if commitment is None:
+                error = {"code": -32000, "message": "unavailable"}
+                return httpx.Response(
+                    200, json={"jsonrpc": "2.0", "id": 1, "error": error}, request=request
+                )
+            result = commitment
         else:
             assert json["method"] == "eth_call"
             calls.append(json["params"][0])
@@ -117,7 +145,6 @@ def _keychain_rpc(intent: ChargeIntent, *, expiry: int, revoked: bool = False) -
                 [0, ACCESS.address, expiry, False, revoked],
             )
             result = "0x" + words.hex()
-        request = httpx.Request("POST", url)
         return httpx.Response(
             200, json={"jsonrpc": "2.0", "id": 1, "result": result}, request=request
         )
@@ -213,6 +240,8 @@ class TestProofVerification:
 
     async def test_valid_proof(self) -> None:
         intent = _intent()
+        commitment_calls: list[dict] = []
+        _keychain_rpc(intent, expiry=0, commitment_calls=commitment_calls)
         credential = _proof_credential(VIEM_SIGNATURE)
 
         validation = await intent.validate(credential, _request())
@@ -222,6 +251,28 @@ class TestProofVerification:
         assert validation.details == {"mode": "proof", "payer_verified": True}
         assert receipt.reference == CHALLENGE_ID
         assert receipt.payer == ROOT.address.lower()
+        assert commitment_calls[0] == {
+            "to": CONFIGURABLE_ACCOUNT_ADDRESS,
+            "data": encode_get_config_commitment(ROOT.address),
+        }
+
+    async def test_root_key_proof_without_configurable_accounts(self) -> None:
+        # A chain without the configurable account precompile answers no data.
+        intent = _intent()
+        _keychain_rpc(intent, expiry=0, commitment="0x")
+
+        validation = await intent.validate(_proof_credential(VIEM_SIGNATURE), _request())
+
+        assert validation.payer == ROOT.address.lower()
+
+    @pytest.mark.parametrize("commitment", ["0x" + "00" * 31 + "01", None], ids=["set", "failed"])
+    async def test_retired_root_key_proof_is_rejected(self, commitment: str | None) -> None:
+        # An account with a config commitment has retired its root key; a read that
+        # fails is not taken to mean there is none.
+        intent = _intent()
+        _keychain_rpc(intent, expiry=0, commitment=commitment)
+        with pytest.raises(VerificationError, match="does not match source"):
+            await intent.validate(_proof_credential(VIEM_SIGNATURE), _request())
 
     async def test_proof_requires_zero_amount(self) -> None:
         with pytest.raises(VerificationError, match="only valid for zero-amount"):
@@ -306,6 +357,7 @@ class TestProofVerification:
     async def test_configured_store_claims_proof_once(self) -> None:
         store = MemoryStore()
         intent = _intent(store=store)
+        _keychain_rpc(intent, expiry=0)
         credential = _proof_credential(VIEM_SIGNATURE)
 
         await intent.broadcast(credential, _request())
@@ -335,6 +387,7 @@ class TestProofVerification:
 
         store = MemoryStore()
         intent = _intent(store=store)
+        _keychain_rpc(intent, expiry=0)
         credential = _proof_credential(VIEM_SIGNATURE)
 
         await intent.broadcast(credential, _request())
@@ -346,6 +399,7 @@ class TestProofVerification:
     async def test_without_store_proof_stays_reusable(self) -> None:
         # As mppx: replay protection for proofs needs an explicitly configured store.
         intent = _intent()
+        _keychain_rpc(intent, expiry=0)
         credential = _proof_credential(VIEM_SIGNATURE)
         await intent.broadcast(credential, _request())
         await intent.broadcast(credential, _request())
@@ -369,7 +423,8 @@ class TestProofVerification:
         method = _tempo_method(account=ROOT, chain_id=CHAIN)
         credential = await method.create_credential(issued)
         authorization = credential.to_authorization()
-        paid = await handler(http_request(authorization))
+        with patch.object(ChargeIntent, "_has_no_config_commitment", AsyncMock(return_value=True)):
+            paid = await handler(http_request(authorization))
 
         assert isinstance(paid, PaymentVerified)
         assert paid.receipt.reference == issued.id

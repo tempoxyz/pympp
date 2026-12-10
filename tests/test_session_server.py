@@ -25,6 +25,7 @@ from mpp.errors import BadRequestError, VerificationFailedError
 from mpp.methods.tempo import server as tempo_server
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._channel import compute_channel_id
+from mpp.methods.tempo.session._configurable import encode_get_config_commitment
 from mpp.methods.tempo.session._protocol import (
     ESCROW_ADDRESS,
     ZERO_ADDRESS,
@@ -443,6 +444,53 @@ class TestClose:
             await life.accept(life.close_payload(300, close_signer=SPONSOR))
         with pytest.raises(BadRequestError, match="not the channel payee"):
             await life.accept(life.close_payload(300), account=SPONSOR)
+
+    @staticmethod
+    async def delegated() -> Lifecycle:
+        """A channel whose vouchers SPONSOR signs on PAYER's behalf."""
+        life = await Lifecycle().build(authorized_signer=SPONSOR.address)
+        life.rpc.logs = [opened_log(life.descriptor, life.channel_id)]
+        await verification.broadcast_credential_payload(
+            life.context(life.open_payload(300, signature=sign(life.channel_id, 300, SPONSOR)))
+        )
+        return life
+
+    @staticmethod
+    def delegated_close(life: Lifecycle, close_signer: Any) -> ClosePayload:
+        return life.close_payload(300, close_signer=close_signer).model_copy(
+            update={"signature": sign(life.channel_id, 300, SPONSOR)}
+        )
+
+    async def test_a_distinct_payer_may_authorize_the_close(self) -> None:
+        life = await self.delegated()
+        await verification.validate_credential_payload(
+            life.context(self.delegated_close(life, PAYER))
+        )
+        # The payer's config commitment is read to check its root key is still active.
+        assert [
+            p
+            for p in life.rpc.methods("eth_call")
+            if p[0]["data"] == encode_get_config_commitment(PAYER.address)
+        ]
+
+    @pytest.mark.parametrize(
+        "commitment", ["0x" + "00" * 31 + "01", "0x1234"], ids=["set", "unreadable"]
+    )
+    async def test_a_payer_that_retired_its_root_key_cannot_authorize_the_close(
+        self, commitment: str
+    ) -> None:
+        # An account with a config commitment has retired the root key a payer close
+        # authorization is signed with; a commitment that can't be read rejects it too.
+        life = await self.delegated()
+        life.rpc.commitments[PAYER.address.lower()] = commitment
+        with pytest.raises(InvalidSignatureError, match="close authorization"):
+            await verification.validate_credential_payload(
+                life.context(self.delegated_close(life, PAYER))
+            )
+        # The voucher signer's own close authorization is unaffected.
+        await verification.validate_credential_payload(
+            life.context(self.delegated_close(life, SPONSOR))
+        )
 
     async def test_capture_is_at_least_settled(self, life: Lifecycle) -> None:
         await opened(life, spent=100, settled_on_chain=200)

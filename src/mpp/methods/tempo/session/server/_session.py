@@ -481,6 +481,8 @@ def session(
             resolve_channel_id=resolve_channel_id,
             store=channel_store(),
             proof_store=channel_store().store,
+            rpc_url=resolved_rpc_url,
+            http_client=http_client,
         )
 
     def credential_context(
