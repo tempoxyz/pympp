@@ -3054,6 +3054,33 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert calls.count("eth_sendRawTransactionSync") == 2
 
     @pytest.mark.asyncio
+    async def test_other_terms_from_another_realm_pay_their_own_without_an_origin(
+        self,
+    ) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first)),
+            ZoneSettlementPendingError,
+        )
+        # Another server's Challenge for the same route and recipient, with no origin to
+        # tell them apart (as for MCP tool calls), is another payment, not a retry.
+        other, _ = await issue(server, amount="2")
+        other = replace(other, id="other-realm", realm="other.example")
+        error = await error_of(method.create_credential(other))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == other.id
+        assert calls.count("eth_sendRawTransactionSync") == 2
+        # The same server's changed terms are still held back.
+        changed, _ = await issue(server, amount="3")
+        error = await error_of(method.create_credential(changed))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        assert calls.count("eth_sendRawTransactionSync") == 2
+
+    @pytest.mark.asyncio
     async def test_an_unredeemable_withdrawal_not_yet_settled_keeps_holding_other_terms_back(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

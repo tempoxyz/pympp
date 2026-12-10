@@ -1756,7 +1756,9 @@ class TempoMethod:
                 recipient.lower()
             ):
                 continue
-            if _zone_route(earlier) != route:
+            # Another server (realm) or route is another payment, even when the origin is
+            # unknown, as for MCP tool calls.
+            if earlier.realm != challenge.realm or _zone_route(earlier) != route:
                 continue
             if origin is not None and state.origin is not None and origin != state.origin:
                 continue
