@@ -479,7 +479,7 @@ async def _close_at_spend(
         refunded_to_payer = int(closed["refundedToPayer"])
         if settled_to_payee > capture or settled_to_payee + refunded_to_payer > state.deposit:
             raise VerificationFailedError("ChannelClosed amounts do not match state")
-        await options.store.update_channel(
+        finalized = await options.store.update_channel(
             channel_id,
             lambda current: finalize_closed_channel_state(
                 capture_amount=settled_to_payee,
@@ -499,6 +499,12 @@ async def _close_at_spend(
                 delta=settled_to_payee - state.settled,
             ),
         )
+        # The close paid less than the record charged, such as a deposit that no longer
+        # covers it: report what was lost rather than a clean close. Without a stored record,
+        # compare against the spend this close reserved.
+        spent = finalized.spent if finalized is not None else channel.spent
+        if settled_to_payee < spent:
+            return "unrecovered", tx_hash
         return "closed", tx_hash
     except Exception as error:
         if acquired and not tracker.attempted:

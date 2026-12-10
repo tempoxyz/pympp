@@ -449,6 +449,42 @@ async def test_from_store_returns_one_adapter_per_store() -> None:
     assert not store.from_store(PlainStore()).atomic
 
 
+class CountingCasStore(MemoryStore):
+    """A compare-and-set store that counts its writes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes = 0
+
+    async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
+        self.writes += 1
+        return await super().compare_and_set(key, expected, value)
+
+
+class CountingPlainStore(PlainStore):
+    """A store without compare_and_set that counts its writes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes = 0
+
+    async def put(self, key: str, value: Any) -> None:
+        self.writes += 1
+        await super().put(key, value)
+
+
+@pytest.mark.parametrize("backing_type", [CountingCasStore, CountingPlainStore])
+async def test_update_returning_the_current_state_writes_nothing(backing_type: Any) -> None:
+    backing = backing_type()
+    cs = store.StoreChannelStore(backing)
+    seeded = await seed(cs)
+    writes = backing.writes
+    unchanged = await cs.update_channel(CHANNEL_ID, lambda current: current)
+    assert unchanged == seeded and backing.writes == writes
+    await cs.update_channel(CHANNEL_ID, lambda c: replace(c, spent=1) if c else c)
+    assert backing.writes == writes + 1
+
+
 async def test_update_creates_updates_and_deletes() -> None:
     cs = store.from_store(MemoryStore())
     seen: list[ChannelState | None] = []
