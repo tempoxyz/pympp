@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from typing import Any
 
 from mpp._defaults import DEFAULT_TIMEOUT
@@ -16,6 +17,57 @@ class RpcError(RuntimeError):
         self.response = response
 
 
+def _status_error(error: Any) -> Any:
+    """Return a copy of an ``httpx.HTTPStatusError`` whose message leaves out the URL."""
+    import httpx
+
+    # httpx names the request URL in this message, and an RPC URL may hold
+    # an API key in its path or query.
+    return httpx.HTTPStatusError(
+        f"RPC request failed with HTTP {error.response.status_code}",
+        request=error.request,
+        response=error.response,
+    )
+
+
+def _raise_for_status(response: Any) -> None:
+    """Raise like ``response.raise_for_status()``, without the request URL in the message."""
+    import httpx
+
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as error:
+        status_error = _status_error(error)
+    else:
+        return
+    # Raised outside the handler, so the original error is not kept as its context.
+    raise status_error
+
+
+async def _post(
+    rpc_url: str,
+    payload: dict[str, Any],
+    client: Any | None,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> Any:
+    """POST ``payload``; an HTTP status error the client raises leaves out the URL."""
+    import httpx
+
+    kwargs: dict[str, Any] = {"json": payload}
+    if headers is not None:
+        kwargs["headers"] = headers
+    try:
+        if client is not None:
+            return await client.post(rpc_url, **kwargs)
+        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as c:
+            return await c.post(rpc_url, **kwargs)
+    except httpx.HTTPStatusError as error:
+        # A caller's client can raise this itself, for example from a response hook.
+        status_error = _status_error(error)
+    raise status_error
+
+
 async def _rpc_call(
     rpc_url: str,
     method: str,
@@ -24,17 +76,10 @@ async def _rpc_call(
     client: Any | None = None,
 ) -> Any:
     """Make a JSON-RPC call."""
-    import httpx
-
     payload = {"jsonrpc": "2.0", "method": method, "params": params, "id": 1}
 
-    if client is not None:
-        resp = await client.post(rpc_url, json=payload)
-    else:
-        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as c:
-            resp = await c.post(rpc_url, json=payload)
-
-    resp.raise_for_status()
+    resp = await _post(rpc_url, payload, client)
+    _raise_for_status(resp)
     result = resp.json()
     if "error" in result:
         raise RpcError(result)

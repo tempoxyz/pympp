@@ -14,7 +14,7 @@ import pytest
 
 from mpp.errors import VerificationFailedError
 from mpp.methods.tempo.session import _abi as abi
-from mpp.methods.tempo.session.server import supervise_closes
+from mpp.methods.tempo.session.server import _close_supervisor, supervise_closes
 from mpp.methods.tempo.session.server._close_supervisor import CloseSupervision
 from mpp.methods.tempo.session.server._schedule import ResolvedSettlementSchedule
 from mpp.methods.tempo.session.server._settlement import (
@@ -94,6 +94,26 @@ class TestCloseRequests:
         batch_read = [p for p in life.rpc.methods("eth_call") if p[1] == hex(BLOCK)]
         assert batch_read
         assert outcomes(await life.supervise()) == ["finalized"]
+
+    async def test_a_close_paying_less_than_spent_is_unrecovered(self, life: Supervised) -> None:
+        life.rpc.states[life.channel_id] = (0, DEPOSIT, CLOSE_REQUESTED)
+        life.rpc.logs = [closed_log(life.descriptor, life.channel_id, 500, DEPOSIT - 500)]
+        supervision = await life.supervise()
+        assert outcomes(supervision) == ["unrecovered"]
+        assert supervision.unrecovered == 1 and supervision.closed == 0
+        channel = await life.channel()
+        assert channel.finalized and channel.settled_on_chain == 500 and channel.spent == 600
+
+    async def test_a_short_close_without_a_stored_record_is_unrecovered(
+        self, life: Supervised, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        life.rpc.states[life.channel_id] = (0, DEPOSIT, CLOSE_REQUESTED)
+        life.rpc.logs = [closed_log(life.descriptor, life.channel_id, 500, DEPOSIT - 500)]
+        # The record is gone when the close lands, so the reserved spend is the reference.
+        monkeypatch.setattr(_close_supervisor, "finalize_closed_channel_state", lambda **_: None)
+        supervision = await life.supervise()
+        assert outcomes(supervision) == ["unrecovered"]
+        assert await life.store.get_channel(life.channel_id) is None
 
     async def test_nothing_to_capture_above_settled_is_closing(self, life: Supervised) -> None:
         life.rpc.states[life.channel_id] = (600, DEPOSIT, CLOSE_REQUESTED)
