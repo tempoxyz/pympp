@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from typing import Any
 
 from mpp._defaults import DEFAULT_TIMEOUT
@@ -43,15 +44,24 @@ def _raise_for_status(response: Any) -> None:
     raise status_error
 
 
-async def _post(rpc_url: str, payload: dict[str, Any], client: Any | None) -> Any:
+async def _post(
+    rpc_url: str,
+    payload: dict[str, Any],
+    client: Any | None,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> Any:
     """POST ``payload``; an HTTP status error the client raises leaves out the URL."""
     import httpx
 
+    kwargs: dict[str, Any] = {"json": payload}
+    if headers is not None:
+        kwargs["headers"] = headers
     try:
         if client is not None:
-            return await client.post(rpc_url, json=payload)
+            return await client.post(rpc_url, **kwargs)
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as c:
-            return await c.post(rpc_url, json=payload)
+            return await c.post(rpc_url, **kwargs)
     except httpx.HTTPStatusError as error:
         # A caller's client can raise this itself, for example from a response hook.
         status_error = _status_error(error)
