@@ -3184,8 +3184,14 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert error.sender_tag is None
         assert state.held_since is None
         monkeypatch.setattr(method, "_look_up_unredeemable_zone_withdrawal", look_up)
-        # Told it settled, untagged, while the withdrawal stays as it was for its origin.
         settled = True
+        create = method._create_zone_credential  # pyright: ignore[reportPrivateUsage]
+        # Found settled with every caller gone: nobody was told, so nothing is recorded.
+        error = await error_of(create(changed, 3, wanted=lambda: False))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.sender_tag is None
+        assert not state.settled_found
+        # Told it settled, untagged, while the withdrawal stays for its origin.
         error = await error_of(method.create_credential(changed))
         assert isinstance(error, ZoneSettlementPendingError)
         assert error.challenge_id == first.id
@@ -3193,6 +3199,7 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert error.sender_tag is None
         assert key in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
         assert state.settled_found
+        assert state.sender_tag is not None
         assert not state.settled_late
         assert state.held_since is None
         # Told once: the next such caller pays afresh rather than looking it up again.
@@ -3200,13 +3207,16 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert find(changed, 3) is None
         assert find(repriced, 3, origin="https://other.example.com") is None
         # Long after the other-terms hold, the issuing origin, even with other terms,
-        # still finds it settled, with its sender tag, and never withdraws again.
+        # still learns it settled, with its kept sender tag and no new lookup, and never
+        # withdraws again.
+        tag = state.sender_tag
         later = time.time() + 10 * zone_lib.REDEMPTION_GRACE
         monkeypatch.setattr(time, "time", lambda: later)
+        monkeypatch.setattr(method, "_look_up_unredeemable_zone_withdrawal", unreadable)
         error = await error_of(method.create_credential(repriced, origin=ORIGIN))
         assert isinstance(error, ZoneSettlementPendingError)
         assert error.challenge_id == first.id
-        assert error.sender_tag is not None
+        assert error.sender_tag == tag
         assert key not in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
         assert calls.count("eth_sendRawTransactionSync") == 1
 

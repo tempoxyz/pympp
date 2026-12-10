@@ -396,9 +396,10 @@ class _ZoneSend:
     # of another origin. It is then kept only until the origin that issued its Challenge
     # learns its sender tag; every other caller pays afresh.
     settled_late: bool = False
-    # Whether a caller with other terms that couldn't resume it found it settled. Its
-    # report then waits, with no time limit, for a caller of the origin that issued its
-    # Challenge; any other caller with other terms pays afresh.
+    # Whether a caller with other terms that couldn't resume it found it settled, and was
+    # told so. Its report, with the sender tag kept in ``sender_tag``, then waits with no
+    # time limit for a caller of the origin that issued its Challenge; any other caller
+    # pays afresh.
     settled_found: bool = False
     # For a withdrawal whose receipt left the outbox's event out: whether a derivation
     # of its sender tags started (the first uses the send's receipt, later ones look the
@@ -2032,9 +2033,10 @@ class TempoMethod:
                 redeemable=False,
             )
 
-        if state.settled_late:
-            # Found settled and reported to a caller of another origin. The issuing origin
-            # learns its sender tag once; any other caller pays afresh when it can.
+        if state.settled_late or state.settled_found:
+            # Found settled and reported to a caller of another origin, or one with other
+            # terms. The issuing origin learns its kept sender tag once, with no new lookup;
+            # any other caller pays afresh when it can.
             entry = self._zone_withdrawals.get(key)
             if trusted and entry is not None and entry[1] is state:
                 # With every caller gone, it stays for the next one.
@@ -2090,7 +2092,11 @@ class TempoMethod:
             raise report(sender_tag)
         # Left for the issuing origin, whose retry finds it settled, with its sender tag.
         if current and bystander:
-            state.settled_found = True
+            # Recorded only once a caller is told: with every caller gone, the next one
+            # looks it up again.
+            if wanted():
+                state.settled_found = True
+                state.sender_tag = sender_tag
             raise report(None)
         # Its report reaches no caller of the issuing origin now (every one was cancelled,
         # or the caller is of another origin), so it is kept, untagged, until one returns.
