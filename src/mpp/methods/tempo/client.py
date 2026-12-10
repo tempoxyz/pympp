@@ -1733,9 +1733,9 @@ class TempoMethod:
         late settlement or late credential was already reported is resolved. The key
         returned is looked up by :meth:`_create_zone_credential`, which never resumes it
         for this Challenge: it reports its settlement, or pays afresh once it bounced.
-        Returning it starts its hold (:func:`_hold_zone_withdrawal`), so one whose outcome
-        is never found stops holding other terms back after
-        :data:`_zones.REDEMPTION_GRACE`.
+        Finding it starts no hold: one that landed on the Zone keeps holding its route back
+        until its settlement is found, as it does its own terms, and only one whose receipt
+        can't be read is held for a bounded time.
 
         Raises:
             ZoneSettlementPendingError: If such a withdrawal's Challenge can still be
@@ -1760,13 +1760,14 @@ class TempoMethod:
                 continue
             if not state.sent or state.redeemed_late or state.settled_late:
                 continue
+            # A caller still waiting on it, even past its redemption window, makes it
+            # another payment in flight: its lookup and report are that caller's.
+            if state.wanted():
+                continue
             if _zone_past_redemption(earlier.expires):
                 if _zone_hold_over(state):
                     continue
-                _hold_zone_withdrawal(state)
                 return earlier_key
-            if state.wanted():
-                continue
             trusted = origin is not None and origin == state.origin
             raise ZoneSettlementPendingError(
                 challenge_id=earlier.id,
