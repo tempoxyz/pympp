@@ -30,6 +30,7 @@ from mpp.methods.tempo.client import (
     _parse_max_amount,  # pyright: ignore[reportPrivateUsage]
     _parse_max_atomic_amount,  # pyright: ignore[reportPrivateUsage]
 )
+from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._protocol import (
     SessionReceipt,
     definition,
@@ -615,7 +616,7 @@ class SessionMethod:
         if not isinstance(request, httpx.Request) or fetch is None:
             # Without a request there is no top-up: the voucher signs only against a deposit
             # the chain confirms, whatever the server reports.
-            await self._confirm_deposit_without_top_up(channel, required)
+            await self._confirm_deposit_without_top_up(channel, resolved.amount)
             return
         authorization = request.headers.get(AUTHORIZATION_HEADER)
         send: Send = fetch
@@ -632,36 +633,41 @@ class SessionMethod:
             else None,
         )
 
-    async def _confirm_deposit_without_top_up(self, channel: ChannelEntry, required: int) -> None:
-        """Adopt the channel's on-chain deposit when it funds ``required``, or raise."""
+    async def _confirm_deposit_without_top_up(self, channel: ChannelEntry, amount: int) -> None:
+        """Adopt the channel's on-chain deposit when it funds the next voucher, or raise."""
+
+        async def latest_entry() -> ChannelEntry:
+            current = await store_get(self.store, entry_key(channel))
+            if current is not None and current.channel_id.lower() == channel.channel_id.lower():
+                return current
+            return channel
 
         async def run() -> None:
-            current = await store_get(self.store, entry_key(channel))
-            latest = (
-                current
-                if current is not None and current.channel_id.lower() == channel.channel_id.lower()
-                else channel
-            )
-            if required <= latest.deposit:
+            latest = await latest_entry()
+            if latest.cumulative_amount + amount <= latest.deposit:
                 return
             rpc_url, _ = await self._resolve_rpc(latest.chain_id)
-            known = await resolve_confirmed_deposit(
-                channel=latest,
-                reported=required,
-                required=required,
-                rpc_url=rpc_url,
-                client=self.http_client,
+            state = await chain.get_channel_state(
+                rpc_url, latest.channel_id, escrow=latest.escrow, client=self.http_client
             )
-            if known < required:
+            if state.close_requested_at != 0:
+                raise ValueError(
+                    f"Channel {latest.channel_id} has a pending close request; no voucher is "
+                    "signed."
+                )
+            # Re-read after the RPC and check the voucher the entry will now sign: a voucher saved
+            # meanwhile keeps its higher cumulative and must still be funded.
+            latest = await latest_entry()
+            required = latest.cumulative_amount + amount
+            assert_voucher_within_local_limit(required, self.max_deposit)
+            if max(latest.deposit, state.deposit) < required:
                 raise ValueError(
                     "Session deposit cannot cover the next voucher and no request is available "
                     "to top it up."
                 )
-            # Re-read after the RPC: a voucher saved meanwhile keeps its higher cumulative.
-            current = await store_get(self.store, entry_key(channel))
-            if current is not None and current.channel_id.lower() == latest.channel_id.lower():
-                latest = current
-            updated = latest.copy(deposit=max(latest.deposit, known))
+            if state.deposit <= latest.deposit:
+                return
+            updated = latest.copy(deposit=state.deposit)
             await persist_channel(self.store, updated)
             self._notify(updated)
 

@@ -1422,6 +1422,37 @@ class TestSessionMethod:
         assert entry.cumulative_amount >= 1500
         assert voucher["cumulativeAmount"] == str(entry.cumulative_amount)
 
+    async def test_confirmed_deposit_must_fund_a_voucher_saved_during_the_chain_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = create_channel_store()
+        store.set(entry_for(cumulative=900, deposit=1000).copy(origin=ORIGIN))
+        method = SessionMethod(account=ACCOUNT, channel_store=store, origin=ORIGIN)
+
+        async def get_channel_state(*_: Any, **__: Any) -> chain.ChannelState:
+            (saved,) = store._channels.values()  # pyright: ignore[reportPrivateUsage]
+            store.set(saved.copy(cumulative_amount=1000))
+            return chain.ChannelState(settled=0, deposit=1100, close_requested_at=0)
+
+        monkeypatch.setattr(chain, "get_channel_state", get_channel_state)
+        # 1100 funds the 900 + 200 checked first, not the 1000 + 200 the entry would now sign.
+        with pytest.raises(ValueError, match="cannot cover the next voucher"):
+            await pay(method, make_challenge(amount="200"))
+        (entry,) = store._channels.values()  # pyright: ignore[reportPrivateUsage]
+        assert entry.cumulative_amount == 1000
+
+    async def test_confirmed_deposit_of_a_closing_channel_signs_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = create_channel_store()
+        store.set(entry_for(cumulative=1000, deposit=1000).copy(origin=ORIGIN))
+        method = SessionMethod(account=ACCOUNT, channel_store=store, origin=ORIGIN)
+        on_chain(monkeypatch, deposit=5000, close=1)
+        with pytest.raises(ValueError, match="pending close request"):
+            await pay(method)
+        (entry,) = store._channels.values()  # pyright: ignore[reportPrivateUsage]
+        assert (entry.cumulative_amount, entry.deposit) == (1000, 1000)
+
     async def test_snapshot_deposit_the_chain_does_not_confirm_is_not_adopted(
         self, monkeypatch: pytest.MonkeyPatch, fake_chain: Calls
     ) -> None:
