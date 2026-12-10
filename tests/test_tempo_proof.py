@@ -14,7 +14,7 @@ from eth_hash.auto import keccak
 from pydantic import ValidationError
 
 from mpp import Challenge
-from mpp.errors import CredentialReplayedError, VerificationError
+from mpp.errors import CredentialReplayedError, InternalPaymentError, VerificationError
 from mpp.methods.tempo import PATH_USD, TempoAccount
 from mpp.methods.tempo import server as tempo_server
 from mpp.methods.tempo._proof import (
@@ -265,13 +265,19 @@ class TestProofVerification:
 
         assert validation.payer == ROOT.address.lower()
 
-    @pytest.mark.parametrize("commitment", ["0x" + "00" * 31 + "01", None], ids=["set", "failed"])
-    async def test_retired_root_key_proof_is_rejected(self, commitment: str | None) -> None:
-        # An account with a config commitment has retired its root key; a read that
-        # fails is not taken to mean there is none.
+    async def test_retired_root_key_proof_is_rejected(self) -> None:
+        # An account with a config commitment has retired its root key.
         intent = _intent()
-        _keychain_rpc(intent, expiry=0, commitment=commitment)
+        _keychain_rpc(intent, expiry=0, commitment="0x" + "00" * 31 + "01")
         with pytest.raises(VerificationError, match="does not match source"):
+            await intent.validate(_proof_credential(VIEM_SIGNATURE), _request())
+
+    async def test_failed_commitment_read_is_an_internal_error(self) -> None:
+        # A read that fails is not taken to mean there is no commitment, and is not
+        # reported as a bad signature either.
+        intent = _intent()
+        _keychain_rpc(intent, expiry=0, commitment=None)
+        with pytest.raises(InternalPaymentError):
             await intent.validate(_proof_credential(VIEM_SIGNATURE), _request())
 
     async def test_proof_requires_zero_amount(self) -> None:

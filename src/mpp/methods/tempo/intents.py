@@ -1767,7 +1767,9 @@ class ChargeIntent:
         """Whether ``account`` has no TIP-1107 config commitment, so its root key is active.
 
         A chain without the configurable account precompile answers no data: no commitment.
-        A failed read is never taken to be zero.
+        A failed read is never taken to be zero: it raises
+        :class:`~mpp.errors.InternalPaymentError`, so a valid proof is not reported as a
+        bad signature while the RPC is down.
         """
         from mpp.methods.tempo.session._configurable import (
             CONFIGURABLE_ACCOUNT_ADDRESS,
@@ -1789,8 +1791,8 @@ class ChargeIntent:
                 client=await self._get_client(),
             )
             raw = bytes.fromhex(_strip_0x(str(result)))
-        except Exception:
-            return False
+        except Exception as error:
+            raise InternalPaymentError() from error
         if not raw:
             return True
         return len(raw) == 32 and int.from_bytes(raw, "big") == 0
