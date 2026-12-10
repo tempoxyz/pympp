@@ -738,8 +738,13 @@ async def credit(
     that failed and may have committed: retry with the same key. A new key raises
     ``RuntimeError`` once the channel holds ``max_markers`` live credit markers.
     """
+    channel_store = resolve_channel_store(store)
+    # A store that only serializes writes within this process lets a concurrent charge in
+    # another process overwrite the credit, or the credit overwrite the charge.
+    if getattr(channel_store, "atomic", True) is False:
+        raise RuntimeError("session credits require an atomic store")
     return await credit_channel(
-        resolve_channel_store(store),
+        channel_store,
         channel_id,
         amount,
         idempotency_key=idempotency_key,

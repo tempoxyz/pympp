@@ -95,6 +95,15 @@ class TestCloseRequests:
         assert batch_read
         assert outcomes(await life.supervise()) == ["finalized"]
 
+    async def test_a_close_paying_less_than_spent_is_unrecovered(self, life: Supervised) -> None:
+        life.rpc.states[life.channel_id] = (0, DEPOSIT, CLOSE_REQUESTED)
+        life.rpc.logs = [closed_log(life.descriptor, life.channel_id, 500, DEPOSIT - 500)]
+        supervision = await life.supervise()
+        assert outcomes(supervision) == ["unrecovered"]
+        assert supervision.unrecovered == 1 and supervision.closed == 0
+        channel = await life.channel()
+        assert channel.finalized and channel.settled_on_chain == 500 and channel.spent == 600
+
     async def test_nothing_to_capture_above_settled_is_closing(self, life: Supervised) -> None:
         life.rpc.states[life.channel_id] = (600, DEPOSIT, CLOSE_REQUESTED)
         assert outcomes(await life.supervise()) == ["closing"]
