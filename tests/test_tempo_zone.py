@@ -3041,6 +3041,41 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert not method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
 
     @pytest.mark.asyncio
+    async def test_a_new_challenge_that_may_withdraw_afresh_counts_the_fee(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mpp._spend_fee import limit_fee
+
+        calls: list[str] = []
+        settled = False
+        outcomes = iter([False])
+        zone = replace(
+            scripted_zone(
+                calls, eth_call="0x" + f"{5:064x}", eth_sendRawTransactionSync=sent_receipt()
+            ),
+            settlement_timeout=0,
+        )
+        method = payer_method(
+            zone, stalling_l1(lambda: settled, callback_success=lambda: next(outcomes, True))
+        )
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        retried, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        settled = True
+        self.past_redemption(monkeypatch, first)
+        # The withdrawal it finds may have bounced, so paying it may withdraw again.
+        fee = await method.spending_fee(retried, origin=ORIGIN)
+        assert fee == 5
+        with limit_fee(retried, fee, "max_payment"):
+            credential = await method.create_credential(retried, origin=ORIGIN)
+        assert credential.challenge.id == retried.id
+        assert calls.count("eth_sendRawTransactionSync") == 2
+
+    @pytest.mark.asyncio
     async def test_its_own_challenge_reports_a_bounce_past_the_grace(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

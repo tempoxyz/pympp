@@ -760,7 +760,15 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                             refusal = refusal or error
                             continue
                         allowed.append(candidate)
-                    if self._max_payment is not None:
+                    # A request the checks below refuse to pay is never quoted a fee.
+                    payable_request = (
+                        replayable
+                        and not (self._require_https and not _https.is_secure_url(str(request.url)))
+                        and (
+                            self._allowed_origins is None or current_origin in self._allowed_origins
+                        )
+                    )
+                    if self._max_payment is not None and payable_request:
                         # A fee paid on top of the amount (a Zone withdrawal's) counts too: an
                         # offer it takes over max_payment is skipped for the next one, which
                         # is quoted only then.

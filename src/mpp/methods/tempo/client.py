@@ -1565,9 +1565,13 @@ class TempoMethod:
             zone_id = await self._zone_payment(challenge, expected_chain_id, origin)
             if zone_id is None:
                 return 0
+            key = self._find_zone_withdrawal(challenge, zone_id, origin=origin)
+            earlier = None if key is None else self._zone_withdrawals[key][1].challenge
             # Paying it resumes a withdrawal already sent, whose fee is already paid: it
             # spends nothing new, so a fee risen since (or a failed quote) never blocks it.
-            if self._find_zone_withdrawal(challenge, zone_id, origin=origin) is not None:
+            # Past its Challenge's redemption, one that bounced or reverted is paid afresh
+            # by a new withdrawal, whose fee counts.
+            if earlier is not None and not _zone_past_redemption(earlier.expires):
                 return 0
         except ZoneSettlementPendingError:
             # Paying it resumes a withdrawal already sent, which raises the same.

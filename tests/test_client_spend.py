@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict
 from mpp import Challenge, Credential
 from mpp.client.spend import AssetLimit, Context, Plan, Split, check, requirement
 from mpp.client.transport import PaymentTransport
-from mpp.errors import PaymentExpiredError, PaymentLimitExceededError
+from mpp.errors import PaymentError, PaymentExpiredError, PaymentLimitExceededError
 from mpp.methods import Method
 from mpp.runtime import ClientMethod, CredentialParams
 from mpp.x402._client import X402Challenge
@@ -303,6 +303,25 @@ async def test_transport_reports_a_fee_quote_that_fails() -> None:
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     paid.assert_not_awaited()
     assert quoted == ["zone", "zone"]
+
+
+@pytest.mark.parametrize(
+    ("url", "options"),
+    [
+        ("http://example.com", {"require_https": True}),
+        ("https://example.com", {"allowed_origins": ["https://other.example"]}),
+    ],
+)
+async def test_transport_quotes_no_fee_for_a_request_it_refuses_to_pay(
+    url: str, options: dict[str, Any]
+) -> None:
+    method, paid, quoted = fee_client({"zone": 1})
+    server = Server(offer(challenge(id="zone")))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT, **options)
+    with pytest.raises(PaymentError):
+        await transport.handle_async_request(httpx.Request("GET", url))
+    paid.assert_not_awaited()
+    assert quoted == []
 
 
 async def test_transport_refuses_when_no_offer_is_allowed() -> None:
