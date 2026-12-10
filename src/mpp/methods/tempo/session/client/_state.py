@@ -694,13 +694,17 @@ async def _unsponsored_fee_headroom(
 async def _verified_snapshot(
     resolved: ChallengeContext,
     channel_id: str,
+    descriptor: ChannelDescriptor,
     state: chain.ChannelState,
     *,
     client: httpx.AsyncClient | None,
 ) -> SessionSnapshot | None:
     """The challenge's snapshot for ``channel_id`` when its signed voucher verifies, else None.
 
-    A snapshot without a valid signed voucher cannot raise recovered authorization.
+    The voucher is checked against ``descriptor``, the recovered channel's validated descriptor,
+    not the descriptor the snapshot names, so only the channel's own voucher signer counts. A
+    snapshot whose voucher is missing, invalid or cannot be checked (for example on an RPC error)
+    cannot raise recovered authorization.
     """
     from mpp.methods.tempo.session._snapshot import SessionSnapshot as FullSnapshot
     from mpp.methods.tempo.session._snapshot import verify_snapshot_voucher
@@ -715,7 +719,7 @@ async def _verified_snapshot(
                 chain_id=resolved.chain_id,
                 channel_id=snapshot.channel_id,
                 deposit=state.deposit,
-                descriptor=snapshot.descriptor,
+                descriptor=descriptor,
                 escrow=resolved.escrow,
                 required_cumulative=snapshot.required_cumulative,
                 settled=state.settled,
@@ -725,7 +729,7 @@ async def _verified_snapshot(
             rpc_url=resolved.rpc_url,
             client=client,
         )
-    except ValueError:
+    except Exception:
         return None
     return snapshot
 
@@ -807,7 +811,9 @@ async def execute_credential_plan(
             decimals=plan.decimals,
             request_amount=resolved.amount,
             settled=state.settled,
-            snapshot=await _verified_snapshot(resolved, channel_id, state, client=client),
+            snapshot=await _verified_snapshot(
+                resolved, channel_id, descriptor, state, client=client
+            ),
         )
         if cumulative > state.deposit:
             raise ValueError("recovered voucher amount exceeds on-chain channel deposit")

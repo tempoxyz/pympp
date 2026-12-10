@@ -836,6 +836,39 @@ class TestRecover:
         voucher = await pay(SessionMethod(account=ACCOUNT), make_challenge(sessionSnapshot=wire))
         assert voucher["cumulativeAmount"] == "400"
 
+    async def test_snapshot_voucher_from_another_signer_does_not_raise_recovery(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch, settled=100, deposit=1000)
+        previous = entry_for(cumulative=300)
+        # The snapshot names another authorized signer, which signed a voucher for the real
+        # channel ID; only the channel's own descriptor decides whose voucher counts.
+        forged = replace(previous.descriptor, authorized_signer=OTHER.address)
+        wire = snapshot_wire(previous, accepted=800, required=900, spent=800, signer=OTHER)
+        wire["descriptor"] = forged.to_wire()
+        context = SessionContext(descriptor=previous.descriptor, channel_id=previous.channel_id)
+        credential = await SessionMethod(account=ACCOUNT).create_session_credential(
+            make_challenge(sessionSnapshot=wire), context
+        )
+        voucher = payload_of(credential)
+        assert voucher["action"] == "voucher"
+        assert voucher["cumulativeAmount"] == "200"
+
+    async def test_snapshot_voucher_check_failure_falls_back_to_settled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch, settled=100, deposit=1000)
+
+        async def unreachable(*_: Any, **__: Any) -> str:
+            raise RuntimeError("eth_call returned no data")
+
+        monkeypatch.setattr(chain, "get_config_commitment", unreachable)
+        previous = entry_for(cumulative=300)
+        wire = snapshot_wire(previous, accepted=300, required=300, spent=250, signer=ACCOUNT)
+        voucher = await pay(SessionMethod(account=ACCOUNT), make_challenge(sessionSnapshot=wire))
+        assert voucher["action"] == "voucher"
+        assert voucher["cumulativeAmount"] == "200"
+
     async def test_snapshot_for_another_payer_opens_new_channel(
         self, monkeypatch: pytest.MonkeyPatch, fake_chain: Calls
     ) -> None:
