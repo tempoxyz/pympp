@@ -424,6 +424,13 @@ class _ZoneSend:
     # forgotten so the terms pay again: a withdrawal that never lands must not block them
     # for the life of the method (mpp-rs).
     held_since: float | None = None
+    # When (``time.time()``) a Challenge with other terms first found this withdrawal
+    # unresolved after its own Challenge could no longer be redeemed, or ``None``. It
+    # holds other terms back for :data:`_zones.REDEMPTION_GRACE` after that, so a route
+    # whose price changes per request isn't blocked for the life of the method. Only the
+    # other-terms lookup reads it: the withdrawal is kept, and its own terms keep failing
+    # closed until its outcome is known.
+    other_terms_since: float | None = None
 
 
 @dataclass
@@ -1729,14 +1736,18 @@ class TempoMethod:
         to that recipient may have paid (mpp-rs). One that another caller still waits on
         is another payment in flight, and one to another recipient, for another route
         (``_mppx_scope``, such as another resource or invoice), or issued by another
-        known origin, is another payment. One never sent moved nothing, and one whose
-        late settlement was already reported is resolved. One whose late credential was
-        returned holds this Challenge back until its redemption window ends. The key
-        returned is looked up by :meth:`_create_zone_credential`, which never resumes it
-        for this Challenge: it reports its settlement, or pays afresh once it bounced.
-        Finding it starts no hold: one that landed on the Zone keeps holding its route back
-        until its settlement is found, as it does its own terms, and only one whose receipt
-        can't be read is held for a bounded time.
+        known origin, is another payment. One never sent moved nothing. One whose late
+        settlement is kept for the origin that issued its Challenge is returned to a
+        caller of that origin, which learns its sender tag once, and skipped for any
+        other. One whose late credential was returned holds this Challenge back until its
+        redemption window ends. The key returned is looked up by
+        :meth:`_create_zone_credential`, which never resumes it for this Challenge: it
+        reports its settlement, or pays afresh once it bounced. Once its Challenge can no
+        longer be redeemed, it holds other terms back for :data:`_zones.REDEMPTION_GRACE`
+        from the first time other terms find it (``other_terms_since``), its own timer:
+        the withdrawal is kept, so its own terms keep failing closed until its outcome is
+        known, and one whose receipt can't be read is still held only for its bounded
+        hold.
 
         Raises:
             ZoneSettlementPendingError: If such a withdrawal's Challenge can still be
@@ -1762,9 +1773,13 @@ class TempoMethod:
                 continue
             if origin is not None and state.origin is not None and origin != state.origin:
                 continue
-            if state.settled_late:
-                continue
             trusted = origin is not None and origin == state.origin
+            if state.settled_late:
+                # Its settlement report reached no caller of the issuing origin, so it is
+                # kept for one: a caller of that origin gets it once, as for its own terms.
+                if trusted and not _zone_hold_over(state):
+                    return earlier_key
+                continue
             if state.redeemed_late:
                 # Its credential was returned after its Challenge expired, and its server
                 # may still accept or refuse it, so these terms fail closed until its
@@ -1786,6 +1801,13 @@ class TempoMethod:
                 continue
             if _zone_past_redemption(earlier.expires):
                 if _zone_hold_over(state):
+                    continue
+                # Bounded by its own timer, which its own terms never read, so they keep
+                # failing closed while other terms pay again once it ends.
+                now = time.time()
+                if state.other_terms_since is None:
+                    state.other_terms_since = now
+                elif now >= state.other_terms_since + _zones.REDEMPTION_GRACE:
                     continue
                 return earlier_key
             raise ZoneSettlementPendingError(
