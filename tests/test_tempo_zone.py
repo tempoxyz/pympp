@@ -3155,6 +3155,57 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
+    async def test_an_originless_caller_with_other_terms_leaves_a_settlement_for_its_origin(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        settled = False
+        method = self.stalled(calls, lambda: settled)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        changed, _ = await issue(server, amount="2")
+        retried, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        self.past_redemption(monkeypatch, first)
+        key = tempo_client._zone_withdrawal_key(first)  # pyright: ignore[reportPrivateUsage]
+        _, state = method._zone_withdrawals[key]  # pyright: ignore[reportPrivateUsage]
+        look_up = method._look_up_unredeemable_zone_withdrawal  # pyright: ignore[reportPrivateUsage]
+
+        async def unreadable(challenge: Challenge, *_: Any) -> Any:
+            raise PaymentOutcomeUnknownError(challenge, tempo_client.TransactionError("unreadable"))
+
+        # A receipt it can't read starts no hold on the issuing origin's withdrawal.
+        monkeypatch.setattr(method, "_look_up_unredeemable_zone_withdrawal", unreadable)
+        error = await error_of(method.create_credential(changed))
+        assert type(error) is ZoneSettlementPendingError
+        assert error.sender_tag is None
+        assert state.held_since is None
+        monkeypatch.setattr(method, "_look_up_unredeemable_zone_withdrawal", look_up)
+        # Told it settled, untagged, while the withdrawal stays as it was for its origin.
+        settled = True
+        error = await error_of(method.create_credential(changed))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        assert error.redeemed_late
+        assert error.sender_tag is None
+        assert key in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
+        assert not state.settled_late
+        assert state.held_since is None
+        # Long after, the issuing origin's retry still finds it settled, with its sender
+        # tag, and never withdraws again.
+        later = time.time() + 10 * zone_lib.REDEMPTION_GRACE
+        monkeypatch.setattr(time, "time", lambda: later)
+        error = await error_of(method.create_credential(retried, origin=ORIGIN))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        assert error.sender_tag is not None
+        assert key not in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
     async def test_other_terms_pay_their_own_while_a_caller_waits_on_an_unredeemable_one(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

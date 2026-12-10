@@ -1742,7 +1742,8 @@ class TempoMethod:
         other. One whose late credential was returned holds this Challenge back until its
         redemption window ends. The key returned is looked up by
         :meth:`_create_zone_credential`, which never resumes it for this Challenge: it
-        reports its settlement, or pays afresh once it bounced. Once its Challenge can no
+        reports its settlement, or pays afresh once it bounced; a caller that can't resume
+        it is only told its outcome, which stays for the issuing origin. Once its Challenge can no
         longer be redeemed, it holds other terms back for :data:`_zones.REDEMPTION_GRACE`
         from the first time other terms find it (``other_terms_since``), its own timer:
         the withdrawal is kept, so its own terms keep failing closed until its outcome is
@@ -1912,6 +1913,11 @@ class TempoMethod:
             # Its outcome is settled for any origin, so a withdrawal that bounced or
             # settled never blocks these terms for good.
             if _zone_past_redemption(earlier.expires):
+                # A caller with other terms that can't resume it only learns its outcome:
+                # whatever it finds stays for the origin that issued its Challenge.
+                bystander = not trusted and (
+                    state.terms is None or state.terms != _zone_terms(challenge, zone_id)
+                )
                 return await self._resolve_unredeemable_zone_withdrawal(
                     challenge,
                     zone_id,
@@ -1919,6 +1925,7 @@ class TempoMethod:
                     task,
                     state,
                     trusted=trusted,
+                    bystander=bystander,
                     origin=origin,
                     wanted=wanted,
                     on_submission=on_submission,
@@ -1956,6 +1963,7 @@ class TempoMethod:
         state: _ZoneSend,
         *,
         trusted: bool,
+        bystander: bool = False,
         origin: str | None,
         wanted: Callable[[], bool],
         on_submission: Callable[[str], None] | None,
@@ -1979,6 +1987,9 @@ class TempoMethod:
         ``trusted`` is whether the caller's origin may resume the withdrawal (the server
         that issued its Challenge). Any other caller learns no sender tag: an outcome that
         can't be read reaches it as a bare :class:`~mpp.errors.ZoneSettlementPendingError`.
+        ``bystander`` is such a caller with other terms: it is told the outcome, but
+        changes nothing kept for the issuing origin, so it starts no hold and a settlement
+        it finds is still reported, with its sender tag, to that origin.
 
         Raises:
             ZoneSettlementPendingError: If the withdrawal settled (``redeemed_late``), or
@@ -2040,7 +2051,7 @@ class TempoMethod:
         except (ZoneSettlementPendingError, PaymentOutcomeUnknownError) as error:
             # A receipt that can't be read proves nothing either way, so the terms stay
             # blocked only for a bounded hold, not for the life of the method.
-            if isinstance(error, PaymentOutcomeUnknownError):
+            if isinstance(error, PaymentOutcomeUnknownError) and not bystander:
                 _hold_zone_withdrawal(state)
             if trusted:
                 raise
@@ -2064,6 +2075,9 @@ class TempoMethod:
         if current and trusted and wanted():
             del self._zone_withdrawals[key]
             raise report(sender_tag)
+        # Left as it was for the issuing origin, whose own retry finds it settled.
+        if current and bystander:
+            raise report(None)
         # Its report reaches no caller of the issuing origin now (every one was cancelled,
         # or the caller is of another origin), so it is kept, untagged, until one returns.
         if current and not state.settled_late:
