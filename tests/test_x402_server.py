@@ -567,3 +567,73 @@ async def test_x402_settlement_failure_rebuilds_the_retry_challenge() -> None:
     header = payment_required(result)
     assert header is not None
     assert decode_payment_required(header)["accepts"][0]["amount"] == "20000"
+
+
+class TestComposedDigestSettings:
+    """x402 offers advertised in one PAYMENT-REQUIRED share one route binding (mppx#1398)."""
+
+    async def test_rejects_x402_offers_with_different_digest_settings(self) -> None:
+        method = evm_method()
+        server = Mpp(methods=method, realm=REALM, secret_key="k")
+        handler = server.compose(
+            (method, {"amount": "0.01", "digest": True}),
+            (method, {"amount": "0.02"}),
+        )
+
+        # A bodyless request gets no digest, so both offers share one header.
+        header = payment_required(await handler(x402_request()))
+        assert header is not None
+        assert [a["amount"] for a in decode_payment_required(header)["accepts"]] == [
+            "10000",
+            "20000",
+        ]
+
+        with pytest.raises(TypeError, match="must use the same `digest` setting"):
+            await handler(http_request(url=URL, method="POST", body=b'{"a":1}'))
+
+    async def test_serves_same_terms_offers_with_different_digest_settings(self) -> None:
+        method = evm_method()
+        server = Mpp(methods=method, realm=REALM, secret_key="k")
+        handler = server.compose(
+            (method, {"amount": "0.01", "digest": True}),
+            (method, {"amount": "0.01"}),
+        )
+
+        header = payment_required(
+            await handler(http_request(url=URL, method="POST", body=b'{"a":1}'))
+        )
+        assert header is not None
+        required = decode_payment_required(header)
+        assert [a["amount"] for a in required["accepts"]] == ["10000"]
+        assert "Cannot merge" not in required.get("error", "")
+
+    async def test_serves_different_digest_settings_when_one_offer_is_selected(self) -> None:
+        method = evm_method()
+        server = Mpp(
+            methods=method,
+            realm=REALM,
+            secret_key="k",
+            select_offers=lambda offers, _context: offers[:1],
+        )
+        handler = server.compose(
+            (method, {"amount": "0.01", "digest": True}),
+            (method, {"amount": "0.02"}),
+        )
+
+        header = payment_required(
+            await handler(http_request(url=URL, method="POST", body=b'{"a":1}'))
+        )
+        assert header is not None
+        assert [a["amount"] for a in decode_payment_required(header)["accepts"]] == ["10000"]
+
+    async def test_composes_different_digest_settings_without_x402(self) -> None:
+        server = Mpp(methods=tempo_method(), realm=REALM, secret_key="k")
+        handler = server.compose(
+            ("tempo/charge", {"amount": "1", "digest": True}),
+            ("tempo/charge", {"amount": "2"}),
+        )
+
+        result = await handler(http_request(url=URL, method="POST", body=b'{"a":1}'))
+        amounts = {c.request["amount"] for c in challenges(result)}
+        assert amounts == {"1000000", "2000000"}
+        assert payment_required(result) is None

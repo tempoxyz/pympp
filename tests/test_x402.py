@@ -634,6 +634,23 @@ class TestRouteBinding:
 
         first = Challenge(id="a", method="evm", intent="charge", request={"_mppx_scope": {"r": 1}})
         second = Challenge(id="b", method="evm", intent="charge", request={"_mppx_scope": {"r": 2}})
+        offers: dict[str, Any] = {"a": requirements(), "b": requirements(amount="20000")}
+        value = challenges_payment_required_header(
+            [first, second],
+            lambda c: offers[c.id],
+            "https://api.example.com/paid",
+            "GET",
+        )
+        assert value is not None
+        decoded = decode_payment_required(value)
+        assert len(decoded["accepts"]) == 1
+        assert "different routes" in decoded.get("error", "")
+
+    def test_a_same_terms_twin_with_another_route_binding_is_dropped_silently(self) -> None:
+        from mpp import Challenge
+
+        first = Challenge(id="a", method="evm", intent="charge", request={"_mppx_scope": {"r": 1}})
+        second = Challenge(id="b", method="evm", intent="charge", request={"_mppx_scope": {"r": 2}})
         offer: Any = requirements()
         value = challenges_payment_required_header(
             [first, second],
@@ -644,7 +661,46 @@ class TestRouteBinding:
         assert value is not None
         decoded = decode_payment_required(value)
         assert len(decoded["accepts"]) == 1
-        assert "different routes" in decoded.get("error", "")
+        assert "different routes" not in decoded.get("error", "")
+
+    def test_a_twin_differing_only_in_address_case_is_dropped_silently(self) -> None:
+        from mpp import Challenge
+
+        encoded = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        digested = Challenge(
+            id="a", method="evm", intent="charge", request={}, digest=f"sha-256=:{encoded}:"
+        )
+        plain = Challenge(id="b", method="evm", intent="charge", request={})
+        offers: dict[str, Any] = {"a": requirements(), "b": requirements(payTo=PAY_TO.lower())}
+        value = challenges_payment_required_header(
+            [digested, plain],
+            lambda c: offers[c.id],
+            "https://api.example.com/paid",
+            "POST",
+        )
+        assert value is not None
+        decoded = decode_payment_required(value)
+        assert len(decoded["accepts"]) == 1
+        assert "different routes" not in decoded.get("error", "")
+
+    def test_offers_that_bind_the_body_and_offers_that_do_not_cannot_share_a_header(
+        self,
+    ) -> None:
+        from mpp import Challenge
+
+        encoded = base64.b64encode(hashlib.sha256(b"hello").digest()).decode()
+        digested = Challenge(
+            id="a", method="evm", intent="charge", request={}, digest=f"sha-256=:{encoded}:"
+        )
+        plain = Challenge(id="b", method="evm", intent="charge", request={})
+        offers: dict[str, Any] = {"a": requirements(), "b": requirements(amount="20000")}
+        with pytest.raises(TypeError, match="same `digest` setting"):
+            challenges_payment_required_header(
+                [digested, plain],
+                lambda c: offers[c.id],
+                "https://api.example.com/paid",
+                "POST",
+            )
 
 
 class TestFacilitatorSupported:
