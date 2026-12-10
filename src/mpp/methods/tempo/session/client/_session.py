@@ -656,8 +656,19 @@ class SessionMethod:
                     "signed."
                 )
             # Re-read after the RPC and check the voucher the entry will now sign: a voucher saved
-            # meanwhile keeps its higher cumulative and must still be funded.
-            latest = await latest_entry()
+            # meanwhile keeps its higher cumulative and must still be funded, and a channel closed
+            # or replaced meanwhile is not written back.
+            current = await store_get(self.store, entry_key(channel))
+            if (
+                current is None
+                or current.channel_id.lower() != channel.channel_id.lower()
+                or not current.opened
+            ):
+                raise ValueError(
+                    f"Channel {channel.channel_id} changed while its deposit was being confirmed; "
+                    "no voucher is signed."
+                )
+            latest = current
             required = latest.cumulative_amount + amount
             assert_voucher_within_local_limit(required, self.max_deposit)
             if max(latest.deposit, state.deposit) < required:

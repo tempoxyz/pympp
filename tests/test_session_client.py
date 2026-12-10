@@ -1441,6 +1441,22 @@ class TestSessionMethod:
         (entry,) = store._channels.values()  # pyright: ignore[reportPrivateUsage]
         assert entry.cumulative_amount == 1000
 
+    async def test_channel_closed_during_the_chain_read_is_not_restored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = create_channel_store()
+        store.set(entry_for(cumulative=1000, deposit=1000).copy(origin=ORIGIN))
+        method = SessionMethod(account=ACCOUNT, channel_store=store, origin=ORIGIN)
+
+        async def get_channel_state(*_: Any, **__: Any) -> chain.ChannelState:
+            store.delete(KEY)  # a close credential removes the entry meanwhile
+            return chain.ChannelState(settled=0, deposit=5000, close_requested_at=0)
+
+        monkeypatch.setattr(chain, "get_channel_state", get_channel_state)
+        with pytest.raises(ValueError, match="changed while its deposit was being confirmed"):
+            await pay(method)
+        assert store.get(KEY) is None
+
     async def test_confirmed_deposit_of_a_closing_channel_signs_nothing(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
