@@ -37,7 +37,7 @@ from mpp.errors import (
 from mpp.methods.tempo import _fee_payer, _machine_token, _sponsored_admission
 from mpp.methods.tempo import sponsor_budget as _sponsor_budget
 from mpp.methods.tempo._defaults import fee_tokens_for_chain, rpc_url_for_chain
-from mpp.methods.tempo._rpc import RpcError, _rpc_call, _tip20_balance
+from mpp.methods.tempo._rpc import RpcError, _raise_for_status, _rpc_call, _tip20_balance
 from mpp.methods.tempo.fee_payer_policy import MIN_REMAINING_VALIDITY_SECONDS, get_policy
 from mpp.methods.tempo.remote_fee_payer import RemoteFeePayer
 from mpp.methods.tempo.schemas import (
@@ -2950,7 +2950,7 @@ class ChargeIntent:
                     ),
                     send_timeout,
                 )
-                response.raise_for_status()
+                _raise_for_status(response)
                 result = response.json()
             except Exception as error:
                 send_error = error
@@ -3442,7 +3442,7 @@ class ChargeIntent:
                 },
                 headers=headers,
             )
-            response.raise_for_status()
+            _raise_for_status(response)
             reply = response.json()
         except Exception as err:
             raise InternalPaymentError() from err
@@ -3509,7 +3509,7 @@ class ChargeIntent:
                         "id": 1,
                     },
                 )
-                response.raise_for_status()
+                _raise_for_status(response)
                 result = response.json()
             except Exception as err:
                 raise InternalPaymentError() from err

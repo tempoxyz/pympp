@@ -16,6 +16,29 @@ class RpcError(RuntimeError):
         self.response = response
 
 
+def _status_error(error: Any) -> Any:
+    """Return a copy of an ``httpx.HTTPStatusError`` whose message leaves out the URL."""
+    import httpx
+
+    # httpx names the request URL in this message, and an RPC URL may hold
+    # an API key in its path or query.
+    return httpx.HTTPStatusError(
+        f"RPC request failed with HTTP {error.response.status_code}",
+        request=error.request,
+        response=error.response,
+    )
+
+
+def _raise_for_status(response: Any) -> None:
+    """Raise like ``response.raise_for_status()``, without the request URL in the message."""
+    import httpx
+
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as error:
+        raise _status_error(error) from None
+
+
 async def _rpc_call(
     rpc_url: str,
     method: str,
@@ -28,22 +51,17 @@ async def _rpc_call(
 
     payload = {"jsonrpc": "2.0", "method": method, "params": params, "id": 1}
 
-    if client is not None:
-        resp = await client.post(rpc_url, json=payload)
-    else:
-        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as c:
-            resp = await c.post(rpc_url, json=payload)
-
     try:
-        resp.raise_for_status()
+        if client is not None:
+            resp = await client.post(rpc_url, json=payload)
+        else:
+            async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as c:
+                resp = await c.post(rpc_url, json=payload)
     except httpx.HTTPStatusError as error:
-        # httpx names the request URL in this message, and an RPC URL may hold
-        # an API key in its path or query.
-        raise httpx.HTTPStatusError(
-            f"RPC request failed with HTTP {error.response.status_code}",
-            request=error.request,
-            response=error.response,
-        ) from None
+        # A caller's client can raise this itself, for example from a response hook.
+        raise _status_error(error) from None
+
+    _raise_for_status(resp)
     result = resp.json()
     if "error" in result:
         raise RpcError(result)
