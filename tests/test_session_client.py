@@ -42,7 +42,7 @@ from mpp.methods.tempo.session._protocol import (
     create_session_receipt,
     serialize_session_receipt,
 )
-from mpp.methods.tempo.session._voucher import verify_voucher
+from mpp.methods.tempo.session._voucher import sign_voucher, verify_voucher
 from mpp.methods.tempo.session.client import (
     ChannelEntry,
     SessionManager,
@@ -174,8 +174,9 @@ def snapshot_wire(
     required: int = 100,
     spent: int = 100,
     deposit: int = 1000,
+    signer: TempoAccount | None = None,
 ) -> dict[str, Any]:
-    return {
+    wire: dict[str, Any] = {
         "channelId": channel_id or entry.channel_id,
         "descriptor": entry.descriptor.to_wire(),
         "acceptedCumulative": str(accepted),
@@ -183,6 +184,16 @@ def snapshot_wire(
         "spent": str(spent),
         "deposit": str(deposit),
     }
+    if signer is not None:
+        voucher_channel = channel_id or entry.channel_id
+        wire["highestVoucher"] = {
+            "channelId": voucher_channel,
+            "cumulativeAmount": str(accepted),
+            "signature": sign_voucher(
+                signer, channel_id=voucher_channel, cumulative_amount=accepted, chain_id=CHAIN_ID
+            ),
+        }
+    return wire
 
 
 def snapshot_challenge(channel_id: str, entry: ChannelEntry | None = None) -> Challenge:
@@ -233,7 +244,11 @@ def on_chain(
         reads.append(channel_id)
         return chain.ChannelState(settled=settled, deposit=deposit, close_requested_at=close)
 
+    async def get_config_commitment(*_: Any, **__: Any) -> str:
+        return "0x" + "00" * 32
+
     monkeypatch.setattr(chain, "get_channel_state", get_channel_state)
+    monkeypatch.setattr(chain, "get_config_commitment", get_config_commitment)
     return reads
 
 
@@ -684,6 +699,9 @@ class TestContextAmounts:
         # A snapshot boundary covers accepted, required, spent + request and settled.
         assert recovered(empty, 0, snapshot=snapshot) == 350
         assert recovered(empty, 500, snapshot=snapshot) == 500
+        # Unsigned amounts cannot lift it past the accepted voucher plus the request.
+        inflated = replace(snapshot, required_cumulative=900, spent=300)
+        assert recovered(empty, 0, snapshot=inflated) == 400
         assert recovered(SessionContext(cumulative_amount_raw="40"), 10) == 140
         assert recovered(empty, 10) == 110
 
@@ -785,7 +803,7 @@ class TestRecover:
     async def test_recovers_from_server_snapshot(self, monkeypatch: pytest.MonkeyPatch) -> None:
         on_chain(monkeypatch, settled=100, deposit=1000)
         previous = entry_for(cumulative=300)
-        wire = snapshot_wire(previous, accepted=300, required=300, spent=250)
+        wire = snapshot_wire(previous, accepted=300, required=300, spent=250, signer=ACCOUNT)
         updates: list[ChannelEntry] = []
         method = SessionMethod(account=ACCOUNT, on_channel_update=updates.append)
         voucher = await pay(method, make_challenge(sessionSnapshot=wire))
@@ -796,6 +814,27 @@ class TestRecover:
         assert (entry.cumulative_amount, entry.deposit, entry.opened) == (350, 1000, True)
         # The recovered channel is cached: the next request signs an incremental voucher.
         assert (await pay(method))["cumulativeAmount"] == "450"
+
+    async def test_unsigned_snapshot_amounts_do_not_raise_recovery(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch, settled=100, deposit=1000)
+        previous = entry_for(cumulative=300)
+        wire = snapshot_wire(previous, accepted=800, required=900, spent=700)
+        method = SessionMethod(account=ACCOUNT)
+        voucher = await pay(method, make_challenge(sessionSnapshot=wire))
+        assert voucher["action"] == "voucher"
+        # settled + the request amount, not the server's unsigned amounts.
+        assert voucher["cumulativeAmount"] == "200"
+
+    async def test_signed_snapshot_recovery_ignores_inflated_required_amount(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch, settled=0, deposit=1000)
+        previous = entry_for(cumulative=300)
+        wire = snapshot_wire(previous, accepted=300, required=900, spent=300, signer=ACCOUNT)
+        voucher = await pay(SessionMethod(account=ACCOUNT), make_challenge(sessionSnapshot=wire))
+        assert voucher["cumulativeAmount"] == "400"
 
     async def test_snapshot_for_another_payer_opens_new_channel(
         self, monkeypatch: pytest.MonkeyPatch, fake_chain: Calls
@@ -1218,11 +1257,14 @@ class TestSessionMethod:
         voucher = await pay(method, make_challenge(sessionSnapshot=wire))
         assert voucher["action"] == "voucher" and voucher["cumulativeAmount"] == "200"
 
-    async def test_snapshot_deposit_is_adopted_without_top_up(self, fake_chain: Calls) -> None:
+    async def test_snapshot_deposit_is_adopted_once_confirmed_on_chain(
+        self, monkeypatch: pytest.MonkeyPatch, fake_chain: Calls
+    ) -> None:
         updates: list[ChannelEntry] = []
         method = SessionMethod(account=ACCOUNT, on_channel_update=updates.append, origin=ORIGIN)
         await pay(method)
         channel = updates[-1]
+        on_chain(monkeypatch, deposit=5000)
 
         def challenge(required: int) -> Challenge:
             wire = snapshot_wire(channel, required=required, deposit=5000)
@@ -1232,9 +1274,39 @@ class TestSessionMethod:
         assert (await pay(method, challenge(200)))["cumulativeAmount"] == "200"
         log: list[httpx.Request] = []
         await pay(method, challenge(300), **top_up_via(log))
-        assert log == []  # no top-up POST: the server deposit covers the voucher
+        assert log == []  # no top-up POST: the confirmed deposit covers the voucher
         assert updates[-1].deposit == 5000
         assert fake_chain["top_up"] == []
+
+    async def test_snapshot_deposit_the_chain_does_not_confirm_is_not_adopted(
+        self, monkeypatch: pytest.MonkeyPatch, fake_chain: Calls
+    ) -> None:
+        updates: list[ChannelEntry] = []
+        method = SessionMethod(account=ACCOUNT, on_channel_update=updates.append, origin=ORIGIN)
+        await pay(method)
+        channel = updates[-1]
+        on_chain(monkeypatch, deposit=channel.deposit)
+        wire = snapshot_wire(channel, required=900, deposit=5000)
+        log: list[httpx.Request] = []
+        voucher = await pay(method, make_challenge(sessionSnapshot=wire), **top_up_via(log))
+        # The next voucher comes from local state, not the server's requiredCumulative.
+        assert voucher["cumulativeAmount"] == str(channel.cumulative_amount + 100)
+        # The unconfirmed 5000 is never stored; any top-up is planned from local state.
+        assert updates[-1].deposit < 5000
+
+    async def test_resolve_confirmed_deposit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        channel = entry_for(deposit=100)
+        reads = on_chain(monkeypatch, deposit=300)
+        confirm = _state.resolve_confirmed_deposit
+        assert await confirm(channel=channel, reported=100, rpc_url="http://rpc") == 100
+        assert reads == []  # no chain read when the server reports no more
+        assert await confirm(channel=channel, reported=500, rpc_url="http://rpc") == 300
+        on_chain(monkeypatch, deposit=50)
+        assert await confirm(channel=channel, reported=500, rpc_url="http://rpc") == 100
+
+    def test_automatic_top_up_checks_max_deposit_when_deposit_covers_it(self) -> None:
+        with pytest.raises(ValueError, match="exceeds local maxDeposit"):
+            _state.resolve_automatic_top_up(deposit=5000, required_cumulative=900, max_deposit=500)
 
     async def test_top_up_not_needed_returns_without_post(self) -> None:
         store = create_channel_store()

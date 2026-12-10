@@ -50,6 +50,7 @@ from mpp.methods.tempo.session.client._state import (
     resolve_auto_swap,
     resolve_automatic_top_up,
     resolve_challenge_context,
+    resolve_confirmed_deposit,
 )
 from mpp.methods.tempo.session.client._store import (
     ChannelEntry,
@@ -599,12 +600,11 @@ class SessionMethod:
         snapshot = resolved.snapshot
         if snapshot is not None and snapshot.channel_id.lower() != channel.channel_id.lower():
             snapshot = None
-        next_cumulative = channel.cumulative_amount + resolved.amount
-        required = (
-            max(snapshot.required_cumulative, next_cumulative) if snapshot else next_cumulative
-        )
-        deposit = max(snapshot.deposit, channel.deposit) if snapshot else channel.deposit
-        if required <= deposit and deposit == channel.deposit:
+        # Plan from local state: the snapshot's ``required_cumulative`` is not a signed voucher, and
+        # a higher deposit it reports is confirmed on chain before it is used.
+        required = channel.cumulative_amount + resolved.amount
+        deposit = snapshot.deposit if snapshot else channel.deposit
+        if required <= channel.deposit and deposit <= channel.deposit:
             return
         if not can_sign_descriptor(self.account, channel.descriptor, self.voucher_signer):
             return
@@ -659,7 +659,12 @@ class SessionMethod:
                     "Session funding outcome is unknown; reconcile the pending payment before "
                     "another top-up."
                 )
-            known = max(channel.deposit, deposit)
+            known = channel.deposit
+            if deposit > channel.deposit:
+                rpc_url, _ = await self._resolve_rpc(channel.chain_id)
+                known = await resolve_confirmed_deposit(
+                    channel=channel, reported=deposit, rpc_url=rpc_url, client=self.http_client
+                )
             suggested = challenge.request.get("suggestedDeposit")
             additional = resolve_automatic_top_up(
                 deposit=known,

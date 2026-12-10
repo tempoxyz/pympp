@@ -181,33 +181,27 @@ def deserialize_snapshot(value: str) -> SessionSnapshot:
     return SessionSnapshot.from_wire(decoded)
 
 
-async def hydrate_session_snapshot(
-    account: Any,
+async def verify_snapshot_voucher(
     snapshot: SessionSnapshot,
     *,
     rpc_url: str,
     client: httpx.AsyncClient | None = None,
-    voucher_signer: Any = None,
-) -> tuple[ChannelEntry, int]:
-    """Check a server snapshot and return the channel entry to cache and the server's spend.
+) -> None:
+    """Check that a snapshot's amounts rest on its highest signed voucher.
 
-    Mirrors mppx ``hydrateSessionSnapshot``: the highest voucher must match the accepted amount
-    and carry the descriptor's voucher signer's signature, the descriptor must derive the
-    snapshot's channel ID and belong to ``account``, and the channel must be open on-chain with a
-    deposit covering the recovered cumulative amount.
+    Mirrors mppx ``verifySessionSnapshotVoucher``: the voucher must be present, name the
+    snapshot's channel, equal ``accepted_cumulative`` and carry the descriptor's voucher
+    signer's signature.
 
     Raises:
-        ValueError: The snapshot is inconsistent, not ``account``'s, or not reusable on-chain.
+        ValueError: The voucher is missing, inconsistent or not validly signed.
     """
     from mpp.methods.tempo.session import _chain as chain
-    from mpp.methods.tempo.session._channel import compute_channel_id
     from mpp.methods.tempo.session._channel import (
         resolve_authorized_signer as resolve_descriptor_signer,
     )
     from mpp.methods.tempo.session._configurable import is_zero_hash
     from mpp.methods.tempo.session._voucher import verify_voucher
-    from mpp.methods.tempo.session.client._ops import is_same_address, voucher_authorities
-    from mpp.methods.tempo.session.client._store import ChannelEntry
 
     signed = snapshot.highest_voucher
     if signed is None:
@@ -251,6 +245,37 @@ async def hydrate_session_snapshot(
             client=client,
         ):
             raise ValueError("session snapshot highest voucher is not valid for its channel")
+
+
+async def hydrate_session_snapshot(
+    account: Any,
+    snapshot: SessionSnapshot,
+    *,
+    rpc_url: str,
+    client: httpx.AsyncClient | None = None,
+    voucher_signer: Any = None,
+) -> tuple[ChannelEntry, int]:
+    """Check a server snapshot and return the channel entry to cache and the server's spend.
+
+    Mirrors mppx ``hydrateSessionSnapshot``: the highest voucher must match the accepted amount
+    and carry the descriptor's voucher signer's signature, the descriptor must derive the
+    snapshot's channel ID and belong to ``account``, and the channel must be open on-chain with a
+    deposit covering the recovered cumulative amount.
+
+    Raises:
+        ValueError: The snapshot is inconsistent, not ``account``'s, or not reusable on-chain.
+    """
+    from mpp.methods.tempo.session import _chain as chain
+    from mpp.methods.tempo.session._channel import compute_channel_id
+    from mpp.methods.tempo.session._channel import (
+        resolve_authorized_signer as resolve_descriptor_signer,
+    )
+    from mpp.methods.tempo.session.client._ops import is_same_address, voucher_authorities
+    from mpp.methods.tempo.session.client._store import ChannelEntry
+
+    await verify_snapshot_voucher(snapshot, rpc_url=rpc_url, client=client)
+    descriptor = snapshot.descriptor
+    signer = resolve_descriptor_signer(descriptor)
     channel_id = compute_channel_id(descriptor, chain_id=snapshot.chain_id, escrow=snapshot.escrow)
     if channel_id.lower() != snapshot.channel_id.lower():
         raise ValueError("context channelId does not match descriptor")
@@ -268,7 +293,9 @@ async def hydrate_session_snapshot(
         raise ValueError(f"Channel {channel_id} cannot be reused (closed or not found on-chain).")
     if state.close_requested_at != 0:
         raise ValueError(f"Channel {channel_id} cannot be reused (pending close request).")
-    cumulative = max(snapshot.accepted_cumulative, snapshot.required_cumulative, state.settled)
+    # ``required_cumulative`` is a boundary the server asks for, not a signed voucher, so only the
+    # verified voucher and the settled amount become cached authorization.
+    cumulative = max(snapshot.accepted_cumulative, state.settled)
     if cumulative > state.deposit:
         raise ValueError("recovered session cumulative amount exceeds on-chain channel deposit")
     entry = ChannelEntry(

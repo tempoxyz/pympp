@@ -812,7 +812,7 @@ class TestHydrate:
                 {},
                 "signature is invalid",
             ),
-            (PAYER, {"required_cumulative": 2000}, {}, "exceeds on-chain channel deposit"),
+            (PAYER, {}, {"deposit": 200}, "exceeds on-chain channel deposit"),
             (PAYEE, {}, {}, "payer does not match"),
             (
                 PAYER,
@@ -845,6 +845,15 @@ class TestHydrate:
         on_chain(monkeypatch, **state)
         with pytest.raises(ValueError, match=message):
             await hydrate_session_snapshot(account, snapshot(**change), rpc_url=RPC)
+
+    async def test_caches_the_signed_amount_not_required_cumulative(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch)
+        entry, _ = await hydrate_session_snapshot(
+            PAYER, snapshot(required_cumulative=900), rpc_url=RPC
+        )
+        assert entry.cumulative_amount == 300
 
 
 class FakeServer:
