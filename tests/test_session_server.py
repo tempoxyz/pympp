@@ -251,6 +251,44 @@ class TestLifecycle:
         with pytest.raises(ChannelNotFoundError, match="not funded"):
             await verification.validate_credential_payload(life.context(top_up))
 
+    @pytest.mark.parametrize(
+        ("source", "match"),
+        [
+            (f"did:pkh:eip155:{CHAIN_ID}:{PAYEE.address}", "does not match channel payer"),
+            (f"did:pkh:eip155:{CHAIN_ID + 1}:{PAYER.address}", "does not match channel"),
+            (f"did:pkh:eip155:{CHAIN_ID}:0x12", "invalid credential source"),
+        ],
+    )
+    async def test_top_up_and_close_reject_a_source_other_than_the_payer(
+        self, life: Lifecycle, source: str, match: str
+    ) -> None:
+        await life.open(300)
+        sent = len(life.rpc.sent)
+        top_up = await life.top_up_payload()
+        close = life.close_payload(300)
+        for payload in (top_up, close):
+            context = life.context(payload, credential_source=source)
+            with pytest.raises(VerificationFailedError, match=match):
+                await verification.validate_credential_payload(context)
+            with pytest.raises(VerificationFailedError, match=match):
+                await verification.broadcast_credential_payload(context)
+        # Nothing was sent and the channel is unchanged.
+        assert len(life.rpc.sent) == sent
+        channel = await life.channel()
+        assert channel.deposit == DEPOSIT and not channel.finalized
+
+    async def test_top_up_and_close_accept_the_payer_or_no_source(self, life: Lifecycle) -> None:
+        await life.open(300)
+        top_up = await life.top_up_payload()
+        close = life.close_payload(300)
+        for source in (SOURCE.lower(), None):
+            await verification.validate_credential_payload(
+                life.context(top_up, credential_source=source)
+            )
+            await verification.validate_credential_payload(
+                life.context(close, credential_source=source)
+            )
+
 
 class TestVoucher:
     @pytest.mark.parametrize(

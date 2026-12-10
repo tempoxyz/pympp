@@ -1096,6 +1096,10 @@ async def _validate_top_up(context: CredentialContext, payload: TopUpPayload) ->
         escrow=context.escrow,
         validate_descriptor=True,
     )
+    if context.credential_source is not None:
+        assert_credential_source_can_spend(
+            chain_id=context.chain_id, channel=channel, source=context.credential_source
+        )
     assert channel.descriptor is not None
     validated = chain.validate_top_up_credential_transaction(
         serialized_transaction=payload.transaction,
@@ -1200,6 +1204,10 @@ async def _check_close(
         chain_id=context.chain_id,
         escrow=context.escrow,
     )
+    if context.credential_source is not None:
+        assert_credential_source_can_spend(
+            chain_id=context.chain_id, channel=channel, source=context.credential_source
+        )
     channel = await _with_opening_commitment(
         context,
         channel,
@@ -1467,6 +1475,10 @@ async def _handle_top_up(context: CredentialContext, payload: TopUpPayload) -> S
         escrow=context.escrow,
         validate_descriptor=True,
     )
+    if context.credential_source is not None:
+        assert_credential_source_can_spend(
+            chain_id=context.chain_id, channel=channel, source=context.credential_source
+        )
     assert channel.descriptor is not None
     await check_atomic_update(context.store, channel_id)
     before_send: Callable[[], Awaitable[None]] | None = None
