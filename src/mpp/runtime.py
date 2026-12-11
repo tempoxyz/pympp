@@ -225,7 +225,7 @@ class PaymentRuntime:
 
         ``request`` is the request that received the challenges, when known.
         """
-        if _accepts_request(self.challenge_candidates):
+        if _binds_request(self.challenge_candidates, 1):
             candidates = self.challenge_candidates(challenges, request=request)
         elif request is None:
             candidates = self.challenge_candidates(challenges)
@@ -365,21 +365,19 @@ def _selection_request(runtime: PaymentRuntime, challenges: Sequence[Challenge])
     return selection[2]
 
 
-def _accepts_request(function: Any) -> bool:
-    """Whether ``function`` takes a ``request`` keyword (overrides may predate it)."""
+def _binds_request(function: Any, positional: int) -> bool:
+    """Whether ``function`` takes ``request=`` beside ``positional`` positional arguments.
+
+    Older ``order_challenges`` and ``challenge_candidates`` overrides keep working, including
+    one that uses the name ``request`` for a positional parameter.
+    """
     try:
-        parameters = inspect.signature(function).parameters.values()
-    except (TypeError, ValueError):
+        inspect.signature(function).bind(*(None,) * positional, request=None)
+    except TypeError:
+        return False
+    except ValueError:
         return True
-    return any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        or (
-            parameter.name == "request"
-            and parameter.kind
-            in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        )
-        for parameter in parameters
-    )
+    return True
 
 
 def _handles(method: ClientMethod, challenge: Challenge, request: Any) -> bool:

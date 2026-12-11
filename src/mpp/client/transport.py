@@ -543,7 +543,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         self._credential_keywords = _accepted_keywords(
             self._runtime.create_credential, ("request", "fetch", "attempt", "check_expiry")
         )
-        self._order_keywords = _accepted_keywords(self._runtime.order_challenges, ("request",))
+        self._order_request = _runtime._binds_request(  # pyright: ignore[reportPrivateUsage]
+            self._runtime.order_challenges, 2
+        )
         self._identity = IdentityClient(identity) if identity else None
         self._require_https = _https.required() if require_https is None else require_https
         self._max_payment = tuple(max_payment) if max_payment is not None else None
@@ -686,7 +688,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     )
                     return response
 
-                order_options = {"request": request} if self._order_keywords else {}
+                order_options = {"request": request} if self._order_request else {}
                 # Selection sees the request even through an override that does not pass it on.
                 selecting = _runtime._SELECTION.set(  # pyright: ignore[reportPrivateUsage]
                     (self._runtime, tuple(challenges), request)
@@ -1242,8 +1244,7 @@ def _response_challenges(response: httpx.Response) -> tuple[Challenge, ...]:
 def _accepted_keywords(function: Any, names: tuple[str, ...]) -> frozenset[str]:
     """The keyword arguments among ``names`` that ``function`` accepts.
 
-    Runtimes overriding ``create_credential`` or ``order_challenges`` with an older signature keep
-    working.
+    Runtimes overriding ``create_credential`` with an older signature keep working.
     """
     try:
         parameters = inspect.signature(function).parameters.values()

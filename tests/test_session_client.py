@@ -1851,6 +1851,24 @@ class TestTransportCompatibility:
         assert seen
         assert all(isinstance(request, httpx.Request) for request in seen)
 
+    async def test_order_challenges_override_naming_its_hook_request(self) -> None:
+        hooks: list[Any] = []
+
+        class OldRuntime(PaymentRuntime):
+            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge], request: OrderChallenges | None = None
+            ) -> list[ChallengeCandidate]:
+                hooks.append(request)
+                return await super().order_challenges(challenges, request)
+
+        method = SessionMethod(account=ACCOUNT)
+        transport = PaymentTransport(
+            runtime=OldRuntime([method.client_method()]),
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+        assert hooks == [None]
+
     async def test_runtime_with_old_challenge_candidates_signature(self) -> None:
         class OldRuntime(PaymentRuntime):
             def challenge_candidates(  # pyright: ignore[reportIncompatibleMethodOverride]
