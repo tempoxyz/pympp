@@ -1096,7 +1096,12 @@ class TempoMethod:
         try:
             # Only a withdrawal for this offer's own terms counts: one for other terms
             # holds a Challenge back, which never makes it payable (mpp-rs).
-            started = self._find_zone_withdrawal(challenge, zone_id, other_terms=False) is not None
+            # Selection knows no origin, so one kept settled for its issuing origin counts:
+            # credential creation, with the origin, reports it to that origin's retry.
+            started = (
+                self._find_zone_withdrawal(challenge, zone_id, other_terms=False, any_origin=True)
+                is not None
+            )
         except ZoneSettlementPendingError:
             # Credential creation surfaces the pending withdrawal for this offer.
             return True
@@ -1623,6 +1628,7 @@ class TempoMethod:
         *,
         origin: str | None = None,
         other_terms: bool = True,
+        any_origin: bool = False,
     ) -> str | None:
         """Return the key of the withdrawal that pays a challenge, if one was started.
 
@@ -1641,9 +1647,13 @@ class TempoMethod:
         issued its Challenge, which learns its sender tag, and skipped for any other.
         Either is held for :data:`_zones.REDEMPTION_GRACE` after it was first found so,
         then dropped, so a withdrawal that never lands stops blocking its terms (mpp-rs).
+        One a caller with other terms found settled (``settled_found``) is kept for
+        that origin with no time limit.
         Failing those, and unless ``other_terms`` is false, a sent withdrawal for other
         terms to the same recipient and route holds this Challenge back
-        (:meth:`_other_terms_zone_withdrawal`).
+        (:meth:`_other_terms_zone_withdrawal`). With ``any_origin``, as for offer
+        selection, which knows no origin, a settlement kept for its issuing origin is
+        returned whatever ``origin`` is.
 
         Raises:
             ZoneSettlementPendingError: If a withdrawal for these terms returned its
@@ -1670,14 +1680,17 @@ class TempoMethod:
         # with these terms doesn't stand in its way.
         for earlier_key, _, state in same_terms:
             if challenge.id in state.resumed_by:
-                if _zone_hold_over(state):
+                # Known settled, it waits for its issuing origin however long it takes.
+                if _zone_hold_over(state) and not state.settled_found:
                     del self._zone_withdrawals[earlier_key]
                     continue
                 # Settled and kept for the issuing origin, which alone learns its sender
                 # tag: any other caller is told it settled, and pays nothing again for this
                 # Challenge, which it resumed.
-                if (state.settled_late or state.settled_found) and (
-                    origin is None or origin != state.origin
+                if (
+                    (state.settled_late or state.settled_found)
+                    and not any_origin
+                    and (origin is None or origin != state.origin)
                 ):
                     earlier = state.challenge
                     assert earlier is not None
@@ -1697,14 +1710,14 @@ class TempoMethod:
             assert earlier is not None
             if _zone_past_redemption(earlier.expires):
                 # Held for the grace with its outcome still unresolved: forgotten, so these
-                # terms pay again.
-                if _zone_hold_over(state):
+                # terms pay again. One known settled waits for its issuing origin.
+                if _zone_hold_over(state) and not state.settled_found:
                     del self._zone_withdrawals[earlier_key]
                     continue
                 # Settled, found by a caller of another origin or with other terms: kept for
                 # the issuing origin.
                 if state.settled_late or state.settled_found:
-                    if origin is not None and origin == state.origin:
+                    if any_origin or (origin is not None and origin == state.origin):
                         return earlier_key
                     continue
                 # Sent with its outcome unknown: it may have paid, so it is resolved
@@ -2100,6 +2113,9 @@ class TempoMethod:
             if wanted():
                 state.settled_found = True
                 state.sender_tag = sender_tag
+                # Its outcome is known now, so a hold an unreadable receipt started earlier
+                # no longer forgets it.
+                state.held_since = None
             raise report(None)
         # Its report reaches no caller of the issuing origin now (every one was cancelled,
         # or the caller is of another origin), so it is kept, untagged, until one returns.

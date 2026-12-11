@@ -3211,6 +3211,11 @@ class TestClientZoneOneWithdrawalPerIntent:
         # Its own terms, newly issued from no or another origin, pay afresh too.
         assert find(same, 3) is None
         assert find(same, 3, origin=ORIGIN) == key
+        # Selection knows no origin, so a short-lived offer with its terms stays payable
+        # from the Zone: credential creation reports the settlement to the issuing origin.
+        short, _ = await issue(server, expires=iso(time.time() + 5))
+        assert method._zone_may_pay(short)  # pyright: ignore[reportPrivateUsage]
+        assert key in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
         credential = await method.create_credential(again, origin="https://other.example.com")
         assert credential.challenge.id == again.id
         assert calls.count("eth_sendRawTransactionSync") == 2
@@ -3227,6 +3232,66 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert error.sender_tag == tag
         assert key not in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
         assert calls.count("eth_sendRawTransactionSync") == 2
+
+    @pytest.mark.asyncio
+    async def test_a_settlement_found_with_other_terms_outlasts_an_earlier_hold(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        settled = False
+        method = self.stalled(calls, lambda: settled)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        retried, _ = await issue(server)
+        changed, _ = await issue(server, amount="2")
+        same, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        self.past_redemption(monkeypatch, first)
+        key = tempo_client._zone_withdrawal_key(first)  # pyright: ignore[reportPrivateUsage]
+        _, state = method._zone_withdrawals[key]  # pyright: ignore[reportPrivateUsage]
+        look_up = method._look_up_unredeemable_zone_withdrawal  # pyright: ignore[reportPrivateUsage]
+
+        async def unreadable(challenge: Challenge, *_: Any) -> Any:
+            raise PaymentOutcomeUnknownError(challenge, tempo_client.TransactionError("unreadable"))
+
+        # The issuing origin's retry can't read its receipt, which starts its hold.
+        monkeypatch.setattr(method, "_look_up_unredeemable_zone_withdrawal", unreadable)
+        assert isinstance(
+            await error_of(method.create_credential(retried, origin=ORIGIN)),
+            PaymentOutcomeUnknownError,
+        )
+        assert state.held_since is not None
+        # A caller with other terms then finds it settled: its outcome is known, so the
+        # hold no longer forgets it.
+        monkeypatch.setattr(method, "_look_up_unredeemable_zone_withdrawal", look_up)
+        settled = True
+        error = await error_of(method.create_credential(changed))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.redeemed_late
+        assert error.sender_tag is None
+        assert state.settled_found
+        assert state.held_since is None
+        tag = state.sender_tag
+        assert tag is not None
+        # Long after the hold would have ended, its own terms, retried or newly issued,
+        # still find it for the issuing origin, which learns its sender tag and never
+        # withdraws again.
+        later = time.time() + 10 * zone_lib.REDEMPTION_GRACE
+        monkeypatch.setattr(time, "time", lambda: later)
+        find = method._find_zone_withdrawal  # pyright: ignore[reportPrivateUsage]
+        assert find(same, 3, origin=ORIGIN) == key
+        state.held_since = later - zone_lib.REDEMPTION_GRACE - 1
+        assert find(same, 3, origin=ORIGIN) == key
+        monkeypatch.setattr(method, "_look_up_unredeemable_zone_withdrawal", unreadable)
+        error = await error_of(method.create_credential(retried, origin=ORIGIN))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        assert error.sender_tag == tag
+        assert key not in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
+        assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
     async def test_other_terms_pay_their_own_while_a_caller_waits_on_an_unredeemable_one(
