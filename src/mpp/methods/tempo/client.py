@@ -383,6 +383,8 @@ class _ZoneSend:
     on_submission: Callable[[str], None] | None = None
     # First Tempo block its settlement search covered, so later searches start there.
     search_from: int | None = None
+    # Empty pages only exclude events for the exact tags queried.
+    search_progress: tuple[tuple[str, ...], int] | None = None
     # The Challenge the withdrawal pays, so a retry under a newly issued Challenge for
     # the same payment can resume it instead of withdrawing again.
     challenge: Challenge | None = None
@@ -2471,6 +2473,16 @@ class TempoMethod:
             if state.search_from is None:
                 state.search_from = block
 
+        tags = tuple(sender_tags)
+        start = state.search_from
+        if state.search_progress is not None and state.search_progress[0] == tags:
+            start = state.search_progress[1]
+
+        def searched_through(next_block: int) -> None:
+            prior = state.search_progress
+            if prior is None or prior[0] != tags or prior[1] < next_block:
+                state.search_progress = (tags, next_block)
+
         # Wait until the Challenge expires at most. After that, look once: only a
         # settlement from before the expiry can still be redeemed.
         expired = _zone_challenge_expired(challenge.expires)
@@ -2484,7 +2496,8 @@ class TempoMethod:
                 if expired
                 else _zone_settlement_timeout(challenge.expires, zone.settlement_timeout),
                 first_scan_limit=None if expired else _zone_time_left(challenge.expires),
-                from_block=state.search_from,
+                from_block=start,
+                on_search_progress=searched_through,
                 on_search_start=searched_from,
                 **self._rpc,
             )

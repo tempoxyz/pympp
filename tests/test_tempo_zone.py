@@ -5127,6 +5127,39 @@ class TestClientZoneRedactedOutbox:
         assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
+    async def test_retry_resumes_after_empty_pages_without_resending(self) -> None:
+        calls: list[str] = []
+        starts: list[int] = []
+        latest = 10_000
+
+        def tempo_l1(method: str, params: list[Any]) -> Any:
+            if method == "eth_chainId":
+                return hex(MODERATO)
+            if method == "eth_blockNumber":
+                return hex(latest)
+            if method == "eth_getLogs":
+                starts.append(int(params[0]["fromBlock"], 16))
+                if len(starts) == 3:
+                    raise TimeoutError
+                if len(starts) == 4:
+                    return [processed_log(sender_tag=params[0]["topics"][2])]
+                return []
+            raise AssertionError(method)
+
+        zone = replace(redacting_zone(calls), settlement_timeout=0)
+        method = payer_method(zone, rpc_client(tempo_l1))
+        issued = await zone_challenge([3])
+        for height in (10_000, 30_000):
+            latest = height
+            assert isinstance(
+                await error_of(method.create_credential(issued)), ZoneSettlementPendingError
+            )
+        credential = await method.create_credential(issued)
+        assert starts[3] == starts[2] - 64
+        assert credential.payload["senderTag"] == zone_lib.sender_tag(PAYER.address, REDACTED_TX, 5)
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
     async def test_a_failed_sender_tag_read_pins_the_settlement_search(self) -> None:
         calls: list[str] = []
         queries: list[dict[str, Any]] = []
