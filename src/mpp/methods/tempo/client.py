@@ -1676,7 +1676,9 @@ class TempoMethod:
                 # Settled and kept for the issuing origin, which alone learns its sender
                 # tag: any other caller is told it settled, and pays nothing again for this
                 # Challenge, which it resumed.
-                if state.settled_late and (origin is None or origin != state.origin):
+                if (state.settled_late or state.settled_found) and (
+                    origin is None or origin != state.origin
+                ):
                     earlier = state.challenge
                     assert earlier is not None
                     raise ZoneSettlementPendingError(
@@ -1699,8 +1701,9 @@ class TempoMethod:
                 if _zone_hold_over(state):
                     del self._zone_withdrawals[earlier_key]
                     continue
-                # Settled, found by a caller of another origin: kept for the issuing origin.
-                if state.settled_late:
+                # Settled, found by a caller of another origin or with other terms: kept for
+                # the issuing origin.
+                if state.settled_late or state.settled_found:
                     if origin is not None and origin == state.origin:
                         return earlier_key
                     continue

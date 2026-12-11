@@ -3165,6 +3165,8 @@ class TestClientZoneOneWithdrawalPerIntent:
         first, _ = await issue(server)
         changed, _ = await issue(server, amount="2")
         repriced, _ = await issue(server, amount="3")
+        same, _ = await issue(server)
+        again, _ = await issue(server)
         assert isinstance(
             await error_of(method.create_credential(first, origin=ORIGIN)),
             ZoneSettlementPendingError,
@@ -3206,6 +3208,12 @@ class TestClientZoneOneWithdrawalPerIntent:
         find = method._find_zone_withdrawal  # pyright: ignore[reportPrivateUsage]
         assert find(changed, 3) is None
         assert find(repriced, 3, origin="https://other.example.com") is None
+        # Its own terms, newly issued from no or another origin, pay afresh too.
+        assert find(same, 3) is None
+        assert find(same, 3, origin=ORIGIN) == key
+        credential = await method.create_credential(again, origin="https://other.example.com")
+        assert credential.challenge.id == again.id
+        assert calls.count("eth_sendRawTransactionSync") == 2
         # Long after the other-terms hold, the issuing origin, even with other terms,
         # still learns it settled, with its kept sender tag and no new lookup, and never
         # withdraws again.
@@ -3218,7 +3226,7 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert error.challenge_id == first.id
         assert error.sender_tag == tag
         assert key not in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
-        assert calls.count("eth_sendRawTransactionSync") == 1
+        assert calls.count("eth_sendRawTransactionSync") == 2
 
     @pytest.mark.asyncio
     async def test_other_terms_pay_their_own_while_a_caller_waits_on_an_unredeemable_one(
