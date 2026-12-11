@@ -939,6 +939,13 @@ class TestSponsoredFeeToken:
         assert fee_token == USDC
 
     @pytest.mark.asyncio
+    async def test_dust_does_not_replace_an_unread_path_usd_fallback(self) -> None:
+        balance, _ = balances({OUSD.lower(): 1, PATH_USD.lower(): -1})
+        with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
+            fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request(), 1_000)
+        assert fee_token == PATH_USD
+
+    @pytest.mark.asyncio
     async def test_explicit_allowlist_without_funds_falls_back_to_its_first_token(self) -> None:
         balance, _ = balances({})
         intent = sponsor_intent(allowed_fee_tokens=[USDC, PATH_USD])

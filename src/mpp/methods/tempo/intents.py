@@ -2651,7 +2651,11 @@ class ChargeIntent:
                     raise VerificationError(str(error)) from error
                 max_fee = int.from_bytes(fields[2], "big") * int.from_bytes(fields[3], "big")
                 # Gas prices are attodollars; TIP-20 balances are microdollars.
-                required_balance = max(1, (max_fee + 10**12 - 1) // 10**12)
+                # The fee token must also cover the gas the sponsored preflight adds.
+                padded_fee = int.from_bytes(fields[2], "big") * (
+                    int.from_bytes(fields[3], "big") + _fee_payer.SPONSORED_SIMULATION_GAS_BUFFER
+                )
+                required_balance = max(1, (padded_fee + 10**12 - 1) // 10**12)
                 sponsored_fee = max_fee
                 sponsor = self.fee_payer.address
                 prior_transaction: Any = None
@@ -3336,9 +3340,10 @@ class ChargeIntent:
         """Choose the token a local fee payer pays gas in.
 
         Uses the configured ``fee_token``, else the first allowed fee token the
-        fee payer holds enough of to cover the gas budget, else the first allowed
-        fee token it holds any of, else pathUSD (when the allowed tokens are the
-        defaults) or the first allowed fee token.
+        fee payer holds enough of to cover the gas budget, else (when the
+        fallback's balance was read) the first allowed fee token it holds any
+        of, else pathUSD (when the allowed tokens are the defaults) or the first allowed
+        fee token.
         """
         fee_payer = self.fee_payer
         if fee_payer is None:
@@ -3352,22 +3357,28 @@ class ChargeIntent:
                 )
             return configured
         rpc_url = self._get_rpc_url()
+        if self.allowed_fee_tokens is None:
+            # A sponsor whose balances cannot be read keeps paying in pathUSD.
+            fallback = next((t for t in allowed if t.lower() == PATH_USD.lower()), allowed[0])
+        else:
+            fallback = allowed[0]
         held: str | None = None
+        fallback_unread = False
         for token in allowed:
             try:
                 balance = await _tip20_balance(rpc_url, token, fee_payer.address, client=client)
             except Exception:
+                fallback_unread = fallback_unread or token.lower() == fallback.lower()
                 continue
             if balance >= required_balance:
                 return token
             if held is None and balance > 0:
                 held = token
-        if held is not None:
+        # The fallback may still cover gas when its balance could not be read,
+        # so an underfunded token is chosen over it only when it was read.
+        if held is not None and not fallback_unread:
             return held
-        if self.allowed_fee_tokens is None:
-            # A sponsor whose balances cannot be read keeps paying in pathUSD.
-            return next((t for t in allowed if t.lower() == PATH_USD.lower()), allowed[0])
-        return allowed[0]
+        return fallback
 
     def _cosign_as_fee_payer(
         self,
