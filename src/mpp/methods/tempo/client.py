@@ -424,19 +424,8 @@ class _ZoneSend:
     # IDs of the newly issued Challenges that resumed this withdrawal. A later attempt
     # for one of them is the same request, even while it waits on the withdrawal itself.
     resumed_by: set[str] = field(default_factory=lambda: set[str]())
-    # When (``time.time()``) a withdrawal whose Challenge can no longer be redeemed was
-    # first found with its outcome unknown, or settled late, or ``None``. It keeps
-    # blocking its terms for :data:`_zones.REDEMPTION_GRACE` after that, then is
-    # forgotten so the terms pay again: a withdrawal that never lands must not block them
-    # for the life of the method (mpp-rs).
+    # Only confirmed late settlements age out. An unreadable receipt proves nothing.
     held_since: float | None = None
-    # When (``time.time()``) a Challenge with other terms first found this withdrawal
-    # unresolved after its own Challenge could no longer be redeemed, or ``None``. It
-    # holds other terms back for :data:`_zones.REDEMPTION_GRACE` after that, so a route
-    # whose price changes per request isn't blocked for the life of the method. Only the
-    # other-terms lookup reads it: the withdrawal is kept, and its own terms keep failing
-    # closed until its outcome is known.
-    other_terms_since: float | None = None
 
 
 @dataclass
@@ -1591,16 +1580,14 @@ class TempoMethod:
         if expected_chain_id is None:
             expected_chain_id = self.chain_id
         try:
-            zone_id = await self._zone_payment(
-                challenge, expected_chain_id, origin, start_hold=False
-            )
+            zone_id = await self._zone_payment(challenge, expected_chain_id, origin)
             if zone_id is None:
                 return 0
             # Paying it resumes a withdrawal already sent, whose fee is already paid: it
             # spends nothing new, so a fee risen since (or a failed quote) never blocks it.
             # One past its Challenge's redemption that bounced or reverted is paid afresh,
             # and the spending options check that withdrawal's fee before it is sent.
-            found = self._find_zone_withdrawal(challenge, zone_id, origin=origin, start_hold=False)
+            found = self._find_zone_withdrawal(challenge, zone_id, origin=origin)
             if found is not None:
                 return 0
         except ZoneSettlementPendingError:
@@ -1629,8 +1616,6 @@ class TempoMethod:
         challenge: Challenge,
         chain_id: int | None,
         origin: str | None = None,
-        *,
-        start_hold: bool = True,
     ) -> int | None:
         """Return the Zone ID to pay a challenge from, or ``None`` to pay on Tempo.
 
@@ -1682,7 +1667,7 @@ class TempoMethod:
         # A withdrawal can't be undone, so start one only when it can settle before
         # the challenge expires; an expired challenge would invite another payment.
         if self._find_zone_withdrawal(
-            challenge, zone_id, origin=origin, start_hold=start_hold
+            challenge, zone_id, origin=origin
         ) is None and not _zone_settles_before_expiry(challenge.expires, zone.settlement_timeout):
             return None
         return zone_id
@@ -1695,7 +1680,6 @@ class TempoMethod:
         origin: str | None = None,
         other_terms: bool = True,
         any_origin: bool = False,
-        start_hold: bool = True,
     ) -> str | None:
         """Return the key of the withdrawal that pays a challenge, if one was started.
 
@@ -1712,15 +1696,13 @@ class TempoMethod:
         anything is withdrawn again: expiry alone doesn't prove it paid nothing. One whose
         settlement a caller of another origin found is returned only to the origin that
         issued its Challenge, which learns its sender tag, and skipped for any other.
-        Either is held for :data:`_zones.REDEMPTION_GRACE` after it was first found so,
-        then dropped, so a withdrawal that never lands stops blocking its terms (mpp-rs).
+        Only a confirmed late settlement ages out after the redemption grace.
         One a caller with other terms found settled (``settled_found``) is kept for
         that origin with no time limit.
         Failing those, and unless ``other_terms`` is false, a sent withdrawal for other
         terms to the same recipient and route holds this Challenge back
         (:meth:`_other_terms_zone_withdrawal`). With ``any_origin``, a settlement kept for its
-        issuing origin is returned whatever ``origin`` is. Without ``start_hold``, as for a
-        fee quote, finding one for other terms doesn't start its hold.
+        issuing origin is returned whatever ``origin`` is.
 
         Raises:
             ZoneSettlementPendingError: If a withdrawal for these terms returned its
@@ -1776,8 +1758,7 @@ class TempoMethod:
             earlier = state.challenge
             assert earlier is not None
             if _zone_past_redemption(earlier.expires):
-                # Held for the grace with its outcome still unresolved: forgotten, so these
-                # terms pay again. One known settled waits for its issuing origin.
+                # Only a confirmed late settlement can age out.
                 if _zone_hold_over(state) and not state.settled_found:
                     del self._zone_withdrawals[earlier_key]
                     continue
@@ -1810,9 +1791,7 @@ class TempoMethod:
                 return earlier_key
         if not other_terms:
             return None
-        return self._other_terms_zone_withdrawal(
-            challenge, zone_id, terms, origin, start_hold=start_hold
-        )
+        return self._other_terms_zone_withdrawal(challenge, zone_id, terms, origin)
 
     def _other_terms_zone_withdrawal(
         self,
@@ -1820,8 +1799,6 @@ class TempoMethod:
         zone_id: int,
         terms: str | None,
         origin: str | None,
-        *,
-        start_hold: bool = True,
     ) -> str | None:
         """Return the key of a sent withdrawal for other terms to the same recipient and
         route whose Challenge can no longer be redeemed and whose outcome is unknown, if
@@ -1841,12 +1818,7 @@ class TempoMethod:
         reports its settlement, or pays afresh once it bounced; a caller that can't resume
         it is only told its outcome, which stays for the issuing origin. One found settled
         so (``settled_found``) is returned to a caller of that origin with no time limit,
-        and skipped for any other. Once its Challenge can no
-        longer be redeemed, it holds other terms back for :data:`_zones.REDEMPTION_GRACE`
-        from the first time other terms find it (``other_terms_since``), its own timer:
-        the withdrawal is kept, so its own terms keep failing closed until its outcome is
-        known, and one whose receipt can't be read is still held only for its bounded
-        hold.
+        and skipped for any other. A missing receipt remains unresolved regardless of age.
 
         Raises:
             ZoneSettlementPendingError: If such a withdrawal's Challenge can still be
@@ -1905,17 +1877,6 @@ class TempoMethod:
             if state.wanted():
                 continue
             if _zone_past_redemption(earlier.expires):
-                if _zone_hold_over(state):
-                    continue
-                # Bounded by its own timer, which its own terms never read, so they keep
-                # failing closed while other terms pay again once it ends.
-                now = time.time()
-                if state.other_terms_since is None:
-                    # A fee quote only looks: the hold starts when a payment finds it.
-                    if start_hold:
-                        state.other_terms_since = now
-                elif now >= state.other_terms_since + _zones.REDEMPTION_GRACE:
-                    continue
                 return earlier_key
             raise ZoneSettlementPendingError(
                 challenge_id=earlier.id,
@@ -2085,10 +2046,8 @@ class TempoMethod:
         Found by a caller of the issuing origin, it is forgotten; found by one of another
         origin, it is kept until the issuing origin returns and learns its sender tag.
         Otherwise (its receipt is missing or can't be read, or its settlement can't be
-        read) its outcome stays unknown and every retry fails closed. A missing or
-        unreadable receipt holds it for :data:`_zones.REDEMPTION_GRACE` from the first
-        such lookup, as a late settlement found by another origin does; after that it is
-        forgotten and the terms pay again (mpp-rs).
+        read) its outcome stays unknown and every retry fails closed. Only a confirmed late
+        settlement found by another origin is dropped after the redemption grace.
 
         ``trusted`` is whether the caller's origin may resume the withdrawal (the server
         that issued its Challenge). Any other caller learns no sender tag: an outcome that
@@ -2156,11 +2115,8 @@ class TempoMethod:
             return await self._create_zone_credential(
                 challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
             )
-        except (ZoneSettlementPendingError, PaymentOutcomeUnknownError) as error:
-            # A receipt that can't be read proves nothing either way, so the terms stay
-            # blocked only for a bounded hold, not for the life of the method.
-            if isinstance(error, PaymentOutcomeUnknownError) and not bystander:
-                _hold_zone_withdrawal(state)
+        except (ZoneSettlementPendingError, PaymentOutcomeUnknownError):
+            # A receipt that can't be read doesn't establish that a retry is safe.
             if trusted:
                 raise
             raise ZoneSettlementPendingError(
@@ -2192,8 +2148,6 @@ class TempoMethod:
             if wanted():
                 state.settled_found = True
                 state.sender_tag = sender_tag
-                # Its outcome is known now, so a hold an unreadable receipt started earlier
-                # no longer forgets it.
                 state.held_since = None
             raise report(None)
         # Its report reaches no caller of the issuing origin now (every one was cancelled,
@@ -2915,7 +2869,11 @@ def _zone_hold_over(state: _ZoneSend) -> bool:
     """Whether a withdrawal's hold past its redemption window has ended, so it no longer
     blocks its terms."""
     held_since = state.held_since
-    return held_since is not None and time.time() >= held_since + _zones.REDEMPTION_GRACE
+    return (
+        state.settled_late
+        and held_since is not None
+        and time.time() >= held_since + _zones.REDEMPTION_GRACE
+    )
 
 
 def _zone_past_redemption(expires: str | None) -> bool:
