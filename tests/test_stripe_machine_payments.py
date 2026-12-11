@@ -9,12 +9,13 @@ from mpp import Challenge, Credential, Receipt
 from mpp.errors import CredentialReplayedError
 from mpp.methods.stripe import MachinePayments, create
 from mpp.methods.stripe import _defaults as stripe_defaults
+from mpp.methods.stripe.connect import ConnectSettlement
 from mpp.methods.tempo import ChargeIntent as TempoChargeIntent
 from mpp.methods.tempo import server as tempo_server
 from mpp.methods.tempo._defaults import CHAIN_ID, OUSD, PATH_USD, TESTNET_CHAIN_ID, USDC
 from mpp.server import Mpp, ServerMethod, pay
 from mpp.store import MemoryStore
-from tests import MockRequest, challenge, http_request
+from tests import MockRequest, challenge, challenges, http_request
 
 TEMPO_ADDRESS = "0x" + "1" * 40
 
@@ -112,6 +113,47 @@ def test_tempo_rail_offers_ousd_first(livemode: bool, fallback: str) -> None:
     assert payments.tempo.charge(currency=fallback.lower()).defaults == {"currency": fallback}
     with pytest.raises(ValueError, match="does not offer currency"):
         payments.tempo.charge(currency=USDC if fallback == PATH_USD else PATH_USD)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connect", [None, ConnectSettlement(stripe_account="acct_seller")])
+@pytest.mark.parametrize("operation", ["validate_credential", "broadcast_credential"])
+async def test_tempo_currency_copies_verify_without_request(
+    monkeypatch: pytest.MonkeyPatch, operation: str, connect: ConnectSettlement | None
+) -> None:
+    class Reached(Exception):
+        pass
+
+    class StubChargeIntent(TempoChargeIntent):
+        async def validate(self, *args: Any, **kwargs: Any) -> Any:
+            raise Reached
+
+        async def broadcast(self, *args: Any, **kwargs: Any) -> Any:
+            raise Reached
+
+    monkeypatch.setattr(tempo_server, "ChargeIntent", StubChargeIntent)
+    _, payments = make_payments(deposit_addresses={"tempo": TEMPO_ADDRESS}, connect=connect)
+    methods = payments.default_methods()
+    first, second = methods[0], methods[1]
+    assert (first.verify, first.validate, first.broadcast) == (
+        second.verify,
+        second.validate,
+        second.broadcast,
+    )
+
+    server = Mpp(methods=methods, realm="api.example.com", secret_key="secret")
+    issued = next(
+        c
+        for c in challenges(await server.charge(amount="0.50")(http_request()))
+        if c.method == "tempo" and c.request["currency"] == PATH_USD
+    )
+    credential = Credential(
+        challenge=issued.to_echo(), payload={"type": "hash", "hash": "0x" + "ab" * 32}
+    )
+
+    # Reaching the rail means the copies were accepted as one configured method.
+    with pytest.raises(Reached):
+        await getattr(server, operation)(credential)
 
 
 def test_methods_filter_amounts_below_stripe_minima() -> None:

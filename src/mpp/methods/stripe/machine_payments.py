@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypedDict
 
 import mpp.methods.stripe.intents as stripe_intents
@@ -116,7 +117,13 @@ class TempoPayments:
             wrapped.append(
                 _validate_connect_first(method, self._connect) if self._connect else method
             )
-        return wrapped
+        # The currency copies share one verifier, so share one set of wrapped settlement
+        # hooks too: ``Mpp`` then recognizes them as one configured method.
+        first = wrapped[0]
+        return [
+            replace(m, verify=first.verify, validate=first.validate, broadcast=first.broadcast)
+            for m in wrapped
+        ]
 
     def charge(self, *, currency: str | None = None) -> ServerMethod:
         """Return the Tempo charge method for ``currency`` (default: OUSD).
