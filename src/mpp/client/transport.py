@@ -210,7 +210,8 @@ async def _buffer_error_body(response: httpx.Response) -> None:
     body = bytearray()
     truncated = True
     try:
-        async with asyncio.timeout(_ERROR_BODY_TIMEOUT):
+        # anyio, so the bound holds under trio too.
+        with anyio.fail_after(_ERROR_BODY_TIMEOUT):
             async for chunk in stream:
                 body += chunk
                 if len(body) > _MAX_BUFFERED_ERROR_BODY:
