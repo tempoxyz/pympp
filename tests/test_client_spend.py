@@ -495,6 +495,81 @@ async def test_transport_raises_a_fee_refusal_the_authorize_hook_raises() -> Non
     paid.assert_not_awaited()
 
 
+def joined_refusal(challenge: Challenge) -> _FeeRefusedError:
+    """The refusal of a signing this request joined, under the starter's max_payment."""
+    refused = _FeeRefusedError("amount")
+    refused.challenge_id = challenge.id
+    refused.fee = 1
+    refused.owner = object()
+    return refused
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"authorize": lambda plan, context: None}, {"max_payment": None}],
+    ids=["none", "authorize", "no-max-payment"],
+)
+async def test_transport_pays_again_when_a_payment_it_joined_is_refused_with_no_limit(
+    options: dict[str, Any],
+) -> None:
+    # Its own options allow any fee, so it pays the same offer again rather than raise.
+    method, paid, _ = fee_client({})
+    refusals = [joined_refusal(challenge(id="zone"))]
+
+    async def create(challenge: Challenge) -> None:
+        if refusals:
+            raise refusals.pop()
+
+    paid.side_effect = create
+    server = Server(offer(challenge(id="zone")), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, **options)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["zone", "zone"]
+
+
+async def test_transport_raises_a_joined_refusal_again_with_no_limit() -> None:
+    # Paid again once: a second joined refusal is raised.
+    method, paid, _ = fee_client({})
+    paid.side_effect = lambda challenge: (_ for _ in ()).throw(joined_refusal(challenge))
+    server = Server(offer(challenge(id="zone")), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server)
+    with pytest.raises(PaymentLimitExceededError):
+        await asyncio.wait_for(
+            transport.handle_async_request(httpx.Request("GET", "https://example.com")), 5
+        )
+    assert [call.args[0].id for call in paid.await_args_list] == ["zone", "zone"]
+
+
+async def test_transport_pays_each_method_offer_again_after_a_joined_refusal() -> None:
+    # Two methods offered under one Challenge ID: each one's joined refusal is paid again once.
+    tempo, tempo_paid, _ = fee_client({})
+    other, other_paid, _ = fee_client({})
+    other = replace(other, method=replace(other.method, name="other"))
+    tempo_paid.side_effect = lambda challenge: (_ for _ in ()).throw(joined_refusal(challenge))
+    refusals = [joined_refusal(challenge(id="zone"))]
+
+    async def create(challenge: Challenge) -> None:
+        if refusals:
+            raise refusals.pop()
+
+    other_paid.side_effect = create
+    server = Server(
+        offer(challenge(id="zone"), challenge(id="zone", method="other")), httpx.Response(200)
+    )
+    # Each allows the amount plus the refused fee.
+    limits = [
+        AssetLimit(network=network, asset="USD", amount=1001) for network in ["tempo", "other"]
+    ]
+    transport = PaymentTransport(methods=[tempo, other], inner=server, max_payment=limits)
+    response = await asyncio.wait_for(
+        transport.handle_async_request(httpx.Request("GET", "https://example.com")), 5
+    )
+    assert response.status_code == 200
+    assert len(tempo_paid.await_args_list) == 2
+    assert len(other_paid.await_args_list) == 2
+
+
 async def test_transport_reports_a_negative_fee_quoted_while_offers_are_selected() -> None:
     method, paid, quoted = fee_client({"zone": -1})
     server = Server(offer(challenge(id="zone"), challenge(id="direct")))
