@@ -1851,6 +1851,34 @@ class TestTransportCompatibility:
         assert seen
         assert all(isinstance(request, httpx.Request) for request in seen)
 
+    async def test_old_create_credential_signature_still_sees_the_request(self) -> None:
+        class OldRuntime(PaymentRuntime):
+            async def create_credential(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self,
+                challenge: Challenge,
+                method: ClientMethod,
+                *,
+                event_payload: dict[str, Any] | None = None,
+            ) -> Credential:
+                return await super().create_credential(
+                    challenge, method, event_payload=event_payload
+                )
+
+        method = SessionMethod(account=ACCOUNT)
+        seen: list[Any] = []
+
+        def handles(challenge: Challenge, request: Any) -> bool:
+            seen.append(request)
+            return request is not None
+
+        transport = PaymentTransport(
+            runtime=OldRuntime([replace(method.client_method(), can_handle_request=handles)]),
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+        assert len(seen) >= 2
+        assert all(isinstance(request, httpx.Request) for request in seen)
+
     async def test_order_challenges_override_naming_its_hook_request(self) -> None:
         hooks: list[Any] = []
 

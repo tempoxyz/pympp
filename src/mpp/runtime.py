@@ -295,6 +295,10 @@ class PaymentRuntime:
             raise ValueError(
                 f"Method {method.key!r} does not support {challenge.method}/{challenge.intent}"
             )
+        if request is None:
+            # An override with the older signature drops the request; the transport's
+            # selection context still names it for this challenge.
+            request = _selection_request(self, (challenge,))
         if not _handles(method, challenge, request):
             raise ValueError(f"Method {method.key!r} does not accept this challenge")
         if check_expiry and challenge.expires is not None:

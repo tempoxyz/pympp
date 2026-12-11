@@ -956,6 +956,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                 return base(check_expiry=check_expiry)
                             return base()
 
+                        # The runtime sees the request even through an override that drops it.
+                        creating = _runtime._SELECTION.set(  # pyright: ignore[reportPrivateUsage]
+                            (self._runtime, (challenge,), request)
+                        )
                         try:
                             # A Zone withdrawal still settling is resumed for this same
                             # Challenge rather than paid again under a new one (mppx).
@@ -975,6 +979,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                 ),
                             )
                             raise
+                        finally:
+                            _runtime._SELECTION.reset(creating)  # pyright: ignore[reportPrivateUsage]
                         sent = _SentCredential(
                             challenge=challenge,
                             method=matched_method,
