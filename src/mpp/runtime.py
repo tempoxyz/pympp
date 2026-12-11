@@ -96,6 +96,13 @@ class ClientMethod:
             both predicates that are set accept it.
         transaction_hash: Optional derivation of the on-chain hash a credential settles with,
             reported on :class:`~mpp.errors.PaymentOutcomeUnknownError`.
+        spending_fee: Optional quote of what paying a challenge anew costs on top of its
+            ``amount``, in atomic units of its currency (such as a Zone withdrawal fee), given
+            the challenge and the request that received it. The client's spending options
+            count it with the amount, and the method must then pay no more than it (mppx
+            ``fee`` spending hook). It is called while an offer is selected, so an offer whose
+            fee takes it over ``max_payment`` is skipped for the next one. A credential that
+            only resumes a payment already made quotes 0.
     """
 
     method: MethodDefinition[Any, Any]
@@ -103,6 +110,7 @@ class ClientMethod:
     can_handle_challenge: Callable[[Challenge], bool] | None = None
     can_handle_request: Callable[[Challenge, Any], bool] | None = None
     transaction_hash: Callable[[Credential], str | None] | None = None
+    spending_fee: Callable[[Challenge, Any], Awaitable[int]] | None = None
 
     @property
     def name(self) -> str:

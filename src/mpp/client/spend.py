@@ -2,8 +2,9 @@
 
 ``PaymentTransport(max_payment=..., authorize=...)`` checks each ``charge`` challenge before any
 credential is created, reading only its request and expiry, never its description
-(draft-httpauth-payment, client security). With either set, other intents are refused: a
-session or subscription keeps paying after one check.
+(draft-httpauth-payment, client security). A fee the payment method pays on top of the
+amount (such as a Zone withdrawal fee) counts toward both. With either set, other intents are
+refused: a session or subscription keeps paying after one check.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -67,7 +68,8 @@ class Requirement:
     asset: str
     """The challenge request's ``currency`` (an x402 offer's ``asset``)."""
     amount: int
-    """Atomic amount the credential pays in all, ``splits`` included."""
+    """Atomic amount the credential pays in all, ``splits`` included, plus any fee the payment
+    method quotes on top of it (such as a Zone withdrawal fee)."""
     recipient: str | None = None
     """Payee the credential pays: the request's ``recipient`` (an x402 offer's ``payTo``), or for
     Stripe the Business Network profile (``methodDetails.networkId``) its token is created for."""
@@ -223,10 +225,17 @@ def limit(
     :class:`PaymentLimitExceededError`. Runs no hook, so the transport can try each offer."""
     if max_payment is None and authorize is None:
         return None
-    option: SpendingOption = "max_payment" if max_payment is not None else "authorize"
+    refusing = option(max_payment)
     if challenge.intent != "charge":
-        raise PaymentLimitExceededError("intent", limit=option)
-    needed = requirement(challenge, limit=option)
+        raise PaymentLimitExceededError("intent", limit=refusing)
+    needed = requirement(challenge, limit=refusing)
+    _check_amount(needed, max_payment, refusing)
+    return needed
+
+
+def _check_amount(
+    needed: Requirement, max_payment: Sequence[AssetLimit] | None, option: SpendingOption
+) -> None:
     if max_payment is not None:
         key = _asset_key(needed.network, needed.asset)
         limits = [entry for entry in max_payment if _asset_key(entry.network, entry.asset) == key]
@@ -234,6 +243,24 @@ def limit(
             raise PaymentLimitExceededError("asset", limit=option)
         if needed.amount > min(entry.amount for entry in limits):
             raise PaymentLimitExceededError("amount", limit=option)
+
+
+def option(max_payment: Sequence[AssetLimit] | None) -> SpendingOption:
+    """The spending option a refusal names."""
+    return "max_payment" if max_payment is not None else "authorize"
+
+
+def with_fee(
+    needed: Requirement, fee: int, *, max_payment: Sequence[AssetLimit] | None
+) -> Requirement:
+    """Return ``needed`` with the fee its payment method pays on top of the amount, or raise
+    :class:`PaymentLimitExceededError` when ``max_payment`` doesn't allow both (mppx)."""
+    if fee < 0:
+        raise ValueError("A payment method quoted a negative fee.")
+    if fee == 0:
+        return needed
+    needed = replace(needed, amount=needed.amount + fee)
+    _check_amount(needed, max_payment, option(max_payment))
     return needed
 
 

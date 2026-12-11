@@ -21,6 +21,7 @@ import rfc8785
 
 from mpp import Challenge, Credential, _body_digest
 from mpp._parsing import assert_not_legacy_unicode_escaped
+from mpp._spend_fee import fee_limit
 from mpp._typing import is_dict, is_list
 from mpp.errors import (
     PaymentExpiredError,
@@ -1574,8 +1575,62 @@ class TempoMethod:
             self._zone_chain_id = chain_id
         return self._zone_chain_id
 
+    async def spending_fee(self, challenge: Challenge, origin: str | None = None) -> int:
+        """Return what paying ``challenge`` costs on top of its amount: the Zone withdrawal fee
+        when a Zone pays it, else 0.
+
+        The client's spending options count it with the amount, and check again a withdrawal
+        whose fee rose above the one they counted before it is sent.
+        """
+        request = challenge.request
+        if self.zone is None or challenge.intent != "charge" or int(request["amount"]) == 0:
+            return 0
+        expected_chain_id = await self._resolve_expected_chain_id()
+        if expected_chain_id is None:
+            expected_chain_id = _challenge_chain_id(request)
+        if expected_chain_id is None:
+            expected_chain_id = self.chain_id
+        try:
+            zone_id = await self._zone_payment(
+                challenge, expected_chain_id, origin, start_hold=False
+            )
+            if zone_id is None:
+                return 0
+            # Paying it resumes a withdrawal already sent, whose fee is already paid: it
+            # spends nothing new, so a fee risen since (or a failed quote) never blocks it.
+            # One past its Challenge's redemption that bounced or reverted is paid afresh,
+            # and the spending options check that withdrawal's fee before it is sent.
+            found = self._find_zone_withdrawal(challenge, zone_id, origin=origin, start_hold=False)
+            if found is not None:
+                return 0
+        except ZoneSettlementPendingError:
+            # Paying it resumes a withdrawal already sent, which raises the same.
+            return 0
+        return await self._zone_withdrawal_fee()
+
+    async def _zone_withdrawal_fee(self) -> int:
+        """Return the atomic fee the Zone outbox pulls on top of a withdrawal's amount."""
+        assert self.zone is not None
+        zone = self.zone
+        rpc: dict[str, Any] = {} if zone.http_client is None else {"client": zone.http_client}
+        fee_data = "0x" + _zones.CALCULATE_WITHDRAWAL_FEE_SELECTOR + _abi_words(0)
+        return int(
+            await _rpc_call(
+                zone.rpc_url,
+                "eth_call",
+                [{"to": _zones.ZONE_OUTBOX, "data": fee_data}, "latest"],
+                **rpc,
+            ),
+            16,
+        )
+
     async def _zone_payment(
-        self, challenge: Challenge, chain_id: int | None, origin: str | None = None
+        self,
+        challenge: Challenge,
+        chain_id: int | None,
+        origin: str | None = None,
+        *,
+        start_hold: bool = True,
     ) -> int | None:
         """Return the Zone ID to pay a challenge from, or ``None`` to pay on Tempo.
 
@@ -1627,7 +1682,7 @@ class TempoMethod:
         # A withdrawal can't be undone, so start one only when it can settle before
         # the challenge expires; an expired challenge would invite another payment.
         if self._find_zone_withdrawal(
-            challenge, zone_id, origin=origin
+            challenge, zone_id, origin=origin, start_hold=start_hold
         ) is None and not _zone_settles_before_expiry(challenge.expires, zone.settlement_timeout):
             return None
         return zone_id
@@ -1640,6 +1695,7 @@ class TempoMethod:
         origin: str | None = None,
         other_terms: bool = True,
         any_origin: bool = False,
+        start_hold: bool = True,
     ) -> str | None:
         """Return the key of the withdrawal that pays a challenge, if one was started.
 
@@ -1663,7 +1719,8 @@ class TempoMethod:
         Failing those, and unless ``other_terms`` is false, a sent withdrawal for other
         terms to the same recipient and route holds this Challenge back
         (:meth:`_other_terms_zone_withdrawal`). With ``any_origin``, a settlement kept for its
-        issuing origin is returned whatever ``origin`` is.
+        issuing origin is returned whatever ``origin`` is. Without ``start_hold``, as for a
+        fee quote, finding one for other terms doesn't start its hold.
 
         Raises:
             ZoneSettlementPendingError: If a withdrawal for these terms returned its
@@ -1753,10 +1810,18 @@ class TempoMethod:
                 return earlier_key
         if not other_terms:
             return None
-        return self._other_terms_zone_withdrawal(challenge, zone_id, terms, origin)
+        return self._other_terms_zone_withdrawal(
+            challenge, zone_id, terms, origin, start_hold=start_hold
+        )
 
     def _other_terms_zone_withdrawal(
-        self, challenge: Challenge, zone_id: int, terms: str | None, origin: str | None
+        self,
+        challenge: Challenge,
+        zone_id: int,
+        terms: str | None,
+        origin: str | None,
+        *,
+        start_hold: bool = True,
     ) -> str | None:
         """Return the key of a sent withdrawal for other terms to the same recipient and
         route whose Challenge can no longer be redeemed and whose outcome is unknown, if
@@ -1846,7 +1911,9 @@ class TempoMethod:
                 # failing closed while other terms pay again once it ends.
                 now = time.time()
                 if state.other_terms_since is None:
-                    state.other_terms_since = now
+                    # A fee quote only looks: the hold starts when a payment finds it.
+                    if start_hold:
+                        state.other_terms_since = now
                 elif now >= state.other_terms_since + _zones.REDEMPTION_GRACE:
                     continue
                 return earlier_key
@@ -2546,13 +2613,7 @@ class TempoMethod:
         chain_id = await self._get_zone_chain_id(zone)
 
         # The outbox pulls the amount plus its withdrawal fee.
-        fee_data = "0x" + _zones.CALCULATE_WITHDRAWAL_FEE_SELECTOR + _abi_words(0)
-        fee = int(
-            await _rpc_call(
-                rpc_url, "eth_call", [{"to": _zones.ZONE_OUTBOX, "data": fee_data}, "latest"], **rpc
-            ),
-            16,
-        )
+        fee = await self._zone_withdrawal_fee()
         # The fee is spent in the charge currency too, so the client's amount caps
         # bound the whole withdrawal, not just the amount the challenge names.
         max_atomic, max_token = self._amount_caps()
@@ -2562,6 +2623,12 @@ class TempoMethod:
             )
         if max_token is not None and amount + fee > max_token:
             raise ValueError("Tempo charge amount plus Zone withdrawal fee exceeds max_amount.")
+        # The client's spending options counted the fee quoted before signing (none when
+        # this replaces a withdrawal found already sent): a larger one is checked again
+        # with them, nothing sent yet, and refused if they don't allow it.
+        limit = fee_limit(challenge)
+        if limit is not None and fee > limit.fee:
+            await limit.check(fee)
         approve = "0x" + APPROVE_SELECTOR + _abi_words(_zones.ZONE_OUTBOX, amount + fee)
         withdrawal = (
             "0x"
@@ -3511,12 +3578,16 @@ def _client_method(method: TempoMethod) -> ClientMethod:
             challenge, origin=_request_origin(request)
         )
 
+    async def spending_fee(challenge: Challenge, request: Any) -> int:
+        return await method.spending_fee(challenge, origin=_request_origin(request))
+
     return ClientMethod(
         method=definition,
         create_credential=create_credential,
         can_handle_challenge=can_handle_challenge,
         can_handle_request=can_handle_request,
         transaction_hash=method.transaction_hash,
+        spending_fee=spending_fee,
     )
 
 
