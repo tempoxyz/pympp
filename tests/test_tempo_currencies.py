@@ -178,19 +178,22 @@ class TestDefaults:
         assert default_currency_for_chain(31337) == PATH_USD
         assert dict(DEFAULT_CURRENCIES) == {4217: USDC, 42431: PATH_USD}
 
-    def test_fee_tokens_are_unchanged_and_exclude_ousd(self) -> None:
+    def test_fee_tokens_put_ousd_first(self) -> None:
         assert dict(FEE_TOKENS) == {
             4217: (
-                "0x20c0000000000000000000000000000000000000",
+                "0x20c0000000000000000000006a37DA5C996874BE",
                 "0x20C000000000000000000000b9537d11c60E8b50",
+                "0x20c0000000000000000000000000000000000000",
             ),
-            42431: ("0x20c0000000000000000000000000000000000000",),
+            42431: (
+                "0x20c0000000000000000000006a37DA5C996874BE",
+                "0x20c0000000000000000000000000000000000000",
+            ),
         }
-        assert fee_tokens_for_chain(CHAIN_ID) == (PATH_USD, USDC)
-        assert fee_tokens_for_chain(TESTNET_CHAIN_ID) == (PATH_USD,)
+        assert fee_tokens_for_chain(CHAIN_ID) == (OUSD, USDC, PATH_USD)
+        assert fee_tokens_for_chain(TESTNET_CHAIN_ID) == (OUSD, PATH_USD)
         assert fee_tokens_for_chain(31337) == (PATH_USD,)
         for tokens in FEE_TOKENS.values():
-            assert OUSD.lower() not in {token.lower() for token in tokens}
             assert MACH.lower() not in {token.lower() for token in tokens}
 
     def test_fee_payer_policies_are_unchanged(self) -> None:
@@ -846,7 +849,9 @@ class TestSponsoredFeeToken:
         "chain_id,funded,expected_fee_token,gas_price",
         [
             (CHAIN_ID, {USDC.lower(): 5}, USDC, 1),
-            (CHAIN_ID, {PATH_USD.lower(): 5, USDC.lower(): 5}, PATH_USD, 1),
+            (CHAIN_ID, {PATH_USD.lower(): 5, USDC.lower(): 5}, USDC, 1),
+            (CHAIN_ID, {OUSD.lower(): 5, USDC.lower(): 5}, OUSD, 1),
+            (TESTNET_CHAIN_ID, {OUSD.lower(): 5, PATH_USD.lower(): 5}, OUSD, 1),
             (TESTNET_CHAIN_ID, {PATH_USD.lower(): 5}, PATH_USD, 1),
             (CHAIN_ID, {PATH_USD.lower(): 1, USDC.lower(): 1000}, USDC, 10**9),
             (CHAIN_ID, {PATH_USD.lower(): 1000, USDC.lower(): 1001}, USDC, 10**9 + 1),
@@ -885,7 +890,6 @@ class TestSponsoredFeeToken:
         assert rpc.broadcast is not None
         assert "0x" + rpc.broadcast[4][0][0].hex() == OUSD.lower()
         assert rpc.fee_token == expected_fee_token.lower()
-        assert rpc.fee_token != OUSD.lower()
 
     @pytest.mark.asyncio
     async def test_sponsored_defaults_offer_both_currencies(self) -> None:
@@ -901,27 +905,58 @@ class TestSponsoredFeeToken:
         with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
             fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request())
         assert fee_token == USDC
-        assert queried == [PATH_USD, USDC]
+        assert queried == [OUSD, USDC]
 
     @pytest.mark.asyncio
     async def test_balance_lookup_stops_at_first_funded_token(self) -> None:
-        balance, queried = balances({PATH_USD.lower(): 1, USDC.lower(): 1})
+        balance, queried = balances({OUSD.lower(): 1, USDC.lower(): 1, PATH_USD.lower(): 1})
         with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
             fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request())
-        assert fee_token == PATH_USD
-        assert queried == [PATH_USD]
+        assert fee_token == OUSD
+        assert queried == [OUSD]
 
     @pytest.mark.asyncio
-    async def test_no_funded_token_falls_back_to_first_allowed(self) -> None:
+    async def test_no_funded_token_falls_back_to_path_usd(self) -> None:
         balance, queried = balances({PATH_USD.lower(): -1})
         with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
             fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request())
         assert fee_token == PATH_USD
-        assert queried == [PATH_USD, USDC]
+        assert queried == [OUSD, USDC, PATH_USD]
+
+    @pytest.mark.asyncio
+    async def test_dust_balance_does_not_win_over_a_token_covering_the_gas_budget(self) -> None:
+        balance, queried = balances({OUSD.lower(): 1, PATH_USD.lower(): 1_000})
+        with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
+            fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request(), 1_000)
+        assert fee_token == PATH_USD
+        assert queried == [OUSD, USDC, PATH_USD]
+
+    @pytest.mark.asyncio
+    async def test_no_token_covering_the_gas_budget_falls_back_to_a_held_token(self) -> None:
+        balance, _ = balances({OUSD.lower(): -1, USDC.lower(): 1})
+        with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
+            fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request(), 1_000)
+        assert fee_token == USDC
+
+    @pytest.mark.asyncio
+    async def test_dust_does_not_replace_an_unread_path_usd_fallback(self) -> None:
+        balance, _ = balances({OUSD.lower(): 1, PATH_USD.lower(): -1})
+        with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
+            fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request(), 1_000)
+        assert fee_token == PATH_USD
+
+    @pytest.mark.asyncio
+    async def test_explicit_allowlist_without_funds_falls_back_to_its_first_token(self) -> None:
+        balance, _ = balances({})
+        intent = sponsor_intent(allowed_fee_tokens=[USDC, PATH_USD])
+        with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
+            fee_token = await intent._resolve_fee_token(None, charge_request())
+        assert fee_token == USDC
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "chain_id,expected", [(TESTNET_CHAIN_ID, [PATH_USD]), (31337, [PATH_USD])]
+        "chain_id,expected",
+        [(TESTNET_CHAIN_ID, [OUSD, PATH_USD]), (31337, [PATH_USD])],
     )
     async def test_default_allowed_tokens_follow_fee_tokens_for_chain(
         self, chain_id: int, expected: list[str]
@@ -939,7 +974,7 @@ class TestSponsoredFeeToken:
         balance, queried = balances({})
         with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
             await sponsor_intent(CHAIN_ID)._resolve_fee_token(None, charge_request(42431))
-        assert queried == [PATH_USD]
+        assert queried == [OUSD, PATH_USD]
 
     @pytest.mark.asyncio
     async def test_configured_fee_token_wins_without_balance_lookup(self) -> None:
@@ -972,7 +1007,7 @@ class TestSponsoredFeeToken:
     @pytest.mark.parametrize(
         "kwargs",
         [
-            {"fee_token": OUSD},
+            {"fee_token": OTHER_TOKEN},
             {"fee_token": USDC, "allowed_fee_tokens": [PATH_USD]},
         ],
     )
