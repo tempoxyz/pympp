@@ -809,6 +809,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         # A fee paid on top of the amount (a Zone withdrawal's) counts too: an
                         # offer it takes over max_payment is skipped for the next one, which
                         # is quoted only then.
+                        released = False
                         while allowed:
                             first = allowed[0]
                             offer_quote = first.method.spending_fee
@@ -819,6 +820,12 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                             ):
                                 # No fee, or the credential already sent is resent.
                                 break
+                            if not released:
+                                # The quote may use the same connection pool: free the 402's
+                                # connection first, keeping its body readable if returned.
+                                with suppress(Exception):
+                                    await _buffer_error_body(response)
+                                released = True
                             try:
                                 offer_fee = await offer_quote(first.challenge, request)
                             except Exception:
