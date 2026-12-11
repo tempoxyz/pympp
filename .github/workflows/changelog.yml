@@ -10,7 +10,12 @@ jobs:
   changelog:
     # Dependabot runs get no ANTHROPIC_API_KEY, so the AI changelog step can
     # only fail there and block the Dependabot merge; skip them, as mpp-rs does.
-    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    # Release PRs consume changelog entries. Adding one to them leaves a pending
+    # entry on main, so merging the release opens another release PR instead of
+    # publishing.
+    if: >-
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      !startsWith(github.head_ref, 'changelog-release/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
