@@ -4079,6 +4079,67 @@ class TestClientZoneOneWithdrawalPerIntent:
             assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["canonical", "fork", "unsupported", "missing"])
+    async def test_delayed_retry_checks_expiry_against_finalized_history(
+        self, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        original = tempo_client._rpc_call
+        expiry = 0
+        heights: list[int] = []
+        intermediate = "0x" + "cc" * 32
+
+        async def rpc(url: str, method: str, params: list[Any], **kwargs: Any) -> Any:
+            if url == "https://zone.test":
+                if method == "eth_getBlockByNumber":
+                    if params[0] == "finalized":
+                        return (
+                            {"number": hex(9000), "hash": TAG_B}
+                            if expiry
+                            else {"number": "0x1", "hash": TAG_A}
+                        )
+                    height = int(params[0], 16)
+                    heights.append(height)
+                    return {
+                        "number": hex(height),
+                        "hash": f"0x{height:064x}",
+                        "parentHash": TAG_A if height == 2 else f"0x{height - 1:064x}",
+                        "transactions": [],
+                        "timestamp": hex(expiry),
+                    }
+                if method == "eth_getBlockTransactionCountByHash":
+                    return "0x0"
+                if method == "eth_getCode":
+                    return "0x" if case == "unsupported" else tempo_client._HISTORY_CODE
+                if method == "eth_getStorageAt":
+                    if params[1] == hex(9000 - 8191):
+                        assert params[2] == {"blockHash": TAG_B, "requireCanonical": True}
+                        return intermediate
+                    assert params[1:] == [
+                        "0x2",
+                        {"blockHash": intermediate, "requireCanonical": True},
+                    ]
+                    if case == "missing":
+                        raise ValueError("no state")
+                    return TAG_A if case == "fork" else f"0x{2:064x}"
+            return await original(url, method, params, **kwargs)
+
+        monkeypatch.setattr(tempo_client, "_rpc_call", rpc)
+        method, calls, _, retried = await self.cancelled_after_send(monkeypatch, None)
+        ((_, state),) = method._zone_withdrawals.values()
+        assert state.valid_before
+        expiry = state.valid_before
+        if case == "canonical":
+            credential = await method.create_credential(retried, origin=ORIGIN)
+            assert credential.challenge.id == retried.id
+            assert heights == [2]
+            assert calls.count("eth_sendRawTransactionSync") == 2
+        else:
+            error = await error_of(method.create_credential(retried, origin=ORIGIN))
+            assert isinstance(error, PaymentOutcomeUnknownError)
+            assert calls.count("eth_sendRawTransactionSync") == 1
+            assert len(heights) == 32
+
+    @pytest.mark.asyncio
     async def test_no_receipt_past_its_valid_before_fails_closed(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

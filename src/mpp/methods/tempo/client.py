@@ -2943,6 +2943,45 @@ def _zone_block_identity(block: object) -> tuple[int, str] | None:
     return int(number, 16), block_hash
 
 
+# EIP-2935 stores the preceding 8191 block hashes in a ring. Only use the
+# standard contract, pinned to a finalized hash (never a numbered RPC view).
+_HISTORY_ADDRESS = "0x0000F90827F1C53a10cb7A02335B175320002935"
+_HISTORY_CODE = (
+    "0x3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f"
+    "35600143038111604257611fff81430311604257611fff9006545f5260205ff35b"
+    "5f5ffd5b5f35611fff60014303065500"
+)
+
+
+async def _zone_finalized_ancestor(
+    zone: Zone, head: tuple[int, str], target: tuple[int, str], rpc: dict[str, Any]
+) -> bool:
+    """Check a distant expiry block against finalized history in bounded jumps."""
+    height, block_hash = head
+    for _ in range(32):
+        if height <= target[0]:
+            return False
+        reference = {"blockHash": block_hash, "requireCanonical": True}
+        code = await _rpc_call(zone.rpc_url, "eth_getCode", [_HISTORY_ADDRESS, reference], **rpc)
+        if code != _HISTORY_CODE:
+            return False
+        height = max(target[0], height - 8191)
+        ancestor = _zone_block_hash(
+            await _rpc_call(
+                zone.rpc_url,
+                "eth_getStorageAt",
+                [_HISTORY_ADDRESS, hex(height % 8191), reference],
+                **rpc,
+            )
+        )
+        if not ancestor or int(ancestor, 16) == 0:
+            return False
+        if height == target[0]:
+            return ancestor == target[1]
+        block_hash = ancestor
+    return False
+
+
 async def _zone_excluded(zone: Zone, state: _ZoneSend, tx_hash: str, rpc: dict[str, Any]) -> bool:
     """Require a continuous finalized history from before send through expiry.
 
@@ -2962,6 +3001,7 @@ async def _zone_excluded(zone: Zone, state: _ZoneSend, tx_hash: str, rpc: dict[s
         height, parent = anchor
     else:
         head, (height, parent) = progress
+    try_history = head[0] - height > 32
     for number in range(height + 1, min(height + 32, head[0]) + 1):
         block = await _rpc_call(zone.rpc_url, "eth_getBlockByNumber", [hex(number), False], **rpc)
         identity = _zone_block_identity(block)
@@ -2988,12 +3028,23 @@ async def _zone_excluded(zone: Zone, state: _ZoneSend, tx_hash: str, rpc: dict[s
         )
         if not isinstance(count, str) or count.lower() != hex(len(transactions)):
             return False
+        expired = int(timestamp, 16) >= state.valid_before
+        confirmed = identity == head
+        if expired and try_history:
+            try_history = False
+            try:
+                confirmed = await asyncio.wait_for(
+                    _zone_finalized_ancestor(zone, head, identity, rpc), _ZONE_LATE_TAG_LOOKUP / 2
+                )
+            except Exception:
+                # No historical state or unsupported RPC: keep the linked scan.
+                confirmed = False
         if state.checked_block != anchor or state.exclusion_scan != progress:
             return False
-        if identity == head:
+        if confirmed:
             state.exclusion_scan = None
-            state.checked_block = head
-            return int(timestamp, 16) >= state.valid_before
+            state.checked_block = identity
+            return expired
         parent = identity[1]
         state.exclusion_scan = progress = (head, identity)
     return False
