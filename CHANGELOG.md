@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.3 (2026-12-11)
+
+### Patch Changes
+
+- Released version 0.31.2 with changelog and version bump. Consumed changelog fragment for the fix where the 402 response connection was not released before quoting a Zone fee. (by @tempo-github-sts[bot], [#531](https://github.com/tempoxyz/pympp/pull/531))
+
 ## 0.31.2 (2026-12-11)
 
 ### Patch Changes
