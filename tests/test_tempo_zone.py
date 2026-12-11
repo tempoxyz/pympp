@@ -4014,7 +4014,9 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert calls.count("eth_sendRawTransactionSync") == 2
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("case", ["absent", "included", "gap", "redacted", "early", "changed"])
+    @pytest.mark.parametrize(
+        "case", ["absent", "included", "gap", "redacted", "early", "changed", "fork", "long"]
+    )
     async def test_only_complete_finalized_history_releases_a_missing_receipt(
         self, monkeypatch: pytest.MonkeyPatch, case: str
     ) -> None:
@@ -4027,6 +4029,20 @@ class TestClientZoneOneWithdrawalPerIntent:
                 if method == "eth_getBlockByNumber":
                     if not tx_hash:
                         return {"number": "0x1", "hash": TAG_A}
+                    if case in ("fork", "long"):
+                        # The expiry block alone does not prove the chain is canonical.
+                        if params[0] == "finalized":
+                            return {"number": "0x22", "hash": TAG_B}
+                        number = int(params[0], 16)
+                        return {
+                            "number": hex(number),
+                            "hash": TAG_B
+                            if number == 34 and case == "long"
+                            else f"0x{number:064x}",
+                            "parentHash": TAG_A if number == 2 else f"0x{number - 1:064x}",
+                            "timestamp": hex(valid_before + number),
+                            "transactions": [],
+                        }
                     return {
                         "number": "0x2",
                         "hash": TAG_B,
@@ -4047,7 +4063,13 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert tx_hash and valid_before
         if case == "changed":
             retried = replace(retried, request={**retried.request, "amount": "2000000"})
-        if case in ("absent", "changed"):
+        if case in ("fork", "long"):
+            error = await error_of(method.create_credential(retried, origin=ORIGIN))
+            assert isinstance(error, PaymentOutcomeUnknownError)
+            assert calls.count("eth_sendRawTransactionSync") == 1
+            assert state.checked_block == (1, TAG_A)
+            assert state.exclusion_scan is not None
+        if case in ("absent", "changed", "long"):
             credential = await method.create_credential(retried, origin=ORIGIN)
             assert credential.challenge.id == retried.id
             assert calls.count("eth_sendRawTransactionSync") == 2

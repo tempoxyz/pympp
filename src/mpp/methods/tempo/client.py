@@ -372,6 +372,9 @@ class _ZoneSend:
     raw_tx: str | None = None
     # Last finalized Zone block checked, initially sampled before submission.
     checked_block: tuple[int, str] | None = None
+    # Pinned finalized target and last scanned block. Until the target hash
+    # matches, numbered blocks may be on a stale fork, not finalized history.
+    exclusion_scan: tuple[tuple[int, str], tuple[int, str]] | None = None
     valid_before: int | None = None
     tx_hash: str | None = None
     # Address the withdrawal is sent from, so its receipt can be read again later.
@@ -2949,12 +2952,16 @@ async def _zone_excluded(zone: Zone, state: _ZoneSend, tx_hash: str, rpc: dict[s
     anchor = state.checked_block
     if anchor is None or state.valid_before is None:
         return False
-    head = _zone_block_identity(
-        await _rpc_call(zone.rpc_url, "eth_getBlockByNumber", ["finalized", False], **rpc)
-    )
-    if head is None:
-        return False
-    height, parent = anchor
+    progress = state.exclusion_scan
+    if progress is None:
+        head = _zone_block_identity(
+            await _rpc_call(zone.rpc_url, "eth_getBlockByNumber", ["finalized", False], **rpc)
+        )
+        if head is None or head[0] <= anchor[0]:
+            return False
+        height, parent = anchor
+    else:
+        head, (height, parent) = progress
     for number in range(height + 1, min(height + 32, head[0]) + 1):
         block = await _rpc_call(zone.rpc_url, "eth_getBlockByNumber", [hex(number), False], **rpc)
         identity = _zone_block_identity(block)
@@ -2963,6 +2970,8 @@ async def _zone_excluded(zone: Zone, state: _ZoneSend, tx_hash: str, rpc: dict[s
         if _zone_block_hash(block.get("parentHash")) != parent or (
             number == head[0] and identity != head
         ):
+            if state.exclusion_scan == progress:
+                state.exclusion_scan = None
             return False
         transactions = block.get("transactions")
         timestamp = block.get("timestamp")
@@ -2979,11 +2988,14 @@ async def _zone_excluded(zone: Zone, state: _ZoneSend, tx_hash: str, rpc: dict[s
         )
         if not isinstance(count, str) or count.lower() != hex(len(transactions)):
             return False
-        if int(timestamp, 16) >= state.valid_before:
-            return True
+        if state.checked_block != anchor or state.exclusion_scan != progress:
+            return False
+        if identity == head:
+            state.exclusion_scan = None
+            state.checked_block = head
+            return int(timestamp, 16) >= state.valid_before
         parent = identity[1]
-        if state.checked_block == anchor:
-            state.checked_block = anchor = identity
+        state.exclusion_scan = progress = (head, identity)
     return False
 
 
