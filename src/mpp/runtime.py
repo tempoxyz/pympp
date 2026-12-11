@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -25,6 +26,12 @@ from mpp.errors import (
 from mpp.events import CHALLENGE_RECEIVED, CREDENTIAL_CREATED, EventDispatcher
 from mpp.methods import Method as MethodDefinition
 from mpp.x402._client import is_x402_challenge, x402_credential
+
+# The runtime, offered challenges and request of the selection a transport is running, so a
+# runtime override that does not forward ``request`` still selects for the real request.
+_SELECTION: ContextVar[tuple[PaymentRuntime, tuple[Challenge, ...], Any] | None] = ContextVar(
+    "mpp_selection", default=None
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -83,6 +90,10 @@ class ClientMethod:
             or the ``PAYMENT-SIGNATURE`` header value for an x402 challenge.
         can_handle_challenge: Optional predicate selecting the challenges this method pays,
             such as those in a configured currency.
+        can_handle_request: Optional predicate that also receives the request that received
+            the challenge (an ``httpx.Request`` over HTTP, else ``None``), for a method
+            whose choice depends on the server that asked. A challenge is selected only when
+            both predicates that are set accept it.
         transaction_hash: Optional derivation of the on-chain hash a credential settles with,
             reported on :class:`~mpp.errors.PaymentOutcomeUnknownError`.
     """
@@ -90,6 +101,7 @@ class ClientMethod:
     method: MethodDefinition[Any, Any]
     create_credential: Callable[[CredentialParams], Awaitable[str]]
     can_handle_challenge: Callable[[Challenge], bool] | None = None
+    can_handle_request: Callable[[Challenge, Any], bool] | None = None
     transaction_hash: Callable[[Credential], str | None] | None = None
 
     @property
@@ -151,7 +163,9 @@ class PaymentRuntime:
             self._methods.setdefault((method.name, method.intent), []).append(method)
         self.events = events if events is not None else EventDispatcher()
 
-    def challenge_candidates(self, challenges: Sequence[Challenge]) -> list[ChallengeCandidate]:
+    def challenge_candidates(
+        self, challenges: Sequence[Challenge], *, request: Any = None
+    ) -> list[ChallengeCandidate]:
         """Return every offered challenge a configured method can pay, in default order.
 
         Challenges keep the server's order, except that native Payment challenges come
@@ -160,12 +174,15 @@ class PaymentRuntime:
         configured order. A challenge whose method id the grammar rejects is unpayable
         and skipped, so no method starts a payment its credential could not carry, as is
         one that escaped a bound parameter as \\uXXXX (see :meth:`_legacy_error`).
+        ``request`` is the request that received them, when known.
         """
-        return self._candidates(challenges, legacy=False)
+        return self._candidates(challenges, legacy=False, request=request)
 
     def _candidates(
-        self, challenges: Sequence[Challenge], *, legacy: bool
+        self, challenges: Sequence[Challenge], *, legacy: bool, request: Any = None
     ) -> list[ChallengeCandidate]:
+        if request is None:
+            request = _selection_request(self, challenges)
         candidates: list[ChallengeCandidate] = []
         for x402 in (False, True):
             for index, challenge in enumerate(challenges):
@@ -176,16 +193,14 @@ class PaymentRuntime:
                 if is_legacy_unicode_escaped(challenge) != legacy:
                     continue
                 for method in self._methods.get((challenge.method, challenge.intent), ()):
-                    if method.can_handle_challenge is None or method.can_handle_challenge(
-                        challenge
-                    ):
+                    if _handles(method, challenge, request):
                         candidates.append(
                             ChallengeCandidate(challenge=challenge, method=method, index=index)
                         )
         return candidates
 
     def _legacy_error(
-        self, challenges: Sequence[Challenge]
+        self, challenges: Sequence[Challenge], *, request: Any = None
     ) -> LegacyUnicodeEscapedChallengeError | None:
         """The error for a 402 none of whose challenges is payable, when a legacy one is.
 
@@ -195,7 +210,7 @@ class PaymentRuntime:
         could otherwise have paid one, this returns the error that names the cause rather
         than a missing method. ``None`` when no such challenge was offered.
         """
-        if not self._candidates(challenges, legacy=True):
+        if not self._candidates(challenges, legacy=True, request=request):
             return None
         return LegacyUnicodeEscapedChallengeError(challenges, self.methods)
 
@@ -203,9 +218,25 @@ class PaymentRuntime:
         self,
         challenges: Sequence[Challenge],
         order: OrderChallenges | None = None,
+        *,
+        request: Any = None,
     ) -> list[ChallengeCandidate]:
-        """Return the payable candidates in preference order, applying an ``order`` hook."""
-        candidates = self.challenge_candidates(challenges)
+        """Return the payable candidates in preference order, applying an ``order`` hook.
+
+        ``request`` is the request that received the challenges, when known.
+        """
+        if _binds_request(self.challenge_candidates, 1):
+            candidates = self.challenge_candidates(challenges, request=request)
+        elif request is None:
+            candidates = self.challenge_candidates(challenges)
+        else:
+            # An override with the older signature still selects for the request when it
+            # defers to this class.
+            selecting = _SELECTION.set((self, tuple(challenges), request))
+            try:
+                candidates = self.challenge_candidates(challenges)
+            finally:
+                _SELECTION.reset(selecting)
         if order is None:
             return candidates
         ordered = order(candidates)
@@ -264,7 +295,11 @@ class PaymentRuntime:
             raise ValueError(
                 f"Method {method.key!r} does not support {challenge.method}/{challenge.intent}"
             )
-        if method.can_handle_challenge is not None and not method.can_handle_challenge(challenge):
+        if request is None:
+            # An override with the older signature drops the request; the transport's
+            # selection context still names it for this challenge.
+            request = _selection_request(self, (challenge,))
+        if not _handles(method, challenge, request):
             raise ValueError(f"Method {method.key!r} does not accept this challenge")
         if check_expiry and challenge.expires is not None:
             try:
@@ -316,6 +351,44 @@ class PaymentRuntime:
                 ) from error
             raise
         return credential
+
+
+def _selection_request(runtime: PaymentRuntime, challenges: Sequence[Challenge]) -> Any:
+    """The request a transport is selecting these challenges for, when it is running.
+
+    Only a selection on the same runtime among challenges that 402 offered gets it, so a
+    request-less selection nested in an order hook (another runtime, or other challenges)
+    is not taken for the outer exchange.
+    """
+    selection = _SELECTION.get()
+    if selection is None or selection[0] is not runtime or not challenges:
+        return None
+    offered = {id(challenge) for challenge in selection[1]}
+    if not all(id(challenge) in offered for challenge in challenges):
+        return None
+    return selection[2]
+
+
+def _binds_request(function: Any, positional: int) -> bool:
+    """Whether ``function`` takes ``request=`` beside ``positional`` positional arguments.
+
+    Older ``order_challenges`` and ``challenge_candidates`` overrides keep working, including
+    one that uses the name ``request`` for a positional parameter.
+    """
+    try:
+        inspect.signature(function).bind(*(None,) * positional, request=None)
+    except TypeError:
+        return False
+    except ValueError:
+        return True
+    return True
+
+
+def _handles(method: ClientMethod, challenge: Challenge, request: Any) -> bool:
+    """Whether a method's predicate selects a challenge received by ``request``."""
+    if method.can_handle_challenge is not None and not method.can_handle_challenge(challenge):
+        return False
+    return method.can_handle_request is None or method.can_handle_request(challenge, request)
 
 
 def _flatten(methods: Sequence[Any]) -> tuple[ClientMethod, ...]:

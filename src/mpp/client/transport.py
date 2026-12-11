@@ -33,6 +33,7 @@ from mpp import (
     Credential,
     _https,
 )
+from mpp import runtime as _runtime
 from mpp._challenge_identity import same_challenge
 from mpp._defaults import DEFAULT_PAID_RETRY_TIMEOUT
 from mpp._parsing import (
@@ -542,6 +543,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         self._credential_keywords = _accepted_keywords(
             self._runtime.create_credential, ("request", "fetch", "attempt", "check_expiry")
         )
+        self._order_request = _runtime._binds_request(  # pyright: ignore[reportPrivateUsage]
+            self._runtime.order_challenges, 2
+        )
         self._identity = IdentityClient(identity) if identity else None
         self._require_https = _https.required() if require_https is None else require_https
         self._max_payment = tuple(max_payment) if max_payment is not None else None
@@ -684,17 +688,30 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     )
                     return response
 
-                candidates = await self._runtime.order_challenges(
-                    challenges, self._order_challenges
+                order_options = {"request": request} if self._order_request else {}
+                # Selection sees the request even through an override that does not pass it on.
+                selecting = _runtime._SELECTION.set(  # pyright: ignore[reportPrivateUsage]
+                    (self._runtime, tuple(challenges), request)
                 )
+                try:
+                    candidates: list[ChallengeCandidate] = await self._runtime.order_challenges(
+                        challenges, self._order_challenges, **order_options
+                    )
+                    legacy = (
+                        None
+                        if candidates or retry > 0
+                        else self._runtime._legacy_error(  # pyright: ignore[reportPrivateUsage]
+                            challenges
+                        )
+                    )
+                finally:
+                    _runtime._SELECTION.reset(selecting)  # pyright: ignore[reportPrivateUsage]
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
                     # rejected credential) is the server's final answer (mppx Fetch).
                     if retry > 0:
                         return response
-                    error = self._runtime._legacy_error(  # pyright: ignore[reportPrivateUsage]
-                        challenges
-                    ) or NoMethodFoundError(challenges, self._runtime.methods)
+                    error = legacy or NoMethodFoundError(challenges, self._runtime.methods)
                     await self._events.emit(
                         PAYMENT_FAILED,
                         _client_payment_failed_payload(
@@ -939,6 +956,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                 return base(check_expiry=check_expiry)
                             return base()
 
+                        # The runtime sees the request even through an override that drops it.
+                        creating = _runtime._SELECTION.set(  # pyright: ignore[reportPrivateUsage]
+                            (self._runtime, (challenge,), request)
+                        )
                         try:
                             # A Zone withdrawal still settling is resumed for this same
                             # Challenge rather than paid again under a new one (mppx).
@@ -958,6 +979,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                 ),
                             )
                             raise
+                        finally:
+                            _runtime._SELECTION.reset(creating)  # pyright: ignore[reportPrivateUsage]
                         sent = _SentCredential(
                             challenge=challenge,
                             method=matched_method,
