@@ -23,6 +23,8 @@ from mpp.methods.tempo.schemas import ChargeRequest
 ACCOUNT = TempoAccount.from_key("0x" + "01" * 32)
 RECIPIENT = "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00"
 CURRENCY = "0x20c0000000000000000000000000000000000001"
+# A TIP-20 outside the default fee tokens, for swaps that must not pay the fee.
+NON_FEE_TOKEN = "0x20c0000000000000000000000000000000000002"
 AMOUNT = 1_000_000
 
 
@@ -146,8 +148,8 @@ async def test_no_swap_when_currency_is_funded() -> None:
 
 @pytest.mark.asyncio
 async def test_options_try_explicit_currencies_first_then_defaults() -> None:
-    options = AutoSwap(token_in=[OUSD], slippage=0.5)
-    # OUSD's quote fails, pathUSD cannot cover its quote, so USDC.e funds the swap.
+    options = AutoSwap(token_in=[PATH_USD], slippage=0.5)
+    # pathUSD cannot cover its quote, OUSD's quote fails, so USDC.e funds the swap.
     calls, _ = await sign(
         options,
         {OUSD: 5_000_000, PATH_USD: 999_999, USDC: 2_000_000},
@@ -156,7 +158,7 @@ async def test_options_try_explicit_currencies_first_then_defaults() -> None:
 
     assert calls[0][0] == USDC.lower()
     assert word(calls[1][2], 3) == 1_000_000 + 1_000_000 * 50 // 10_000
-    assert options.currencies() == (OUSD, PATH_USD, USDC)
+    assert options.currencies() == (PATH_USD, OUSD, USDC)
 
 
 @pytest.mark.asyncio
@@ -175,8 +177,8 @@ async def test_disabled_by_default() -> None:
 def test_explicit_currencies_are_deduplicated_against_defaults() -> None:
     assert AutoSwap(token_in=[USDC.upper().replace("0X", "0x")]).currencies() == (
         USDC.upper().replace("0X", "0x"),
-        PATH_USD,
         OUSD,
+        PATH_USD,
     )
 
 
@@ -274,19 +276,19 @@ async def test_buys_the_fee_when_the_held_currency_is_the_only_fee_token() -> No
 @pytest.mark.asyncio
 async def test_fee_headroom_swap_never_buys_more_than_the_charge() -> None:
     # pathUSD covers the payment's swap but not the swap that also buys the fee, so the
-    # fee rebuild moves to OUSD. That frees pathUSD to pay the fee, so the swap buys only
-    # the charge: the server rejects a swap output above the payment.
+    # fee rebuild moves to a token that cannot pay fees. That frees pathUSD to pay the fee,
+    # so the swap buys only the charge: the server rejects a swap output above the payment.
     def one_to_one(amount: int) -> int:
         return amount
 
     calls, fee_token = await sign(
-        AutoSwap(token_in=[PATH_USD, OUSD]),
-        {PATH_USD: 1_010_000 + FEE // 2, OUSD: 2_000_000},
-        {PATH_USD: one_to_one, OUSD: one_to_one},
+        AutoSwap(token_in=[PATH_USD, NON_FEE_TOKEN]),
+        {PATH_USD: 1_010_000 + FEE // 2, NON_FEE_TOKEN: 2_000_000},
+        {PATH_USD: one_to_one, NON_FEE_TOKEN: one_to_one},
         currency=USDC,
     )
 
-    assert calls[0][0] == OUSD.lower()
+    assert calls[0][0] == NON_FEE_TOKEN.lower()
     assert word(calls[1][2], 2) == AMOUNT
     assert fee_token == PATH_USD.lower()
     request = ChargeRequest(amount=str(AMOUNT), currency=USDC, recipient=RECIPIENT)
@@ -296,29 +298,29 @@ async def test_fee_headroom_swap_never_buys_more_than_the_charge() -> None:
 
 @pytest.mark.asyncio
 async def test_fee_headroom_rebuild_re_estimates_gas_for_the_new_route() -> None:
-    # The first batch swaps from pathUSD; the fee rebuild moves to OUSD, whose route costs
+    # The first batch swaps from pathUSD; the fee rebuild moves to another token, whose route costs
     # more gas. The signed limit covers the batch that is signed, not the first one.
     def one_to_one(amount: int) -> int:
         return amount
 
     def route_gas(batch: list[dict[str, str]]) -> int:
-        return 1_500_000 if batch[0]["to"] == OUSD.lower() else 200_000
+        return 1_500_000 if batch[0]["to"] == NON_FEE_TOKEN.lower() else 200_000
 
     estimates: list[list[dict[str, str]]] = []
     fields: list[Any] = []
     calls, fee_token = await sign(
-        AutoSwap(token_in=[PATH_USD, OUSD]),
-        {PATH_USD: 1_010_000 + FEE // 2, OUSD: 2_000_000},
-        {PATH_USD: one_to_one, OUSD: one_to_one},
+        AutoSwap(token_in=[PATH_USD, NON_FEE_TOKEN]),
+        {PATH_USD: 1_010_000 + FEE // 2, NON_FEE_TOKEN: 2_000_000},
+        {PATH_USD: one_to_one, NON_FEE_TOKEN: one_to_one},
         currency=USDC,
         gas_estimates=estimates,
         batch_gas=route_gas,
         signed_fields=fields,
     )
 
-    assert calls[0][0] == OUSD.lower()
+    assert calls[0][0] == NON_FEE_TOKEN.lower()
     assert fee_token == PATH_USD.lower()
-    assert estimates[-1][0]["to"] == OUSD.lower()
+    assert estimates[-1][0]["to"] == NON_FEE_TOKEN.lower()
     assert int.from_bytes(fields[3], "big") == 1_505_000
 
 
@@ -394,7 +396,7 @@ async def test_expected_recipients_only_swap_into_currencies_the_client_chose() 
 async def test_explicit_fee_token_swap_input_keeps_the_fee() -> None:
     # pathUSD covers the swap's slippage maximum and the fee, so it funds both.
     calls, fee_token = await sign(
-        True,
+        AutoSwap(token_in=[PATH_USD]),
         {PATH_USD: 1_010_000 + FEE, USDC: 2_000_000},
         {PATH_USD: 1_000_000, USDC: 1_000_000},
         payer_fee_token=PATH_USD,
@@ -448,15 +450,15 @@ async def test_explicit_fee_token_swap_output_buys_the_fee() -> None:
     assert fee_token == USDC.lower()
 
 
-def test_default_currencies_try_ousd_after_path_usd_and_usdc() -> None:
-    assert AutoSwap().currencies() == (PATH_USD, USDC, OUSD)
+def test_default_currencies_try_ousd_then_usdc_then_path_usd() -> None:
+    assert AutoSwap().currencies() == (OUSD, USDC, PATH_USD)
 
 
 def test_fallback_false_swaps_only_from_token_in() -> None:
     assert AutoSwap(token_in=[OUSD], fallback=False).currencies() == (OUSD,)
     assert AutoSwap(token_in=[], fallback=False).currencies() == ()
     # Without token_in, fallback is ignored and the defaults apply.
-    assert AutoSwap(fallback=False).currencies() == (PATH_USD, USDC, OUSD)
+    assert AutoSwap(fallback=False).currencies() == (OUSD, USDC, PATH_USD)
 
 
 @pytest.mark.asyncio
@@ -471,19 +473,24 @@ async def test_fallback_false_never_swaps_from_a_default_currency() -> None:
 
 
 @pytest.mark.asyncio
-async def test_swaps_from_ousd_and_pays_the_fee_in_a_fee_token() -> None:
-    # The payer holds OUSD to swap and pathUSD for gas: OUSD funds the swap, never the fee.
+async def test_swaps_from_ousd_and_pays_the_fee_in_ousd() -> None:
+    # The payer holds OUSD and pathUSD: OUSD comes first for both the swap and the fee.
     calls, fee_token = await sign(
-        True, {OUSD: 2_000_000, PATH_USD: FEE}, {OUSD: AMOUNT}, currency=USDC
+        True, {OUSD: 2_000_000, PATH_USD: 2_000_000}, {OUSD: AMOUNT}, currency=USDC
     )
 
     assert calls[0][0] == OUSD.lower()
     assert [word(calls[1][2], i) for i in range(3)] == [int(OUSD, 16), int(USDC, 16), AMOUNT]
-    assert fee_token == PATH_USD.lower()
+    assert fee_token == OUSD.lower()
 
 
 @pytest.mark.asyncio
-async def test_payer_holding_only_ousd_cannot_pay_an_unsponsored_fee() -> None:
-    # OUSD is not a fee token, and buying the fee would make the swap exceed the charge.
-    with pytest.raises(TransactionError, match="transaction fees"):
-        await sign(True, {OUSD: 5_000_000}, {OUSD: lambda amount: amount}, currency=USDC)
+async def test_payer_holding_only_ousd_pays_an_unsponsored_fee_in_ousd() -> None:
+    # OUSD funds the swap and the fee; the swap buys only the charge.
+    calls, fee_token = await sign(
+        True, {OUSD: 5_000_000}, {OUSD: lambda amount: amount}, currency=USDC
+    )
+
+    assert calls[0][0] == OUSD.lower()
+    assert word(calls[1][2], 2) == AMOUNT
+    assert fee_token == OUSD.lower()

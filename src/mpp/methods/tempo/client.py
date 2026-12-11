@@ -106,9 +106,8 @@ class InsufficientFundsError(TransactionError):
         self.currency = currency
 
 
-# Fallback currencies an auto-swap pays from, in priority order. OUSD can fund a
-# swap but cannot pay transaction fees, so fees still come from a fee token.
-AUTO_SWAP_CURRENCIES: tuple[str, ...] = (PATH_USD, USDC, OUSD)
+# Fallback currencies an auto-swap pays from, in priority order.
+AUTO_SWAP_CURRENCIES: tuple[str, ...] = (OUSD, USDC, PATH_USD)
 # keccak256("quoteSwapExactAmountOut(address,address,uint128)")[:4]
 _QUOTE_SWAP_EXACT_AMOUNT_OUT_SELECTOR = "1576fa0e"
 
@@ -119,7 +118,7 @@ class AutoSwap:
 
     Attributes:
         token_in: Currencies to swap from, in priority order. The default
-            fallback currencies (pathUSD, then USDC.e, then OUSD) are tried
+            fallback currencies (OUSD, then USDC.e, then pathUSD) are tried
             after them unless ``fallback`` is ``False``.
         slippage: Maximum slippage over the DEX quote, in percent (``1`` = 1%).
         fallback: Whether to also try the default currencies after
@@ -1446,11 +1445,7 @@ class TempoMethod:
             fee_token = currency
             # A swapping payer may not hold the currency before the swap, so
             # it pays fees in a funded supported stablecoin.
-            if (
-                swapping
-                or machine_route is not None
-                or currency.lower() in (MACH.lower(), OUSD.lower())
-            ):
+            if swapping or machine_route is not None or currency.lower() == MACH.lower():
                 required_balance = fee_requirement(gas_limit)
                 try:
                     fee_token = await self._resolve_supported_fee_token(
@@ -3295,8 +3290,8 @@ def _tempo_method(
             fee payer holds a balance of is used, else the first allowed.
             Independent of the charge currency. Requires ``fee_payer``.
         allowed_fee_tokens: Tokens a sponsored charge may pay gas in. A local
-            ``fee_payer`` defaults to :func:`fee_tokens_for_chain` (pathUSD,
-            then USDC.e on mainnet). A hosted fee payer picks its own token
+            ``fee_payer`` defaults to :func:`fee_tokens_for_chain` (OUSD, then
+            USDC.e on mainnet, then pathUSD). A hosted fee payer picks its own token
             unless this is set, in which case its token must be in the list.
             Must contain at least one token.
         max_atomic_amount: Client-side cap on a charge's ``amount``, in base
@@ -3328,11 +3323,10 @@ def _tempo_method(
             challenges are skipped during challenge selection and rejected
             before signing. An empty sequence rejects every charge.
         auto_swap: When the payer lacks the challenge currency, buy it through
-            the Tempo stablecoin DEX from a fallback currency (pathUSD, then
-            USDC.e, then OUSD) in the same transaction. ``True`` uses 1%
+            the Tempo stablecoin DEX from a fallback currency (OUSD, then
+            USDC.e, then pathUSD) in the same transaction. ``True`` uses 1%
             slippage; pass :class:`AutoSwap` to prepend currencies, restrict
             them to ``token_in`` (``fallback=False``) or change the slippage.
-            Fees are never paid in OUSD, which is not a fee token.
             Raises :class:`InsufficientFundsError` when no currency can fund it.
             With ``expected_recipients``, it only buys a currency the client
             pinned or swaps from.
