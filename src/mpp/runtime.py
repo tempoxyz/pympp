@@ -225,7 +225,18 @@ class PaymentRuntime:
 
         ``request`` is the request that received the challenges, when known.
         """
-        candidates = self.challenge_candidates(challenges, request=request)
+        if _accepts_request(self.challenge_candidates):
+            candidates = self.challenge_candidates(challenges, request=request)
+        elif request is None:
+            candidates = self.challenge_candidates(challenges)
+        else:
+            # An override with the older signature still selects for the request when it
+            # defers to this class.
+            selecting = _SELECTION.set((self, tuple(challenges), request))
+            try:
+                candidates = self.challenge_candidates(challenges)
+            finally:
+                _SELECTION.reset(selecting)
         if order is None:
             return candidates
         ordered = order(candidates)
@@ -348,10 +359,27 @@ def _selection_request(runtime: PaymentRuntime, challenges: Sequence[Challenge])
     selection = _SELECTION.get()
     if selection is None or selection[0] is not runtime or not challenges:
         return None
-    offered = selection[1]
-    if not all(any(challenge is other for other in offered) for challenge in challenges):
+    offered = {id(challenge) for challenge in selection[1]}
+    if not all(id(challenge) in offered for challenge in challenges):
         return None
     return selection[2]
+
+
+def _accepts_request(function: Any) -> bool:
+    """Whether ``function`` takes a ``request`` keyword (overrides may predate it)."""
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            parameter.name == "request"
+            and parameter.kind
+            in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        for parameter in parameters
+    )
 
 
 def _handles(method: ClientMethod, challenge: Challenge, request: Any) -> bool:

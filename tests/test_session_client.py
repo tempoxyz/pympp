@@ -1851,6 +1851,28 @@ class TestTransportCompatibility:
         assert seen
         assert all(isinstance(request, httpx.Request) for request in seen)
 
+    async def test_runtime_with_old_challenge_candidates_signature(self) -> None:
+        class OldRuntime(PaymentRuntime):
+            def challenge_candidates(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge]
+            ) -> list[ChallengeCandidate]:
+                return super().challenge_candidates(challenges)
+
+        method = SessionMethod(account=ACCOUNT)
+        seen: list[Any] = []
+
+        def handles(challenge: Challenge, request: Any) -> bool:
+            seen.append(request)
+            return request is not None
+
+        transport = PaymentTransport(
+            runtime=OldRuntime([replace(method.client_method(), can_handle_request=handles)]),
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+        assert seen
+        assert all(isinstance(request, httpx.Request) for request in seen)
+
     async def test_nested_selection_does_not_take_the_outer_request(self) -> None:
         method = SessionMethod(account=ACCOUNT)
         other_seen: list[Any] = []
