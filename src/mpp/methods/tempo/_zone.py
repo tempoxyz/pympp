@@ -545,7 +545,7 @@ async def wait_for_settled_withdrawal(
     first_scan_limit: float | None = None,
     from_block: int | None = None,
     on_search_start: Callable[[int], None] | None = None,
-    on_search_progress: Callable[[int], None] | None = None,
+    on_search_progress: Callable[[int | None], None] | None = None,
     client: Any | None = None,
 ) -> tuple[Settlement, str]:
     """Wait until a portal emits ``WithdrawalProcessed`` for any of several sender
@@ -564,7 +564,8 @@ async def wait_for_settled_withdrawal(
     lookback window; ``on_search_start`` receives the first search's start block.
 
     A retry can resume at the block reported by ``on_search_progress`` after
-    each empty historical page. Never checkpoint past an undecodable response.
+    each empty historical page. On reaching the tip, None resets the next
+    sweep to the original block so a false-empty RPC reply is not permanent.
 
     Returns:
         The Tempo transaction that processed the withdrawal, with the event's
@@ -653,6 +654,9 @@ async def wait_for_settled_withdrawal(
                 tag = _log_sender_tag(log, tags)
                 if isinstance(tx_hash, str) and callback_success is not None and tag is not None:
                     return Settlement(tx_hash, callback_success), tag
+            if to_block == latest and on_search_progress is not None:
+                on_search_progress(None)
+                on_search_progress = None
             if logs != []:
                 on_search_progress = None
             elif on_search_progress is not None and to_block < latest:

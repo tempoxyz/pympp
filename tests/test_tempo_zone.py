@@ -5127,7 +5127,8 @@ class TestClientZoneRedactedOutbox:
         assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
-    async def test_retry_resumes_after_empty_pages_without_resending(self) -> None:
+    @pytest.mark.parametrize("missed", [False, True])
+    async def test_retry_resumes_after_empty_pages_without_resending(self, missed: bool) -> None:
         calls: list[str] = []
         starts: list[int] = []
         latest = 10_000
@@ -5141,7 +5142,7 @@ class TestClientZoneRedactedOutbox:
                 starts.append(int(params[0]["fromBlock"], 16))
                 if len(starts) == 3:
                     raise TimeoutError
-                if len(starts) == 4:
+                if len(starts) == 4 and not missed or len(starts) > 4 and starts[-1] == starts[0]:
                     return [processed_log(sender_tag=params[0]["topics"][2])]
                 return []
             raise AssertionError(method)
@@ -5154,8 +5155,15 @@ class TestClientZoneRedactedOutbox:
             assert isinstance(
                 await error_of(method.create_credential(issued)), ZoneSettlementPendingError
             )
+        if missed:
+            # The provider returned an incomplete history on the first sweep.
+            assert isinstance(
+                await error_of(method.create_credential(issued)), ZoneSettlementPendingError
+            )
         credential = await method.create_credential(issued)
         assert starts[3] == starts[2] - 64
+        if missed:
+            assert starts[-1] == starts[0]
         assert credential.payload["senderTag"] == zone_lib.sender_tag(PAYER.address, REDACTED_TX, 5)
         assert calls.count("eth_sendRawTransactionSync") == 1
 

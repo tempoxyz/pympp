@@ -2478,8 +2478,12 @@ class TempoMethod:
         if state.search_progress is not None and state.search_progress[0] == tags:
             start = state.search_progress[1]
 
-        def searched_through(next_block: int) -> None:
+        def searched_through(next_block: int | None) -> None:
             prior = state.search_progress
+            if next_block is None:
+                if prior is not None and prior[0] == tags:
+                    state.search_progress = None
+                return
             if prior is None or prior[0] != tags or prior[1] < next_block:
                 state.search_progress = (tags, next_block)
 
