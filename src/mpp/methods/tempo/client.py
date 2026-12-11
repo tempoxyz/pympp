@@ -7,6 +7,7 @@ charge challenges; :class:`TempoMethod` implements its credential creation.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import re
@@ -110,6 +111,12 @@ class InsufficientFundsError(TransactionError):
 AUTO_SWAP_CURRENCIES: tuple[str, ...] = (OUSD, USDC, PATH_USD)
 # keccak256("quoteSwapExactAmountOut(address,address,uint128)")[:4]
 _QUOTE_SWAP_EXACT_AMOUNT_OUT_SELECTOR = "1576fa0e"
+# The AccountKeychain precompile, which holds access keys and their spending limits.
+_ACCOUNT_KEYCHAIN = "0xaAAAaaAA00000000000000000000000000000000"
+# keccak256("getKey(address,address)")[:4]
+_GET_KEY_SELECTOR = "bc298553"
+# keccak256("getRemainingLimit(address,address,address)")[:4]
+_GET_REMAINING_LIMIT_SELECTOR = "63b4290d"
 
 
 @dataclass(frozen=True)
@@ -156,6 +163,7 @@ async def _find_auto_swap_calls(
     token_in: str | None = None,
     trusted_currencies: Sequence[str] | None = None,
     client: Any | None = None,
+    key_limits: Mapping[str, int] | None = None,
 ) -> tuple[list[tuple[str, str]], dict[str, int]]:
     """Return ``(to, data)`` approve and swap calls that top ``token_out`` up to ``amount_out``.
 
@@ -163,9 +171,11 @@ async def _find_auto_swap_calls(
     address. ``fee_headroom`` buys that much more ``token_out`` so the
     payer's existing balance can pay the transaction fee. ``token_in``
     limits the swap to that one fallback currency. ``trusted_currencies``, when
-    given, are the only currencies a swap may buy. Returns no calls when
-    ``account`` already holds enough ``token_out``. Charge and session
-    clients share it.
+    given, are the only currencies a swap may buy. ``key_limits`` maps
+    lowercase tokens to the signing access key's remaining spending limit: a
+    currency whose limit covers the swap is preferred over an earlier one whose
+    limit does not. Returns no calls when ``account`` already holds enough
+    ``token_out``. Charge and session clients share it.
 
     Raises:
         InsufficientFundsError: When no fallback currency can fund the swap.
@@ -202,6 +212,7 @@ async def _find_auto_swap_calls(
     # Buy only the shortfall; the payer's existing balance covers the rest.
     deficit = amount_out + fee_headroom - held
     slippage_bps = math.floor(auto_swap.slippage * 100 + 0.5)
+    over_limit: tuple[list[tuple[str, str]], dict[str, int]] | None = None
     for candidate, balance in zip(candidates, balances, strict=True):
         if isinstance(balance, BaseException) or balance <= 0:
             continue
@@ -231,7 +242,14 @@ async def _find_auto_swap_calls(
             candidate.lower(): max_amount_in,
             token_out.lower(): max(0, amount_out - deficit),
         }
+        limit = None if key_limits is None else key_limits.get(candidate.lower())
+        if limit is not None and limit < max_amount_in:
+            # The access key cannot spend this much of it: try the next currency first.
+            over_limit = over_limit or (calls, spent)
+            continue
         return calls, spent
+    if over_limit is not None:
+        return over_limit
     raise InsufficientFundsError(token_out)
 
 
@@ -628,21 +646,92 @@ class TempoMethod:
         rpc_url: str,
         required_balance: int,
         reserved: dict[str, int] | None = None,
+        key_limits: Mapping[str, int] | None = None,
     ) -> str:
         """Return a stablecoin that can cover the transaction fee.
 
         ``reserved`` maps lowercase token addresses to balance the transaction's
-        calls already spend, which is not available for fees.
+        calls already spend, which is not available for fees. ``key_limits``
+        maps lowercase tokens to the signing access key's remaining spending
+        limit: a token whose limit covers the fee and the calls is preferred.
         """
+        over_limit: str | None = None
         for token in fee_tokens_for_chain(chain_id):
             spent = (reserved or {}).get(token.lower(), 0)
             try:
                 balance = await _tip20_balance(rpc_url, token, account, **self._rpc)
-                if balance - spent >= required_balance:
-                    return token
             except Exception:
                 continue
+            if balance - spent < required_balance:
+                continue
+            limit = None if key_limits is None else key_limits.get(token.lower())
+            if limit is not None and limit < spent + required_balance:
+                over_limit = over_limit or token
+                continue
+            return token
+        if over_limit is not None:
+            return over_limit
         raise TransactionError("Charges require a funded supported stablecoin for transaction fees")
+
+    async def _access_key_limits(
+        self, rpc_url: str, tokens: Sequence[str]
+    ) -> dict[str, int] | None:
+        """Return the signing access key's remaining spending limit per lowercase token.
+
+        Returns ``None`` without an access key, when the key does not enforce
+        limits, or when the key cannot be read. Leaves out tokens whose limit
+        cannot be read.
+        """
+        if self.root_account is None or self.account is None:
+            return None
+        owner, key_id = self.root_account, self.account.address
+        try:
+            info = await _rpc_call(
+                rpc_url,
+                "eth_call",
+                [
+                    {
+                        "to": _ACCOUNT_KEYCHAIN,
+                        "data": "0x" + _GET_KEY_SELECTOR + _abi_words(owner, key_id),
+                    },
+                    "latest",
+                ],
+                **self._rpc,
+            )
+            # KeyInfo(signatureType, keyId, expiry, enforceLimits, isRevoked)
+            words = str(info).removeprefix("0x")
+            if len(words) < 320 or int(words[192:256], 16) == 0:
+                return None
+        except Exception:
+            return None
+        unique = list(dict.fromkeys(token.lower() for token in tokens))
+        limits = await asyncio.gather(
+            *(
+                _rpc_call(
+                    rpc_url,
+                    "eth_call",
+                    [
+                        {
+                            "to": _ACCOUNT_KEYCHAIN,
+                            "data": "0x"
+                            + _GET_REMAINING_LIMIT_SELECTOR
+                            + _abi_words(owner, key_id, token),
+                        },
+                        "latest",
+                    ],
+                    **self._rpc,
+                )
+                for token in unique
+            ),
+            return_exceptions=True,
+        )
+        result: dict[str, int] = {}
+        for token, limit in zip(unique, limits, strict=True):
+            try:
+                result[token] = int(str(limit), 16)
+            except ValueError:
+                continue
+        return result
 
     async def _find_machine_token_route(
         self,
@@ -692,6 +781,7 @@ class TempoMethod:
         rpc_url: str,
         fee_headroom: int = 0,
         token_in: str | None = None,
+        key_limits: Mapping[str, int] | None = None,
     ) -> tuple[list[tuple[str, str]], dict[str, int]]:
         """Return ``(to, data)`` approve and swap calls that top ``token_out`` up to ``amount_out``.
 
@@ -714,6 +804,7 @@ class TempoMethod:
             token_in=token_in,
             trusted_currencies=trusted,
             client=self.http_client,
+            key_limits=key_limits,
         )
 
     def _check_charge_policy(self, request: dict[str, Any], expected_chain_id: int | None) -> None:
@@ -1276,6 +1367,35 @@ class TempoMethod:
         # sender, not the access key address.
         sender = self.root_account if self.root_account else self.account.address
 
+        # An access key's spending limits cover gas as well as the calls: prefer
+        # fee tokens and swap currencies they cover.
+        key_limits_read: list[dict[str, int] | None] = []
+
+        async def key_limits() -> dict[str, int] | None:
+            """Read the access key's limits once, only when a token choice needs them."""
+            if not self.root_account:
+                return None
+            if not key_limits_read:
+                tokens = (
+                    currency,
+                    *fee_tokens_for_chain(await self._get_chain_id(resolved_rpc)),
+                    *(self.auto_swap.currencies() if self.auto_swap is not None else ()),
+                )
+                key_limits_read.append(await self._access_key_limits(resolved_rpc, tokens))
+            return key_limits_read[0]
+
+        async def find_swap_calls(**kwargs: Any) -> tuple[list[tuple[str, str]], dict[str, int]]:
+            limits = await key_limits()
+            if limits is not None:
+                kwargs["key_limits"] = limits
+            return await self._find_swap_calls(**kwargs)
+
+        async def resolve_fee_token(**kwargs: Any) -> str:
+            limits = await key_limits()
+            if limits is not None:
+                kwargs["key_limits"] = limits
+            return await self._resolve_supported_fee_token(**kwargs)
+
         transfer_calls = calls_tuple
         swapping = False
         swap_calls: list[tuple[str, str]] = []
@@ -1298,7 +1418,7 @@ class TempoMethod:
                 Call.create(to=to, value=0, data=data) for to, data in machine_route.calls
             )
         elif self.auto_swap is not None:
-            swap_calls, swap_spent = await self._find_swap_calls(
+            swap_calls, swap_spent = await find_swap_calls(
                 account=sender, amount_out=int(amount), token_out=currency, rpc_url=resolved_rpc
             )
             swapping = bool(swap_calls)
@@ -1397,7 +1517,7 @@ class TempoMethod:
                     rebuilt: tuple[list[tuple[str, str]], dict[str, int]] | None = None
                     if explicit == currency.lower():
                         # The payment spends all the fee token the payer holds: buy the fee too.
-                        rebuilt = await self._find_swap_calls(
+                        rebuilt = await find_swap_calls(
                             account=sender,
                             amount_out=int(amount),
                             token_out=currency,
@@ -1411,7 +1531,7 @@ class TempoMethod:
                             if token_in.lower() in (explicit, currency.lower()):
                                 continue
                             try:
-                                rebuilt = await self._find_swap_calls(
+                                rebuilt = await find_swap_calls(
                                     account=sender,
                                     amount_out=int(amount),
                                     token_out=currency,
@@ -1448,7 +1568,7 @@ class TempoMethod:
             if swapping or machine_route is not None or currency.lower() == MACH.lower():
                 required_balance = fee_requirement(gas_limit)
                 try:
-                    fee_token = await self._resolve_supported_fee_token(
+                    fee_token = await resolve_fee_token(
                         account=sender,
                         chain_id=chain_id,
                         rpc_url=resolved_rpc,
@@ -1461,7 +1581,7 @@ class TempoMethod:
                     ):
                         raise
                     # The payment spends all the currency the payer holds: buy the fee too.
-                    swap_calls, swap_spent = await self._find_swap_calls(
+                    swap_calls, swap_spent = await find_swap_calls(
                         account=sender,
                         amount_out=int(amount),
                         token_out=currency,
@@ -1476,7 +1596,7 @@ class TempoMethod:
                         # The currency balance rose since the first read: no swap is needed.
                         swap_spent = {currency.lower(): int(amount)}
                     else:
-                        fee_token = await self._resolve_supported_fee_token(
+                        fee_token = await resolve_fee_token(
                             account=sender,
                             chain_id=chain_id,
                             rpc_url=resolved_rpc,
@@ -1486,7 +1606,7 @@ class TempoMethod:
                         if fee_token.lower() != currency.lower():
                             # The rebuild freed another fee token: buy only the payment from
                             # the same token_in, since the swap may not exceed the charge.
-                            swap_calls, swap_spent = await self._find_swap_calls(
+                            swap_calls, swap_spent = await find_swap_calls(
                                 account=sender,
                                 amount_out=int(amount),
                                 token_out=currency,
@@ -1505,13 +1625,35 @@ class TempoMethod:
                     # The calls changed: size gas and the fee for the batch that is signed.
                     gas_limit = await estimate_gas_limit(calls_tuple, bool(swap_calls))
                     required_balance = fee_requirement(gas_limit)
-                    fee_token = await self._resolve_supported_fee_token(
+                    fee_token = await resolve_fee_token(
                         account=sender,
                         chain_id=chain_id,
                         rpc_url=resolved_rpc,
                         required_balance=required_balance,
                         reserved=swap_spent,
                     )
+            elif currency.lower() == OUSD.lower():
+                # Pay gas in OUSD only when it covers the payment and the fee (and an
+                # access key's limit does); else in a supported fee token that does.
+                required_balance = fee_requirement(gas_limit)
+                needed = int(amount) + required_balance
+                try:
+                    held: int | None = await _tip20_balance(
+                        resolved_rpc, currency, sender, **self._rpc
+                    )
+                except Exception:
+                    held = None
+                limits = await key_limits()
+                limit = None if limits is None else limits.get(currency.lower())
+                if (held is not None and held < needed) or (limit is not None and limit < needed):
+                    with contextlib.suppress(TransactionError):
+                        fee_token = await resolve_fee_token(
+                            account=sender,
+                            chain_id=chain_id,
+                            rpc_url=resolved_rpc,
+                            required_balance=required_balance,
+                            reserved={currency.lower(): int(amount)},
+                        )
 
         # The swap's amountOut is its third word. The server rejects an output above
         # the charge, so a fee the held currency cannot pay fails before signing.

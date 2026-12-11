@@ -916,12 +916,35 @@ class TestSponsoredFeeToken:
         assert queried == [OUSD]
 
     @pytest.mark.asyncio
-    async def test_no_funded_token_falls_back_to_first_allowed(self) -> None:
+    async def test_no_funded_token_falls_back_to_path_usd(self) -> None:
         balance, queried = balances({PATH_USD.lower(): -1})
         with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
             fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request())
-        assert fee_token == OUSD
+        assert fee_token == PATH_USD
         assert queried == [OUSD, USDC, PATH_USD]
+
+    @pytest.mark.asyncio
+    async def test_dust_balance_does_not_win_over_a_token_covering_the_gas_budget(self) -> None:
+        balance, queried = balances({OUSD.lower(): 1, PATH_USD.lower(): 1_000})
+        with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
+            fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request(), 1_000)
+        assert fee_token == PATH_USD
+        assert queried == [OUSD, USDC, PATH_USD]
+
+    @pytest.mark.asyncio
+    async def test_no_token_covering_the_gas_budget_falls_back_to_a_held_token(self) -> None:
+        balance, _ = balances({OUSD.lower(): -1, USDC.lower(): 1})
+        with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
+            fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request(), 1_000)
+        assert fee_token == USDC
+
+    @pytest.mark.asyncio
+    async def test_explicit_allowlist_without_funds_falls_back_to_its_first_token(self) -> None:
+        balance, _ = balances({})
+        intent = sponsor_intent(allowed_fee_tokens=[USDC, PATH_USD])
+        with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
+            fee_token = await intent._resolve_fee_token(None, charge_request())
+        assert fee_token == USDC
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -936,7 +959,7 @@ class TestSponsoredFeeToken:
             fee_token = await sponsor_intent(chain_id)._resolve_fee_token(
                 None, charge_request(chain_id)
             )
-        assert fee_token == expected[0]
+        assert fee_token == PATH_USD
         assert queried == expected
 
     @pytest.mark.asyncio

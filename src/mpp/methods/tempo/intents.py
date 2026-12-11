@@ -36,7 +36,7 @@ from mpp.errors import (
 )
 from mpp.methods.tempo import _fee_payer, _machine_token, _sponsored_admission
 from mpp.methods.tempo import sponsor_budget as _sponsor_budget
-from mpp.methods.tempo._defaults import fee_tokens_for_chain, rpc_url_for_chain
+from mpp.methods.tempo._defaults import PATH_USD, fee_tokens_for_chain, rpc_url_for_chain
 from mpp.methods.tempo._rpc import (
     RpcError,
     _post,
@@ -3336,7 +3336,9 @@ class ChargeIntent:
         """Choose the token a local fee payer pays gas in.
 
         Uses the configured ``fee_token``, else the first allowed fee token the
-        fee payer holds enough of to cover the gas budget, else the first allowed fee token.
+        fee payer holds enough of to cover the gas budget, else the first allowed
+        fee token it holds any of, else pathUSD (when the allowed tokens are the
+        defaults) or the first allowed fee token.
         """
         fee_payer = self.fee_payer
         if fee_payer is None:
@@ -3350,15 +3352,21 @@ class ChargeIntent:
                 )
             return configured
         rpc_url = self._get_rpc_url()
+        held: str | None = None
         for token in allowed:
             try:
-                if (
-                    await _tip20_balance(rpc_url, token, fee_payer.address, client=client)
-                    >= required_balance
-                ):
-                    return token
+                balance = await _tip20_balance(rpc_url, token, fee_payer.address, client=client)
             except Exception:
                 continue
+            if balance >= required_balance:
+                return token
+            if held is None and balance > 0:
+                held = token
+        if held is not None:
+            return held
+        if self.allowed_fee_tokens is None:
+            # A sponsor whose balances cannot be read keeps paying in pathUSD.
+            return next((t for t in allowed if t.lower() == PATH_USD.lower()), allowed[0])
         return allowed[0]
 
     def _cosign_as_fee_payer(
