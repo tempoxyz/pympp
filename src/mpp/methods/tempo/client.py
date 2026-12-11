@@ -1513,6 +1513,11 @@ class TempoMethod:
                 # The batch spends the fee token: keep the fee out of what it spends.
                 required_balance = fee_requirement(gas_limit)
                 fee_balance = await _tip20_balance(resolved_rpc, fee_token, sender, **self._rpc)
+                # An access key must also have the fee left in its limit after the batch.
+                limits = await key_limits()
+                fee_limit = None if limits is None else limits.get(explicit)
+                if fee_limit is not None:
+                    fee_balance = min(fee_balance, fee_limit)
                 if fee_balance - swap_spent.get(explicit, 0) < required_balance:
                     rebuilt: tuple[list[tuple[str, str]], dict[str, int]] | None = None
                     if explicit == currency.lower():
@@ -1540,6 +1545,13 @@ class TempoMethod:
                                 )
                             except InsufficientFundsError:
                                 continue
+                            in_limit = None if limits is None else limits.get(token_in.lower())
+                            if in_limit is not None and in_limit < rebuilt[1].get(
+                                token_in.lower(), 0
+                            ):
+                                # The access key cannot spend this much of it either.
+                                rebuilt = None
+                                continue
                             break
                     if rebuilt is None:
                         raise TransactionError(
@@ -1557,6 +1569,8 @@ class TempoMethod:
                     gas_limit = await estimate_gas_limit(calls_tuple, bool(swap_calls))
                     required_balance = fee_requirement(gas_limit)
                     fee_balance = await _tip20_balance(resolved_rpc, fee_token, sender, **self._rpc)
+                    if fee_limit is not None:
+                        fee_balance = min(fee_balance, fee_limit)
                     if fee_balance - swap_spent.get(explicit, 0) < required_balance:
                         raise TransactionError(
                             "Charges require a funded fee token for transaction fees"

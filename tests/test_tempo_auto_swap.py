@@ -565,6 +565,39 @@ async def test_access_key_swaps_from_and_pays_the_fee_in_tokens_its_limits_cover
 
 
 @pytest.mark.asyncio
+async def test_access_key_pinned_fee_token_keeps_the_fee_within_its_limit() -> None:
+    # The key's OUSD limit covers the swap but not the swap plus the OUSD fee:
+    # the swap moves to pathUSD so the fee fits.
+    calls, fee_token = await sign(
+        True,
+        {OUSD: 50_000_000, PATH_USD: 5_000_000},
+        {OUSD: AMOUNT, PATH_USD: AMOUNT},
+        currency=USDC,
+        root_account=ROOT,
+        key_limits={OUSD: AMOUNT + FEE // 2, PATH_USD: 10_000_000},
+        payer_fee_token=OUSD,
+    )
+
+    assert calls[0][0] == PATH_USD.lower()
+    assert fee_token == OUSD.lower()
+
+
+@pytest.mark.asyncio
+async def test_access_key_pinned_fee_token_rejects_an_over_limit_rebuild() -> None:
+    # Neither the OUSD swap plus fee nor a pathUSD swap fits the key's limits.
+    with pytest.raises(TransactionError):
+        await sign(
+            True,
+            {OUSD: 50_000_000, PATH_USD: 5_000_000},
+            {OUSD: AMOUNT, PATH_USD: AMOUNT},
+            currency=USDC,
+            root_account=ROOT,
+            key_limits={OUSD: AMOUNT + FEE // 2, PATH_USD: AMOUNT // 2},
+            payer_fee_token=OUSD,
+        )
+
+
+@pytest.mark.asyncio
 async def test_access_key_without_limits_keeps_ousd_first() -> None:
     calls, fee_token = await sign(
         True,
