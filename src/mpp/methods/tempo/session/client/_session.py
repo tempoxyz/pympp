@@ -30,6 +30,7 @@ from mpp.methods.tempo.client import (
     _parse_max_amount,  # pyright: ignore[reportPrivateUsage]
     _parse_max_atomic_amount,  # pyright: ignore[reportPrivateUsage]
 )
+from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._protocol import (
     SessionReceipt,
     definition,
@@ -50,6 +51,7 @@ from mpp.methods.tempo.session.client._state import (
     resolve_auto_swap,
     resolve_automatic_top_up,
     resolve_challenge_context,
+    resolve_confirmed_deposit,
 )
 from mpp.methods.tempo.session.client._store import (
     ChannelEntry,
@@ -599,25 +601,22 @@ class SessionMethod:
         snapshot = resolved.snapshot
         if snapshot is not None and snapshot.channel_id.lower() != channel.channel_id.lower():
             snapshot = None
-        next_cumulative = channel.cumulative_amount + resolved.amount
-        required = (
-            max(snapshot.required_cumulative, next_cumulative) if snapshot else next_cumulative
-        )
-        deposit = max(snapshot.deposit, channel.deposit) if snapshot else channel.deposit
-        if required <= deposit and deposit == channel.deposit:
+        # Plan from local state: the snapshot's ``required_cumulative`` is not a signed voucher, and
+        # a higher deposit it reports is confirmed on chain only when the local deposit cannot fund
+        # the next voucher.
+        required = channel.cumulative_amount + resolved.amount
+        if required <= channel.deposit:
             return
+        deposit = snapshot.deposit if snapshot else channel.deposit
         if not can_sign_descriptor(self.account, channel.descriptor, self.voucher_signer):
             return
-        if required > deposit:
-            assert_voucher_within_local_limit(required, self.max_deposit)
+        assert_voucher_within_local_limit(required, self.max_deposit)
         request = params.request
         fetch = params.fetch
         if not isinstance(request, httpx.Request) or fetch is None:
-            if required > deposit:
-                raise ValueError(
-                    "Session deposit cannot cover the next voucher and no request is available "
-                    "to top it up."
-                )
+            # Without a request there is no top-up: the voucher signs only against a deposit
+            # the chain confirms, whatever the server reports.
+            await self._confirm_deposit_without_top_up(channel, resolved.amount)
             return
         authorization = request.headers.get(AUTHORIZATION_HEADER)
         send: Send = fetch
@@ -633,6 +632,57 @@ class SessionMethod:
             if isinstance(params.context, SessionContext)
             else None,
         )
+
+    async def _confirm_deposit_without_top_up(self, channel: ChannelEntry, amount: int) -> None:
+        """Adopt the channel's on-chain deposit when it funds the next voucher, or raise."""
+
+        async def latest_entry() -> ChannelEntry:
+            current = await store_get(self.store, entry_key(channel))
+            if current is not None and current.channel_id.lower() == channel.channel_id.lower():
+                return current
+            return channel
+
+        async def run() -> None:
+            latest = await latest_entry()
+            if latest.cumulative_amount + amount <= latest.deposit:
+                return
+            rpc_url, _ = await self._resolve_rpc(latest.chain_id)
+            state = await chain.get_channel_state(
+                rpc_url, latest.channel_id, escrow=latest.escrow, client=self.http_client
+            )
+            if state.close_requested_at != 0:
+                raise ValueError(
+                    f"Channel {latest.channel_id} has a pending close request; no voucher is "
+                    "signed."
+                )
+            # Re-read after the RPC and check the voucher the entry will now sign: a voucher saved
+            # meanwhile keeps its higher cumulative and must still be funded, and a channel closed
+            # or replaced meanwhile is not written back.
+            current = await store_get(self.store, entry_key(channel))
+            if (
+                current is None
+                or current.channel_id.lower() != channel.channel_id.lower()
+                or not current.opened
+            ):
+                raise ValueError(
+                    f"Channel {channel.channel_id} changed while its deposit was being confirmed; "
+                    "no voucher is signed."
+                )
+            latest = current
+            required = latest.cumulative_amount + amount
+            assert_voucher_within_local_limit(required, self.max_deposit)
+            if max(latest.deposit, state.deposit) < required:
+                raise ValueError(
+                    "Session deposit cannot cover the next voucher and no request is available "
+                    "to top it up."
+                )
+            if state.deposit <= latest.deposit:
+                return
+            updated = latest.copy(deposit=state.deposit)
+            await persist_channel(self.store, updated)
+            self._notify(updated)
+
+        await with_funding_lock(self.store, entry_key(channel), run)
 
     async def top_up_channel_if_needed(
         self,
@@ -659,7 +709,16 @@ class SessionMethod:
                     "Session funding outcome is unknown; reconcile the pending payment before "
                     "another top-up."
                 )
-            known = max(channel.deposit, deposit)
+            known = channel.deposit
+            if deposit > channel.deposit and required_cumulative > channel.deposit:
+                rpc_url, _ = await self._resolve_rpc(channel.chain_id)
+                known = await resolve_confirmed_deposit(
+                    channel=channel,
+                    reported=deposit,
+                    required=required_cumulative,
+                    rpc_url=rpc_url,
+                    client=self.http_client,
+                )
             suggested = challenge.request.get("suggestedDeposit")
             additional = resolve_automatic_top_up(
                 deposit=known,

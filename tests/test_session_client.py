@@ -12,7 +12,7 @@ import gc
 import json
 import os
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -31,6 +31,7 @@ from mpp.errors import PaymentOutcomeUnknownError
 from mpp.events import CREDENTIAL_CREATED
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import client as tempo_client
+from mpp.methods.tempo._rpc import RpcError
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._channel import compute_channel_id
 from mpp.methods.tempo.session._protocol import (
@@ -42,7 +43,7 @@ from mpp.methods.tempo.session._protocol import (
     create_session_receipt,
     serialize_session_receipt,
 )
-from mpp.methods.tempo.session._voucher import verify_voucher
+from mpp.methods.tempo.session._voucher import sign_voucher, verify_voucher
 from mpp.methods.tempo.session.client import (
     ChannelEntry,
     SessionManager,
@@ -83,8 +84,10 @@ from mpp.methods.tempo.session.client._store import (
 )
 from mpp.runtime import (
     AttemptOutcome,
+    ChallengeCandidate,
     ClientMethod,
     CredentialParams,
+    OrderChallenges,
     PaymentAttempt,
     PaymentRuntime,
 )
@@ -174,8 +177,9 @@ def snapshot_wire(
     required: int = 100,
     spent: int = 100,
     deposit: int = 1000,
+    signer: TempoAccount | None = None,
 ) -> dict[str, Any]:
-    return {
+    wire: dict[str, Any] = {
         "channelId": channel_id or entry.channel_id,
         "descriptor": entry.descriptor.to_wire(),
         "acceptedCumulative": str(accepted),
@@ -183,6 +187,16 @@ def snapshot_wire(
         "spent": str(spent),
         "deposit": str(deposit),
     }
+    if signer is not None:
+        voucher_channel = channel_id or entry.channel_id
+        wire["highestVoucher"] = {
+            "channelId": voucher_channel,
+            "cumulativeAmount": str(accepted),
+            "signature": sign_voucher(
+                signer, channel_id=voucher_channel, cumulative_amount=accepted, chain_id=CHAIN_ID
+            ),
+        }
+    return wire
 
 
 def snapshot_challenge(channel_id: str, entry: ChannelEntry | None = None) -> Challenge:
@@ -233,7 +247,11 @@ def on_chain(
         reads.append(channel_id)
         return chain.ChannelState(settled=settled, deposit=deposit, close_requested_at=close)
 
+    async def get_config_commitment(*_: Any, **__: Any) -> str:
+        return "0x" + "00" * 32
+
     monkeypatch.setattr(chain, "get_channel_state", get_channel_state)
+    monkeypatch.setattr(chain, "get_config_commitment", get_config_commitment)
     return reads
 
 
@@ -684,6 +702,9 @@ class TestContextAmounts:
         # A snapshot boundary covers accepted, required, spent + request and settled.
         assert recovered(empty, 0, snapshot=snapshot) == 350
         assert recovered(empty, 500, snapshot=snapshot) == 500
+        # Unsigned amounts cannot lift it past the accepted voucher plus the request.
+        inflated = replace(snapshot, required_cumulative=900, spent=300)
+        assert recovered(empty, 0, snapshot=inflated) == 400
         assert recovered(SessionContext(cumulative_amount_raw="40"), 10) == 140
         assert recovered(empty, 10) == 110
 
@@ -785,7 +806,7 @@ class TestRecover:
     async def test_recovers_from_server_snapshot(self, monkeypatch: pytest.MonkeyPatch) -> None:
         on_chain(monkeypatch, settled=100, deposit=1000)
         previous = entry_for(cumulative=300)
-        wire = snapshot_wire(previous, accepted=300, required=300, spent=250)
+        wire = snapshot_wire(previous, accepted=300, required=300, spent=250, signer=ACCOUNT)
         updates: list[ChannelEntry] = []
         method = SessionMethod(account=ACCOUNT, on_channel_update=updates.append)
         voucher = await pay(method, make_challenge(sessionSnapshot=wire))
@@ -796,6 +817,133 @@ class TestRecover:
         assert (entry.cumulative_amount, entry.deposit, entry.opened) == (350, 1000, True)
         # The recovered channel is cached: the next request signs an incremental voucher.
         assert (await pay(method))["cumulativeAmount"] == "450"
+
+    async def test_unsigned_snapshot_amounts_do_not_raise_recovery(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch, settled=100, deposit=1000)
+        previous = entry_for(cumulative=300)
+        wire = snapshot_wire(previous, accepted=800, required=900, spent=700)
+        method = SessionMethod(account=ACCOUNT)
+        voucher = await pay(method, make_challenge(sessionSnapshot=wire))
+        assert voucher["action"] == "voucher"
+        # settled + the request amount, not the server's unsigned amounts.
+        assert voucher["cumulativeAmount"] == "200"
+
+    async def test_signed_snapshot_recovery_ignores_inflated_required_amount(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch, settled=0, deposit=1000)
+        previous = entry_for(cumulative=300)
+        wire = snapshot_wire(previous, accepted=300, required=900, spent=300, signer=ACCOUNT)
+        voucher = await pay(SessionMethod(account=ACCOUNT), make_challenge(sessionSnapshot=wire))
+        assert voucher["cumulativeAmount"] == "400"
+
+    async def test_min_voucher_delta_does_not_raise_signed_snapshot_recovery(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch, settled=0, deposit=10_000)
+        previous = entry_for(cumulative=300)
+        wire = snapshot_wire(previous, accepted=300, required=10_000, spent=300, signer=ACCOUNT)
+        # The unsigned minimum advance cannot lift the voucher past the accepted one plus the
+        # quoted request amount.
+        challenge = make_challenge(amount="1", sessionSnapshot=wire, minVoucherDelta="9700")
+        voucher = await pay(SessionMethod(account=ACCOUNT), challenge)
+        assert voucher["cumulativeAmount"] == "301"
+
+    async def test_snapshot_voucher_from_another_signer_does_not_raise_recovery(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch, settled=100, deposit=1000)
+        previous = entry_for(cumulative=300)
+        # The snapshot names another authorized signer, which signed a voucher for the real
+        # channel ID; only the channel's own descriptor decides whose voucher counts.
+        forged = replace(previous.descriptor, authorized_signer=OTHER.address)
+        wire = snapshot_wire(previous, accepted=800, required=900, spent=800, signer=OTHER)
+        wire["descriptor"] = forged.to_wire()
+        context = SessionContext(descriptor=previous.descriptor, channel_id=previous.channel_id)
+        credential = await SessionMethod(account=ACCOUNT).create_session_credential(
+            make_challenge(sessionSnapshot=wire), context
+        )
+        voucher = payload_of(credential)
+        assert voucher["action"] == "voucher"
+        assert voucher["cumulativeAmount"] == "200"
+
+    @pytest.mark.parametrize(
+        "verdict",
+        [False, RpcError({"error": {"code": 3, "message": "execution reverted"}})],
+        ids=["false", "revert"],
+    )
+    async def test_snapshot_voucher_rejected_by_escrow_falls_back_to_settled(
+        self, monkeypatch: pytest.MonkeyPatch, verdict: bool | RpcError
+    ) -> None:
+        on_chain(monkeypatch, settled=100, deposit=1000)
+
+        async def committed(*_: Any, **__: Any) -> str:
+            return "0x" + "11" * 32
+
+        async def verify(*_: Any, **__: Any) -> bool:
+            if isinstance(verdict, RpcError):
+                raise verdict
+            return verdict
+
+        monkeypatch.setattr(chain, "get_config_commitment", committed)
+        monkeypatch.setattr(chain, "verify_voucher_on_chain", verify)
+        previous = entry_for(cumulative=300)
+        wire = snapshot_wire(previous, accepted=300, required=300, spent=250, signer=ACCOUNT)
+        voucher = await pay(SessionMethod(account=ACCOUNT), make_challenge(sessionSnapshot=wire))
+        assert voucher["action"] == "voucher"
+        assert voucher["cumulativeAmount"] == "200"
+
+    @pytest.mark.parametrize("step", ["get_config_commitment", "verify_voucher_on_chain"])
+    async def test_snapshot_voucher_check_rpc_error_signs_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, step: str
+    ) -> None:
+        on_chain(monkeypatch, settled=100, deposit=1000)
+
+        async def committed(*_: Any, **__: Any) -> str:
+            return "0x" + "11" * 32
+
+        async def failing(*_: Any, **__: Any) -> Any:
+            raise RpcError({"error": {"code": -32000, "message": "header not found"}})
+
+        monkeypatch.setattr(chain, "get_config_commitment", committed)
+        monkeypatch.setattr(chain, step, failing)
+        previous = entry_for(cumulative=300)
+        wire = snapshot_wire(previous, accepted=300, required=300, spent=250, signer=ACCOUNT)
+        updates: list[ChannelEntry] = []
+        method = SessionMethod(account=ACCOUNT, on_channel_update=updates.append)
+        # A JSON-RPC error that is not a revert says nothing about the voucher: nothing is signed
+        # or cached, so a retry recovers from the signed voucher.
+        with pytest.raises(RpcError, match="header not found"):
+            await pay(method, make_challenge(sessionSnapshot=wire))
+        assert updates == []
+        on_chain(monkeypatch, settled=100, deposit=1000)
+        assert (await pay(method, make_challenge(sessionSnapshot=wire)))[
+            "cumulativeAmount"
+        ] == "350"  # spent plus the request, not settled plus the request (200)
+
+    async def test_snapshot_voucher_check_unreachable_rpc_signs_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        on_chain(monkeypatch, settled=100, deposit=1000)
+
+        async def unreachable(*_: Any, **__: Any) -> str:
+            raise httpx.ConnectError("connection refused")
+
+        monkeypatch.setattr(chain, "get_config_commitment", unreachable)
+        previous = entry_for(cumulative=500)
+        wire = snapshot_wire(previous, accepted=500, required=600, spent=500, signer=ACCOUNT)
+        updates: list[ChannelEntry] = []
+        method = SessionMethod(account=ACCOUNT, on_channel_update=updates.append)
+        with pytest.raises(httpx.ConnectError):
+            await pay(method, make_challenge(sessionSnapshot=wire))
+        # Nothing was cached, so a retry once the RPC is back recovers from the signed voucher.
+        assert updates == []
+        on_chain(monkeypatch, settled=100, deposit=1000)
+        assert (await pay(method, make_challenge(sessionSnapshot=wire)))[
+            "cumulativeAmount"
+        ] == "600"
 
     async def test_snapshot_for_another_payer_opens_new_channel(
         self, monkeypatch: pytest.MonkeyPatch, fake_chain: Calls
@@ -1089,11 +1237,13 @@ class TestSessionMethod:
         assert top_up["action"] == "topUp" and top_up["additionalDeposit"] == "100"
         assert fake_chain["top_up"][0]["additional"] == 100
 
-    async def test_uncovered_voucher_fails(self) -> None:
+    async def test_uncovered_voucher_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
         method = session(account=ACCOUNT, origin=ORIGIN)
         await pay(method)
+        reads = on_chain(monkeypatch, deposit=0)
         with pytest.raises(ValueError, match="cannot cover the next voucher"):
             await pay(method)
+        assert len(reads) == 1  # the chain is checked before giving up
         with pytest.raises(RuntimeError, match="Top-up POST failed with status 400"):
             await pay(method, **top_up_via([], status=400))
 
@@ -1218,23 +1368,141 @@ class TestSessionMethod:
         voucher = await pay(method, make_challenge(sessionSnapshot=wire))
         assert voucher["action"] == "voucher" and voucher["cumulativeAmount"] == "200"
 
-    async def test_snapshot_deposit_is_adopted_without_top_up(self, fake_chain: Calls) -> None:
+    async def test_snapshot_deposit_is_adopted_once_confirmed_on_chain(
+        self, monkeypatch: pytest.MonkeyPatch, fake_chain: Calls
+    ) -> None:
         updates: list[ChannelEntry] = []
         method = SessionMethod(account=ACCOUNT, on_channel_update=updates.append, origin=ORIGIN)
         await pay(method)
         channel = updates[-1]
+        reads = on_chain(monkeypatch, deposit=channel.deposit)
 
-        def challenge(required: int) -> Challenge:
-            wire = snapshot_wire(channel, required=required, deposit=5000)
+        def challenge(required: int, deposit: int = 5000) -> Challenge:
+            wire = snapshot_wire(channel, required=required, deposit=deposit)
             return make_challenge(sessionSnapshot=wire)
 
-        # Without a request to top up through, the larger server deposit still covers it.
+        # Without a request to top up through, a server deposit the chain does not confirm does
+        # not fund the voucher, and nothing is signed or stored.
+        with pytest.raises(ValueError, match="no request is available"):
+            await pay(method, challenge(200))
+        assert updates[-1] == channel
+        # Once the chain confirms it, the deposit funds the voucher without a request.
+        on_chain(monkeypatch, deposit=5000)
         assert (await pay(method, challenge(200)))["cumulativeAmount"] == "200"
-        log: list[httpx.Request] = []
-        await pay(method, challenge(300), **top_up_via(log))
-        assert log == []  # no top-up POST: the server deposit covers the voucher
         assert updates[-1].deposit == 5000
         assert fake_chain["top_up"] == []
+        log: list[httpx.Request] = []
+
+        # Once the local deposit funds the voucher, a higher reported deposit is not read from
+        # chain, so an RPC failure cannot stop the payment.
+        async def unreachable(*_: Any, **__: Any) -> chain.ChannelState:
+            raise httpx.ConnectError("connection refused")
+
+        monkeypatch.setattr(chain, "get_channel_state", unreachable)
+        reads.clear()
+        voucher = await pay(method, challenge(300, deposit=9000), **top_up_via(log))
+        assert voucher["cumulativeAmount"] == "300"
+        assert reads == [] and log == []
+
+    async def test_confirmed_deposit_keeps_a_voucher_saved_during_the_chain_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = create_channel_store()
+        store.set(entry_for(cumulative=1000, deposit=1000).copy(origin=ORIGIN))
+        method = SessionMethod(account=ACCOUNT, channel_store=store, origin=ORIGIN)
+
+        async def get_channel_state(*_: Any, **__: Any) -> chain.ChannelState:
+            # Another payment signs a higher voucher while the deposit is being read.
+            (saved,) = store._channels.values()  # pyright: ignore[reportPrivateUsage]
+            store.set(saved.copy(cumulative_amount=1500))
+            return chain.ChannelState(settled=0, deposit=5000, close_requested_at=0)
+
+        monkeypatch.setattr(chain, "get_channel_state", get_channel_state)
+        voucher = await pay(method)
+        (entry,) = store._channels.values()  # pyright: ignore[reportPrivateUsage]
+        assert entry.deposit == 5000
+        assert entry.cumulative_amount >= 1500
+        assert voucher["cumulativeAmount"] == str(entry.cumulative_amount)
+
+    async def test_confirmed_deposit_must_fund_a_voucher_saved_during_the_chain_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = create_channel_store()
+        store.set(entry_for(cumulative=900, deposit=1000).copy(origin=ORIGIN))
+        method = SessionMethod(account=ACCOUNT, channel_store=store, origin=ORIGIN)
+
+        async def get_channel_state(*_: Any, **__: Any) -> chain.ChannelState:
+            (saved,) = store._channels.values()  # pyright: ignore[reportPrivateUsage]
+            store.set(saved.copy(cumulative_amount=1000))
+            return chain.ChannelState(settled=0, deposit=1100, close_requested_at=0)
+
+        monkeypatch.setattr(chain, "get_channel_state", get_channel_state)
+        # 1100 funds the 900 + 200 checked first, not the 1000 + 200 the entry would now sign.
+        with pytest.raises(ValueError, match="cannot cover the next voucher"):
+            await pay(method, make_challenge(amount="200"))
+        (entry,) = store._channels.values()  # pyright: ignore[reportPrivateUsage]
+        assert entry.cumulative_amount == 1000
+
+    async def test_channel_closed_during_the_chain_read_is_not_restored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = create_channel_store()
+        store.set(entry_for(cumulative=1000, deposit=1000).copy(origin=ORIGIN))
+        method = SessionMethod(account=ACCOUNT, channel_store=store, origin=ORIGIN)
+
+        async def get_channel_state(*_: Any, **__: Any) -> chain.ChannelState:
+            store.delete(KEY)  # a close credential removes the entry meanwhile
+            return chain.ChannelState(settled=0, deposit=5000, close_requested_at=0)
+
+        monkeypatch.setattr(chain, "get_channel_state", get_channel_state)
+        with pytest.raises(ValueError, match="changed while its deposit was being confirmed"):
+            await pay(method)
+        assert store.get(KEY) is None
+
+    async def test_confirmed_deposit_of_a_closing_channel_signs_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = create_channel_store()
+        store.set(entry_for(cumulative=1000, deposit=1000).copy(origin=ORIGIN))
+        method = SessionMethod(account=ACCOUNT, channel_store=store, origin=ORIGIN)
+        on_chain(monkeypatch, deposit=5000, close=1)
+        with pytest.raises(ValueError, match="pending close request"):
+            await pay(method)
+        (entry,) = store._channels.values()  # pyright: ignore[reportPrivateUsage]
+        assert (entry.cumulative_amount, entry.deposit) == (1000, 1000)
+
+    async def test_snapshot_deposit_the_chain_does_not_confirm_is_not_adopted(
+        self, monkeypatch: pytest.MonkeyPatch, fake_chain: Calls
+    ) -> None:
+        updates: list[ChannelEntry] = []
+        method = SessionMethod(account=ACCOUNT, on_channel_update=updates.append, origin=ORIGIN)
+        await pay(method)
+        channel = updates[-1]
+        on_chain(monkeypatch, deposit=channel.deposit)
+        wire = snapshot_wire(channel, required=900, deposit=5000)
+        log: list[httpx.Request] = []
+        voucher = await pay(method, make_challenge(sessionSnapshot=wire), **top_up_via(log))
+        # The next voucher comes from local state, not the server's requiredCumulative.
+        assert voucher["cumulativeAmount"] == str(channel.cumulative_amount + 100)
+        # The unconfirmed 5000 is never stored; any top-up is planned from local state.
+        assert updates[-1].deposit < 5000
+
+    async def test_resolve_confirmed_deposit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        channel = entry_for(deposit=100)
+        reads = on_chain(monkeypatch, deposit=300)
+        confirm = _state.resolve_confirmed_deposit
+        rpc = "http://rpc"
+        assert await confirm(channel=channel, reported=100, required=200, rpc_url=rpc) == 100
+        assert reads == []  # no chain read when the server reports no more
+        assert await confirm(channel=channel, reported=500, required=100, rpc_url=rpc) == 100
+        assert reads == []  # no chain read when the local deposit funds the voucher
+        assert await confirm(channel=channel, reported=500, required=200, rpc_url=rpc) == 300
+        on_chain(monkeypatch, deposit=50)
+        assert await confirm(channel=channel, reported=500, required=200, rpc_url=rpc) == 100
+
+    def test_automatic_top_up_checks_max_deposit_when_deposit_covers_it(self) -> None:
+        with pytest.raises(ValueError, match="exceeds local maxDeposit"):
+            _state.resolve_automatic_top_up(deposit=5000, required_cumulative=900, max_deposit=500)
 
     async def test_top_up_not_needed_returns_without_post(self) -> None:
         store = create_channel_store()
@@ -1812,6 +2080,164 @@ class TestTransportCompatibility:
         assert (await get(transport)).status_code == 200
         # Without an attempt the open is stored as soon as it is signed.
         assert stored(method) is not None
+
+    async def test_runtime_with_old_order_challenges_signature(self) -> None:
+        class OldRuntime(PaymentRuntime):
+            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge], order: OrderChallenges | None = None
+            ) -> list[ChallengeCandidate]:
+                return await super().order_challenges(challenges, order)
+
+        method = SessionMethod(account=ACCOUNT)
+        transport = PaymentTransport(
+            runtime=OldRuntime([method.client_method()]),
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+
+    async def test_old_order_challenges_signature_still_selects_for_the_request(self) -> None:
+        class OldRuntime(PaymentRuntime):
+            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge], order: OrderChallenges | None = None
+            ) -> list[ChallengeCandidate]:
+                return await super().order_challenges(challenges, order)
+
+        method = SessionMethod(account=ACCOUNT)
+        seen: list[Any] = []
+
+        def handles(challenge: Challenge, request: Any) -> bool:
+            seen.append(request)
+            return request is not None
+
+        transport = PaymentTransport(
+            runtime=OldRuntime([replace(method.client_method(), can_handle_request=handles)]),
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+        assert seen
+        assert all(isinstance(request, httpx.Request) for request in seen)
+
+    async def test_old_create_credential_signature_still_sees_the_request(self) -> None:
+        class OldRuntime(PaymentRuntime):
+            async def create_credential(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self,
+                challenge: Challenge,
+                method: ClientMethod,
+                *,
+                event_payload: dict[str, Any] | None = None,
+            ) -> Credential:
+                return await super().create_credential(
+                    challenge, method, event_payload=event_payload
+                )
+
+        method = SessionMethod(account=ACCOUNT)
+        seen: list[Any] = []
+
+        def handles(challenge: Challenge, request: Any) -> bool:
+            seen.append(request)
+            return request is not None
+
+        transport = PaymentTransport(
+            runtime=OldRuntime([replace(method.client_method(), can_handle_request=handles)]),
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+        assert len(seen) >= 2
+        assert all(isinstance(request, httpx.Request) for request in seen)
+
+    async def test_order_challenges_override_naming_its_hook_request(self) -> None:
+        hooks: list[Any] = []
+
+        class OldRuntime(PaymentRuntime):
+            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge], request: OrderChallenges | None = None
+            ) -> list[ChallengeCandidate]:
+                hooks.append(request)
+                return await super().order_challenges(challenges, request)
+
+        method = SessionMethod(account=ACCOUNT)
+        transport = PaymentTransport(
+            runtime=OldRuntime([method.client_method()]),
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+        assert hooks == [None]
+
+    async def test_runtime_with_old_challenge_candidates_signature(self) -> None:
+        class OldRuntime(PaymentRuntime):
+            def challenge_candidates(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge]
+            ) -> list[ChallengeCandidate]:
+                return super().challenge_candidates(challenges)
+
+        method = SessionMethod(account=ACCOUNT)
+        seen: list[Any] = []
+
+        def handles(challenge: Challenge, request: Any) -> bool:
+            seen.append(request)
+            return request is not None
+
+        transport = PaymentTransport(
+            runtime=OldRuntime([replace(method.client_method(), can_handle_request=handles)]),
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+        assert seen
+        assert all(isinstance(request, httpx.Request) for request in seen)
+
+    async def test_nested_selection_does_not_take_the_outer_request(self) -> None:
+        method = SessionMethod(account=ACCOUNT)
+        other_seen: list[Any] = []
+
+        def other_handles(challenge: Challenge, request: Any) -> bool:
+            other_seen.append(request)
+            return True
+
+        other = PaymentRuntime([replace(method.client_method(), can_handle_request=other_handles)])
+        same_runtime_seen: list[Any] = []
+
+        async def order(candidates: Sequence[ChallengeCandidate]) -> Sequence[ChallengeCandidate]:
+            # A request-less selection inside the hook, on another runtime or on challenges
+            # the 402 did not offer, is not taken for the outer HTTP request.
+            other.challenge_candidates([candidates[0].challenge])
+            fresh = replace(candidates[0].challenge, id="fresh")
+            runtime.challenge_candidates([fresh])
+            same_runtime_seen.extend(seen[len(seen) - 1 :])
+            return candidates
+
+        seen: list[Any] = []
+
+        def handles(challenge: Challenge, request: Any) -> bool:
+            seen.append(request)
+            return True
+
+        runtime = PaymentRuntime([replace(method.client_method(), can_handle_request=handles)])
+        transport = PaymentTransport(
+            runtime=runtime,
+            inner=httpx.MockTransport(Server().handler),
+            order_challenges=order,
+        )
+        assert (await get(transport)).status_code == 200
+        assert other_seen == [None]
+        assert same_runtime_seen == [None]
+        assert isinstance(seen[0], httpx.Request)
+
+    async def test_selection_receives_the_request(self) -> None:
+        method = SessionMethod(account=ACCOUNT)
+        client = method.client_method()
+        seen: list[Any] = []
+
+        def handles(challenge: Challenge, request: Any) -> bool:
+            seen.append(request)
+            return True
+
+        transport = PaymentTransport(
+            methods=[replace(client, can_handle_request=handles)],
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+        assert seen
+        assert all(isinstance(request, httpx.Request) for request in seen)
 
     def test_accepted_keywords(self) -> None:
         names = ("request", "fetch", "attempt")

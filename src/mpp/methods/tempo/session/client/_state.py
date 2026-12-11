@@ -29,6 +29,7 @@ from mpp.methods.tempo.session._protocol import (
     SESSION_PROTOCOL_V2,
     ChannelDescriptor,
     OpenPayload,
+    SignedVoucher,
     TopUpPayload,
 )
 from mpp.methods.tempo.session.client._ops import (
@@ -93,6 +94,8 @@ class SessionSnapshot:
     required_cumulative: int
     spent: int
     deposit: int
+    highest_voucher: SignedVoucher | None = None
+    """The payer's signed voucher for ``accepted_cumulative``, when the server sent one."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -206,9 +209,10 @@ def resolve_automatic_top_up(
     Never less than the shortfall and never past ``max_deposit``; zero when the
     deposit already covers ``required_cumulative``.
     """
+    # Checked before the coverage short-circuit, so a reported deposit cannot skip the limit.
+    assert_voucher_within_local_limit(required_cumulative, max_deposit)
     if required_cumulative <= deposit:
         return 0
-    assert_voucher_within_local_limit(required_cumulative, max_deposit)
     shortfall = required_cumulative - deposit
     if top_up_amount is not None:
         preferred = top_up_amount
@@ -265,9 +269,47 @@ def read_session_snapshot(details: dict[str, Any]) -> SessionSnapshot | None:
             required_cumulative=_read_int(snapshot["requiredCumulative"]),
             spent=_read_int(snapshot["spent"]),
             deposit=_read_int(snapshot["deposit"]),
+            highest_voucher=_read_highest_voucher(snapshot.get("highestVoucher")),
         )
     except (KeyError, ValueError):
         return None
+
+
+def _read_highest_voucher(value: object) -> SignedVoucher | None:
+    """A snapshot's ``highestVoucher``, or ``None`` when absent or malformed."""
+    if not is_dict(value):
+        return None
+    channel_id = value.get("channelId")
+    signature = value.get("signature")
+    if not isinstance(channel_id, str) or not isinstance(signature, str):
+        return None
+    try:
+        cumulative = _read_int(value.get("cumulativeAmount"))
+    except ValueError:
+        return None
+    return SignedVoucher(channel_id=channel_id, cumulative_amount=cumulative, signature=signature)
+
+
+async def resolve_confirmed_deposit(
+    *,
+    channel: ChannelEntry,
+    reported: int,
+    required: int,
+    rpc_url: str,
+    client: httpx.AsyncClient | None = None,
+) -> int:
+    """The deposit to plan a voucher or top-up against (mppx ``resolveConfirmedDeposit``).
+
+    The local deposit, raised to a higher deposit the server reports only as far as the
+    channel's on-chain state confirms it. The chain is read only when the local deposit cannot
+    fund ``required``.
+    """
+    if reported <= channel.deposit or required <= channel.deposit:
+        return channel.deposit
+    state = await chain.get_channel_state(
+        rpc_url, channel.channel_id, escrow=channel.escrow, client=client
+    )
+    return max(channel.deposit, state.deposit)
 
 
 ResolveRpc = Callable[[int | None], Awaitable[tuple[str, int]]]
@@ -468,15 +510,22 @@ def resolve_recovered_cumulative(
     settled: int,
     snapshot: SessionSnapshot | None = None,
 ) -> int:
-    """A voucher boundary that covers the resumed request."""
+    """A voucher boundary that covers the resumed request.
+
+    ``snapshot`` must already carry a verified signed voucher for ``accepted_cumulative``. The
+    result never exceeds the higher of that voucher and ``settled`` plus the request amount,
+    since ``required_cumulative`` and ``spent`` are not signed.
+    """
     if snapshot is not None:
-        return max(
+        ceiling = max(snapshot.accepted_cumulative, settled) + request_amount
+        proposed = max(
             snapshot.accepted_cumulative,
             snapshot.required_cumulative,
             snapshot.spent + request_amount,
             settled,
             0,
         )
+        return min(proposed, ceiling)
     contextual = parse_optional_context_amount(context, decimals, "cumulative_amount")
     if contextual is not None:
         return contextual + request_amount
@@ -644,6 +693,53 @@ async def _unsponsored_fee_headroom(
     return max(1, -(-cost // ATTODOLLARS_PER_MICRODOLLAR))
 
 
+async def _verified_snapshot(
+    resolved: ChallengeContext,
+    channel_id: str,
+    descriptor: ChannelDescriptor,
+    state: chain.ChannelState,
+    *,
+    client: httpx.AsyncClient | None,
+) -> SessionSnapshot | None:
+    """The challenge's snapshot for ``channel_id`` when its signed voucher verifies, else None.
+
+    The voucher is checked against ``descriptor``, the recovered channel's validated descriptor,
+    not the descriptor the snapshot names, so only the channel's own voucher signer counts. A
+    snapshot whose voucher is missing, invalid or rejected (or reverted) by the escrow cannot
+    raise recovered authorization.
+
+    Raises:
+        Exception: The voucher could not be checked (an unreachable RPC or a JSON-RPC error other
+            than a revert), so nothing is signed or cached and a retry can verify it.
+    """
+    from mpp.methods.tempo.session._snapshot import SessionSnapshot as FullSnapshot
+    from mpp.methods.tempo.session._snapshot import verify_snapshot_voucher
+
+    snapshot = resolved.snapshot
+    if snapshot is None or snapshot.channel_id.lower() != channel_id.lower():
+        return None
+    try:
+        await verify_snapshot_voucher(
+            FullSnapshot(
+                accepted_cumulative=snapshot.accepted_cumulative,
+                chain_id=resolved.chain_id,
+                channel_id=snapshot.channel_id,
+                deposit=state.deposit,
+                descriptor=descriptor,
+                escrow=resolved.escrow,
+                required_cumulative=snapshot.required_cumulative,
+                settled=state.settled,
+                spent=snapshot.spent,
+                highest_voucher=snapshot.highest_voucher,
+            ),
+            rpc_url=resolved.rpc_url,
+            client=client,
+        )
+    except ValueError:
+        return None
+    return snapshot
+
+
 async def execute_credential_plan(
     plan: CredentialPlan,
     sink: ChannelSink,
@@ -721,7 +817,9 @@ async def execute_credential_plan(
             decimals=plan.decimals,
             request_amount=resolved.amount,
             settled=state.settled,
-            snapshot=resolved.snapshot,
+            snapshot=await _verified_snapshot(
+                resolved, channel_id, descriptor, state, client=client
+            ),
         )
         if cumulative > state.deposit:
             raise ValueError("recovered voucher amount exceeds on-chain channel deposit")

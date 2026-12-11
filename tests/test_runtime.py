@@ -118,6 +118,34 @@ async def test_order_challenges_hook_reorders_and_filters_candidates() -> None:
     assert await runtime.order_challenges(offered, none) == []
 
 
+async def test_a_request_aware_predicate_sees_the_request() -> None:
+    seen: list[Any] = []
+
+    def handles(offered: Challenge, request: Any) -> bool:
+        seen.append(request)
+        return request == "allowed"
+
+    client = ClientMethod(
+        method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
+        create_credential=MockMethod()._create_credential,  # pyright: ignore[reportPrivateUsage]
+        can_handle_challenge=lambda offered: offered.id != "refused",
+        can_handle_request=handles,
+    )
+    runtime = PaymentRuntime([client])
+    offered = [challenge("a"), challenge("refused")]
+
+    assert runtime.challenge_candidates(offered) == []
+    ordered = await runtime.order_challenges(offered, request="allowed")
+    # Both predicates apply: the request-aware one never overrides the other.
+    assert [candidate.challenge.id for candidate in ordered] == ["a"]
+    await runtime.create_credential(offered[0], client, request="allowed")
+    with pytest.raises(ValueError, match="does not accept this challenge"):
+        await runtime.create_credential(offered[0], client, request="other")
+    with pytest.raises(ValueError, match="does not accept this challenge"):
+        await runtime.create_credential(offered[1], client, request="allowed")
+    assert seen == [None, "allowed", "allowed", "other"]
+
+
 def test_matching_skips_unsupported_intent_before_supported_challenge() -> None:
     method = MockMethod("charge")
     runtime = PaymentRuntime([method.client])
