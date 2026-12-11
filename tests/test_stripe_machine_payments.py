@@ -11,7 +11,7 @@ from mpp.methods.stripe import MachinePayments, create
 from mpp.methods.stripe import _defaults as stripe_defaults
 from mpp.methods.tempo import ChargeIntent as TempoChargeIntent
 from mpp.methods.tempo import server as tempo_server
-from mpp.methods.tempo._defaults import CHAIN_ID, PATH_USD, TESTNET_CHAIN_ID, USDC
+from mpp.methods.tempo._defaults import CHAIN_ID, OUSD, PATH_USD, TESTNET_CHAIN_ID, USDC
 from mpp.server import Mpp, ServerMethod, pay
 from mpp.store import MemoryStore
 from tests import MockRequest, challenge, http_request
@@ -84,16 +84,34 @@ async def test_static_tempo_is_preferred_and_uses_network_defaults() -> None:
     test_tempo = await wire(test_payments.tempo.charge())
     live_tempo = await wire(live_payments.tempo.charge())
 
-    assert [method.name for method in methods] == ["tempo", "stripe"]
+    assert [method.name for method in methods] == ["tempo", "tempo", "stripe"]
     assert (test_tempo["recipient"], test_tempo["methodDetails"]["chainId"]) == (
         TEMPO_ADDRESS,
         TESTNET_CHAIN_ID,
     )
-    assert test_tempo["currency"] == PATH_USD
-    assert (live_tempo["methodDetails"]["chainId"], live_tempo["currency"]) == (CHAIN_ID, USDC)
-    # Stripe's Tempo rail stays on one currency rather than OUSD-first defaults.
-    assert test_payments.tempo.charge().defaults == {"currency": PATH_USD}
-    assert live_payments.tempo.charge().defaults == {"currency": USDC}
+    assert test_tempo["currency"] == OUSD
+    assert (live_tempo["methodDetails"]["chainId"], live_tempo["currency"]) == (CHAIN_ID, OUSD)
+
+
+@pytest.mark.parametrize(("livemode", "fallback"), [(True, USDC), (False, PATH_USD)])
+def test_tempo_rail_offers_ousd_first(livemode: bool, fallback: str) -> None:
+    _, payments = make_payments(livemode=livemode, deposit_addresses={"tempo": TEMPO_ADDRESS})
+
+    methods = payments.default_methods()
+
+    assert [(m.name, (m.defaults or {}).get("currency")) for m in methods] == [
+        ("tempo", OUSD),
+        ("tempo", fallback),
+        ("stripe", "usd"),
+    ]
+    assert [m.defaults for m in payments.tempo.charges()] == [
+        {"currency": OUSD},
+        {"currency": fallback},
+    ]
+    assert payments.tempo.charge().defaults == {"currency": OUSD}
+    assert payments.tempo.charge(currency=fallback.lower()).defaults == {"currency": fallback}
+    with pytest.raises(ValueError, match="does not offer currency"):
+        payments.tempo.charge(currency=USDC if fallback == PATH_USD else PATH_USD)
 
 
 def test_methods_filter_amounts_below_stripe_minima() -> None:
@@ -210,8 +228,8 @@ async def test_base_rail_is_added_after_defaults_when_configured() -> None:
     can_offer = methods[-1].can_offer
     assert can_offer is not None
 
-    assert [method.name for method in methods] == ["tempo", "stripe", "evm"]
-    assert [method.name for method in payments.default_methods()] == ["tempo", "stripe"]
+    assert [method.name for method in methods] == ["tempo", "tempo", "stripe", "evm"]
+    assert [method.name for method in payments.default_methods()] == ["tempo", "tempo", "stripe"]
     assert [m.name for m in make_payments()[1].default_methods(base=base)] == ["stripe"]
     assert (test_base["recipient"], test_base["currency"]) == (
         BASE_ADDRESS,
