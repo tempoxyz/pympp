@@ -361,7 +361,7 @@ jobs:
               from mpp.methods.stripe import create
               from mpp.store import MemoryStore
               payments = create(network_id="bn_test", livemode=False, client=StripeClient("sk_test"), store=MemoryStore(), deposit_addresses={"tempo": "0x" + "1" * 40})
-              assert [method.name for method in payments.default_methods()] == ["tempo", "stripe"]
+              assert [method.name for method in payments.default_methods()] == ["tempo", "tempo", "stripe"]
           PY
 
       - name: Smoke test built wheel (evm)

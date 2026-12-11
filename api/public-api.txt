@@ -836,7 +836,8 @@ module mpp.methods.stripe.machine_payments
         def charge(self) -> ServerMethod
     class TempoPayments
         def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None) -> None
-        def charge(self) -> ServerMethod
+        def charge(self, *, currency: str | None = None) -> ServerMethod
+        def charges(self) -> list[ServerMethod]
     class BasePayments
         def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None) -> None
         def charge(self, *, metadata: Mapping[str, str] | None = None, **options: Any) -> ServerMethod

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypedDict
 
 import mpp.methods.stripe.intents as stripe_intents
@@ -10,7 +11,7 @@ from mpp._typing import is_dict
 from mpp.methods import CanOfferFn
 from mpp.methods.stripe import server as stripe
 from mpp.methods.stripe.connect import ConnectSettlement
-from mpp.methods.tempo._defaults import CHAIN_ID, TESTNET_CHAIN_ID, default_currency_for_chain
+from mpp.methods.tempo._defaults import CHAIN_ID, TESTNET_CHAIN_ID, default_currencies_for_chain
 
 if TYPE_CHECKING:
     from stripe import StripeClient
@@ -88,27 +89,54 @@ class TempoPayments:
         self._store = store
         self._connect = connect
 
-    def charge(self) -> ServerMethod:
+    def charges(self) -> list[ServerMethod]:
+        """Return one Tempo charge method per currency, in offer order.
+
+        OUSD comes first, then USDC.e in live mode or pathUSD in test mode.
+        """
         if self._recipient is None:
             raise ValueError("deposit_addresses['tempo'] is required for Tempo payments")
         from mpp.methods.stripe.payment_intent_method import with_payment_intent_input
         from mpp.methods.tempo import server as tempo
 
         chain_id = CHAIN_ID if self._livemode else TESTNET_CHAIN_ID
-        [method] = tempo.charge(
+        methods = tempo.charge(
             store=self._store,
             chain_id=chain_id,
-            # Keep Stripe's Tempo rail on one currency: USDC.e live, pathUSD test.
-            currencies=[default_currency_for_chain(chain_id)],
+            currencies=list(default_currencies_for_chain(chain_id)),
             recipient=self._recipient,
             can_offer=_tempo_can_offer(self._connect),
         )
-        method = with_payment_intent_input(
-            method,
-            _crypto_recorder(self._client, "tempo", self._metadata, self._connect),
-            configured_metadata=self._metadata,
-        )
-        return _validate_connect_first(method, self._connect) if self._connect else method
+        wrapped: list[ServerMethod] = []
+        for method in methods:
+            method = with_payment_intent_input(
+                method,
+                _crypto_recorder(self._client, "tempo", self._metadata, self._connect),
+                configured_metadata=self._metadata,
+            )
+            wrapped.append(
+                _validate_connect_first(method, self._connect) if self._connect else method
+            )
+        # The currency copies share one verifier, so share one set of wrapped settlement
+        # hooks too: ``Mpp`` then recognizes them as one configured method.
+        first = wrapped[0]
+        return [
+            replace(m, verify=first.verify, validate=first.validate, broadcast=first.broadcast)
+            for m in wrapped
+        ]
+
+    def charge(self, *, currency: str | None = None) -> ServerMethod:
+        """Return the Tempo charge method for ``currency`` (default: OUSD).
+
+        ``currency`` must be one of the currencies :meth:`charges` offers.
+        """
+        methods = self.charges()
+        if currency is None:
+            return methods[0]
+        for method in methods:
+            if str((method.defaults or {}).get("currency", "")).lower() == currency.lower():
+                return method
+        raise ValueError(f"Stripe's Tempo rail does not offer currency {currency!r}")
 
 
 class BasePayments:
@@ -274,7 +302,7 @@ class MachinePayments:
         ``base`` adds a Base charge after the defaults (keyword arguments for
         ``base.charge``, such as ``facilitator``) when a Base deposit address is set.
         """
-        methods = [self.tempo.charge()] if self._tempo_address is not None else []
+        methods = self.tempo.charges() if self._tempo_address is not None else []
         methods.append(self.spt.charge())
         if base is not None and self._base_address is not None:
             methods.append(self.base.charge(**base))
