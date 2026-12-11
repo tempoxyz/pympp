@@ -531,6 +531,17 @@ async def test_ousd_charge_pays_the_fee_in_ousd_when_it_covers_the_charge_and_th
 
 
 @pytest.mark.asyncio
+async def test_ousd_charge_pays_the_fee_in_another_token_when_the_ousd_balance_is_unread() -> None:
+    def unread() -> int:
+        raise RuntimeError("balance unavailable")
+
+    calls, fee_token = await sign(False, {OUSD: unread, USDC: 2_000_000}, {}, currency=OUSD)
+
+    assert [to for to, _, _ in calls] == [OUSD.lower()]
+    assert fee_token == USDC.lower()
+
+
+@pytest.mark.asyncio
 async def test_ousd_charge_keeps_ousd_when_no_other_token_covers_the_fee() -> None:
     _, fee_token = await sign(False, {OUSD: AMOUNT, PATH_USD: 1}, {}, currency=OUSD)
 

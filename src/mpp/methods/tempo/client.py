@@ -1645,7 +1645,9 @@ class TempoMethod:
                     held = None
                 limits = await key_limits()
                 limit = None if limits is None else limits.get(currency.lower())
-                if (held is not None and held < needed) or (limit is not None and limit < needed):
+                # An unread OUSD balance may not cover both, so look for a token
+                # that does; with none, OUSD stays.
+                if held is None or held < needed or (limit is not None and limit < needed):
                     with contextlib.suppress(TransactionError):
                         fee_token = await resolve_fee_token(
                             account=sender,
