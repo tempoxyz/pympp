@@ -301,6 +301,86 @@ async def test_transport_skips_an_offer_its_fee_takes_over_max_payment() -> None
     assert quoted == ["zone", "direct"]
 
 
+class TrackedStream(httpx.AsyncByteStream):
+    """A 402 body that records when its connection is released."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def __aiter__(self):  # type: ignore[override]
+        yield b"payment required"
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_transport_releases_the_402_before_quoting_a_fee() -> None:
+    # A quote may share the transport's connection pool, so the 402 holds no connection.
+    method, paid, _ = fee_client({})
+    stream = TrackedStream()
+    open_at_quote: list[bool] = []
+    quote = method.spending_fee
+    assert quote is not None
+
+    async def spending_fee(challenge: Challenge, request: Any) -> int:
+        open_at_quote.append(not stream.closed)
+        return await quote(challenge, request)
+
+    first = offer(challenge(id="zone"))
+    server = Server(httpx.Response(402, headers=first.headers, stream=stream), httpx.Response(200))
+    transport = PaymentTransport(
+        methods=[replace(method, spending_fee=spending_fee)], inner=server, max_payment=LIMIT
+    )
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 200
+    assert open_at_quote and not any(open_at_quote)
+    paid.assert_awaited_once()
+
+
+def test_transport_releases_the_402_before_quoting_a_fee_under_trio() -> None:
+    trio = pytest.importorskip("trio")
+    method, paid, _ = fee_client({})
+    stream = TrackedStream()
+    open_at_quote: list[bool] = []
+    quote = method.spending_fee
+    assert quote is not None
+
+    async def spending_fee(challenge: Challenge, request: Any) -> int:
+        open_at_quote.append(not stream.closed)
+        return await quote(challenge, request)
+
+    first = offer(challenge(id="zone"))
+    server = Server(httpx.Response(402, headers=first.headers, stream=stream), httpx.Response(200))
+    transport = PaymentTransport(
+        methods=[replace(method, spending_fee=spending_fee)], inner=server, max_payment=LIMIT
+    )
+
+    async def main() -> httpx.Response:
+        return await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+    response = trio.run(main)
+    assert response.status_code == 200
+    assert open_at_quote and not any(open_at_quote)
+    paid.assert_awaited_once()
+
+
+async def test_transport_returns_a_readable_402_after_a_fee_refusal_on_retry() -> None:
+    # The 402 buffered for the quote stays readable when it is the final answer.
+    method, _, _ = fee_client({"zone": 5})
+    server = Server(
+        offer(challenge(id="direct")),
+        httpx.Response(
+            402,
+            headers=offer(challenge(id="zone")).headers,
+            stream=httpx.ByteStream(b"no"),
+        ),
+    )
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 402
+    assert await response.aread() in (b"no", b"")
+
+
 async def test_transport_refuses_when_every_offer_fee_takes_it_over_max_payment() -> None:
     method, paid, _ = fee_client({"zone": 5})
     server = Server(offer(challenge(id="zone")))
