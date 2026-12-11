@@ -1591,14 +1591,17 @@ class TempoMethod:
         if expected_chain_id is None:
             expected_chain_id = self.chain_id
         try:
-            zone_id = await self._zone_payment(challenge, expected_chain_id, origin)
+            zone_id = await self._zone_payment(
+                challenge, expected_chain_id, origin, start_hold=False
+            )
             if zone_id is None:
                 return 0
             # Paying it resumes a withdrawal already sent, whose fee is already paid: it
             # spends nothing new, so a fee risen since (or a failed quote) never blocks it.
             # One past its Challenge's redemption that bounced or reverted is paid afresh,
             # and the spending options check that withdrawal's fee before it is sent.
-            if self._find_zone_withdrawal(challenge, zone_id, origin=origin) is not None:
+            found = self._find_zone_withdrawal(challenge, zone_id, origin=origin, start_hold=False)
+            if found is not None:
                 return 0
         except ZoneSettlementPendingError:
             # Paying it resumes a withdrawal already sent, which raises the same.
@@ -1622,7 +1625,12 @@ class TempoMethod:
         )
 
     async def _zone_payment(
-        self, challenge: Challenge, chain_id: int | None, origin: str | None = None
+        self,
+        challenge: Challenge,
+        chain_id: int | None,
+        origin: str | None = None,
+        *,
+        start_hold: bool = True,
     ) -> int | None:
         """Return the Zone ID to pay a challenge from, or ``None`` to pay on Tempo.
 
@@ -1674,7 +1682,7 @@ class TempoMethod:
         # A withdrawal can't be undone, so start one only when it can settle before
         # the challenge expires; an expired challenge would invite another payment.
         if self._find_zone_withdrawal(
-            challenge, zone_id, origin=origin
+            challenge, zone_id, origin=origin, start_hold=start_hold
         ) is None and not _zone_settles_before_expiry(challenge.expires, zone.settlement_timeout):
             return None
         return zone_id
@@ -1687,6 +1695,7 @@ class TempoMethod:
         origin: str | None = None,
         other_terms: bool = True,
         any_origin: bool = False,
+        start_hold: bool = True,
     ) -> str | None:
         """Return the key of the withdrawal that pays a challenge, if one was started.
 
@@ -1710,7 +1719,8 @@ class TempoMethod:
         Failing those, and unless ``other_terms`` is false, a sent withdrawal for other
         terms to the same recipient and route holds this Challenge back
         (:meth:`_other_terms_zone_withdrawal`). With ``any_origin``, a settlement kept for its
-        issuing origin is returned whatever ``origin`` is.
+        issuing origin is returned whatever ``origin`` is. Without ``start_hold``, as for a
+        fee quote, finding one for other terms doesn't start its hold.
 
         Raises:
             ZoneSettlementPendingError: If a withdrawal for these terms returned its
@@ -1800,10 +1810,18 @@ class TempoMethod:
                 return earlier_key
         if not other_terms:
             return None
-        return self._other_terms_zone_withdrawal(challenge, zone_id, terms, origin)
+        return self._other_terms_zone_withdrawal(
+            challenge, zone_id, terms, origin, start_hold=start_hold
+        )
 
     def _other_terms_zone_withdrawal(
-        self, challenge: Challenge, zone_id: int, terms: str | None, origin: str | None
+        self,
+        challenge: Challenge,
+        zone_id: int,
+        terms: str | None,
+        origin: str | None,
+        *,
+        start_hold: bool = True,
     ) -> str | None:
         """Return the key of a sent withdrawal for other terms to the same recipient and
         route whose Challenge can no longer be redeemed and whose outcome is unknown, if
@@ -1893,7 +1911,9 @@ class TempoMethod:
                 # failing closed while other terms pay again once it ends.
                 now = time.time()
                 if state.other_terms_since is None:
-                    state.other_terms_since = now
+                    # A fee quote only looks: the hold starts when a payment finds it.
+                    if start_hold:
+                        state.other_terms_since = now
                 elif now >= state.other_terms_since + _zones.REDEMPTION_GRACE:
                     continue
                 return earlier_key

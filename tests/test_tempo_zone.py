@@ -3336,13 +3336,17 @@ class TestClientZoneOneWithdrawalPerIntent:
             ZoneSettlementPendingError,
         )
         self.past_redemption(monkeypatch, first)
+        ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
+        # Quoting the changed terms' fee (which the authorize hook may then refuse) finds
+        # it without starting its hold.
+        assert await method.spending_fee(changed, origin=ORIGIN) == 0
+        assert state.other_terms_since is None
         # It landed on the Zone but its settlement isn't found yet: it may still pay the
         # merchant, so the changed terms fail closed for a grace.
         for _ in range(2):
             error = await error_of(method.create_credential(changed, origin=ORIGIN))
             assert isinstance(error, ZoneSettlementPendingError)
             assert error.challenge_id == first.id
-        ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
         assert state.other_terms_since is not None
         assert state.held_since is None
         assert calls.count("eth_sendRawTransactionSync") == 1
