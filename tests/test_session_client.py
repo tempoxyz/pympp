@@ -1829,6 +1829,28 @@ class TestTransportCompatibility:
         )
         assert (await get(transport)).status_code == 200
 
+    async def test_old_order_challenges_signature_still_selects_for_the_request(self) -> None:
+        class OldRuntime(PaymentRuntime):
+            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge], order: OrderChallenges | None = None
+            ) -> list[ChallengeCandidate]:
+                return await super().order_challenges(challenges, order)
+
+        method = SessionMethod(account=ACCOUNT)
+        seen: list[Any] = []
+
+        def handles(challenge: Challenge, request: Any) -> bool:
+            seen.append(request)
+            return request is not None
+
+        transport = PaymentTransport(
+            runtime=OldRuntime([replace(method.client_method(), can_handle_request=handles)]),
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+        assert seen
+        assert all(isinstance(request, httpx.Request) for request in seen)
+
     async def test_selection_receives_the_request(self) -> None:
         method = SessionMethod(account=ACCOUNT)
         client = method.client_method()

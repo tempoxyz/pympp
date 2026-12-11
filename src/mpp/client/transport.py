@@ -33,6 +33,7 @@ from mpp import (
     Credential,
     _https,
 )
+from mpp import runtime as _runtime
 from mpp._challenge_identity import same_challenge
 from mpp._defaults import DEFAULT_PAID_RETRY_TIMEOUT
 from mpp._parsing import (
@@ -686,17 +687,27 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     return response
 
                 order_options = {"request": request} if self._order_keywords else {}
-                candidates = await self._runtime.order_challenges(
-                    challenges, self._order_challenges, **order_options
-                )
+                # Selection sees the request even through an override that does not pass it on.
+                selecting = _runtime._SELECTION_REQUEST.set(request)  # pyright: ignore[reportPrivateUsage]
+                try:
+                    candidates: list[ChallengeCandidate] = await self._runtime.order_challenges(
+                        challenges, self._order_challenges, **order_options
+                    )
+                    legacy = (
+                        None
+                        if candidates or retry > 0
+                        else self._runtime._legacy_error(  # pyright: ignore[reportPrivateUsage]
+                            challenges
+                        )
+                    )
+                finally:
+                    _runtime._SELECTION_REQUEST.reset(selecting)  # pyright: ignore[reportPrivateUsage]
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
                     # rejected credential) is the server's final answer (mppx Fetch).
                     if retry > 0:
                         return response
-                    error = self._runtime._legacy_error(  # pyright: ignore[reportPrivateUsage]
-                        challenges, **order_options
-                    ) or NoMethodFoundError(challenges, self._runtime.methods)
+                    error = legacy or NoMethodFoundError(challenges, self._runtime.methods)
                     await self._events.emit(
                         PAYMENT_FAILED,
                         _client_payment_failed_payload(

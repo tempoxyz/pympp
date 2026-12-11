@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -25,6 +26,10 @@ from mpp.errors import (
 from mpp.events import CHALLENGE_RECEIVED, CREDENTIAL_CREATED, EventDispatcher
 from mpp.methods import Method as MethodDefinition
 from mpp.x402._client import is_x402_challenge, x402_credential
+
+# The request whose challenges are being selected, set by the transport around selection so a
+# runtime override that does not forward ``request`` still selects for the real request.
+_SELECTION_REQUEST: ContextVar[Any] = ContextVar("mpp_selection_request", default=None)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -174,6 +179,8 @@ class PaymentRuntime:
     def _candidates(
         self, challenges: Sequence[Challenge], *, legacy: bool, request: Any = None
     ) -> list[ChallengeCandidate]:
+        if request is None:
+            request = _SELECTION_REQUEST.get()
         candidates: list[ChallengeCandidate] = []
         for x402 in (False, True):
             for index, challenge in enumerate(challenges):
