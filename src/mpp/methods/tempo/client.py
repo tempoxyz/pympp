@@ -370,6 +370,9 @@ class _ZoneSend:
 
     sent: bool = False
     raw_tx: str | None = None
+    # Last finalized Zone block checked, initially sampled before submission.
+    checked_block: tuple[int, str] | None = None
+    valid_before: int | None = None
     tx_hash: str | None = None
     # Address the withdrawal is sent from, so its receipt can be read again later.
     sender: str | None = None
@@ -2240,6 +2243,10 @@ class TempoMethod:
                     _rpc_call(zone.rpc_url, "eth_getTransactionReceipt", [tx_hash], **rpc),
                     _ZONE_LATE_TAG_LOOKUP,
                 )
+                if receipt is None and await asyncio.wait_for(
+                    _zone_excluded(zone, state, tx_hash, rpc), _ZONE_LATE_TAG_LOOKUP
+                ):
+                    return None
             except Exception as error:
                 cause = error
         if sender is None or not is_dict(receipt):
@@ -2613,7 +2620,23 @@ class TempoMethod:
             )
             + _ZONE_GAS_MARGIN
         )
-        gas_price = int(await _rpc_call(rpc_url, "eth_gasPrice", [], **rpc), 16)
+
+        # Read alongside the gas quote. A Zone without finalized block access can
+        # still pay and reconcile by receipt, but cannot prove non-inclusion.
+        async def anchor() -> tuple[int, str] | None:
+            try:
+                block = await asyncio.wait_for(
+                    _rpc_call(rpc_url, "eth_getBlockByNumber", ["finalized", False], **rpc),
+                    _ZONE_LATE_TAG_LOOKUP,
+                )
+                return _zone_block_identity(block)
+            except Exception:
+                return None
+
+        state.checked_block, gas_quote = await asyncio.gather(
+            anchor(), _rpc_call(rpc_url, "eth_gasPrice", [], **rpc)
+        )
+        gas_price = int(gas_quote, 16)
         policy = _get_payer_policy(chain_id, self.payer_fee_policy)
         if gas_price < 0 or gas_price > policy.max_fee_per_gas:
             raise TransactionError("RPC gas-price quote exceeds payer fee policy")
@@ -2655,6 +2678,7 @@ class TempoMethod:
         # it now would pay with no one left to receive the credential.
         if not state.wanted():
             raise asyncio.CancelledError("Zone withdrawal cancelled before submission")
+        state.valid_before = valid_before
         state.sent = True
         state.raw_tx = raw_tx
         state.tx_hash = tx_hash
@@ -2904,6 +2928,63 @@ def _zone_sender_tags(
             return tags
     derived = state.derived_sender_tags
     return derived[1] if derived is not None else None
+
+
+def _zone_block_identity(block: object) -> tuple[int, str] | None:
+    if not is_dict(block):
+        return None
+    number = block.get("number")
+    block_hash = _zone_block_hash(block.get("hash"))
+    if not block_hash or not isinstance(number, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", number):
+        return None
+    return int(number, 16), block_hash
+
+
+async def _zone_excluded(zone: Zone, state: _ZoneSend, tx_hash: str, rpc: dict[str, Any]) -> bool:
+    """Require a continuous finalized history from before send through expiry.
+
+    Limit work per retry and retain progress. A gap, missing data or a transaction
+    present without its receipt leaves the payment unresolved.
+    """
+    anchor = state.checked_block
+    if anchor is None or state.valid_before is None:
+        return False
+    head = _zone_block_identity(
+        await _rpc_call(zone.rpc_url, "eth_getBlockByNumber", ["finalized", False], **rpc)
+    )
+    if head is None:
+        return False
+    height, parent = anchor
+    for number in range(height + 1, min(height + 32, head[0]) + 1):
+        block = await _rpc_call(zone.rpc_url, "eth_getBlockByNumber", [hex(number), False], **rpc)
+        identity = _zone_block_identity(block)
+        if not is_dict(block) or identity is None or identity[0] != number:
+            return False
+        if _zone_block_hash(block.get("parentHash")) != parent or (
+            number == head[0] and identity != head
+        ):
+            return False
+        transactions = block.get("transactions")
+        timestamp = block.get("timestamp")
+        if (
+            not is_list(transactions)
+            or not isinstance(timestamp, str)
+            or not re.fullmatch(r"0x[0-9a-fA-F]+", timestamp)
+        ):
+            return False
+        if any(_zone_block_hash(value) in (None, tx_hash.lower()) for value in transactions):
+            return False
+        count = await _rpc_call(
+            zone.rpc_url, "eth_getBlockTransactionCountByHash", [identity[1]], **rpc
+        )
+        if not isinstance(count, str) or count.lower() != hex(len(transactions)):
+            return False
+        if int(timestamp, 16) >= state.valid_before:
+            return True
+        parent = identity[1]
+        if state.checked_block == anchor:
+            state.checked_block = anchor = identity
+    return False
 
 
 def _zone_block_hash(value: object) -> str | None:

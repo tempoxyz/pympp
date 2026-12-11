@@ -4014,6 +4014,49 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert calls.count("eth_sendRawTransactionSync") == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["absent", "included", "gap", "redacted", "early", "changed"])
+    async def test_only_complete_finalized_history_releases_a_missing_receipt(
+        self, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        original = tempo_client._rpc_call
+        tx_hash = ""
+        valid_before = 0
+
+        async def rpc(url: str, method: str, params: list[Any], **kwargs: Any) -> Any:
+            if url == "https://zone.test":
+                if method == "eth_getBlockByNumber":
+                    if not tx_hash:
+                        return {"number": "0x1", "hash": TAG_A}
+                    return {
+                        "number": "0x2",
+                        "hash": TAG_B,
+                        "parentHash": TAG_B if case == "gap" else TAG_A,
+                        "timestamp": hex(valid_before - int(case == "early")),
+                        "transactions": [tx_hash] if case == "included" else [],
+                    }
+                if method == "eth_getBlockTransactionCountByHash":
+                    return "0x1" if case in ("included", "redacted") else "0x0"
+            return await original(url, method, params, **kwargs)
+
+        monkeypatch.setattr(tempo_client, "_rpc_call", rpc)
+        method, calls, _, retried = await self.cancelled_after_send(monkeypatch, None)
+        ((_, state),) = method._zone_withdrawals.values()
+        assert state.checked_block == (1, TAG_A)
+        tx_hash = state.tx_hash
+        valid_before = state.valid_before
+        assert tx_hash and valid_before
+        if case == "changed":
+            retried = replace(retried, request={**retried.request, "amount": "2000000"})
+        if case in ("absent", "changed"):
+            credential = await method.create_credential(retried, origin=ORIGIN)
+            assert credential.challenge.id == retried.id
+            assert calls.count("eth_sendRawTransactionSync") == 2
+        else:
+            error = await error_of(method.create_credential(retried, origin=ORIGIN))
+            assert isinstance(error, PaymentOutcomeUnknownError)
+            assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
     async def test_no_receipt_past_its_valid_before_fails_closed(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
