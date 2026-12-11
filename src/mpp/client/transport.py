@@ -542,6 +542,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         self._credential_keywords = _accepted_keywords(
             self._runtime.create_credential, ("request", "fetch", "attempt", "check_expiry")
         )
+        self._order_keywords = _accepted_keywords(self._runtime.order_challenges, ("request",))
         self._identity = IdentityClient(identity) if identity else None
         self._require_https = _https.required() if require_https is None else require_https
         self._max_payment = tuple(max_payment) if max_payment is not None else None
@@ -684,8 +685,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     )
                     return response
 
+                order_options = {"request": request} if self._order_keywords else {}
                 candidates = await self._runtime.order_challenges(
-                    challenges, self._order_challenges, request=request
+                    challenges, self._order_challenges, **order_options
                 )
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
@@ -693,7 +695,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     if retry > 0:
                         return response
                     error = self._runtime._legacy_error(  # pyright: ignore[reportPrivateUsage]
-                        challenges
+                        challenges, **order_options
                     ) or NoMethodFoundError(challenges, self._runtime.methods)
                     await self._events.emit(
                         PAYMENT_FAILED,
@@ -1227,7 +1229,8 @@ def _response_challenges(response: httpx.Response) -> tuple[Challenge, ...]:
 def _accepted_keywords(function: Any, names: tuple[str, ...]) -> frozenset[str]:
     """The keyword arguments among ``names`` that ``function`` accepts.
 
-    Runtimes overriding ``create_credential`` with an older signature keep working.
+    Runtimes overriding ``create_credential`` or ``order_challenges`` with an older signature keep
+    working.
     """
     try:
         parameters = inspect.signature(function).parameters.values()

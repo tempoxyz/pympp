@@ -83,10 +83,10 @@ class ClientMethod:
             or the ``PAYMENT-SIGNATURE`` header value for an x402 challenge.
         can_handle_challenge: Optional predicate selecting the challenges this method pays,
             such as those in a configured currency.
-        can_handle_request: Optional predicate like ``can_handle_challenge`` that also
-            receives the request that received the challenge (an ``httpx.Request`` over
-            HTTP, else ``None``), for a method whose choice depends on the server that
-            asked. When set, it is used instead of ``can_handle_challenge``.
+        can_handle_request: Optional predicate that also receives the request that received
+            the challenge (an ``httpx.Request`` over HTTP, else ``None``), for a method
+            whose choice depends on the server that asked. A challenge is selected only when
+            both predicates that are set accept it.
         transaction_hash: Optional derivation of the on-chain hash a credential settles with,
             reported on :class:`~mpp.errors.PaymentOutcomeUnknownError`.
     """
@@ -191,7 +191,7 @@ class PaymentRuntime:
         return candidates
 
     def _legacy_error(
-        self, challenges: Sequence[Challenge]
+        self, challenges: Sequence[Challenge], *, request: Any = None
     ) -> LegacyUnicodeEscapedChallengeError | None:
         """The error for a 402 none of whose challenges is payable, when a legacy one is.
 
@@ -201,7 +201,7 @@ class PaymentRuntime:
         could otherwise have paid one, this returns the error that names the cause rather
         than a missing method. ``None`` when no such challenge was offered.
         """
-        if not self._candidates(challenges, legacy=True):
+        if not self._candidates(challenges, legacy=True, request=request):
             return None
         return LegacyUnicodeEscapedChallengeError(challenges, self.methods)
 
@@ -331,9 +331,9 @@ class PaymentRuntime:
 
 def _handles(method: ClientMethod, challenge: Challenge, request: Any) -> bool:
     """Whether a method's predicate selects a challenge received by ``request``."""
-    if method.can_handle_request is not None:
-        return method.can_handle_request(challenge, request)
-    return method.can_handle_challenge is None or method.can_handle_challenge(challenge)
+    if method.can_handle_challenge is not None and not method.can_handle_challenge(challenge):
+        return False
+    return method.can_handle_request is None or method.can_handle_request(challenge, request)
 
 
 def _flatten(methods: Sequence[Any]) -> tuple[ClientMethod, ...]:

@@ -128,18 +128,21 @@ async def test_a_request_aware_predicate_sees_the_request() -> None:
     client = ClientMethod(
         method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
         create_credential=MockMethod()._create_credential,  # pyright: ignore[reportPrivateUsage]
-        can_handle_challenge=lambda _: False,
+        can_handle_challenge=lambda offered: offered.id != "refused",
         can_handle_request=handles,
     )
     runtime = PaymentRuntime([client])
-    offered = [challenge("a")]
+    offered = [challenge("a"), challenge("refused")]
 
     assert runtime.challenge_candidates(offered) == []
     ordered = await runtime.order_challenges(offered, request="allowed")
+    # Both predicates apply: the request-aware one never overrides the other.
     assert [candidate.challenge.id for candidate in ordered] == ["a"]
     await runtime.create_credential(offered[0], client, request="allowed")
     with pytest.raises(ValueError, match="does not accept this challenge"):
         await runtime.create_credential(offered[0], client, request="other")
+    with pytest.raises(ValueError, match="does not accept this challenge"):
+        await runtime.create_credential(offered[1], client, request="allowed")
     assert seen == [None, "allowed", "allowed", "other"]
 
 

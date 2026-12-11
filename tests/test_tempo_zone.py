@@ -3223,16 +3223,20 @@ class TestClientZoneOneWithdrawalPerIntent:
         client = tempo_client._client_method(method)  # pyright: ignore[reportPrivateUsage]
         assert client.can_handle_request is not None
         assert client.can_handle_challenge is not None
-        seen: list[str | None] = []
+        seen: list[tuple[str | None, bool]] = []
 
-        def spy(challenge: Challenge, *, origin: str | None = None) -> bool:
-            seen.append(origin)
-            return may_pay(challenge, origin=origin)
+        def spy(
+            challenge: Challenge, *, origin: str | None = None, any_origin: bool = False
+        ) -> bool:
+            seen.append((origin, any_origin))
+            return may_pay(challenge, origin=origin, any_origin=any_origin)
 
         monkeypatch.setattr(method, "_zone_may_pay", spy)
         assert client.can_handle_request(short, httpx.Request("GET", f"{ORIGIN}/paid"))
+        # Without a request it counts for whichever origin asks; the runtime checks both.
         assert client.can_handle_challenge(short)
-        assert seen == [ORIGIN, None]
+        assert seen == [(ORIGIN, False), (None, True)]
+        assert may_pay(short, any_origin=True)
         monkeypatch.setattr(method, "_zone_may_pay", may_pay)
         assert key in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
         credential = await method.create_credential(again, origin="https://other.example.com")

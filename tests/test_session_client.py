@@ -12,7 +12,7 @@ import gc
 import json
 import os
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -83,8 +83,10 @@ from mpp.methods.tempo.session.client._store import (
 )
 from mpp.runtime import (
     AttemptOutcome,
+    ChallengeCandidate,
     ClientMethod,
     CredentialParams,
+    OrderChallenges,
     PaymentAttempt,
     PaymentRuntime,
 )
@@ -1812,6 +1814,37 @@ class TestTransportCompatibility:
         assert (await get(transport)).status_code == 200
         # Without an attempt the open is stored as soon as it is signed.
         assert stored(method) is not None
+
+    async def test_runtime_with_old_order_challenges_signature(self) -> None:
+        class OldRuntime(PaymentRuntime):
+            async def order_challenges(  # pyright: ignore[reportIncompatibleMethodOverride]
+                self, challenges: Sequence[Challenge], order: OrderChallenges | None = None
+            ) -> list[ChallengeCandidate]:
+                return await super().order_challenges(challenges, order)
+
+        method = SessionMethod(account=ACCOUNT)
+        transport = PaymentTransport(
+            runtime=OldRuntime([method.client_method()]),
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+
+    async def test_selection_receives_the_request(self) -> None:
+        method = SessionMethod(account=ACCOUNT)
+        client = method.client_method()
+        seen: list[Any] = []
+
+        def handles(challenge: Challenge, request: Any) -> bool:
+            seen.append(request)
+            return True
+
+        transport = PaymentTransport(
+            methods=[replace(client, can_handle_request=handles)],
+            inner=httpx.MockTransport(Server().handler),
+        )
+        assert (await get(transport)).status_code == 200
+        assert seen
+        assert all(isinstance(request, httpx.Request) for request in seen)
 
     def test_accepted_keywords(self) -> None:
         names = ("request", "fetch", "attempt")
