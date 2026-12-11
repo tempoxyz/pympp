@@ -688,7 +688,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
 
                 order_options = {"request": request} if self._order_keywords else {}
                 # Selection sees the request even through an override that does not pass it on.
-                selecting = _runtime._SELECTION_REQUEST.set(request)  # pyright: ignore[reportPrivateUsage]
+                selecting = _runtime._SELECTION.set(  # pyright: ignore[reportPrivateUsage]
+                    (self._runtime, tuple(challenges), request)
+                )
                 try:
                     candidates: list[ChallengeCandidate] = await self._runtime.order_challenges(
                         challenges, self._order_challenges, **order_options
@@ -701,7 +703,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         )
                     )
                 finally:
-                    _runtime._SELECTION_REQUEST.reset(selecting)  # pyright: ignore[reportPrivateUsage]
+                    _runtime._SELECTION.reset(selecting)  # pyright: ignore[reportPrivateUsage]
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
                     # rejected credential) is the server's final answer (mppx Fetch).

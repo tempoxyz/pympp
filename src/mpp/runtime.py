@@ -27,9 +27,11 @@ from mpp.events import CHALLENGE_RECEIVED, CREDENTIAL_CREATED, EventDispatcher
 from mpp.methods import Method as MethodDefinition
 from mpp.x402._client import is_x402_challenge, x402_credential
 
-# The request whose challenges are being selected, set by the transport around selection so a
+# The runtime, offered challenges and request of the selection a transport is running, so a
 # runtime override that does not forward ``request`` still selects for the real request.
-_SELECTION_REQUEST: ContextVar[Any] = ContextVar("mpp_selection_request", default=None)
+_SELECTION: ContextVar[tuple[PaymentRuntime, tuple[Challenge, ...], Any] | None] = ContextVar(
+    "mpp_selection", default=None
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -180,7 +182,7 @@ class PaymentRuntime:
         self, challenges: Sequence[Challenge], *, legacy: bool, request: Any = None
     ) -> list[ChallengeCandidate]:
         if request is None:
-            request = _SELECTION_REQUEST.get()
+            request = _selection_request(self, challenges)
         candidates: list[ChallengeCandidate] = []
         for x402 in (False, True):
             for index, challenge in enumerate(challenges):
@@ -334,6 +336,22 @@ class PaymentRuntime:
                 ) from error
             raise
         return credential
+
+
+def _selection_request(runtime: PaymentRuntime, challenges: Sequence[Challenge]) -> Any:
+    """The request a transport is selecting these challenges for, when it is running.
+
+    Only a selection on the same runtime among challenges that 402 offered gets it, so a
+    request-less selection nested in an order hook (another runtime, or other challenges)
+    is not taken for the outer exchange.
+    """
+    selection = _SELECTION.get()
+    if selection is None or selection[0] is not runtime or not challenges:
+        return None
+    offered = selection[1]
+    if not all(any(challenge is other for other in offered) for challenge in challenges):
+        return None
+    return selection[2]
 
 
 def _handles(method: ClientMethod, challenge: Challenge, request: Any) -> bool:

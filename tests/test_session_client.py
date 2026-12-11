@@ -1851,6 +1851,43 @@ class TestTransportCompatibility:
         assert seen
         assert all(isinstance(request, httpx.Request) for request in seen)
 
+    async def test_nested_selection_does_not_take_the_outer_request(self) -> None:
+        method = SessionMethod(account=ACCOUNT)
+        other_seen: list[Any] = []
+
+        def other_handles(challenge: Challenge, request: Any) -> bool:
+            other_seen.append(request)
+            return True
+
+        other = PaymentRuntime([replace(method.client_method(), can_handle_request=other_handles)])
+        same_runtime_seen: list[Any] = []
+
+        async def order(candidates: Sequence[ChallengeCandidate]) -> Sequence[ChallengeCandidate]:
+            # A request-less selection inside the hook, on another runtime or on challenges
+            # the 402 did not offer, is not taken for the outer HTTP request.
+            other.challenge_candidates([candidates[0].challenge])
+            fresh = replace(candidates[0].challenge, id="fresh")
+            runtime.challenge_candidates([fresh])
+            same_runtime_seen.extend(seen[len(seen) - 1 :])
+            return candidates
+
+        seen: list[Any] = []
+
+        def handles(challenge: Challenge, request: Any) -> bool:
+            seen.append(request)
+            return True
+
+        runtime = PaymentRuntime([replace(method.client_method(), can_handle_request=handles)])
+        transport = PaymentTransport(
+            runtime=runtime,
+            inner=httpx.MockTransport(Server().handler),
+            order_challenges=order,
+        )
+        assert (await get(transport)).status_code == 200
+        assert other_seen == [None]
+        assert same_runtime_seen == [None]
+        assert isinstance(seen[0], httpx.Request)
+
     async def test_selection_receives_the_request(self) -> None:
         method = SessionMethod(account=ACCOUNT)
         client = method.client_method()
