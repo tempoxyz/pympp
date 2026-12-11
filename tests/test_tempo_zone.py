@@ -3323,7 +3323,7 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert calls.count("eth_sendRawTransactionSync") == 2
 
     @pytest.mark.asyncio
-    async def test_an_unredeemable_withdrawal_not_yet_settled_holds_other_terms_back_for_a_grace(
+    async def test_an_unredeemable_withdrawal_not_yet_settled_holds_other_terms_back_until_resolved(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         calls: list[str] = []
@@ -3340,26 +3340,23 @@ class TestClientZoneOneWithdrawalPerIntent:
         # Quoting the changed terms' fee (which the authorize hook may then refuse) finds
         # it without starting its hold.
         assert await method.spending_fee(changed, origin=ORIGIN) == 0
-        assert state.other_terms_since is None
         # It landed on the Zone but its settlement isn't found yet: it may still pay the
-        # merchant, so the changed terms fail closed for a grace.
+        # merchant, so the changed terms must wait for reconciliation.
         for _ in range(2):
             error = await error_of(method.create_credential(changed, origin=ORIGIN))
             assert isinstance(error, ZoneSettlementPendingError)
             assert error.challenge_id == first.id
-        assert state.other_terms_since is not None
         assert state.held_since is None
         assert calls.count("eth_sendRawTransactionSync") == 1
-        # Once it ends, the route isn't blocked for the life of the method: the changed
-        # terms pay on their own.
-        state.other_terms_since -= zone_lib.REDEMPTION_GRACE + 1
+        later = time.time() + zone_lib.REDEMPTION_GRACE + 1
+        monkeypatch.setattr(tempo_client, "time", SimpleNamespace(time=lambda: later))
         error = await error_of(method.create_credential(changed, origin=ORIGIN))
         assert isinstance(error, ZoneSettlementPendingError)
-        assert error.challenge_id == changed.id
-        assert calls.count("eth_sendRawTransactionSync") == 2
+        assert error.challenge_id == first.id
+        assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
-    async def test_a_landed_withdrawal_is_never_paid_twice_once_other_terms_pay_again(
+    async def test_a_landed_withdrawal_is_never_paid_twice_when_terms_change(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         calls: list[str] = []
@@ -3380,10 +3377,7 @@ class TestClientZoneOneWithdrawalPerIntent:
         )
         key = tempo_client._zone_withdrawal_key(first)  # pyright: ignore[reportPrivateUsage]
         _, state = method._zone_withdrawals[key]  # pyright: ignore[reportPrivateUsage]
-        assert state.other_terms_since is not None
-        state.other_terms_since -= zone_lib.REDEMPTION_GRACE + 1
-        # The other-terms hold ending never forgets it: its own terms, retried or newly
-        # issued, keep failing closed with no time limit and withdraw nothing again.
+        # A retry with the original terms still waits for the same withdrawal.
         for challenge in (first, retried, first):
             error = await error_of(method.create_credential(challenge, origin=ORIGIN))
             assert isinstance(error, ZoneSettlementPendingError)
@@ -3526,13 +3520,13 @@ class TestClientZoneOneWithdrawalPerIntent:
         async def unreadable(challenge: Challenge, *_: Any) -> Any:
             raise PaymentOutcomeUnknownError(challenge, tempo_client.TransactionError("unreadable"))
 
-        # The issuing origin's retry can't read its receipt, which starts its hold.
+        # An unreadable receipt leaves the withdrawal unresolved.
         monkeypatch.setattr(method, "_look_up_unredeemable_zone_withdrawal", unreadable)
         assert isinstance(
             await error_of(method.create_credential(retried, origin=ORIGIN)),
             PaymentOutcomeUnknownError,
         )
-        assert state.held_since is not None
+        assert state.held_since is None
         # A caller with other terms then finds it settled: its outcome is known, so the
         # hold no longer forgets it.
         monkeypatch.setattr(method, "_look_up_unredeemable_zone_withdrawal", look_up)
@@ -3677,10 +3671,10 @@ class TestClientZoneOneWithdrawalPerIntent:
         unnamed = replace(changed, request={**changed.request, "recipient": None})
         assert find(unnamed, 3, origin=ORIGIN) is None
         ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
-        # Past its redemption window with its hold over, it blocks nothing.
+        # An unresolved withdrawal still blocks after the redemption window.
         self.past_redemption(monkeypatch, first)
         state.held_since = time.time() - zone_lib.REDEMPTION_GRACE - 1
-        assert find(changed, 3, origin=ORIGIN) is None
+        assert find(changed, 3, origin=ORIGIN) is not None
         # Never sent, it moved nothing.
         state.held_since = None
         state.sent = False
@@ -4020,6 +4014,132 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert calls.count("eth_sendRawTransactionSync") == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "case", ["absent", "included", "gap", "redacted", "early", "changed", "fork", "long"]
+    )
+    async def test_only_complete_finalized_history_releases_a_missing_receipt(
+        self, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        original = tempo_client._rpc_call
+        tx_hash = ""
+        valid_before = 0
+
+        async def rpc(url: str, method: str, params: list[Any], **kwargs: Any) -> Any:
+            if url == "https://zone.test":
+                if method == "eth_getBlockByNumber":
+                    if not tx_hash:
+                        return {"number": "0x1", "hash": TAG_A}
+                    if case in ("fork", "long"):
+                        # The expiry block alone does not prove the chain is canonical.
+                        if params[0] == "finalized":
+                            return {"number": "0x22", "hash": TAG_B}
+                        number = int(params[0], 16)
+                        return {
+                            "number": hex(number),
+                            "hash": TAG_B
+                            if number == 34 and case == "long"
+                            else f"0x{number:064x}",
+                            "parentHash": TAG_A if number == 2 else f"0x{number - 1:064x}",
+                            "timestamp": hex(valid_before + number),
+                            "transactions": [],
+                        }
+                    return {
+                        "number": "0x2",
+                        "hash": TAG_B,
+                        "parentHash": TAG_B if case == "gap" else TAG_A,
+                        "timestamp": hex(valid_before - int(case == "early")),
+                        "transactions": [tx_hash] if case == "included" else [],
+                    }
+                if method == "eth_getBlockTransactionCountByHash":
+                    return "0x1" if case in ("included", "redacted") else "0x0"
+            return await original(url, method, params, **kwargs)
+
+        monkeypatch.setattr(tempo_client, "_rpc_call", rpc)
+        method, calls, _, retried = await self.cancelled_after_send(monkeypatch, None)
+        ((_, state),) = method._zone_withdrawals.values()
+        assert state.checked_block == (1, TAG_A)
+        tx_hash = state.tx_hash
+        valid_before = state.valid_before
+        assert tx_hash and valid_before
+        if case == "changed":
+            retried = replace(retried, request={**retried.request, "amount": "2000000"})
+        if case in ("fork", "long"):
+            error = await error_of(method.create_credential(retried, origin=ORIGIN))
+            assert isinstance(error, PaymentOutcomeUnknownError)
+            assert calls.count("eth_sendRawTransactionSync") == 1
+            assert state.checked_block == (1, TAG_A)
+            assert state.exclusion_scan is not None
+        if case in ("absent", "changed", "long"):
+            credential = await method.create_credential(retried, origin=ORIGIN)
+            assert credential.challenge.id == retried.id
+            assert calls.count("eth_sendRawTransactionSync") == 2
+        else:
+            error = await error_of(method.create_credential(retried, origin=ORIGIN))
+            assert isinstance(error, PaymentOutcomeUnknownError)
+            assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["canonical", "fork", "unsupported", "missing"])
+    async def test_delayed_retry_checks_expiry_against_finalized_history(
+        self, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        original = tempo_client._rpc_call
+        expiry = 0
+        heights: list[int] = []
+        intermediate = "0x" + "cc" * 32
+
+        async def rpc(url: str, method: str, params: list[Any], **kwargs: Any) -> Any:
+            if url == "https://zone.test":
+                if method == "eth_getBlockByNumber":
+                    if params[0] == "finalized":
+                        return (
+                            {"number": hex(9000), "hash": TAG_B}
+                            if expiry
+                            else {"number": "0x1", "hash": TAG_A}
+                        )
+                    height = int(params[0], 16)
+                    heights.append(height)
+                    return {
+                        "number": hex(height),
+                        "hash": f"0x{height:064x}",
+                        "parentHash": TAG_A if height == 2 else f"0x{height - 1:064x}",
+                        "transactions": [],
+                        "timestamp": hex(expiry),
+                    }
+                if method == "eth_getBlockTransactionCountByHash":
+                    return "0x0"
+                if method == "eth_getCode":
+                    return "0x" if case == "unsupported" else tempo_client._HISTORY_CODE
+                if method == "eth_getStorageAt":
+                    if params[1] == hex(9000 - 8191):
+                        assert params[2] == {"blockHash": TAG_B, "requireCanonical": True}
+                        return intermediate
+                    assert params[1:] == [
+                        "0x2",
+                        {"blockHash": intermediate, "requireCanonical": True},
+                    ]
+                    if case == "missing":
+                        raise ValueError("no state")
+                    return TAG_A if case == "fork" else f"0x{2:064x}"
+            return await original(url, method, params, **kwargs)
+
+        monkeypatch.setattr(tempo_client, "_rpc_call", rpc)
+        method, calls, _, retried = await self.cancelled_after_send(monkeypatch, None)
+        ((_, state),) = method._zone_withdrawals.values()
+        assert state.valid_before
+        expiry = state.valid_before
+        if case == "canonical":
+            credential = await method.create_credential(retried, origin=ORIGIN)
+            assert credential.challenge.id == retried.id
+            assert heights == [2]
+            assert calls.count("eth_sendRawTransactionSync") == 2
+        else:
+            error = await error_of(method.create_credential(retried, origin=ORIGIN))
+            assert isinstance(error, PaymentOutcomeUnknownError)
+            assert calls.count("eth_sendRawTransactionSync") == 1
+            assert len(heights) == 32
+
+    @pytest.mark.asyncio
     async def test_no_receipt_past_its_valid_before_fails_closed(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4030,44 +4150,29 @@ class TestClientZoneOneWithdrawalPerIntent:
         monkeypatch.setattr(tempo_client, "time", SimpleNamespace(time=lambda: now))
         error = await error_of(method.create_credential(retried, origin=ORIGIN))
         assert isinstance(error, PaymentOutcomeUnknownError)
-        # Inside its hold, a retry still fails closed.
+        # A retry still fails closed even after the transaction expires.
         error = await error_of(method.create_credential(retried, origin=ORIGIN))
         assert isinstance(error, PaymentOutcomeUnknownError)
         assert calls.count("eth_sendRawTransactionSync") == 1
         ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
-        assert state.held_since == now
+        assert state.held_since is None
 
     @pytest.mark.asyncio
-    async def test_a_withdrawal_that_never_lands_stops_blocking_after_the_hold(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("resumed", [False, True])
+    async def test_unknown_send_keeps_blocking_after_the_grace(
+        self, monkeypatch: pytest.MonkeyPatch, resumed: bool
     ) -> None:
         method, calls, _, retried = await self.cancelled_after_send(monkeypatch, None)
+        ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
+        if resumed:
+            state.resumed_by.add(retried.id)
         error = await error_of(method.create_credential(retried, origin=ORIGIN))
         assert isinstance(error, PaymentOutcomeUnknownError)
-        ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
-        assert state.held_since is not None
-        # Its receipt never appears; once the hold ends, the terms pay again.
-        state.held_since -= zone_lib.REDEMPTION_GRACE + 1
-        credential = await method.create_credential(retried, origin=ORIGIN)
-        assert credential.challenge.id == retried.id
-        assert calls.count("eth_sendRawTransactionSync") == 2
-        kept = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
-        assert all(entry is not state for _, entry in kept)
-
-    @pytest.mark.asyncio
-    async def test_a_resumed_withdrawal_whose_hold_ended_is_forgotten_once(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        method, calls, _, retried = await self.cancelled_after_send(monkeypatch, None)
-        ((_, state),) = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
-        # `retried` resumed it before, and its hold has ended.
-        state.resumed_by.add(retried.id)
-        state.held_since = time.time() - zone_lib.REDEMPTION_GRACE - 1
-        credential = await method.create_credential(retried, origin=ORIGIN)
-        assert credential.challenge.id == retried.id
-        assert calls.count("eth_sendRawTransactionSync") == 2
-        kept = method._zone_withdrawals.values()  # pyright: ignore[reportPrivateUsage]
-        assert all(entry is not state for _, entry in kept)
+        later = time.time() + zone_lib.REDEMPTION_GRACE + 1
+        monkeypatch.setattr(tempo_client, "time", SimpleNamespace(time=lambda: later))
+        error = await error_of(method.create_credential(retried, origin=ORIGIN))
+        assert isinstance(error, PaymentOutcomeUnknownError)
+        assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("receipt", ["settled", "reverted", "pending"])
@@ -5019,6 +5124,47 @@ class TestClientZoneRedactedOutbox:
         assert isinstance(error.__cause__, zone_lib.SenderTagUnderivableError)
         again = await error_of(method.create_credential(issued))
         assert isinstance(again, PaymentOutcomeUnknownError)
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("missed", [False, True])
+    async def test_retry_resumes_after_empty_pages_without_resending(self, missed: bool) -> None:
+        calls: list[str] = []
+        starts: list[int] = []
+        latest = 10_000
+
+        def tempo_l1(method: str, params: list[Any]) -> Any:
+            if method == "eth_chainId":
+                return hex(MODERATO)
+            if method == "eth_blockNumber":
+                return hex(latest)
+            if method == "eth_getLogs":
+                starts.append(int(params[0]["fromBlock"], 16))
+                if len(starts) == 3:
+                    raise TimeoutError
+                if len(starts) == 4 and not missed or len(starts) > 4 and starts[-1] == starts[0]:
+                    return [processed_log(sender_tag=params[0]["topics"][2])]
+                return []
+            raise AssertionError(method)
+
+        zone = replace(redacting_zone(calls), settlement_timeout=0)
+        method = payer_method(zone, rpc_client(tempo_l1))
+        issued = await zone_challenge([3])
+        for height in (10_000, 30_000):
+            latest = height
+            assert isinstance(
+                await error_of(method.create_credential(issued)), ZoneSettlementPendingError
+            )
+        if missed:
+            # The provider returned an incomplete history on the first sweep.
+            assert isinstance(
+                await error_of(method.create_credential(issued)), ZoneSettlementPendingError
+            )
+        credential = await method.create_credential(issued)
+        assert starts[3] == starts[2] - 64
+        if missed:
+            assert starts[-1] == starts[0]
+        assert credential.payload["senderTag"] == zone_lib.sender_tag(PAYER.address, REDACTED_TX, 5)
         assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio

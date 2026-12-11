@@ -370,6 +370,12 @@ class _ZoneSend:
 
     sent: bool = False
     raw_tx: str | None = None
+    # Last finalized Zone block checked, initially sampled before submission.
+    checked_block: tuple[int, str] | None = None
+    # Pinned finalized target and last scanned block. Until the target hash
+    # matches, numbered blocks may be on a stale fork, not finalized history.
+    exclusion_scan: tuple[tuple[int, str], tuple[int, str]] | None = None
+    valid_before: int | None = None
     tx_hash: str | None = None
     # Address the withdrawal is sent from, so its receipt can be read again later.
     sender: str | None = None
@@ -377,6 +383,8 @@ class _ZoneSend:
     on_submission: Callable[[str], None] | None = None
     # First Tempo block its settlement search covered, so later searches start there.
     search_from: int | None = None
+    # Empty pages only exclude events for the exact tags queried.
+    search_progress: tuple[tuple[str, ...], int] | None = None
     # The Challenge the withdrawal pays, so a retry under a newly issued Challenge for
     # the same payment can resume it instead of withdrawing again.
     challenge: Challenge | None = None
@@ -424,19 +432,8 @@ class _ZoneSend:
     # IDs of the newly issued Challenges that resumed this withdrawal. A later attempt
     # for one of them is the same request, even while it waits on the withdrawal itself.
     resumed_by: set[str] = field(default_factory=lambda: set[str]())
-    # When (``time.time()``) a withdrawal whose Challenge can no longer be redeemed was
-    # first found with its outcome unknown, or settled late, or ``None``. It keeps
-    # blocking its terms for :data:`_zones.REDEMPTION_GRACE` after that, then is
-    # forgotten so the terms pay again: a withdrawal that never lands must not block them
-    # for the life of the method (mpp-rs).
+    # Only confirmed late settlements age out. An unreadable receipt proves nothing.
     held_since: float | None = None
-    # When (``time.time()``) a Challenge with other terms first found this withdrawal
-    # unresolved after its own Challenge could no longer be redeemed, or ``None``. It
-    # holds other terms back for :data:`_zones.REDEMPTION_GRACE` after that, so a route
-    # whose price changes per request isn't blocked for the life of the method. Only the
-    # other-terms lookup reads it: the withdrawal is kept, and its own terms keep failing
-    # closed until its outcome is known.
-    other_terms_since: float | None = None
 
 
 @dataclass
@@ -1591,16 +1588,14 @@ class TempoMethod:
         if expected_chain_id is None:
             expected_chain_id = self.chain_id
         try:
-            zone_id = await self._zone_payment(
-                challenge, expected_chain_id, origin, start_hold=False
-            )
+            zone_id = await self._zone_payment(challenge, expected_chain_id, origin)
             if zone_id is None:
                 return 0
             # Paying it resumes a withdrawal already sent, whose fee is already paid: it
             # spends nothing new, so a fee risen since (or a failed quote) never blocks it.
             # One past its Challenge's redemption that bounced or reverted is paid afresh,
             # and the spending options check that withdrawal's fee before it is sent.
-            found = self._find_zone_withdrawal(challenge, zone_id, origin=origin, start_hold=False)
+            found = self._find_zone_withdrawal(challenge, zone_id, origin=origin)
             if found is not None:
                 return 0
         except ZoneSettlementPendingError:
@@ -1629,8 +1624,6 @@ class TempoMethod:
         challenge: Challenge,
         chain_id: int | None,
         origin: str | None = None,
-        *,
-        start_hold: bool = True,
     ) -> int | None:
         """Return the Zone ID to pay a challenge from, or ``None`` to pay on Tempo.
 
@@ -1682,7 +1675,7 @@ class TempoMethod:
         # A withdrawal can't be undone, so start one only when it can settle before
         # the challenge expires; an expired challenge would invite another payment.
         if self._find_zone_withdrawal(
-            challenge, zone_id, origin=origin, start_hold=start_hold
+            challenge, zone_id, origin=origin
         ) is None and not _zone_settles_before_expiry(challenge.expires, zone.settlement_timeout):
             return None
         return zone_id
@@ -1695,7 +1688,6 @@ class TempoMethod:
         origin: str | None = None,
         other_terms: bool = True,
         any_origin: bool = False,
-        start_hold: bool = True,
     ) -> str | None:
         """Return the key of the withdrawal that pays a challenge, if one was started.
 
@@ -1712,15 +1704,13 @@ class TempoMethod:
         anything is withdrawn again: expiry alone doesn't prove it paid nothing. One whose
         settlement a caller of another origin found is returned only to the origin that
         issued its Challenge, which learns its sender tag, and skipped for any other.
-        Either is held for :data:`_zones.REDEMPTION_GRACE` after it was first found so,
-        then dropped, so a withdrawal that never lands stops blocking its terms (mpp-rs).
+        Only a confirmed late settlement ages out after the redemption grace.
         One a caller with other terms found settled (``settled_found``) is kept for
         that origin with no time limit.
         Failing those, and unless ``other_terms`` is false, a sent withdrawal for other
         terms to the same recipient and route holds this Challenge back
         (:meth:`_other_terms_zone_withdrawal`). With ``any_origin``, a settlement kept for its
-        issuing origin is returned whatever ``origin`` is. Without ``start_hold``, as for a
-        fee quote, finding one for other terms doesn't start its hold.
+        issuing origin is returned whatever ``origin`` is.
 
         Raises:
             ZoneSettlementPendingError: If a withdrawal for these terms returned its
@@ -1776,8 +1766,7 @@ class TempoMethod:
             earlier = state.challenge
             assert earlier is not None
             if _zone_past_redemption(earlier.expires):
-                # Held for the grace with its outcome still unresolved: forgotten, so these
-                # terms pay again. One known settled waits for its issuing origin.
+                # Only a confirmed late settlement can age out.
                 if _zone_hold_over(state) and not state.settled_found:
                     del self._zone_withdrawals[earlier_key]
                     continue
@@ -1810,9 +1799,7 @@ class TempoMethod:
                 return earlier_key
         if not other_terms:
             return None
-        return self._other_terms_zone_withdrawal(
-            challenge, zone_id, terms, origin, start_hold=start_hold
-        )
+        return self._other_terms_zone_withdrawal(challenge, zone_id, terms, origin)
 
     def _other_terms_zone_withdrawal(
         self,
@@ -1820,8 +1807,6 @@ class TempoMethod:
         zone_id: int,
         terms: str | None,
         origin: str | None,
-        *,
-        start_hold: bool = True,
     ) -> str | None:
         """Return the key of a sent withdrawal for other terms to the same recipient and
         route whose Challenge can no longer be redeemed and whose outcome is unknown, if
@@ -1841,12 +1826,7 @@ class TempoMethod:
         reports its settlement, or pays afresh once it bounced; a caller that can't resume
         it is only told its outcome, which stays for the issuing origin. One found settled
         so (``settled_found``) is returned to a caller of that origin with no time limit,
-        and skipped for any other. Once its Challenge can no
-        longer be redeemed, it holds other terms back for :data:`_zones.REDEMPTION_GRACE`
-        from the first time other terms find it (``other_terms_since``), its own timer:
-        the withdrawal is kept, so its own terms keep failing closed until its outcome is
-        known, and one whose receipt can't be read is still held only for its bounded
-        hold.
+        and skipped for any other. A missing receipt remains unresolved regardless of age.
 
         Raises:
             ZoneSettlementPendingError: If such a withdrawal's Challenge can still be
@@ -1905,17 +1885,6 @@ class TempoMethod:
             if state.wanted():
                 continue
             if _zone_past_redemption(earlier.expires):
-                if _zone_hold_over(state):
-                    continue
-                # Bounded by its own timer, which its own terms never read, so they keep
-                # failing closed while other terms pay again once it ends.
-                now = time.time()
-                if state.other_terms_since is None:
-                    # A fee quote only looks: the hold starts when a payment finds it.
-                    if start_hold:
-                        state.other_terms_since = now
-                elif now >= state.other_terms_since + _zones.REDEMPTION_GRACE:
-                    continue
                 return earlier_key
             raise ZoneSettlementPendingError(
                 challenge_id=earlier.id,
@@ -2085,10 +2054,8 @@ class TempoMethod:
         Found by a caller of the issuing origin, it is forgotten; found by one of another
         origin, it is kept until the issuing origin returns and learns its sender tag.
         Otherwise (its receipt is missing or can't be read, or its settlement can't be
-        read) its outcome stays unknown and every retry fails closed. A missing or
-        unreadable receipt holds it for :data:`_zones.REDEMPTION_GRACE` from the first
-        such lookup, as a late settlement found by another origin does; after that it is
-        forgotten and the terms pay again (mpp-rs).
+        read) its outcome stays unknown and every retry fails closed. Only a confirmed late
+        settlement found by another origin is dropped after the redemption grace.
 
         ``trusted`` is whether the caller's origin may resume the withdrawal (the server
         that issued its Challenge). Any other caller learns no sender tag: an outcome that
@@ -2156,11 +2123,8 @@ class TempoMethod:
             return await self._create_zone_credential(
                 challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
             )
-        except (ZoneSettlementPendingError, PaymentOutcomeUnknownError) as error:
-            # A receipt that can't be read proves nothing either way, so the terms stay
-            # blocked only for a bounded hold, not for the life of the method.
-            if isinstance(error, PaymentOutcomeUnknownError) and not bystander:
-                _hold_zone_withdrawal(state)
+        except (ZoneSettlementPendingError, PaymentOutcomeUnknownError):
+            # A receipt that can't be read doesn't establish that a retry is safe.
             if trusted:
                 raise
             raise ZoneSettlementPendingError(
@@ -2192,8 +2156,6 @@ class TempoMethod:
             if wanted():
                 state.settled_found = True
                 state.sender_tag = sender_tag
-                # Its outcome is known now, so a hold an unreadable receipt started earlier
-                # no longer forgets it.
                 state.held_since = None
             raise report(None)
         # Its report reaches no caller of the issuing origin now (every one was cancelled,
@@ -2286,6 +2248,10 @@ class TempoMethod:
                     _rpc_call(zone.rpc_url, "eth_getTransactionReceipt", [tx_hash], **rpc),
                     _ZONE_LATE_TAG_LOOKUP,
                 )
+                if receipt is None and await asyncio.wait_for(
+                    _zone_excluded(zone, state, tx_hash, rpc), _ZONE_LATE_TAG_LOOKUP
+                ):
+                    return None
             except Exception as error:
                 cause = error
         if sender is None or not is_dict(receipt):
@@ -2507,6 +2473,20 @@ class TempoMethod:
             if state.search_from is None:
                 state.search_from = block
 
+        tags = tuple(sender_tags)
+        start = state.search_from
+        if state.search_progress is not None and state.search_progress[0] == tags:
+            start = state.search_progress[1]
+
+        def searched_through(next_block: int | None) -> None:
+            prior = state.search_progress
+            if next_block is None:
+                if prior is not None and prior[0] == tags:
+                    state.search_progress = None
+                return
+            if prior is None or prior[0] != tags or prior[1] < next_block:
+                state.search_progress = (tags, next_block)
+
         # Wait until the Challenge expires at most. After that, look once: only a
         # settlement from before the expiry can still be redeemed.
         expired = _zone_challenge_expired(challenge.expires)
@@ -2520,7 +2500,8 @@ class TempoMethod:
                 if expired
                 else _zone_settlement_timeout(challenge.expires, zone.settlement_timeout),
                 first_scan_limit=None if expired else _zone_time_left(challenge.expires),
-                from_block=state.search_from,
+                from_block=start,
+                on_search_progress=searched_through,
                 on_search_start=searched_from,
                 **self._rpc,
             )
@@ -2659,7 +2640,23 @@ class TempoMethod:
             )
             + _ZONE_GAS_MARGIN
         )
-        gas_price = int(await _rpc_call(rpc_url, "eth_gasPrice", [], **rpc), 16)
+
+        # Read alongside the gas quote. A Zone without finalized block access can
+        # still pay and reconcile by receipt, but cannot prove non-inclusion.
+        async def anchor() -> tuple[int, str] | None:
+            try:
+                block = await asyncio.wait_for(
+                    _rpc_call(rpc_url, "eth_getBlockByNumber", ["finalized", False], **rpc),
+                    _ZONE_LATE_TAG_LOOKUP,
+                )
+                return _zone_block_identity(block)
+            except Exception:
+                return None
+
+        state.checked_block, gas_quote = await asyncio.gather(
+            anchor(), _rpc_call(rpc_url, "eth_gasPrice", [], **rpc)
+        )
+        gas_price = int(gas_quote, 16)
         policy = _get_payer_policy(chain_id, self.payer_fee_policy)
         if gas_price < 0 or gas_price > policy.max_fee_per_gas:
             raise TransactionError("RPC gas-price quote exceeds payer fee policy")
@@ -2701,6 +2698,7 @@ class TempoMethod:
         # it now would pay with no one left to receive the credential.
         if not state.wanted():
             raise asyncio.CancelledError("Zone withdrawal cancelled before submission")
+        state.valid_before = valid_before
         state.sent = True
         state.raw_tx = raw_tx
         state.tx_hash = tx_hash
@@ -2915,7 +2913,11 @@ def _zone_hold_over(state: _ZoneSend) -> bool:
     """Whether a withdrawal's hold past its redemption window has ended, so it no longer
     blocks its terms."""
     held_since = state.held_since
-    return held_since is not None and time.time() >= held_since + _zones.REDEMPTION_GRACE
+    return (
+        state.settled_late
+        and held_since is not None
+        and time.time() >= held_since + _zones.REDEMPTION_GRACE
+    )
 
 
 def _zone_past_redemption(expires: str | None) -> bool:
@@ -2946,6 +2948,123 @@ def _zone_sender_tags(
             return tags
     derived = state.derived_sender_tags
     return derived[1] if derived is not None else None
+
+
+def _zone_block_identity(block: object) -> tuple[int, str] | None:
+    if not is_dict(block):
+        return None
+    number = block.get("number")
+    block_hash = _zone_block_hash(block.get("hash"))
+    if not block_hash or not isinstance(number, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", number):
+        return None
+    return int(number, 16), block_hash
+
+
+# EIP-2935 stores the preceding 8191 block hashes in a ring. Only use the
+# standard contract, pinned to a finalized hash (never a numbered RPC view).
+_HISTORY_ADDRESS = "0x0000F90827F1C53a10cb7A02335B175320002935"
+_HISTORY_CODE = (
+    "0x3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f"
+    "35600143038111604257611fff81430311604257611fff9006545f5260205ff35b"
+    "5f5ffd5b5f35611fff60014303065500"
+)
+
+
+async def _zone_finalized_ancestor(
+    zone: Zone, head: tuple[int, str], target: tuple[int, str], rpc: dict[str, Any]
+) -> bool:
+    """Check a distant expiry block against finalized history in bounded jumps."""
+    height, block_hash = head
+    for _ in range(32):
+        if height <= target[0]:
+            return False
+        reference = {"blockHash": block_hash, "requireCanonical": True}
+        code = await _rpc_call(zone.rpc_url, "eth_getCode", [_HISTORY_ADDRESS, reference], **rpc)
+        if code != _HISTORY_CODE:
+            return False
+        height = max(target[0], height - 8191)
+        ancestor = _zone_block_hash(
+            await _rpc_call(
+                zone.rpc_url,
+                "eth_getStorageAt",
+                [_HISTORY_ADDRESS, hex(height % 8191), reference],
+                **rpc,
+            )
+        )
+        if not ancestor or int(ancestor, 16) == 0:
+            return False
+        if height == target[0]:
+            return ancestor == target[1]
+        block_hash = ancestor
+    return False
+
+
+async def _zone_excluded(zone: Zone, state: _ZoneSend, tx_hash: str, rpc: dict[str, Any]) -> bool:
+    """Require a continuous finalized history from before send through expiry.
+
+    Limit work per retry and retain progress. A gap, missing data or a transaction
+    present without its receipt leaves the payment unresolved.
+    """
+    anchor = state.checked_block
+    if anchor is None or state.valid_before is None:
+        return False
+    progress = state.exclusion_scan
+    if progress is None:
+        head = _zone_block_identity(
+            await _rpc_call(zone.rpc_url, "eth_getBlockByNumber", ["finalized", False], **rpc)
+        )
+        if head is None or head[0] <= anchor[0]:
+            return False
+        height, parent = anchor
+    else:
+        head, (height, parent) = progress
+    try_history = head[0] - height > 32
+    for number in range(height + 1, min(height + 32, head[0]) + 1):
+        block = await _rpc_call(zone.rpc_url, "eth_getBlockByNumber", [hex(number), False], **rpc)
+        identity = _zone_block_identity(block)
+        if not is_dict(block) or identity is None or identity[0] != number:
+            return False
+        if _zone_block_hash(block.get("parentHash")) != parent or (
+            number == head[0] and identity != head
+        ):
+            if state.exclusion_scan == progress:
+                state.exclusion_scan = None
+            return False
+        transactions = block.get("transactions")
+        timestamp = block.get("timestamp")
+        if (
+            not is_list(transactions)
+            or not isinstance(timestamp, str)
+            or not re.fullmatch(r"0x[0-9a-fA-F]+", timestamp)
+        ):
+            return False
+        if any(_zone_block_hash(value) in (None, tx_hash.lower()) for value in transactions):
+            return False
+        count = await _rpc_call(
+            zone.rpc_url, "eth_getBlockTransactionCountByHash", [identity[1]], **rpc
+        )
+        if not isinstance(count, str) or count.lower() != hex(len(transactions)):
+            return False
+        expired = int(timestamp, 16) >= state.valid_before
+        confirmed = identity == head
+        if expired and try_history:
+            try_history = False
+            try:
+                confirmed = await asyncio.wait_for(
+                    _zone_finalized_ancestor(zone, head, identity, rpc), _ZONE_LATE_TAG_LOOKUP / 2
+                )
+            except Exception:
+                # No historical state or unsupported RPC: keep the linked scan.
+                confirmed = False
+        if state.checked_block != anchor or state.exclusion_scan != progress:
+            return False
+        if confirmed:
+            state.exclusion_scan = None
+            state.checked_block = identity
+            return expired
+        parent = identity[1]
+        state.exclusion_scan = progress = (head, identity)
+    return False
 
 
 def _zone_block_hash(value: object) -> str | None:
