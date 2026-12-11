@@ -833,7 +833,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     if refusal is not None and not allowed:
                         # After a paid retry, this 402 is the server's final answer.
                         if retry > 0:
-                            return _discarded_body(response) if fee_refused else response
+                            refused_on_payment = fee_refused or rejoined
+                            return _discarded_body(response) if refused_on_payment else response
                         await self._events.emit(
                             PAYMENT_FAILED,
                             _client_payment_failed_payload(

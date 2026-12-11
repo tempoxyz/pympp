@@ -541,6 +541,28 @@ async def test_transport_raises_a_joined_refusal_again_with_no_limit() -> None:
     assert [call.args[0].id for call in paid.await_args_list] == ["zone", "zone"]
 
 
+async def test_transport_returns_a_readable_402_when_a_joined_offer_is_refused_again() -> None:
+    # Paid again after a joined refusal, the offer's fresh quote is over: after a paid retry,
+    # the 402 is the server's answer, readable once its offer is refused.
+    method, paid, _ = fee_client({"zone": [0, 5]})
+    refusals = [joined_refusal(challenge(id="zone"))]
+
+    async def create(challenge: Challenge) -> None:
+        if challenge.id == "zone" and refusals:
+            raise refusals.pop()
+
+    paid.side_effect = create
+    streamed = offer(challenge(id="zone"))
+    streamed = httpx.Response(402, headers=streamed.headers, stream=Stream())
+    server = Server(offer(challenge(id="first")), streamed)
+    limit = [AssetLimit(network="tempo", asset="USD", amount=1001)]
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=limit)
+    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert response.status_code == 402
+    assert await response.aread() == b""
+    assert [call.args[0].id for call in paid.await_args_list] == ["first", "zone"]
+
+
 async def test_transport_pays_each_method_offer_again_after_a_joined_refusal() -> None:
     # Two methods offered under one Challenge ID: each one's joined refusal is paid again once.
     tempo, tempo_paid, _ = fee_client({})
