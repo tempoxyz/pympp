@@ -43,7 +43,6 @@ from mpp._parsing import (
     split_payment_challenges,
 )
 from mpp._pending_settlement import resume as resume_pending_settlement
-from mpp._spend_fee import limit_fee
 from mpp._typing import is_dict
 from mpp.client import spend
 from mpp.client._identity import IdentityClient
@@ -517,16 +516,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             max_payment: Most a single payment may cost, per network and asset
                 (:class:`~mpp.client.spend.AssetLimit`), checked for any payment method
                 before a credential is created (mppx ``maxPayment``). A payment in an asset no
-                limit names is refused, and so are intents other than ``charge``. A fee the
-                method pays on top of the amount (such as a Zone withdrawal fee) counts too,
-                and an offer it takes over the limit is skipped for the next one.
+                limit names is refused, and so are intents other than ``charge``.
             authorize: Approves each payment after ``max_payment`` and before its credential
                 is created, given a :class:`~mpp.client.spend.Plan` and
                 :class:`~mpp.client.spend.Context`; raise to refuse it (mppx ``authorize``).
-                When the fee the method pays turns out larger than the one approved (a Zone
-                withdrawal fee that rose before it is sent), it is called again for the same
-                Challenge with the larger total, which replaces the first: the payment spends
-                only that one.
                 Neither option reads a challenge's description.
         """
         if (methods is None) == (runtime is None):
@@ -629,18 +622,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         response, carried = await self._send(request, replayable=replayable)
         # The last credential sent, until the method settles its outcome (mppx Fetch).
         sent: _SentCredential | None = None
-        # Offers of this 402 refused when paid, because the fee their method quoted then took
-        # them over max_payment: the 402 is answered again with the next offer.
-        fee_refused: list[tuple[ClientMethod, Challenge, PaymentLimitExceededError]] = []
-        # Offers paid again after a refusal under another request's max_payment, which this
-        # request joined: each method's offer of a Challenge is paid again once.
-        rejoined: set[tuple[int, str]] = set()
-        # Marks the refusals this request's own fee check raises.
-        fee_owner = object()
 
         try:
-            retry = 0
-            while retry < self._max_payment_retries:
+            for retry in range(self._max_payment_retries):
                 if response.status_code != 402:
                     return response
                 # EIP-3009 authorizations remain spendable even after a 402 response.
@@ -700,7 +684,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     )
                     return response
 
-                candidates: list[ChallengeCandidate] = await self._runtime.order_challenges(
+                candidates = await self._runtime.order_challenges(
                     challenges, self._order_challenges
                 )
                 if not candidates:
@@ -755,26 +739,12 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         ),
                     )
                     raise error
-                # The fee the selected offer's method quoted while it was selected.
-                quoted: tuple[Challenge, int] | None = None
                 if self._max_payment is not None or self._authorize is not None:
                     # Offers max_payment refuses are skipped, as the realm check below does;
                     # it reads the request and expiry, never the description.
                     refusal: PaymentLimitExceededError | None = None
                     allowed: list[ChallengeCandidate] = []
                     for candidate in candidates:
-                        refused = next(
-                            (
-                                error
-                                for method, offered, error in fee_refused
-                                if method is candidate.method
-                                and same_challenge(offered, candidate.challenge)
-                            ),
-                            None,
-                        )
-                        if refused is not None:
-                            refusal = refusal or refused
-                            continue
                         try:
                             spend.limit(
                                 candidate.challenge,
@@ -785,56 +755,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                             refusal = refusal or error
                             continue
                         allowed.append(candidate)
-                    # A request the checks below refuse to pay is never quoted a fee.
-                    payable_request = (
-                        replayable
-                        and not (self._require_https and not _https.is_secure_url(str(request.url)))
-                        and (
-                            self._allowed_origins is None or current_origin in self._allowed_origins
-                        )
-                    )
-                    if self._max_payment is not None and payable_request:
-                        # A fee paid on top of the amount (a Zone withdrawal's) counts too: an
-                        # offer it takes over max_payment is skipped for the next one, which
-                        # is quoted only then.
-                        while allowed:
-                            first = allowed[0]
-                            offer_quote = first.method.spending_fee
-                            if offer_quote is None or (
-                                sent is not None
-                                and first.method is sent.method
-                                and same_challenge(first.challenge, sent.challenge)
-                            ):
-                                # No fee, or the credential already sent is resent.
-                                break
-                            try:
-                                offer_fee = await offer_quote(first.challenge, request)
-                            except Exception:
-                                # Quoted again, and its failure reported, when it is paid.
-                                break
-                            try:
-                                base = spend.limit(
-                                    first.challenge,
-                                    max_payment=self._max_payment,
-                                    authorize=self._authorize,
-                                )
-                                assert base is not None
-                                spend.with_fee(base, offer_fee, max_payment=self._max_payment)
-                            except PaymentLimitExceededError as error:
-                                refusal = refusal or error
-                                del allowed[0]
-                                continue
-                            except Exception:
-                                # Such as a negative fee: quoted again, and its failure
-                                # reported, when it is paid.
-                                break
-                            quoted = (first.challenge, offer_fee)
-                            break
                     if refusal is not None and not allowed:
                         # After a paid retry, this 402 is the server's final answer.
                         if retry > 0:
-                            refused_on_payment = fee_refused or rejoined
-                            return _discarded_body(response) if refused_on_payment else response
+                            return response
                         await self._events.emit(
                             PAYMENT_FAILED,
                             _client_payment_failed_payload(
@@ -849,8 +773,6 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         )
                         raise refusal
                     candidates = allowed
-                challenge: Challenge
-                matched_method: ClientMethod
                 challenge, matched_method = candidates[0].challenge, candidates[0].method
 
                 if self._require_https and not _https.is_secure_url(str(request.url)):
@@ -964,59 +886,16 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 # Set while the authorize hook runs: what it raises propagates as raised, never
                 # as the 402 an expired or invalid challenge returns.
                 authorizing = False
-                # What the spending options count for this payment before any fee.
-                fee_base: spend.Requirement | None = None
                 try:
                     if reused is not None:
                         credential = reused
                     else:
-                        # The fee the spending options counted, which the method may exceed
-                        # only once they allow the larger one.
-                        counted_fee: int | None = None
-                        fee_check: Callable[[int], Awaitable[None]] | None = None
                         if self._max_payment is not None or self._authorize is not None:
                             # Only for a credential about to be created, after the 402's
                             # connection is released so the hook can make requests.
                             needed = spend.payable(
                                 challenge, max_payment=self._max_payment, authorize=self._authorize
                             )
-                            if needed is not None:
-                                # A fee paid on top of the amount (a Zone withdrawal's) is
-                                # spent too, so the options check both (mppx).
-                                quote = matched_method.spending_fee
-                                if quoted is not None and same_challenge(quoted[0], challenge):
-                                    counted_fee = quoted[1]
-                                else:
-                                    counted_fee = (
-                                        0 if quote is None else await quote(challenge, request)
-                                    )
-                                amount_only = fee_base = needed
-                                needed = _check_fee(
-                                    challenge,
-                                    amount_only,
-                                    counted_fee,
-                                    self._max_payment,
-                                    fee_owner,
-                                )
-
-                                async def check_fee(
-                                    fee: int,
-                                    amount_only: spend.Requirement = amount_only,
-                                    challenge: Challenge = challenge,
-                                    owner: object = fee_owner,
-                                ) -> None:
-                                    # The options check the amount plus a larger fee the
-                                    # method pays, such as for a Zone withdrawal made afresh.
-                                    nonlocal authorizing
-                                    larger = _check_fee(
-                                        challenge, amount_only, fee, self._max_payment, owner
-                                    )
-                                    if self._authorize is not None:
-                                        authorizing = True
-                                        await spend.approve(self._authorize, larger, challenge)
-                                        authorizing = False
-
-                                fee_check = check_fee
                             if self._authorize is not None and needed is not None:
                                 authorizing = True
                                 await spend.approve(self._authorize, needed, challenge)
@@ -1063,15 +942,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         try:
                             # A Zone withdrawal still settling is resumed for this same
                             # Challenge rather than paid again under a new one (mppx).
-                            if counted_fee is None or fee_check is None:
-                                credential = await resume_pending_settlement(
-                                    create, self._max_payment_retries
-                                )
-                            else:
-                                with limit_fee(challenge, counted_fee, fee_check):
-                                    credential = await resume_pending_settlement(
-                                        create, self._max_payment_retries
-                                    )
+                            credential = await resume_pending_settlement(
+                                create, self._max_payment_retries
+                            )
                         except BaseException:
                             # A credential that never reaches the server is rejected, so the
                             # method releases its state, even when an event handler fails or
@@ -1100,19 +973,6 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         credential_header = challenge.credential_header
                         credential_value = credential.to_authorization()
                 except Exception as error:
-                    # A refusal a method or the authorize hook raises for its own reasons is
-                    # reported as raised.
-                    if not authorizing and _answer_fee_refusal(
-                        error,
-                        challenge,
-                        matched_method,
-                        owner=fee_owner,
-                        needed=fee_base,
-                        max_payment=self._max_payment,
-                        rejoined=rejoined,
-                        fee_refused=fee_refused,
-                    ):
-                        continue
                     await self._events.emit(
                         PAYMENT_FAILED,
                         _client_payment_failed_payload(
@@ -1132,7 +992,19 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         and not authorizing
                         and isinstance(error, (InvalidChallengeError, PaymentExpiredError))
                     ):
-                        return _discarded_body(response)
+                        if response.is_stream_consumed:
+                            return response
+                        # The matched challenge body was discarded before credential work.
+                        # Return a readable empty response rather than a closed network stream.
+                        headers = httpx.Headers(response.headers)
+                        headers.pop("content-length", None)
+                        headers.pop("content-encoding", None)
+                        return httpx.Response(
+                            response.status_code,
+                            headers=headers,
+                            content=b"",
+                            extensions=response.extensions,
+                        )
                     raise
 
                 headers = httpx.Headers(request.headers)
@@ -1247,8 +1119,6 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     except asyncio.CancelledError as cancelled:
                         # Like a cancelled paid request, surface the credential.
                         raise error from cancelled
-                retry += 1
-                fee_refused.clear()
 
             return response
         except BaseException:
@@ -1283,96 +1153,6 @@ class PaymentTransport(httpx.AsyncBaseTransport):
     async def aclose(self) -> None:
         """Close the inner transport."""
         await self._inner.aclose()
-
-
-class _FeeRefusedError(PaymentLimitExceededError):
-    """``max_payment`` refused the fee a method pays on top of a Challenge's amount, before
-    anything was sent: raised by a transport's own fee check, so it is told from a refusal a
-    method raises for its own reasons."""
-
-    challenge_id: str = ""
-    """ID of the Challenge whose payment was refused."""
-    fee: int = 0
-    """The atomic fee refused on top of the amount."""
-    owner: object = None
-    """Marks the request whose fee check refused it."""
-
-
-def _check_fee(
-    challenge: Challenge,
-    needed: spend.Requirement,
-    fee: int,
-    max_payment: Sequence[AssetLimit] | None,
-    owner: object,
-) -> spend.Requirement:
-    """Count ``fee`` on top of ``needed`` under ``max_payment``, raising
-    :class:`_FeeRefusedError` marked with ``owner`` when it doesn't allow both."""
-    try:
-        return spend.with_fee(needed, fee, max_payment=max_payment)
-    except PaymentLimitExceededError as error:
-        refused = _FeeRefusedError(error.reason, limit=error.limit)
-        refused.challenge_id = challenge.id
-        refused.fee = fee
-        refused.owner = owner
-        raise refused from None
-
-
-def _answer_fee_refusal(
-    error: Exception,
-    challenge: Challenge,
-    method: ClientMethod,
-    *,
-    owner: object,
-    needed: spend.Requirement | None,
-    max_payment: Sequence[AssetLimit] | None,
-    rejoined: set[tuple[int, str]],
-    fee_refused: list[tuple[ClientMethod, Challenge, PaymentLimitExceededError]],
-) -> bool:
-    """Whether the 402 is answered again after ``error``, a transport's fee refusal of
-    ``method``'s payment of ``challenge``: ``owner`` marks this request's own."""
-    if not isinstance(error, _FeeRefusedError) or error.challenge_id != challenge.id:
-        return False
-    offer = (id(method), challenge.id)
-    if (
-        error.owner is not owner
-        and offer not in rejoined
-        and (max_payment is None or needed is None or _allows_fee(needed, error.fee, max_payment))
-    ):
-        # Refused under the max_payment of a request this one joined paying the same
-        # Challenge, while this one's options allow that fee: paid again, once, with the fee
-        # quoted and checked afresh.
-        rejoined.add(offer)
-        return True
-    if max_payment is None:
-        return False
-    # Every offer max_payment allows by amount was kept, so this is the fee the method quoted
-    # when paid: the next offer is tried, as when the fee is quoted while offers are selected.
-    fee_refused.append((method, challenge, error))
-    return True
-
-
-def _allows_fee(
-    needed: spend.Requirement, fee: int, max_payment: Sequence[AssetLimit] | None
-) -> bool:
-    """Whether ``max_payment`` allows ``fee`` on top of ``needed``."""
-    try:
-        spend.with_fee(needed, fee, max_payment=max_payment)
-    except (PaymentLimitExceededError, ValueError):
-        return False
-    return True
-
-
-def _discarded_body(response: httpx.Response) -> httpx.Response:
-    """A 402 whose body was discarded before credential work, as a readable empty response
-    rather than a closed network stream."""
-    if response.is_stream_consumed:
-        return response
-    headers = httpx.Headers(response.headers)
-    headers.pop("content-length", None)
-    headers.pop("content-encoding", None)
-    return httpx.Response(
-        response.status_code, headers=headers, content=b"", extensions=response.extensions
-    )
 
 
 @dataclass(slots=True, kw_only=True)
