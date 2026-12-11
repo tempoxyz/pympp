@@ -811,13 +811,15 @@ class TempoMethod:
                         "which is not in the client's expected recipients"
                     )
 
-    def can_handle_challenge(self, challenge: Challenge) -> bool:
+    def can_handle_challenge(self, challenge: Challenge, *, origin: str | None = None) -> bool:
         """Return whether a challenge passes the client's chain, recipient and amount policy.
 
         Used during challenge selection so an offer this client would reject is
         skipped in favour of one it will pay. A chain pinned only by a custom
         ``rpc_url`` is checked here once its chain ID is cached;
-        ``create_credential`` always re-checks before signing.
+        ``create_credential`` always re-checks before signing. ``origin`` is the
+        origin of the request that received the challenge, when known, as for
+        :meth:`create_credential`.
         """
         try:
             self._check_charge_policy(challenge.request, self._known_expected_chain_id())
@@ -826,7 +828,9 @@ class TempoMethod:
             # offer whose supportedModes exclude this client's mode is skipped.
             if str(challenge.request.get("amount")) != "0":
                 details = challenge.request.get("methodDetails")
-                self._resolve_mode(details, zone_may_pay=self._zone_may_pay(challenge))
+                self._resolve_mode(
+                    details, zone_may_pay=self._zone_may_pay(challenge, origin=origin)
+                )
         except ValueError:
             return False
         return True
@@ -1047,7 +1051,7 @@ class TempoMethod:
             source=f"did:pkh:eip155:{chain_id}:{source_address}",
         )
 
-    def _zone_may_pay(self, challenge: Challenge) -> bool:
+    def _zone_may_pay(self, challenge: Challenge, *, origin: str | None = None) -> bool:
         """Whether this client's Zone may pay the offer, judged without network calls.
 
         Mirrors the checks in ``_zone_payment``, so selection keeps an offer only a
@@ -1096,10 +1100,10 @@ class TempoMethod:
         try:
             # Only a withdrawal for this offer's own terms counts: one for other terms
             # holds a Challenge back, which never makes it payable (mpp-rs).
-            # Selection knows no origin, so one kept settled for its issuing origin counts:
-            # credential creation, with the origin, reports it to that origin's retry.
+            # Looked up for the request's origin, as credential creation does: one kept
+            # settled for its issuing origin counts only for that origin.
             started = (
-                self._find_zone_withdrawal(challenge, zone_id, other_terms=False, any_origin=True)
+                self._find_zone_withdrawal(challenge, zone_id, origin=origin, other_terms=False)
                 is not None
             )
         except ZoneSettlementPendingError:
@@ -1628,7 +1632,6 @@ class TempoMethod:
         *,
         origin: str | None = None,
         other_terms: bool = True,
-        any_origin: bool = False,
     ) -> str | None:
         """Return the key of the withdrawal that pays a challenge, if one was started.
 
@@ -1651,9 +1654,7 @@ class TempoMethod:
         that origin with no time limit.
         Failing those, and unless ``other_terms`` is false, a sent withdrawal for other
         terms to the same recipient and route holds this Challenge back
-        (:meth:`_other_terms_zone_withdrawal`). With ``any_origin``, as for offer
-        selection, which knows no origin, a settlement kept for its issuing origin is
-        returned whatever ``origin`` is.
+        (:meth:`_other_terms_zone_withdrawal`).
 
         Raises:
             ZoneSettlementPendingError: If a withdrawal for these terms returned its
@@ -1687,10 +1688,8 @@ class TempoMethod:
                 # Settled and kept for the issuing origin, which alone learns its sender
                 # tag: any other caller is told it settled, and pays nothing again for this
                 # Challenge, which it resumed.
-                if (
-                    (state.settled_late or state.settled_found)
-                    and not any_origin
-                    and (origin is None or origin != state.origin)
+                if (state.settled_late or state.settled_found) and (
+                    origin is None or origin != state.origin
                 ):
                     earlier = state.challenge
                     assert earlier is not None
@@ -1717,7 +1716,7 @@ class TempoMethod:
                 # Settled, found by a caller of another origin or with other terms: kept for
                 # the issuing origin.
                 if state.settled_late or state.settled_found:
-                    if any_origin or (origin is not None and origin == state.origin):
+                    if origin is not None and origin == state.origin:
                         return earlier_key
                     continue
                 # Sent with its outcome unknown: it may have paid, so it is resolved
@@ -2107,7 +2106,9 @@ class TempoMethod:
             del self._zone_withdrawals[key]
             raise report(sender_tag)
         # Left for the issuing origin, whose retry finds it settled, with its sender tag.
-        if current and bystander:
+        # One issued with no known origin has no caller to learn it, so it is kept only
+        # for the bounded hold below.
+        if current and bystander and state.origin is not None:
             # Recorded only once a caller is told: with every caller gone, the next one
             # looks it up again.
             if wanted():
@@ -3483,16 +3484,20 @@ def _client_method(method: TempoMethod) -> ClientMethod:
             attempt.settle = settle
         return credential.to_authorization()
 
-    def can_handle_challenge(challenge: Challenge) -> bool:
+    def can_handle_request(challenge: Challenge, request: Any) -> bool:
         currency = challenge.request.get("currency")
         if pinned and not (isinstance(currency, str) and currency.lower() in pinned):
             return False
-        return method.can_handle_challenge(challenge)
+        return method.can_handle_challenge(challenge, origin=_request_origin(request))
+
+    def can_handle_challenge(challenge: Challenge) -> bool:
+        return can_handle_request(challenge, None)
 
     return ClientMethod(
         method=definition,
         create_credential=create_credential,
         can_handle_challenge=can_handle_challenge,
+        can_handle_request=can_handle_request,
         transaction_hash=method.transaction_hash,
     )
 

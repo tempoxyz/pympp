@@ -3211,10 +3211,29 @@ class TestClientZoneOneWithdrawalPerIntent:
         # Its own terms, newly issued from no or another origin, pay afresh too.
         assert find(same, 3) is None
         assert find(same, 3, origin=ORIGIN) == key
-        # Selection knows no origin, so a short-lived offer with its terms stays payable
-        # from the Zone: credential creation reports the settlement to the issuing origin.
+        # Selection looks it up for the request's origin too: a short-lived offer with its
+        # terms stays payable from the Zone only for the issuing origin, whose credential
+        # creation reports the settlement.
         short, _ = await issue(server, expires=iso(time.time() + 5))
-        assert method._zone_may_pay(short)  # pyright: ignore[reportPrivateUsage]
+        may_pay = method._zone_may_pay  # pyright: ignore[reportPrivateUsage]
+        assert may_pay(short, origin=ORIGIN)
+        assert not may_pay(short)
+        assert not may_pay(short, origin="https://other.example.com")
+        # Over HTTP, offer selection passes the request's origin on.
+        client = tempo_client._client_method(method)  # pyright: ignore[reportPrivateUsage]
+        assert client.can_handle_request is not None
+        assert client.can_handle_challenge is not None
+        seen: list[str | None] = []
+
+        def spy(challenge: Challenge, *, origin: str | None = None) -> bool:
+            seen.append(origin)
+            return may_pay(challenge, origin=origin)
+
+        monkeypatch.setattr(method, "_zone_may_pay", spy)
+        assert client.can_handle_request(short, httpx.Request("GET", f"{ORIGIN}/paid"))
+        assert client.can_handle_challenge(short)
+        assert seen == [ORIGIN, None]
+        monkeypatch.setattr(method, "_zone_may_pay", may_pay)
         assert key in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
         credential = await method.create_credential(again, origin="https://other.example.com")
         assert credential.challenge.id == again.id
@@ -3290,6 +3309,40 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert isinstance(error, ZoneSettlementPendingError)
         assert error.challenge_id == first.id
         assert error.sender_tag == tag
+        assert key not in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
+    async def test_a_settlement_with_no_known_origin_is_kept_only_for_the_hold(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        settled = False
+        method = self.stalled(calls, lambda: settled)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        changed, _ = await issue(server, amount="2")
+        same, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first)), ZoneSettlementPendingError
+        )
+        self.past_redemption(monkeypatch, first)
+        key = tempo_client._zone_withdrawal_key(first)  # pyright: ignore[reportPrivateUsage]
+        _, state = method._zone_withdrawals[key]  # pyright: ignore[reportPrivateUsage]
+        settled = True
+        # No caller can be its issuing origin, so a settlement found with other terms isn't
+        # kept for one with no time limit.
+        error = await error_of(method.create_credential(changed))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.redeemed_late
+        assert not state.settled_found
+        assert state.settled_late
+        assert state.held_since is not None
+        find = method._find_zone_withdrawal  # pyright: ignore[reportPrivateUsage]
+        assert find(same, 3) is None
+        assert key in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
+        state.held_since -= zone_lib.REDEMPTION_GRACE + 1
+        assert find(same, 3) is None
         assert key not in method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
         assert calls.count("eth_sendRawTransactionSync") == 1
 

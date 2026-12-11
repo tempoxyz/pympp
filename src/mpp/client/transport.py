@@ -685,7 +685,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     return response
 
                 candidates = await self._runtime.order_challenges(
-                    challenges, self._order_challenges
+                    challenges, self._order_challenges, request=request
                 )
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
