@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.2 (2026-12-11)
+
+### Patch Changes
+
+- Fixed a bug where the 402 response connection was not released before quoting a Zone fee, which could deadlock when the fee quote shared the same connection pool. The 402 response body is now buffered and the connection freed prior to any fee quote call. (by @brendanjryan, [#530](https://github.com/tempoxyz/pympp/pull/530))
+
 ## 0.31.1 (2026-12-11)
 
 ### Patch Changes
