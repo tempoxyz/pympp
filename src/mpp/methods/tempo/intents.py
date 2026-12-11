@@ -2650,12 +2650,13 @@ class ChargeIntent:
                 except ValueError as error:
                     raise VerificationError(str(error)) from error
                 max_fee = int.from_bytes(fields[2], "big") * int.from_bytes(fields[3], "big")
-                # Gas prices are attodollars; TIP-20 balances are microdollars.
-                # The fee token must also cover the gas the sponsored preflight adds.
-                padded_fee = int.from_bytes(fields[2], "big") * (
-                    int.from_bytes(fields[3], "big") + _fee_payer.SPONSORED_SIMULATION_GAS_BUFFER
+                # The fee token must cover the gas of the sponsored preflight,
+                # clamped to the sponsor policy exactly as the preflight is.
+                required_balance = _fee_payer.sponsor_fee_budget(
+                    int.from_bytes(fields[3], "big"),
+                    int.from_bytes(fields[2], "big"),
+                    get_policy(int.from_bytes(fields[0], "big")),
                 )
-                required_balance = max(1, (padded_fee + 10**12 - 1) // 10**12)
                 sponsored_fee = max_fee
                 sponsor = self.fee_payer.address
                 prior_transaction: Any = None

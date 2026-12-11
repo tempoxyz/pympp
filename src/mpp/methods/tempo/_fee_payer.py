@@ -393,6 +393,17 @@ def sponsored_simulation_gas(gas_limit: int, max_fee_per_gas: int, policy: Polic
     return max(gas, gas_limit)
 
 
+def sponsor_fee_budget(gas_limit: int, max_fee_per_gas: int, policy: Policy) -> int:
+    """The most a local fee payer can spend on gas for a transaction, in fee token units.
+
+    Sized for the sponsored preflight's gas (``sponsored_simulation_gas``, which
+    also covers the broadcast) times ``max_fee_per_gas``, converted from
+    attodollars to the 6-decimal units of a USD TIP-20 and rounded up. At least 1.
+    """
+    gas = sponsored_simulation_gas(gas_limit, max_fee_per_gas, policy)
+    return max(1, (gas * max_fee_per_gas + 10**12 - 1) // 10**12)
+
+
 def local_sponsored_simulation_request(
     cosigned: Any, sender: str, fee_payer: TempoAccount, policy: Policy
 ) -> dict[str, Any]:
