@@ -15,8 +15,9 @@ from pydantic import BaseModel, ConfigDict
 from mpp import Challenge, Credential
 from mpp._spend_fee import fee_limit
 from mpp.client.spend import AssetLimit, Context, Plan, Split, check, requirement
-from mpp.client.transport import PaymentTransport
+from mpp.client.transport import PaymentTransport, _FeeRefusedError
 from mpp.errors import PaymentError, PaymentExpiredError, PaymentLimitExceededError
+from mpp.events import PAYMENT_FAILED
 from mpp.methods import Method
 from mpp.runtime import ClientMethod, CredentialParams
 from mpp.x402._client import X402Challenge
@@ -426,6 +427,86 @@ async def test_transport_tries_the_next_offer_when_a_payment_it_joined_is_refuse
     assert isinstance(response, httpx.Response)
     assert response.status_code == 200
     assert [call.args[0].id for call in paid.await_args_list] == ["zone", "zone", "direct"]
+
+
+async def test_transport_pays_again_when_a_payment_it_joined_is_refused_under_a_lower_limit() -> (
+    None
+):
+    # The fee rose over the max_payment of the request that started the signing, but not over
+    # this one's: it pays the same offer again rather than the next one.
+    method, paid, _ = fee_client({})
+    signing: list[asyncio.Task[None]] = []
+    joined = asyncio.Event()
+
+    async def create(challenge: Challenge) -> None:
+        if signing and signing[0].done():
+            return  # Paid afresh, no fee rise.
+        if not signing:
+
+            async def sign() -> None:
+                await joined.wait()
+                await raise_zone_fee(challenge)
+
+            signing.append(asyncio.create_task(sign()))
+        else:
+            joined.set()
+        await signing[0]
+
+    paid.side_effect = create
+    first = PaymentTransport(
+        methods=[method], inner=Server(offer(challenge(id="zone"))), max_payment=LIMIT
+    )
+    second = PaymentTransport(
+        methods=[method],
+        inner=Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200)),
+        max_payment=[AssetLimit(network="tempo", asset="USD", amount=1001)],
+    )
+    refused, response = await asyncio.wait_for(
+        asyncio.gather(
+            first.handle_async_request(httpx.Request("GET", "https://example.com")),
+            second.handle_async_request(httpx.Request("GET", "https://example.com")),
+            return_exceptions=True,
+        ),
+        5,
+    )
+    assert isinstance(refused, PaymentLimitExceededError)
+    assert isinstance(response, httpx.Response)
+    assert response.status_code == 200
+    assert [call.args[0].id for call in paid.await_args_list] == ["zone", "zone", "zone"]
+
+
+async def test_transport_raises_a_fee_refusal_the_authorize_hook_raises() -> None:
+    # A hook's refusal is raised, even one another transport's fee check raised for an offer
+    # with the same Challenge ID.
+    method, paid, _ = fee_client({})
+
+    def authorize(plan: Plan, context: Context) -> None:
+        if context.challenge.id == "zone":
+            refused = _FeeRefusedError("amount")
+            refused.challenge_id = "zone"
+            raise refused
+
+    server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, authorize=authorize
+    )
+    with pytest.raises(PaymentLimitExceededError):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    paid.assert_not_awaited()
+
+
+async def test_transport_reports_a_negative_fee_quoted_while_offers_are_selected() -> None:
+    method, paid, quoted = fee_client({"zone": -1})
+    server = Server(offer(challenge(id="zone"), challenge(id="direct")))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    failed: list[Any] = []
+    transport.on(PAYMENT_FAILED, failed.append)
+    with pytest.raises(ValueError, match="negative fee"):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    paid.assert_not_awaited()
+    # Quoted again when paid, where the failure is reported.
+    assert quoted == ["zone", "zone"]
+    assert len(failed) == 1
 
 
 async def test_transport_reports_a_fee_quote_that_fails() -> None:

@@ -632,6 +632,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         # Offers of this 402 refused when paid, because the fee their method quoted then took
         # them over max_payment: the 402 is answered again with the next offer.
         fee_refused: list[tuple[ClientMethod, Challenge, PaymentLimitExceededError]] = []
+        # Challenges paid again after a refusal under another request's max_payment, which
+        # this request joined: each is paid again once.
+        rejoined: set[str] = set()
 
         try:
             retry = 0
@@ -819,6 +822,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                 refusal = refusal or error
                                 del allowed[0]
                                 continue
+                            except Exception:
+                                # Such as a negative fee: quoted again, and its failure
+                                # reported, when it is paid.
+                                break
                             quoted = (first.challenge, offer_fee)
                             break
                     if refusal is not None and not allowed:
@@ -954,6 +961,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 # Set while the authorize hook runs: what it raises propagates as raised, never
                 # as the 402 an expired or invalid challenge returns.
                 authorizing = False
+                # What the spending options count for this payment before any fee.
+                fee_base: spend.Requirement | None = None
                 try:
                     if reused is not None:
                         credential = reused
@@ -978,7 +987,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                     counted_fee = (
                                         0 if quote is None else await quote(challenge, request)
                                     )
-                                amount_only = needed
+                                amount_only = fee_base = needed
                                 needed = _check_fee(
                                     challenge, amount_only, counted_fee, self._max_payment
                                 )
@@ -1087,13 +1096,23 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         isinstance(error, _FeeRefusedError)
                         and error.challenge_id == challenge.id
                         and self._max_payment is not None
+                        and fee_base is not None
+                        and not authorizing
                     ):
-                        # Every offer max_payment allows by amount was kept, so this is the
-                        # fee the method quoted when paid (counted here, or by a request this
-                        # one joined paying the same Challenge): the next offer is tried, as
-                        # when the fee is quoted while offers are selected. A refusal a method
-                        # raises for its own reasons is reported as raised.
-                        fee_refused.append((matched_method, challenge, error))
+                        # A refusal a method or the authorize hook raises for its own reasons
+                        # is reported as raised.
+                        if challenge.id not in rejoined and _allows_fee(
+                            fee_base, error.fee, self._max_payment
+                        ):
+                            # Refused under the max_payment of a request this one joined
+                            # paying the same Challenge, while this one's allows that fee:
+                            # paid again, once, with the fee quoted and checked afresh.
+                            rejoined.add(challenge.id)
+                        else:
+                            # Every offer max_payment allows by amount was kept, so this is
+                            # the fee the method quoted when paid: the next offer is tried, as
+                            # when the fee is quoted while offers are selected.
+                            fee_refused.append((matched_method, challenge, error))
                         continue
                     await self._events.emit(
                         PAYMENT_FAILED,
@@ -1274,6 +1293,8 @@ class _FeeRefusedError(PaymentLimitExceededError):
 
     challenge_id: str = ""
     """ID of the Challenge whose payment was refused."""
+    fee: int = 0
+    """The atomic fee refused on top of the amount."""
 
 
 def _check_fee(
@@ -1289,7 +1310,19 @@ def _check_fee(
     except PaymentLimitExceededError as error:
         refused = _FeeRefusedError(error.reason, limit=error.limit)
         refused.challenge_id = challenge.id
+        refused.fee = fee
         raise refused from None
+
+
+def _allows_fee(
+    needed: spend.Requirement, fee: int, max_payment: Sequence[AssetLimit] | None
+) -> bool:
+    """Whether ``max_payment`` allows ``fee`` on top of ``needed``."""
+    try:
+        spend.with_fee(needed, fee, max_payment=max_payment)
+    except (PaymentLimitExceededError, ValueError):
+        return False
+    return True
 
 
 def _discarded_body(response: httpx.Response) -> httpx.Response:
