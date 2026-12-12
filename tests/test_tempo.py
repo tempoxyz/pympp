@@ -1117,6 +1117,13 @@ class TestExpiringNonce:
         validation = await sponsored_intent.validate(credential, challenge.request)
         assert validation.details["mode"] == "pull"
 
+        wrong_request = {
+            **challenge.request,
+            "methodDetails": {**challenge.request["methodDetails"], "memo": "0x" + "cd" * 32},
+        }
+        with pytest.raises(VerificationError, match="no matching payment call"):
+            await sponsored_intent.validate(credential, wrong_request)
+
         # With a body digest, a bound attribution memo is still required.
         from dataclasses import replace
 

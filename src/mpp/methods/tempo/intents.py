@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from eth_abi.abi import decode
 from eth_abi.exceptions import DecodingError
-from pydantic import ValidationError
+from pydantic import AliasPath, Field, ValidationError
 
 from mpp import Credential, Receipt
 from mpp._defaults import DEFAULT_CONFIRMATION_TIMEOUT, DEFAULT_PAID_RETRY_TIMEOUT, DEFAULT_TIMEOUT
@@ -834,6 +834,18 @@ def _calls_funding_currency(
     return request.currency
 
 
+class _VerificationRequest(ChargeRequest):
+    """Keep the primary memo for verification without changing the public request schema."""
+
+    primary_memo: str | None = Field(
+        default=None, validation_alias=AliasPath("methodDetails", "memo"), exclude=True
+    )
+
+
+def _primary_memo(request: ChargeRequest) -> str | None:
+    return request.primary_memo if isinstance(request, _VerificationRequest) else None
+
+
 def _match_machine_token_route(
     calls: list[tuple[str, int, str]], request: ChargeRequest
 ) -> _machine_token.Route | None:
@@ -851,6 +863,7 @@ def _match_machine_token_route(
         currency=request.currency,
         amount=amount,
         recipient=request.recipient,
+        memo=_primary_memo(request),
     )
 
 
@@ -920,7 +933,7 @@ def _validate_normalized_calls(
     expected = get_transfers(
         int(request.amount),
         request.recipient,
-        None,
+        _primary_memo(request),
         request.methodDetails.splits,
     )
 
@@ -1198,7 +1211,7 @@ class ChargeIntent:
         request: dict[str, Any],
     ) -> tuple[ChargeRequest, CredentialPayload]:
         """Parse the charge request and credential payload."""
-        req = ChargeRequest.model_validate(request)
+        req = _VerificationRequest.model_validate(request)
 
         # Expiry is conveyed via the challenge-level expires auth-param,
         # not inside the request body.  Fail closed: reject if missing.
@@ -2363,7 +2376,7 @@ class ChargeIntent:
         expected = get_transfers(
             int(request.amount),
             request.recipient,
-            None,
+            _primary_memo(request),
             request.methodDetails.splits,
         )
 
