@@ -843,7 +843,9 @@ class _VerificationRequest(ChargeRequest):
 
 
 def _primary_memo(request: ChargeRequest) -> str | None:
-    return request.primary_memo if isinstance(request, _VerificationRequest) else None
+    if not isinstance(request, _VerificationRequest) or request.primary_memo is None:
+        return None
+    return "0x" + _strip_0x(request.primary_memo).lower()
 
 
 def _match_machine_token_route(

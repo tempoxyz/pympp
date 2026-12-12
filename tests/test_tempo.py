@@ -1092,12 +1092,13 @@ class TestExpiringNonce:
         assert calls[2][2].hex()[-64:] == split_memo.removeprefix("0x")
 
     @pytest.mark.asyncio
-    async def test_server_memo_validate_requires_fee_payer_without_digest(self) -> None:
+    @pytest.mark.parametrize("prefix", ["0x", "0X"])
+    async def test_server_memo_requires_fee_payer_without_digest(self, prefix: str) -> None:
         from mpp import Credential
         from mpp.errors import CredentialReplayedError
         from mpp.methods.tempo.intents import ChargeIntent
 
-        server_memo = "0x" + "ab" * 32
+        server_memo = prefix + "ab" * 32
         method = _tempo_method(
             account=TempoAccount.from_key(TEST_PRIVATE_KEY),
             chain_id=CHAIN_ID,
