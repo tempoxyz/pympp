@@ -235,6 +235,7 @@ async def test_custom_business_scope_cannot_be_overwritten(key):
 
     url = "https://testserver/paid?item=one"
     issued = challenge(await handler("invoice:42")(http_request(url=url)))
+    assert isinstance(issued, Challenge)
     authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
     rejected = await handler("invoice:43")(http_request(authorization, url=url))
     assert isinstance(rejected, PaymentRequired)
@@ -264,12 +265,20 @@ async def test_stable_binding_settles_against_the_issued_memo():
         }
 
     issued = await verify_or_challenge(authorization=None, **options("0x" + "aa" * 32))
+    assert isinstance(issued, Challenge)
     authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
     for current in ("0x" + "bb" * 32, None):
         result = await verify_or_challenge(authorization=authorization, **options(current))
         assert isinstance(result, tuple)
     assert seen == ["0x" + "aa" * 32] * 2
+    # A Credential rejected after matching gets a Challenge for the route's current memo.
+    retry = await verify_or_challenge(
+        authorization=authorization, **options("0x" + "bb" * 32), meta={"order": "other"}
+    )
+    assert isinstance(retry, Challenge)
+    assert retry.request["methodDetails"]["memo"] == "0x" + "bb" * 32
     issued = await verify_or_challenge(authorization=None, **options(None))
+    assert isinstance(issued, Challenge)
     authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
     seen.clear()
     assert isinstance(

@@ -443,10 +443,12 @@ async def _verify_or_challenge(
             InvalidChallengeError(echo.id, "credential request does not match this route"),
             credential,
         )
-    if stable_binding is not None:
-        # The binding may leave the memo out. Settle against the memo this
-        # authenticated Challenge issued, as the compose path does.
-        request = _with_echoed_memo(request, echo_request)
+    # The binding may leave the memo out. Settle against the memo this
+    # authenticated Challenge issued, as the compose path does. New Challenges
+    # keep the route's own request.
+    settle_request = (
+        _with_echoed_memo(request, echo_request) if stable_binding is not None else request
+    )
 
     if _application_meta(echo_opaque) != _application_meta(meta):
         return await fail(
@@ -485,13 +487,13 @@ async def _verify_or_challenge(
     recovered = False
     try:
         if expired is not None:
-            recovered_receipt = await _recover_expired(intent, credential, request)
+            recovered_receipt = await _recover_expired(intent, credential, settle_request)
             if recovered_receipt is None:
                 return await fail(expired, credential)
             receipt, recovered = recovered_receipt, True
         else:
             try:
-                receipt = await _settle(intent, credential, request)
+                receipt = await _settle(intent, credential, settle_request)
             except VerificationError as error:
                 # A duplicate of a Credential whose payment already settled for this request
                 # gets that payment's Receipt once instead, also when its Challenge expired
