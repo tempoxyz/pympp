@@ -837,7 +837,7 @@ def _calls_funding_currency(
 class _VerificationRequest(ChargeRequest):
     """Keep the primary memo for verification without changing the public request schema."""
 
-    primary_memo: str | None = Field(
+    primary_memo: object = Field(
         default=None, validation_alias=AliasPath("methodDetails", "memo"), exclude=True
     )
 
@@ -845,6 +845,9 @@ class _VerificationRequest(ChargeRequest):
 def _primary_memo(request: ChargeRequest) -> str | None:
     if not isinstance(request, _VerificationRequest) or request.primary_memo is None:
         return None
+    # Proofs have no transfer. Only parse the memo when matching a payment.
+    if not isinstance(request.primary_memo, str):
+        raise VerificationError("Invalid primary memo")
     return "0x" + _strip_0x(request.primary_memo).lower()
 
 

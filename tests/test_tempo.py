@@ -1125,6 +1125,10 @@ class TestExpiringNonce:
         with pytest.raises(VerificationError, match="no matching payment call"):
             await sponsored_intent.validate(credential, wrong_request)
 
+        wrong_request["methodDetails"]["memo"] = 123
+        with pytest.raises(VerificationError, match="Invalid primary memo"):
+            await sponsored_intent.validate(credential, wrong_request)
+
         # With a body digest, a bound attribution memo is still required.
         from dataclasses import replace
 
