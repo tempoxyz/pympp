@@ -232,9 +232,9 @@ class ChargeIntent:
                 challenge, err, credential=credential, request=request
             ) from err
 
-        if pi["replayed"] and pi["status"] == "succeeded":
+        if pi["replayed"]:
             raise CredentialReplayedError("Payment has already been processed")
-        if (pi["replayed"] and pi["status"] == "requires_action") or pi["status"] not in {
+        if pi["status"] not in {
             "succeeded",
             "requires_action",
             "requires_payment_method",

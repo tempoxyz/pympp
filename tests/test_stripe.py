@@ -974,8 +974,10 @@ class TestStripeFactory:
 
 
 @pytest.mark.parametrize("backend", ["sdk", "http"])
-@pytest.mark.parametrize("status", ["succeeded", "requires_action", "processing"])
-async def test_cached_stripe_success_never_issues_replacement_challenge(backend, status):
+@pytest.mark.parametrize(
+    "status", ["succeeded", "requires_action", "processing", "requires_payment_method", "canceled"]
+)
+async def test_replayed_payment_intent_is_invalid_challenge_for_any_status(backend, status):
     from mpp.server.verify import verify_or_challenge
     from tests import TEST_SECRET
 
@@ -1007,13 +1009,10 @@ async def test_cached_stripe_success_never_issues_replacement_challenge(backend,
     challenge = await verify_or_challenge(authorization=None, **options)
     assert isinstance(challenge, Challenge)
     credential = Credential(challenge=challenge.to_echo(), payload={"spt": "spt_test_123"})
-    from mpp.errors import PaymentError
-
-    with pytest.raises(PaymentError) as caught:
+    with pytest.raises(CredentialReplayedError) as caught:
         await verify_or_challenge(authorization=credential.to_authorization(), **options)
     assert caught.value.status == 402
-    # A replayed success is an invalid challenge answered with a fresh one, as in mppx.
-    assert (caught.value.retry_challenge is not None) is (status == "succeeded")
+    assert caught.value.retry_challenge is not None
 
 
 @pytest.mark.parametrize("backend", ["sdk", "http"])
@@ -1096,12 +1095,7 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
 @pytest.mark.parametrize("outcome", ["requires_payment_method", "canceled", "429"])
 async def test_definitive_stripe_rejection_remains_retryable(backend, outcome):
     if backend == "sdk":
-        client = FakeAsyncStripeClient(
-            FakePaymentIntent(
-                status=outcome,
-                last_response=FakeLastResponse(headers={"idempotent-replayed": "true"}),
-            )
-        )
+        client = FakeAsyncStripeClient(FakePaymentIntent(status=outcome))
         if outcome == "429":
 
             class RateLimitError(RuntimeError):
@@ -1114,7 +1108,6 @@ async def test_definitive_stripe_rejection_remains_retryable(backend, outcome):
         client.post.return_value = httpx.Response(
             429 if outcome == "429" else 200,
             json={"id": "pi_declined", "status": outcome},
-            headers={"idempotent-replayed": "true"},
         )
         intent = ChargeIntent(secret_key="sk_test", http_client=client)
     with pytest.raises(VerificationFailedError):
