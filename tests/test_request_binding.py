@@ -242,3 +242,37 @@ async def test_custom_business_scope_cannot_be_overwritten(key):
     paid_result = await handler("invoice:42")(http_request(authorization, url=url))
     assert isinstance(paid_result, PaymentVerified)
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_stable_binding_settles_against_the_issued_memo():
+    seen = []
+
+    class _Recording(_Paid):
+        async def verify(self, credential, request):
+            seen.append(request["methodDetails"].get("memo"))
+            return Receipt.success("paid")
+
+    def options(memo):
+        details = {"feePayer": True} if memo is None else {"feePayer": True, "memo": memo}
+        return {
+            "intent": _Recording(),
+            "request": {"amount": "100", "methodDetails": details},
+            "realm": "example.com",
+            "secret_key": "secret",
+            "stable_binding": lambda request: {"amount": request["amount"]},
+        }
+
+    issued = await verify_or_challenge(authorization=None, **options("0x" + "aa" * 32))
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    for current in ("0x" + "bb" * 32, None):
+        result = await verify_or_challenge(authorization=authorization, **options(current))
+        assert isinstance(result, tuple)
+    assert seen == ["0x" + "aa" * 32] * 2
+    issued = await verify_or_challenge(authorization=None, **options(None))
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    seen.clear()
+    assert isinstance(
+        await verify_or_challenge(authorization=authorization, **options("0x" + "bb" * 32)), tuple
+    )
+    assert seen == [None]

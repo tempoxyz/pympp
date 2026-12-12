@@ -443,6 +443,10 @@ async def _verify_or_challenge(
             InvalidChallengeError(echo.id, "credential request does not match this route"),
             credential,
         )
+    if stable_binding is not None:
+        # The binding may leave the memo out. Settle against the memo this
+        # authenticated Challenge issued, as the compose path does.
+        request = _with_echoed_memo(request, echo_request)
 
     if _application_meta(echo_opaque) != _application_meta(meta):
         return await fail(
@@ -554,6 +558,21 @@ async def _verify_or_challenge(
         )
 
     return (credential, receipt)
+
+
+def _with_echoed_memo(request: dict[str, Any], echoed: dict[str, Any]) -> dict[str, Any]:
+    """Return the request with the echoed request's primary memo."""
+    echoed_details: Any = echoed.get("methodDetails")
+    details: Any = request.get("methodDetails")
+    echoed_map = cast(dict[str, Any], echoed_details) if isinstance(echoed_details, dict) else {}
+    merged = dict(cast(dict[str, Any], details)) if isinstance(details, dict) else {}
+    if "memo" not in echoed_map and "memo" not in merged:
+        return request
+    if "memo" in echoed_map:
+        merged["memo"] = echoed_map["memo"]
+    else:
+        del merged["memo"]
+    return {**request, "methodDetails": merged}
 
 
 def _requests_match(
