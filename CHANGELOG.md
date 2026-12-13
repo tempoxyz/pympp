@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.31.3 (2026-12-13)
+
+### Patch Changes
+
+- Fixed memo matching for Tempo charge transfers by passing the requested memo to transfer verification, ensuring the primary transfer is correctly matched against the memo specified in the charge request. (by @brendanjryan, [#539](https://github.com/tempoxyz/pympp/pull/539))
+- Refused Zone credentials for a Tempo charge challenge with a server memo, as hash credentials already are, and reported the issued memo in payment events under stable binding. (by @brendanjryan, [#539](https://github.com/tempoxyz/pympp/pull/539))
+
 ## 0.31.2 (2026-12-11)
 
 ### Patch Changes
