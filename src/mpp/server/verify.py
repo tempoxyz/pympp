@@ -503,10 +503,15 @@ async def _verify_or_challenge(
 
     # Every route-binding check passed: from here on, failures concern the
     # settlement, so events report the request it settles against. A composed
-    # offer with a stable binding settles against the whole echoed request.
+    # Tempo charge with a stable binding settles against the whole echoed
+    # request. Other methods, such as a reusable Tempo session, still charge the
+    # route's current request, so their events report it.
     event_request = (
         echo_request
-        if stable_binding is not None and getattr(intent, "_settles_echo", False)
+        if stable_binding is not None
+        and method_name == "tempo"
+        and intent.name == "charge"
+        and getattr(intent, "_settles_echo", False)
         else settle_request
     )
     submitted_challenge = _challenge_from_echo(echo, echo_request, echo_opaque)
