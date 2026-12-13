@@ -290,6 +290,66 @@ async def test_stable_binding_settles_against_the_issued_memo():
 
 
 @pytest.mark.asyncio
+async def test_stable_binding_memo_substitution_is_limited_to_checked_tempo_charges():
+    seen = []
+
+    class _Recording(_Paid):
+        async def verify(self, credential, request):
+            seen.append(request["methodDetails"].get("memo"))
+            return Receipt.success("paid")
+
+    def options(memo, binding, method=None):
+        return {
+            "intent": _Recording(),
+            "method": method,
+            "request": {"amount": "100", "methodDetails": {"feePayer": True, "memo": memo}},
+            "realm": "example.com",
+            "secret_key": "secret",
+            "stable_binding": binding,
+        }
+
+    def amount(request):
+        return {"amount": request["amount"]}
+
+    issued_memo, current = "0x" + "aa" * 32, "0x" + "bb" * 32
+    # Another method settles against the route's own request.
+    issued = await verify_or_challenge(authorization=None, **options(issued_memo, amount, "other"))
+    assert isinstance(issued, Challenge)
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    result = await verify_or_challenge(
+        authorization=authorization, **options(current, amount, "other")
+    )
+    assert isinstance(result, tuple)
+    assert seen == [current]
+
+    # A binding whose projection the substituted memo would change is refused.
+    def paired(request):
+        details = request["methodDetails"]
+        return {"amount": request["amount"], "paired": details["memo"] == details.get("tag")}
+
+    def tagged(memo):
+        values = options(memo, paired)
+        values["request"]["methodDetails"]["tag"] = memo
+        return values
+
+    issued = await verify_or_challenge(authorization=None, **tagged(issued_memo))
+    assert isinstance(issued, Challenge)
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    seen.clear()
+    retry = await verify_or_challenge(authorization=authorization, **tagged(current))
+    assert isinstance(retry, Challenge)
+    assert seen == []
+    # One it leaves unchanged settles against the issued memo.
+    issued = await verify_or_challenge(authorization=None, **options(issued_memo, amount))
+    assert isinstance(issued, Challenge)
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    assert isinstance(
+        await verify_or_challenge(authorization=authorization, **options(current, amount)), tuple
+    )
+    assert seen == [issued_memo]
+
+
+@pytest.mark.asyncio
 async def test_stable_binding_events_report_the_issued_memo():
     events = EventDispatcher()
     reported = []

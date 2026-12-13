@@ -447,12 +447,20 @@ async def _verify_or_challenge(
             InvalidChallengeError(echo.id, "credential request does not match this route"),
             credential,
         )
-    # The binding may leave the memo out. Settle against the memo this
-    # authenticated Challenge issued, as the compose path does. New Challenges
-    # keep the route's own request.
-    settle_request = (
-        _with_echoed_memo(request, echo_request) if stable_binding is not None else request
-    )
+    # The binding may leave the memo out. Settle a Tempo charge against the
+    # memo this authenticated Challenge issued, as the compose path does. New
+    # Challenges keep the route's own request. The substituted request must
+    # still match the binding that was checked.
+    settle_request = request
+    if stable_binding is not None and method_name == "tempo" and intent.name == "charge":
+        settle_request = _with_echoed_memo(request, echo_request)
+        if settle_request is not request and not _requests_match(
+            settle_request, request, stable_binding
+        ):
+            return await fail(
+                InvalidChallengeError(echo.id, "credential request does not match this route"),
+                credential,
+            )
 
     if _application_meta(echo_opaque) != _application_meta(meta):
         return await fail(
