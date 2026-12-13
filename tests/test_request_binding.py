@@ -325,3 +325,12 @@ async def test_stable_binding_events_report_the_issued_memo():
         await verify_or_challenge(authorization=authorization, **options(_Failing(), current))
     issued_memo = "0x" + "aa" * 32
     assert reported == [("ok", issued_memo), ("fail", issued_memo)]
+    # A Credential the route refuses before settlement is reported, and
+    # challenged again, with the route's own memo.
+    reported.clear()
+    retry = await verify_or_challenge(
+        authorization=authorization, **options(_Paid(), current), meta={"order": "other"}
+    )
+    assert isinstance(retry, Challenge)
+    assert retry.request["methodDetails"]["memo"] == current
+    assert reported == [("fail", current)]
