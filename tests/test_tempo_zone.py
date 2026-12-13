@@ -516,6 +516,18 @@ class TestServerZoneCredentials:
         with pytest.raises(VerificationError, match="do not support split payments"):
             await server.broadcast_credential(zone_credential(issued, TAG_A))
 
+    @pytest.mark.asyncio
+    async def test_rejects_zone_credentials_for_a_challenge_with_a_memo(self) -> None:
+        # A Zone withdrawal carries the challenge-bound memo, never the server's.
+        server = setup()
+        issued, _ = await issue(server)
+        details = {**issued.request["methodDetails"], "memo": "0x" + "de" * 32}
+        request = {**issued.request, "methodDetails": details}
+        with pytest.raises(VerificationError, match="Zone credentials are not supported"):
+            await ChargeIntent(rpc_url="https://rpc.test").verify(
+                zone_credential(issued, TAG_A), request
+            )
+
     @pytest.mark.parametrize("zones", [[], [0], [421_700_003], ["3"], "3", False])
     def test_rejects_invalid_zones_option(self, zones: Any) -> None:
         with pytest.raises(ValueError):
