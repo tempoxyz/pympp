@@ -1289,6 +1289,12 @@ class ChargeIntent:
             raise VerificationError(
                 "Hash credentials are not supported for a challenge with a memo."
             )
+        # A Zone withdrawal carries the challenge-bound attribution memo, so it can't
+        # carry the server memo either.
+        if isinstance(payload, ZoneCredentialPayload) and _has_server_memo(request, credential):
+            raise VerificationError(
+                "Zone credentials are not supported for a challenge with a memo."
+            )
         # A Zone withdrawal's sender is encrypted, so nothing binds a claimed payer
         # identity to it: refuse one rather than pass it on unverified.
         if isinstance(payload, ZoneCredentialPayload) and credential.source:

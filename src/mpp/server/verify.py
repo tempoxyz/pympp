@@ -320,6 +320,10 @@ async def _verify_or_challenge(
             rejections.append(_without_tracebacks(error))
         return challenge
 
+    # Events report the request a credential settles against: the route's own
+    # until a stable binding echoes the Challenge's memo (below).
+    event_request = request
+
     async def emit_failure(
         error: Exception,
         challenge: Challenge,
@@ -334,7 +338,7 @@ async def _verify_or_challenge(
                     "error": error,
                     "intent": intent.name,
                     "method": method_name,
-                    "request": request,
+                    "request": event_request,
                 },
             )
 
@@ -449,6 +453,7 @@ async def _verify_or_challenge(
     settle_request = (
         _with_echoed_memo(request, echo_request) if stable_binding is not None else request
     )
+    event_request = settle_request
 
     if _application_meta(echo_opaque) != _application_meta(meta):
         return await fail(
@@ -555,7 +560,7 @@ async def _verify_or_challenge(
                 "intent": intent.name,
                 "method": method_name,
                 "receipt": receipt,
-                "request": request,
+                "request": settle_request,
             },
         )
 

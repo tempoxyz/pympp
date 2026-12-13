@@ -9,6 +9,8 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from mpp import Challenge, Credential, Receipt
+from mpp.errors import VerificationError
+from mpp.events import PAYMENT_FAILED, PAYMENT_SUCCESS, EventDispatcher
 from mpp.server import Mpp, PaymentRequired, PaymentVerified, pay
 from mpp.server.verify import verify_or_challenge
 from tests import MockRequest, challenge, challenge_from_402, http_request, server_method
@@ -285,3 +287,41 @@ async def test_stable_binding_settles_against_the_issued_memo():
         await verify_or_challenge(authorization=authorization, **options("0x" + "bb" * 32)), tuple
     )
     assert seen == [None]
+
+
+@pytest.mark.asyncio
+async def test_stable_binding_events_report_the_issued_memo():
+    events = EventDispatcher()
+    reported = []
+    events.on(
+        PAYMENT_SUCCESS, lambda p: reported.append(("ok", p["request"]["methodDetails"]["memo"]))
+    )
+    events.on(
+        PAYMENT_FAILED, lambda p: reported.append(("fail", p["request"]["methodDetails"]["memo"]))
+    )
+
+    class _Failing(_Paid):
+        async def verify(self, credential, request):
+            raise VerificationError("declined")
+
+    def options(intent, memo):
+        return {
+            "events": events,
+            "intent": intent,
+            "request": {"amount": "100", "methodDetails": {"feePayer": True, "memo": memo}},
+            "realm": "example.com",
+            "secret_key": "secret",
+            "stable_binding": lambda request: {"amount": request["amount"]},
+        }
+
+    issued = await verify_or_challenge(authorization=None, **options(_Paid(), "0x" + "aa" * 32))
+    assert isinstance(issued, Challenge)
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    current = "0x" + "bb" * 32
+    assert isinstance(
+        await verify_or_challenge(authorization=authorization, **options(_Paid(), current)), tuple
+    )
+    with pytest.raises(VerificationError):
+        await verify_or_challenge(authorization=authorization, **options(_Failing(), current))
+    issued_memo = "0x" + "aa" * 32
+    assert reported == [("ok", issued_memo), ("fail", issued_memo)]
