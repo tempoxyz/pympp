@@ -110,6 +110,10 @@ ComposedResult: TypeAlias = ComposedChallenges | tuple[Credential, Receipt]
 class _MethodIntent:
     """Runs a server method's hooks for one prepared offer."""
 
+    # With a stable binding, the hooks settle against the Credential's whole echoed
+    # request, not the route's current one (see _context).
+    _settles_echo = True
+
     def __init__(
         self,
         method: ServerMethod,

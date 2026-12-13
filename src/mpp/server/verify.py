@@ -450,9 +450,16 @@ async def _verify_or_challenge(
     # The binding may leave the memo out. Settle a Tempo charge against the
     # memo this authenticated Challenge issued, as the compose path does. New
     # Challenges keep the route's own request. The substituted request must
-    # still match the binding that was checked.
+    # still match the binding that was checked. A composed offer's intent
+    # already settles against the whole echoed request, which passed that
+    # check, so it needs neither the substitution nor the second check.
     settle_request = request
-    if stable_binding is not None and method_name == "tempo" and intent.name == "charge":
+    if (
+        stable_binding is not None
+        and method_name == "tempo"
+        and intent.name == "charge"
+        and not getattr(intent, "_settles_echo", False)
+    ):
         settle_request = _with_echoed_memo(request, echo_request)
         if settle_request is not request and not _requests_match(
             settle_request, request, stable_binding

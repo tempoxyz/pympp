@@ -394,3 +394,33 @@ async def test_stable_binding_events_report_the_issued_memo():
     assert isinstance(retry, Challenge)
     assert retry.request["methodDetails"]["memo"] == current
     assert reported == [("fail", current)]
+
+
+@pytest.mark.asyncio
+async def test_composed_stable_binding_settles_against_the_whole_echoed_request():
+    seen = []
+
+    async def verify(context):
+        seen.append(context.challenge.request["methodDetails"]["memo"])
+        return Receipt.success("paid")
+
+    def paired(request):
+        details = request["methodDetails"]
+        return {"amount": request["amount"], "paired": details["memo"] == details.get("tag")}
+
+    def gate(memo):
+        details = {"feePayer": True, "memo": memo, "tag": memo}
+        method = server_method(
+            request={"methodDetails": details}, stable_binding=paired, verify=verify
+        )
+        payment = _mpp(method)
+        return payment.compose((payment.methods[0], {"amount": "1.00"}))
+
+    issued_memo, current = "0x" + "aa" * 32, "0x" + "bb" * 32
+    issued = challenge(await gate(issued_memo)(http_request()))
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    # The echoed request and the route's current one agree under the binding, so the
+    # composed offer settles against the echoed request instead of a mix of the two.
+    result = await gate(current)(http_request(authorization))
+    assert isinstance(result, PaymentVerified)
+    assert seen == [issued_memo]
