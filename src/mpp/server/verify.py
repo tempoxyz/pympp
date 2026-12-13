@@ -502,8 +502,13 @@ async def _verify_or_challenge(
             return await fail(expired, credential)
 
     # Every route-binding check passed: from here on, failures concern the
-    # settlement, so events report the request it settles against.
-    event_request = settle_request
+    # settlement, so events report the request it settles against. A composed
+    # offer with a stable binding settles against the whole echoed request.
+    event_request = (
+        echo_request
+        if stable_binding is not None and getattr(intent, "_settles_echo", False)
+        else settle_request
+    )
     submitted_challenge = _challenge_from_echo(echo, echo_request, echo_opaque)
     # Set when the request recovers a payment that already settled: no new payment happened.
     recovered = False
@@ -577,7 +582,7 @@ async def _verify_or_challenge(
                 "intent": intent.name,
                 "method": method_name,
                 "receipt": receipt,
-                "request": settle_request,
+                "request": event_request,
             },
         )
 

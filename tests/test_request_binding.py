@@ -424,3 +424,41 @@ async def test_composed_stable_binding_settles_against_the_whole_echoed_request(
     result = await gate(current)(http_request(authorization))
     assert isinstance(result, PaymentVerified)
     assert seen == [issued_memo]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_composed_stable_binding_events_report_the_echoed_request(fails):
+    reported = []
+
+    async def verify(context):
+        if fails:
+            raise VerificationError("transfer not found")
+        return Receipt.success("paid")
+
+    def paired(request):
+        details = request["methodDetails"]
+        return {"amount": request["amount"], "paired": details["memo"] == details.get("tag")}
+
+    def gate(memo):
+        details = {"feePayer": True, "memo": memo, "tag": memo}
+        method = server_method(
+            request={"methodDetails": details}, stable_binding=paired, verify=verify
+        )
+        payment = _mpp(method)
+        for name in (PAYMENT_SUCCESS, PAYMENT_FAILED):
+            payment.on(name, lambda payload, name=name: reported.append((name, payload)))
+        return payment.compose((payment.methods[0], {"amount": "1.00"}))
+
+    issued_memo, current = "0x" + "aa" * 32, "0x" + "bb" * 32
+    issued = challenge(await gate(issued_memo)(http_request()))
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    await gate(current)(http_request(authorization))
+    # Settlement events name the memo the payment settled against, not the route's
+    # current one.
+    settled = [
+        payload["request"]["methodDetails"]["memo"]
+        for name, payload in reported
+        if name == (PAYMENT_FAILED if fails else PAYMENT_SUCCESS)
+    ]
+    assert settled == [issued_memo]
