@@ -265,10 +265,20 @@ def to_framework_response(response: Response) -> Any:
 
 async def _run_payment(handler: ComposedHandler, request: Any) -> PaymentResult:
     """Read only a body the offer needs and never ignore a failed bound-body read."""
+    read_body = getattr(handler, "needs_request_body", True)
+    if (
+        read_body
+        and getattr(request, "_stream_consumed", False) is True
+        and not hasattr(request, "_body")
+    ):
+        raise RuntimeError(
+            "The request body has already been consumed. Use the MPP ASGI middleware "
+            "for form or file routes that need the raw body."
+        )
     return await handler(
         await _to_request(
             request,
-            read_body=getattr(handler, "needs_request_body", True),
+            read_body=read_body,
             strict=getattr(handler, "_binds_request_body", None) is True,
         )
     )
@@ -298,10 +308,22 @@ def pay(
 
     def decorator(endpoint: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R | Any]]:
         sig = inspect.signature(endpoint)
-        injected = ("credential", "receipt", "identity")
+        injected = {"credential": "credential", "receipt": "receipt", "identity": "identity"}
+        # Older endpoints often prefixed both unused positional arguments with "_".
+        if {"_credential", "_receipt"} <= sig.parameters.keys():
+            injected.update(_credential="credential", _receipt="receipt")
         params = [p for name, p in sig.parameters.items() if name not in injected]
         public = sig.replace(parameters=params)
         request_param_name = params[0].name if params else "request"
+        # A transparent wrapper without @wraps hides the original positional contract.
+        opaque = (
+            bool(params)
+            and params[0].kind == inspect.Parameter.VAR_POSITIONAL
+            and not (sig.parameters.keys() & injected.keys())
+        )
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        positional = sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in params)
+        accepts_args = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
 
         @wraps(endpoint)
         async def wrapper(*args: Any, **kwargs: Any) -> R | Any:
@@ -311,16 +333,23 @@ def pay(
                     f"Missing request argument '{request_param_name}'. "
                     "The decorated handler must receive a request object as its first argument."
                 )
-            bound = public.bind(*args, **kwargs)
+            if not accepts_kwargs:
+                kwargs = {k: v for k, v in kwargs.items() if k in public.parameters}
+            bound = public.bind(*(args if accepts_args else args[:positional]), **kwargs)
+            bound.apply_defaults()
             result = await _run_payment(handler, request_obj)
             if isinstance(result, PaymentRequired):
                 return to_framework_response(result.challenge)
             if result.response is not None:
                 # The payment method handled the request (a management action).
                 return to_framework_response(result.response)
-            for name in injected:
+            if opaque:
+                return result.with_receipt(
+                    await endpoint(request_obj, result.credential, result.receipt)
+                )
+            for name, attribute in injected.items():
                 if name in sig.parameters:
-                    bound.arguments[name] = getattr(result, name)
+                    bound.arguments[name] = getattr(result, attribute)
             call = inspect.BoundArguments(sig, bound.arguments)
             response = await endpoint(*call.args, **call.kwargs)
             return result.with_receipt(response)

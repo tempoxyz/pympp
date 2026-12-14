@@ -1,21 +1,20 @@
 """Real ASGI requests exercise FastAPI signature inspection and response handling."""
 
-from typing import Annotated
-
 import httpx
 import pytest
-from fastapi import Depends, FastAPI, Request
+from fastapi import FastAPI, Request
+from fastapi import Response as FrameworkResponse
 from fastapi.responses import JSONResponse
 
 from mpp import Challenge, Receipt
 from mpp.server import Mpp, pay
-from mpp.server.fastapi import payment
+from mpp.server.fastapi import pay as paid
 from tests.test_compose import MockMethod, credential
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("dependency", [False, True])
-async def test_fastapi_payment(dependency):
+@pytest.mark.parametrize("native", [False, True])
+async def test_fastapi_payment(native):
     app = FastAPI()
     server = Mpp(
         methods=[MockMethod("first").server, MockMethod("second").server],
@@ -24,11 +23,12 @@ async def test_fastapi_payment(dependency):
     )
     charge = server.charge(amount="0.50", digest=True)
     calls = []
-    if dependency:
-        paid = payment(app, charge)
+    if native:
 
         @app.post("/items/{item}")
-        async def data(item: int, receipt: Annotated[Receipt, Depends(paid)], q: str = ""):
+        @paid(charge)
+        async def data(item: int, response: FrameworkResponse, receipt: Receipt, q: str = ""):
+            response.headers["Cache-Control"] = "public, s-maxage=60"
             calls.append(item)
             return {"item": item, "q": q, "ref": receipt.reference}
     else:
@@ -44,6 +44,9 @@ async def test_fastapi_payment(dependency):
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://api.example.com"
     ) as client:
+        invalid = await client.post("/items/not-an-int", content=b"input")
+        assert invalid.status_code == 422
+        assert "www-authenticate" not in invalid.headers
         path = "/items/42?q=ok"
         unpaid = await client.post(path, content=b"input")
         assert unpaid.status_code == 402
@@ -76,12 +79,18 @@ async def test_method_response_skips_endpoint():
         response=handled,
     )
 
-    @app.get("/paid", dependencies=[Depends(payment(app, handler))])
-    async def endpoint():
+    @app.get("/paid/{item}")
+    @paid(handler)
+    async def endpoint(item: int):
         pytest.fail("handled by the method")
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
-        response = await client.get("https://example.com/paid")
+        invalid = await client.get(
+            "https://example.com/paid/bad", headers={"Authorization": "Payment x"}
+        )
+        assert invalid.status_code == 422
+        handler.assert_not_awaited()
+        response = await client.get("https://example.com/paid/1")
     assert response.status_code == 204
     assert response.headers["x-handled"] == "yes"
 
@@ -102,3 +111,90 @@ async def test_decorator_keeps_positional_parameters_without_payment_arguments()
     response = await handler(request, 1, name="one")
     assert response.body == b'{"item":1,"name":"one"}'
     assert response.headers["payment-receipt"]
+
+
+def test_named_parameter_contract():
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+
+    async def variadic(*args):
+        pass
+
+    async def reserved(_mpp_request: str):
+        pass
+
+    with pytest.raises(TypeError, match="named parameters"):
+        paid(handler)(variadic)
+    with pytest.raises(TypeError, match="reserved"):
+        paid(handler)(reserved)
+
+
+@pytest.mark.asyncio
+async def test_fastapi_explicit_response_and_request():
+    app = FastAPI()
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+
+    @app.get("/paid")
+    @paid(handler)
+    async def concrete(request: Request):
+        return JSONResponse({"path": request.url.path})
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        url = "https://example.com/paid"
+        unpaid = await client.get(url)
+        challenge = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+        response = await client.get(
+            url, headers={"Authorization": credential(challenge).to_authorization()}
+        )
+    assert response.json() == {"path": "/paid"}
+    assert response.headers["payment-receipt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opaque", [False, True])
+async def test_legacy_decorator_ignores_unclaimed_framework_arguments(opaque):
+    from tests import MockRequest
+
+    server = Mpp(methods=MockMethod("first").server, secret_key="test")
+
+    async def endpoint(request, credential, receipt):
+        return JSONResponse({"ref": receipt.reference})
+
+    async def wrapper(*args, **kwargs):
+        return await endpoint(*args, **kwargs)
+
+    view = pay(server.charge(amount="1"))(wrapper if opaque else endpoint)
+    unpaid = await view(MockRequest(path="/paid"), 42, pk=42)
+    offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+    request = MockRequest(path="/paid", authorization=credential(offer).to_authorization())
+    assert (await view(request, 42, pk=42)).body == b'{"ref":"first"}'
+
+
+@pytest.mark.asyncio
+async def test_consumed_body_points_to_asgi():
+    from mpp.server.decorator import _run_payment
+
+    async def receive():
+        return {"type": "http.request", "body": b"raw", "more_body": False}
+
+    request = Request({"type": "http", "headers": []}, receive)
+    async for _ in request.stream():
+        pass
+    server = Mpp(methods=MockMethod("first").server, secret_key="test")
+    with pytest.raises(RuntimeError, match="ASGI middleware"):
+        await _run_payment(server.charge(amount="1", digest=True), request)
+
+
+@pytest.mark.asyncio
+async def test_positional_receipt_after_default():
+    from tests import MockRequest
+
+    server = Mpp(methods=MockMethod("first").server, secret_key="test")
+
+    @pay(server.charge(amount="1"))
+    async def endpoint(request, label="ok", receipt=None, /):
+        return JSONResponse([label, receipt.reference])
+
+    unpaid = await endpoint(MockRequest(path="/paid"))
+    offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+    request = MockRequest(path="/paid", authorization=credential(offer).to_authorization())
+    assert (await endpoint(request)).body == b'["ok","first"]'

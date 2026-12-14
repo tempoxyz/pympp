@@ -1,55 +1,73 @@
-"""FastAPI payment dependencies for endpoints returning JSON data.
+"""Protect FastAPI endpoints after validation, before running application code."""
 
-Create dependencies before starting the application. Use the framework-neutral
-``@pay`` decorator instead for endpoints returning their own Response objects:
-FastAPI discards dependency headers when a route returns a concrete Response.
-"""
-
+import inspect
 from collections.abc import Awaitable, Callable
+from functools import wraps
+from typing import Any, TypeVar
 
-from mpp import Receipt
 from mpp.server.compose import ComposedHandler
 from mpp.server.decorator import _run_payment, to_framework_response
-from mpp.server.http import PaymentRequired, Response
+from mpp.server.http import PaymentRequired
 
 try:
-    from fastapi import FastAPI, Request
-    from fastapi import Response as FastAPIResponse
+    from fastapi import Request, Response
 except ModuleNotFoundError as exc:
     raise ImportError('Install FastAPI support with pip install "pympp[fastapi]"') from exc
 
-__all__ = ["payment"]
+__all__ = ["pay"]
+
+_R = TypeVar("_R")
 
 
-class _PaymentResponse(Exception):
-    def __init__(self, response: Response) -> None:
-        self.response = response
+def pay(
+    handler: ComposedHandler,
+) -> Callable[[Callable[..., Awaitable[_R]]], Callable[..., Awaitable[_R | Response]]]:
+    """Charge only after FastAPI validates the endpoint's parameters.
 
-
-async def _respond(request: Request, exc: Exception) -> FastAPIResponse:
-    assert isinstance(exc, _PaymentResponse)
-    return to_framework_response(exc.response)
-
-
-def payment(
-    app: FastAPI, handler: ComposedHandler
-) -> Callable[[Request, FastAPIResponse], Awaitable[Receipt]]:
-    """Make a FastAPI dependency that supplies the verified Receipt.
-
-    Use ``Depends(payment(app, server.charge(amount="0.50")))`` on a route returning
-    ordinary data. Like any dependency, it can run before endpoint argument validation.
-    Validate inputs before payment if a rejected request must not be charged.
+    Apply below the FastAPI route decorator. Return data or a Response. Declare
+    ``receipt``, ``credential`` or ``identity`` to receive verified values.
     """
-    # HTTPException would JSON-wrap the body and collapse repeated Challenge headers.
-    app.add_exception_handler(_PaymentResponse, _respond)
 
-    async def verify(request: Request, response: FastAPIResponse) -> Receipt:
-        result = await _run_payment(handler, request)
-        if isinstance(result, PaymentRequired):
-            raise _PaymentResponse(result.challenge)
-        if result.response is not None:
-            raise _PaymentResponse(result.response)
-        result.with_receipt(response)
-        return result.receipt
+    def decorate(endpoint: Callable[..., Awaitable[_R]]) -> Callable[..., Awaitable[_R | Response]]:
+        signature = inspect.signature(endpoint, eval_str=True)
+        injected = {"credential", "receipt", "identity"}.intersection(signature.parameters)
+        params = [p for p in signature.parameters.values() if p.name not in injected]
+        if any(p.kind in (p.POSITIONAL_ONLY, p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params):
+            raise TypeError("FastAPI payment endpoints require named parameters")
 
-    return verify
+        def framework_parameter(name: str, cls: type[Any]) -> str:
+            for p in params:
+                if p.annotation is cls:
+                    return p.name
+            if name in signature.parameters:
+                raise TypeError(f"{name} is reserved for FastAPI")
+            params.append(inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, annotation=cls))
+            return name
+
+        request_name = framework_parameter("_mpp_request", Request)
+        response_name = framework_parameter("_mpp_response", Response)
+
+        @wraps(endpoint)
+        async def wrapper(**kwargs: Any) -> _R | Response:
+            request = kwargs[request_name]
+            response = kwargs[response_name]
+            result = await _run_payment(handler, request)
+            if isinstance(result, PaymentRequired):
+                return to_framework_response(result.challenge)
+            if result.response is not None:
+                return to_framework_response(result.response)
+
+            for name in (request_name, response_name):
+                if name not in signature.parameters:
+                    del kwargs[name]
+            for name in injected:
+                kwargs[name] = getattr(result, name)
+            data = await endpoint(**kwargs)
+            # FastAPI uses the injected response headers only when serializing plain data.
+            result.with_receipt(data if isinstance(data, Response) else response)
+            return data
+
+        wrapper.__signature__ = signature.replace(parameters=params)  # type: ignore[attr-defined]
+        return wrapper
+
+    return decorate
