@@ -247,6 +247,24 @@ jobs:
           uv build
           uv run twine check --strict dist/*
 
+      - name: Check remaining extras in separate wheel environments
+        run: |
+          wheel=$(echo dist/*.whl)
+          for extra in cdp dev fastapi postgres redis server sqlite stripe-card x402; do
+            uv run --no-project --isolated --python 3.12 --with "${wheel}[$extra]" python -I scripts/check_wheel.py "$extra"
+          done
+          uv run --no-project --isolated --python 3.12 --with "${wheel}[tempo,fastapi]" python -I scripts/check_wheel.py quickstart
+
+      - name: Check the base dependency floors on Python 3.11
+        run: |
+          uv run --no-project --isolated --python 3.11 --with "$(echo dist/*.whl)" \
+            --with httpx==0.27.0 --with pydantic==2.0 --with rfc8785==0.1.4 \
+            python -I scripts/check_wheel.py base
+
+      - name: Probe the base wheel on Python 3.15
+        continue-on-error: true
+        run: uv run --no-project --isolated --python 3.15 --with "$(echo dist/*.whl)" python -I scripts/check_wheel.py base
+
       - name: Upload package artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
