@@ -147,3 +147,20 @@ def test_stores_lazy_import():
     result = _run_python(script)
     assert result.returncode == 0, f"Store import failed:\n{result.stderr.strip()}"
     assert result.stdout.strip() == "MemoryStore"
+
+
+def test_tempo_server_install_hint():
+    result = _run_python(
+        "import sys; sys.modules['attrs'] = None; from mpp.methods.tempo import server"
+    )
+    assert result.returncode != 0
+    assert 'pip install "pympp[tempo]"' in result.stderr
+
+
+def test_tempo_account_install_hint():
+    result = _run_python(
+        "import sys; sys.modules['eth_account'] = None; "
+        "from mpp.methods.tempo import TempoAccount; TempoAccount.from_key('')"
+    )
+    assert result.returncode != 0
+    assert 'pip install "pympp[tempo]"' in result.stderr
