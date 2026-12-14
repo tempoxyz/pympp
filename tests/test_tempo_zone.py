@@ -3193,6 +3193,25 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert method._find_zone_withdrawal(first, 3) is not None  # pyright: ignore[reportPrivateUsage]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("active", [True, False])
+    async def test_pending_withdrawal_blocks_tempo_fallback(self, active: bool) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        first, _ = await issue(setup(zones=[3]))
+        changed, _ = await issue(setup(), amount="2")
+        details = dict(changed.request["methodDetails"])
+        details.pop("zones", None)
+        changed = replace(changed, request={**changed.request, "methodDetails": details})
+        for offer in (first, changed):
+            if offer is changed and active:
+                _, state = next(iter(method._zone_withdrawals.values()))  # pyright: ignore[reportPrivateUsage]
+                state.wanted = lambda: True
+            error = await error_of(method.create_credential(offer, origin=ORIGIN))
+            assert isinstance(error, ZoneSettlementPendingError)
+            assert error.challenge_id == first.id
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
     async def test_other_terms_for_another_recipient_or_origin_pay_their_own(self) -> None:
         calls: list[str] = []
         method = self.stalled(calls, lambda: False)

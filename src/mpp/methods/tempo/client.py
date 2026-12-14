@@ -987,6 +987,22 @@ class TempoMethod:
                     on_submission=on_submission,
                 )
 
+            # A changed offer can fall back to Tempo before the Zone lookup runs.
+            if self._zone_withdrawals:
+                chain = await self._get_zone_chain_id(self.zone)
+                parent = self.zone.parent_chain_id or _zones.parent_chain_id_from_chain_id(chain)
+                if expected_chain_id == parent:
+                    pending_zone = self.zone.zone_id or _zones.id_from_chain_id(chain)
+                    key = self._other_terms_zone_withdrawal(
+                        challenge, pending_zone, None, origin, fallback=True
+                    )
+                    if key is not None:
+                        earlier = self._zone_withdrawals[key][1].challenge
+                        assert earlier is not None
+                        raise ZoneSettlementPendingError(
+                            challenge_id=earlier.id, zone_id=pending_zone, challenge=earlier
+                        )
+
         # Only a Zone withdrawal already started may still be redeemed after expiry
         # (resumed above); never start a new payment for an expired challenge.
         if _zone_challenge_expired(challenge.expires):
@@ -1807,6 +1823,8 @@ class TempoMethod:
         zone_id: int,
         terms: str | None,
         origin: str | None,
+        *,
+        fallback: bool = False,
     ) -> str | None:
         """Return the key of a sent withdrawal for other terms to the same recipient and
         route whose Challenge can no longer be redeemed and whose outcome is unknown, if
@@ -1882,7 +1900,8 @@ class TempoMethod:
                 continue
             # A caller still waiting on it, even past its redemption window, makes it
             # another payment in flight: its lookup and report are that caller's.
-            if state.wanted():
+            # A Tempo fallback cannot join a pending Zone payment.
+            if not fallback and state.wanted():
                 continue
             if _zone_past_redemption(earlier.expires):
                 return earlier_key
