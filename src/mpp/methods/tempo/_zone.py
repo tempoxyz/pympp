@@ -546,6 +546,7 @@ async def wait_for_settled_withdrawal(
     from_block: int | None = None,
     on_search_start: Callable[[int], None] | None = None,
     on_search_progress: Callable[[int | None], None] | None = None,
+    resume_block: int | None = None,
     client: Any | None = None,
 ) -> tuple[Settlement, str]:
     """Wait until a portal emits ``WithdrawalProcessed`` for any of several sender
@@ -633,7 +634,13 @@ async def wait_for_settled_withdrawal(
     start = max(latest - LOOKBACK_BLOCKS, 0) if from_block is None else max(from_block, 0)
     if on_search_start is not None:
         on_search_start(start)
-    from_block = start
+    # A retry may reach an RPC behind the last page. Restart from the pinned
+    # search window rather than waiting indefinitely for the old tip.
+    if resume_block is not None and resume_block > latest:
+        if on_search_progress is not None:
+            on_search_progress(None)
+        resume_block = None
+    from_block = max(start, resume_block) if resume_block is not None else start
     while True:
         while from_block <= latest:
             to_block = min(latest, from_block + LOOKBACK_BLOCKS)

@@ -993,14 +993,22 @@ class TempoMethod:
                 parent = self.zone.parent_chain_id or _zones.parent_chain_id_from_chain_id(chain)
                 if expected_chain_id == parent:
                     pending_zone = self.zone.zone_id or _zones.id_from_chain_id(chain)
-                    key = self._other_terms_zone_withdrawal(
-                        challenge, pending_zone, None, origin, fallback=True
-                    )
-                    if key is not None:
-                        earlier = self._zone_withdrawals[key][1].challenge
-                        assert earlier is not None
-                        raise ZoneSettlementPendingError(
-                            challenge_id=earlier.id, zone_id=pending_zone, challenge=earlier
+                    while (
+                        key := self._other_terms_zone_withdrawal(
+                            challenge, pending_zone, None, origin, fallback=True
+                        )
+                    ) is not None:
+                        task, state = self._zone_withdrawals[key]
+                        trusted = origin is not None and origin == state.origin
+                        await self._resolve_unredeemable_zone_withdrawal(
+                            challenge,
+                            pending_zone,
+                            key,
+                            task,
+                            state,
+                            trusted=trusted,
+                            bystander=not trusted,
+                            wanted=wanted,
                         )
 
         # Only a Zone withdrawal already started may still be redeemed after expiry
@@ -2012,7 +2020,7 @@ class TempoMethod:
                 bystander = not trusted and (
                     state.terms is None or state.terms != _zone_terms(challenge, zone_id)
                 )
-                return await self._resolve_unredeemable_zone_withdrawal(
+                await self._resolve_unredeemable_zone_withdrawal(
                     challenge,
                     zone_id,
                     key,
@@ -2020,9 +2028,10 @@ class TempoMethod:
                     state,
                     trusted=trusted,
                     bystander=bystander,
-                    origin=origin,
                     wanted=wanted,
-                    on_submission=on_submission,
+                )
+                return await self._create_zone_credential(
+                    challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
                 )
             if not trusted:
                 raise ZoneSettlementPendingError(
@@ -2058,12 +2067,10 @@ class TempoMethod:
         *,
         trusted: bool,
         bystander: bool = False,
-        origin: str | None,
         wanted: Callable[[], bool],
-        on_submission: Callable[[str], None] | None,
-    ) -> Credential:
+    ) -> None:
         """Settle the outcome of a kept withdrawal whose Challenge can no longer be
-        redeemed, before ``challenge`` pays anything.
+        redeemed. Return only when the caller can retry on its selected rail.
 
         Expiry doesn't prove the withdrawal paid nothing, so it is looked up once. If it
         bounced, or its transaction reverted, it paid nothing and is forgotten, so
@@ -2124,9 +2131,7 @@ class TempoMethod:
                 del self._zone_withdrawals[key]
                 raise report(state.sender_tag)
             if can_pay_afresh():
-                return await self._create_zone_credential(
-                    challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
-                )
+                return
             raise report(None)
         try:
             task, settled = await self._look_up_unredeemable_zone_withdrawal(
@@ -2139,9 +2144,7 @@ class TempoMethod:
                 raise ZoneSettlementPendingError(
                     challenge_id=earlier.id, zone_id=zone_id, challenge=earlier
                 ) from None
-            return await self._create_zone_credential(
-                challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
-            )
+            return
         except (ZoneSettlementPendingError, PaymentOutcomeUnknownError):
             # A receipt that can't be read doesn't establish that a retry is safe.
             if trusted:
@@ -2152,9 +2155,7 @@ class TempoMethod:
         if settled is None:
             # Its transaction reverted, or can no longer be included: it moved nothing
             # and is forgotten.
-            return await self._create_zone_credential(
-                challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
-            )
+            return
         # Concurrent callers share the lookup, so only the one whose lookup still holds the
         # entry reports the settlement, in the same step the lookup returns in with no await
         # between. A caller of the issuing origin forgets it; one of another origin keeps it,
@@ -2185,9 +2186,7 @@ class TempoMethod:
             state.sender_tag = sender_tag
             raise report(None)
         if can_pay_afresh():
-            return await self._create_zone_credential(
-                challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
-            )
+            return
         raise report(sender_tag if trusted else None)
 
     async def _look_up_unredeemable_zone_withdrawal(
@@ -2493,9 +2492,9 @@ class TempoMethod:
                 state.search_from = block
 
         tags = tuple(sender_tags)
-        start = state.search_from
+        resume_block = None
         if state.search_progress is not None and state.search_progress[0] == tags:
-            start = state.search_progress[1]
+            resume_block = state.search_progress[1]
 
         def searched_through(next_block: int | None) -> None:
             prior = state.search_progress
@@ -2519,7 +2518,8 @@ class TempoMethod:
                 if expired
                 else _zone_settlement_timeout(challenge.expires, zone.settlement_timeout),
                 first_scan_limit=None if expired else _zone_time_left(challenge.expires),
-                from_block=start,
+                from_block=state.search_from,
+                resume_block=resume_block,
                 on_search_progress=searched_through,
                 on_search_start=searched_from,
                 **self._rpc,

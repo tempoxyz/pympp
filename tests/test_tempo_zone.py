@@ -2332,6 +2332,7 @@ def stalling_l1(
     *,
     settles: int = -1,
     callback_success: Callable[[], bool] = lambda: True,
+    allow_pull: bool = False,
 ):
     """Tempo RPC whose portal logs show the withdrawal settled once settled() is true.
 
@@ -2340,6 +2341,8 @@ def stalling_l1(
     """
 
     def tempo_l1(method: str, params: list[Any]) -> Any:
+        if allow_pull and method in ("eth_gasPrice", "eth_estimateGas"):
+            return "0x10000"
         if method == "eth_chainId":
             return hex(MODERATO)
         if method == "eth_blockNumber":
@@ -3209,6 +3212,46 @@ class TestClientZoneOneWithdrawalPerIntent:
             error = await error_of(method.create_credential(offer, origin=ORIGIN))
             assert isinstance(error, ZoneSettlementPendingError)
             assert error.challenge_id == first.id
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("paid", "known"), [(True, False), (False, False), (True, True)])
+    async def test_tempo_fallback_reconciles_expired_withdrawal(
+        self, monkeypatch: pytest.MonkeyPatch, paid: bool, known: bool
+    ) -> None:
+        calls: list[str] = []
+        settled = False
+        zone = replace(
+            scripted_zone(calls, eth_sendRawTransactionSync=sent_receipt()), settlement_timeout=0
+        )
+        method = payer_method(
+            zone, stalling_l1(lambda: settled, callback_success=lambda: paid, allow_pull=True)
+        )
+        first, _ = await issue(setup(zones=[3]))
+        changed, _ = await issue(setup(), amount="2")
+        details = dict(changed.request["methodDetails"])
+        details.pop("zones", None)
+        details["supportedModes"] = ["pull"]
+        changed = replace(changed, request={**changed.request, "methodDetails": details})
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        self.past_redemption(monkeypatch, first)
+        settled = True
+        if known:
+            # Another caller discovered settlement. Only the issuing origin can consume it.
+            report = await error_of(method.create_credential(changed, origin=None))
+            assert isinstance(report, ZoneSettlementPendingError)
+            assert report.redeemed_late and not report.redeemable
+            settled = False  # A second lookup would no longer find the event.
+        if paid:
+            error = await error_of(method.create_credential(changed, origin=ORIGIN))
+            assert isinstance(error, ZoneSettlementPendingError)
+            assert error.redeemed_late and not error.redeemable
+        credential = await method.create_credential(changed, origin=ORIGIN)
+        assert credential.challenge.id == changed.id
+        assert credential.payload["type"] == "transaction"
         assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
@@ -5146,8 +5189,10 @@ class TestClientZoneRedactedOutbox:
         assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("missed", [False, True])
-    async def test_retry_resumes_after_empty_pages_without_resending(self, missed: bool) -> None:
+    @pytest.mark.parametrize(("missed", "lagging"), [(False, False), (True, False), (False, True)])
+    async def test_retry_resumes_after_empty_pages_without_resending(
+        self, missed: bool, lagging: bool
+    ) -> None:
         calls: list[str] = []
         starts: list[int] = []
         latest = 10_000
@@ -5174,13 +5219,15 @@ class TestClientZoneRedactedOutbox:
             assert isinstance(
                 await error_of(method.create_credential(issued)), ZoneSettlementPendingError
             )
+        if lagging:
+            latest = starts[0] + 1
         if missed:
             # The provider returned an incomplete history on the first sweep.
             assert isinstance(
                 await error_of(method.create_credential(issued)), ZoneSettlementPendingError
             )
         credential = await method.create_credential(issued)
-        assert starts[3] == starts[2] - 64
+        assert starts[3] == (starts[0] if lagging else starts[2] - 64)
         if missed:
             assert starts[-1] == starts[0]
         assert credential.payload["senderTag"] == zone_lib.sender_tag(PAYER.address, REDACTED_TX, 5)
