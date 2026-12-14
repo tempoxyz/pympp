@@ -19,7 +19,13 @@ from mpp import (
     _credential_expiry,
     _https,
 )
-from mpp._parsing import _PAYMENT_METHOD_ID_RE, ParseError, _b64_decode, _parse_timestamp
+from mpp._parsing import (
+    _PAYMENT_METHOD_ID_RE,
+    ParseError,
+    _b64_decode,
+    _escape_quoted,
+    _parse_timestamp,
+)
 from mpp._replay_store import check_fallback_allowed
 from mpp._typing import is_mapping
 from mpp._validation import Validation
@@ -348,7 +354,8 @@ class Mpp:
         Raises:
             RuntimeError: If a method has no store in a production runtime.
             ValueError: If a method name is not lowercase letters only, or a method
-                intent or the realm has characters above U+00FF.
+                intent or the realm has characters above U+00FF, or the realm has
+                control characters.
         """
         self.methods = _flatten(methods)
         self._compose_implicit = isinstance(methods, Sequence)
@@ -377,6 +384,13 @@ class Mpp:
                 f"Invalid realm {self.realm!r}: use Latin-1 characters only (up to U+00FF), "
                 "such as the ASCII hostname."
             )
+        try:
+            _escape_quoted(self.realm)
+        except ParseError:
+            raise ValueError(
+                f"Invalid realm {self.realm!r}: control characters are not allowed, "
+                "use the ASCII hostname."
+            ) from None
         self._secret_keys = _secret_keys(detect_secret_key() if secret_key is None else secret_key)
         self.unique_challenges = unique_challenges
         if select_offers is not None and not callable(select_offers):
