@@ -12,6 +12,7 @@ Example:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -112,4 +113,24 @@ def transform_units(request: dict[str, Any]) -> dict[str, Any]:
     if "suggestedDeposit" in result and result["suggestedDeposit"] is not None:
         result["suggestedDeposit"] = str(parse_units(result["suggestedDeposit"], decimals))
 
+    return result
+
+
+def normalize_amount(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Format Decimal route prices for built-in methods that accept display strings."""
+    result = dict(options)
+    amount = result.get("amount")
+    if isinstance(amount, Decimal):
+        if not amount.is_finite() or amount < 0:
+            raise ValueError("amount must be finite and non-negative")
+        # Session inputs require fixed point. Bound expansion before formatting:
+        # token precision fits uint8 and a uint256 has at most 78 integer digits.
+        if amount.is_zero():
+            result["amount"] = "0"
+        else:
+            exponent = amount.as_tuple().exponent
+            assert isinstance(exponent, int)
+            if amount.adjusted() >= 78 or exponent < -255:
+                raise ValueError("amount exceeds supported decimal range")
+            result["amount"] = format(amount, "f")
     return result

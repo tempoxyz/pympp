@@ -51,15 +51,17 @@ Without a framework decorator, call the route handler with the framework-neutral
 `PaymentVerified`:
 
 ```python
+from decimal import Decimal
+
 from mpp.server import Request, Response
+
+charge = server.charge(amount=Decimal("0.50"))
 
 
 async def handle(request: Request) -> Response:
-    result = await server.charge(amount="0.50")(request)
-    if result.status != 200:
-        return result.challenge
+    result = await charge(request)
     if result.response is not None:
-        return result.response  # the method handled it, such as a session top-up or close
+        return result.response  # a Challenge, rejection or method-handled response
     return result.with_receipt(Response.json({"data": "..."}))
 ```
 
@@ -137,18 +139,19 @@ response object rather than plain data.
 ### Client
 
 ```python
-from mpp.client import Mpp
-from mpp.methods.tempo import TempoAccount
-from mpp.methods.tempo import client as tempo
+from mpp import Client, tempo
 
-account = TempoAccount.from_key("0x...")
+account = tempo.TempoAccount.from_env()  # reads TEMPO_PRIVATE_KEY explicitly
 
-async with Mpp(methods=[tempo.charge(account=account)]) as mpp:
-    response = await mpp.fetch("https://mpp.dev/api/ping/paid")
+async with Client(tempo.charge(account=account)) as client:
+    response = await client.get("https://mpp.dev/api/ping/paid")
 ```
 
-To use your own `httpx.AsyncClient`, pass it `transport=mpp.payment_transport`, or
-call `mpp.client()`.
+`Client` is an async HTTPX client. Pass one method or a list. Use `allowed_origins`
+to restrict where the client pays and `max_payment` to limit spending.
+
+For a custom runtime or payment events, use `from mpp.client import Mpp`.
+Pass `transport=mpp.payment_transport` to your own HTTPX client or call `mpp.client()`.
 
 A `402` with no challenge a configured method can pay raises `NoMethodFoundError`
 (a `PaymentError`), as mppx does; a `402` answering a paid retry is returned. To
@@ -157,6 +160,8 @@ choose among payable challenges, pass `order_challenges`: it gets the
 preference order, and the first is paid.
 
 ```python
+from mpp.client import Mpp
+
 mpp = Mpp(
     methods=[tempo.charge(account=account)],
     order_challenges=lambda candidates: [

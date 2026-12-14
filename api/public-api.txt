@@ -36,6 +36,8 @@ module mpp
         field opaque: str | None = None
         field header: str | None = None
         field description: str | None = None
+    class Client(httpx.AsyncClient)
+        def __init__(self, methods: mpp.runtime.ClientMethod | collections.abc.Sequence[mpp.runtime.ClientMethod | collections.abc.Sequence[mpp.runtime.ClientMethod]], *, allowed_origins: collections.abc.Sequence[str] | None = None, max_payment: collections.abc.Sequence[mpp.client.spend.AssetLimit] | None = None, authorize: collections.abc.Callable[[mpp.client.spend.Plan, mpp.client.spend.Context], collections.abc.Awaitable[None] | None] | None = None, base_url: str | httpx.URL = '', headers: dict[str, str] | None = None, timeout: float | httpx.Timeout | None = 5.0, transport: httpx.AsyncBaseTransport | None = None) -> None
     ClientMethod -> mpp.runtime.ClientMethod
     class Credential
         @dataclass(frozen=True, slots=True)
@@ -1625,6 +1627,7 @@ module mpp.server.http
         @dataclass(frozen=True, slots=True)
         field challenge: Response
         field kw_only rejection: Rejection | None = None
+        property response: Response
         property status: int
     class PaymentVerified
         @dataclass(frozen=True, slots=True)
@@ -1795,6 +1798,10 @@ module mpp.stores.sqlite
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
         async def put_until(self, key: str, value: Any, expires_at: float) -> None
+
+module mpp.tempo
+    TempoAccount -> mpp.methods.tempo.account.TempoAccount
+    def charge(*, account: TempoAccount | None = None, recipient: str | None = None, **options: Any) -> ClientMethod | list[ServerMethod]
 
 module mpp.x402
     EIP3009 = 'eip3009'

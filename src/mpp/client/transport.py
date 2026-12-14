@@ -543,7 +543,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         for origin, realm in (trusted_tempo_realms or {}).items():
             _payment_origins([origin], parameter="trusted_tempo_realms")
             self._trusted_tempo_realms[_origin(httpx.URL(origin))] = realm
-        self._inner = inner or httpx.AsyncHTTPTransport()
+        self._inner = inner if inner is not None else httpx.AsyncHTTPTransport()
         self._events = self._runtime.events
         self._max_payment_retries = max_payment_retries
         self._paid_retry_timeout = paid_retry_timeout

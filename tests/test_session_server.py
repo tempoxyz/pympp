@@ -1482,6 +1482,14 @@ async def pay(handler: Any, payload: Any, method: str = "GET", url: str = URL) -
 
 
 class TestSessionMethod:
+    async def test_decimal_session_price(self, life: Lifecycle) -> None:
+        from decimal import Decimal
+
+        server = make_server(life)
+        route = server.session(amount=Decimal("1E+2"), unit_type="request")
+        challenge = await challenge_for(route, Request("GET", URL))
+        assert challenge.request["amount"] == "100000000"
+
     async def test_chain_id_comes_from_the_rpc_once(self, life: Lifecycle) -> None:
         handler = handler_for(life)
         reads = len(life.rpc.methods("eth_chainId"))
