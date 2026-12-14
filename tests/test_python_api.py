@@ -66,3 +66,17 @@ def test_unknown_export():
 
     with pytest.raises(AttributeError):
         getattr(mpp, "unknown_export")  # noqa: B009
+
+
+@pytest.mark.asyncio
+async def test_client_quickstart(monkeypatch, httpx_mock):
+    from pathlib import Path
+    from textwrap import indent
+
+    monkeypatch.setenv("TEMPO_PRIVATE_KEY", Account.create().key.hex())
+    readme = (Path(__file__).parents[1] / "README.md").read_text()
+    code = readme.split("### Client", 1)[1].split("```python\n", 1)[1].split("```", 1)[0]
+    scope = {}
+    exec("async def main():\n" + indent(code, "    ") + "    return response\n", scope)
+    httpx_mock.add_response(url="https://mpp.dev/api/ping/paid", status_code=200)
+    assert (await scope["main"]()).status_code == 200
