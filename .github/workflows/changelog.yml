@@ -48,6 +48,13 @@ jobs:
             echo "No code changes requiring changelog, skipping"
             exit 0
           fi
+          # A replacement PR can carry the fragment already generated for it.
+          # Ignore edits and deletions, including consumed release entries.
+          ADDED=$(git diff --name-only --diff-filter=A "origin/${BASE_REF}...HEAD" -- '.changelog/*.md' ':!.changelog/README.md')
+          if [ -n "$ADDED" ]; then
+            echo "Changelog fragment already added, skipping generation"
+            exit 0
+          fi
           ~/.local/bin/changelogs add --ecosystem python --ai "$CLAUDE" --ref "origin/${BASE_REF}"
       - name: Commit changelog
         env:
