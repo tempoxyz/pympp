@@ -51,7 +51,8 @@ jobs:
           # A replacement PR can carry the fragment already generated for it.
           # Ignore edits and deletions, including consumed release entries.
           ADDED=$(git diff --name-only --diff-filter=A "origin/${BASE_REF}...HEAD" -- '.changelog/*.md' ':!.changelog/README.md')
-          if [ -n "$ADDED" ]; then
+          # Inherited fragments on stacked branches do not cover this PR.
+          if [ -n "$ADDED" ] && [ "$(git rev-list --count "origin/${BASE_REF}..HEAD")" = 1 ]; then
             echo "Changelog fragment already added, skipping generation"
             exit 0
           fi

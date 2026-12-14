@@ -38,7 +38,7 @@ Without services, `integration`, `redis` and `x402_localnet` tests skip. CI's in
 - Optional dependencies stay behind extras (`tempo`, `stripe`, `evm`, `server`, `mcp`, `x402`, `redis`, `sqlite`, `cdp`, `tempo-id`). Packages that re-export extra-only names do it lazily through `_lazy_exports.py` with a matching `__init__.pyi`, so a base install imports and the error names the `pympp[extra]` to install. Client imports must never load `mpp.server` (`tests/test_import_isolation.py`); CI smoke-tests the built wheel per extra.
 - After an intended public API change, run `make api` (Python 3.12, all extras) and commit `api/public-api.txt`; CI fails on drift.
 - Match mppx's names, defaults and errors, as the shared section below says.
-- Do not write a `.changelog/` fragment by hand. When a pull request is opened, the Changelog workflow (`.github/workflows/changelog.yml`) runs `changelogs add --ai` and commits the fragment to the branch, unless the change only touches `.changelog/`, `.github/`, `README.md` or `AGENTS.md`; a hand-written one duplicates its entry. It runs only on `opened`, so edit its fragment if later commits change the scope. Fragments look like:
+- Do not write a `.changelog/` fragment by hand. When a pull request is opened, the Changelog workflow (`.github/workflows/changelog.yml`) runs `changelogs add --ai` and commits the fragment to the branch, unless the change only touches `.changelog/`, `.github/`, `README.md` or `AGENTS.md`; a single-commit replacement PR that already adds a generated fragment skips generation too. Stacked PRs do not inherit that exception. It runs only on `opened`, so edit its fragment if later commits change the scope. Fragments look like:
 
   ```markdown
   ---
