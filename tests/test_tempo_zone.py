@@ -5236,6 +5236,74 @@ class TestClientZoneRedactedOutbox:
         assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
+    async def test_a_concurrent_scan_cannot_restore_a_cleared_cursor(self) -> None:
+        calls: list[str] = []
+        starts: list[int] = []
+        answers: list[Any] = []
+        heights = [10_000]
+        settled = False
+
+        def tempo_l1(method: str, params: list[Any]) -> Any:
+            if method == "eth_chainId":
+                return hex(MODERATO)
+            if method == "eth_blockNumber":
+                # The search start is pinned when the withdrawal is sent; the tip then moves.
+                return hex(heights.pop(0) if heights else 30_000)
+            if method == "eth_getLogs":
+                starts.append(int(params[0]["fromBlock"], 16))
+                if answers:
+                    answer = answers.pop(0)
+                    if isinstance(answer, BaseException):
+                        raise answer
+                    return answer
+                if settled and starts[-1] == starts[0]:
+                    return [processed_log(sender_tag=params[0]["topics"][2])]
+                return []
+            raise AssertionError(method)
+
+        l1 = rpc_client(tempo_l1)
+        original_post = l1.post
+        scanning = asyncio.Event()
+        release = asyncio.Event()
+        gate = True
+
+        async def gated_post(*args: Any, **kwargs: Any) -> httpx.Response:
+            nonlocal gate
+            if gate and kwargs["json"]["method"] == "eth_getLogs":
+                gate = False
+                scanning.set()
+                await release.wait()
+            return await original_post(*args, **kwargs)
+
+        l1.post = gated_post  # type: ignore[method-assign]
+        method = payer_method(replace(redacting_zone(calls), settlement_timeout=0), l1)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        retried, _ = await issue(server)
+        # The first caller's scan pauses on its first page, and the caller gives up.
+        caller = asyncio.ensure_future(pay_over_http(method, first))
+        await scanning.wait()
+        caller.cancel()
+        assert isinstance(await error_of(caller), PaymentOutcomeUnknownError)
+        # A retry under a new Challenge resumes the withdrawal, reads a malformed page
+        # and clears the cursor.
+        answers.append([{}])
+        assert isinstance(
+            await error_of(pay_over_http(method, retried)), ZoneSettlementPendingError
+        )
+        # The earlier scan then reads an empty first page and fails on the next one.
+        answers.extend([[], TimeoutError()])
+        release.set()
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not answers
+        settled = True
+        credential = await pay_over_http(method, retried)
+        assert starts[-1] == starts[0]
+        assert credential.payload["type"] == "zone"
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
     async def test_a_failed_sender_tag_read_pins_the_settlement_search(self) -> None:
         calls: list[str] = []
         queries: list[dict[str, Any]] = []

@@ -385,6 +385,9 @@ class _ZoneSend:
     search_from: int | None = None
     # Empty pages only exclude events for the exact tags queried.
     search_progress: tuple[tuple[str, ...], int] | None = None
+    # Bumped when a scan clears ``search_progress``, so a concurrent scan that started
+    # earlier can't save a cursor past the blocks the reset recovers.
+    search_epoch: int = 0
     # The Challenge the withdrawal pays, so a retry under a newly issued Challenge for
     # the same payment can resume it instead of withdrawing again.
     challenge: Challenge | None = None
@@ -2496,9 +2499,14 @@ class TempoMethod:
         if state.search_progress is not None and state.search_progress[0] == tags:
             resume_block = state.search_progress[1]
 
+        epoch = state.search_epoch
+
         def searched_through(next_block: int | None) -> None:
+            if state.search_epoch != epoch:
+                return
             prior = state.search_progress
             if next_block is None:
+                state.search_epoch += 1
                 if prior is not None and prior[0] == tags:
                     state.search_progress = None
                 return
