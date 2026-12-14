@@ -271,9 +271,8 @@ async def _run_payment(handler: ComposedHandler, request: Any) -> PaymentResult:
         and getattr(request, "_stream_consumed", False) is True
         and not hasattr(request, "_body")
     ):
-        raise RuntimeError(
-            "The request body has already been consumed. Use the MPP ASGI middleware "
-            "for form or file routes that need the raw body."
+        return PaymentRequired(
+            Response(400, body="Request body unavailable for payment. Use the MPP ASGI middleware.")
         )
     return await handler(
         await _to_request(
@@ -312,6 +311,9 @@ def pay(
         # Older endpoints often prefixed both unused positional arguments with "_".
         if {"_credential", "_receipt"} <= sig.parameters.keys():
             injected.update(_credential="credential", _receipt="receipt")
+        for name in injected.keys() & sig.parameters.keys():
+            if sig.parameters[name].kind == inspect.Parameter.VAR_KEYWORD:
+                raise TypeError(f"Use a named payment parameter for {name}")
         params = [p for name, p in sig.parameters.items() if name not in injected]
         public = sig.replace(parameters=params)
         request_param_name = params[0].name if params else "request"
@@ -349,7 +351,9 @@ def pay(
                 )
             for name, attribute in injected.items():
                 if name in sig.parameters:
-                    bound.arguments[name] = getattr(result, attribute)
+                    value = getattr(result, attribute)
+                    variadic = sig.parameters[name].kind == inspect.Parameter.VAR_POSITIONAL
+                    bound.arguments[name] = (value,) if variadic else value
             call = inspect.BoundArguments(sig, bound.arguments)
             response = await endpoint(*call.args, **call.kwargs)
             return result.with_receipt(response)

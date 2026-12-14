@@ -73,6 +73,7 @@ async def test_method_response_skips_endpoint():
     app = FastAPI()
     handled = Response(204, headers={"X-Handled": "yes"})
     handler = AsyncMock(spec=ComposedHandler)
+    handler.methods = ()
     handler.return_value = PaymentVerified(
         credential(Challenge(id="test", method="tempo", intent="charge", request={})),
         Receipt.success("ref"),
@@ -180,8 +181,12 @@ async def test_consumed_body_points_to_asgi():
     async for _ in request.stream():
         pass
     server = Mpp(methods=MockMethod("first").server, secret_key="test")
-    with pytest.raises(RuntimeError, match="ASGI middleware"):
-        await _run_payment(server.charge(amount="1", digest=True), request)
+    from mpp.server import PaymentRequired
+
+    result = await _run_payment(server.charge(amount="1", digest=True), request)
+    assert isinstance(result, PaymentRequired)
+    assert result.challenge.status == 400
+    assert b"ASGI middleware" in (result.challenge.body or b"")
 
 
 @pytest.mark.asyncio
@@ -199,3 +204,63 @@ async def test_positional_receipt_after_default():
     offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
     request = MockRequest(path="/paid", authorization=credential(offer).to_authorization())
     assert (await endpoint(request)).body == b'["ok","first"]'
+
+
+def test_fastapi_rejects_incompatible_endpoints_at_registration():
+    from typing import Any
+
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+
+    def sync_endpoint() -> Any:
+        return {}
+
+    async def positional(receipt, /):
+        return {}
+
+    with pytest.raises(TypeError, match="async def"):
+        paid(handler)(sync_endpoint)
+    with pytest.raises(TypeError, match="named parameters"):
+        paid(handler)(positional)
+
+
+def test_framework_inputs_are_not_replaced_by_payment_values():
+    from typing import Annotated
+
+    from fastapi import Depends
+
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+    dependency = Depends(lambda: True)
+
+    async def endpoint(identity=dependency):
+        return identity
+
+    async def annotated(credential: Annotated[bool, dependency]):
+        return credential
+
+    async def kwargs(request, **receipt):
+        return receipt
+
+    for view in (endpoint, annotated):
+        with pytest.raises(TypeError, match="rename framework dependencies"):
+            paid(handler)(view)
+    with pytest.raises(TypeError, match="named payment parameter"):
+        pay(handler)(kwargs)
+    sessions = Mpp(methods=MockMethod("first", intent="session").server, secret_key="test")
+    with pytest.raises(TypeError, match="ASGI middleware"):
+        paid(sessions.session(amount="1"))(endpoint)
+
+
+@pytest.mark.asyncio
+async def test_variadic_receipt():
+    from tests import MockRequest
+
+    server = Mpp(methods=MockMethod("first").server, secret_key="test")
+
+    @pay(server.charge(amount="1"))
+    async def endpoint(request, credential, *receipt):
+        return JSONResponse(receipt[0].reference)
+
+    unpaid = await endpoint(MockRequest(path="/paid"))
+    offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+    request = MockRequest(path="/paid", authorization=credential(offer).to_authorization())
+    assert (await endpoint(request)).body == b'"first"'

@@ -3,7 +3,7 @@
 import inspect
 from collections.abc import Awaitable, Callable
 from functools import wraps
-from typing import Any, TypeVar
+from typing import Annotated, Any, TypeVar, get_origin
 
 from mpp.server.compose import ComposedHandler
 from mpp.server.decorator import _run_payment, to_framework_response
@@ -24,15 +24,31 @@ def pay(
 ) -> Callable[[Callable[..., Awaitable[_R]]], Callable[..., Awaitable[_R | Response]]]:
     """Charge only after FastAPI validates the endpoint's parameters.
 
-    Apply below the FastAPI route decorator. Return data or a Response. Declare
+    Use async endpoints. For sessions, use the ASGI middleware so management
+    requests do not require the content body. Apply below the FastAPI route decorator.
+    Return data or a Response. Declare
     ``receipt``, ``credential`` or ``identity`` to receive verified values.
     """
 
     def decorate(endpoint: Callable[..., Awaitable[_R]]) -> Callable[..., Awaitable[_R | Response]]:
+        if not inspect.iscoroutinefunction(endpoint):
+            raise TypeError("FastAPI payment endpoints require async def")
+        if any(method.intent == "session" for method in handler.methods):
+            raise TypeError("Use the MPP ASGI middleware for session routes")
         signature = inspect.signature(endpoint, eval_str=True)
         injected = {"credential", "receipt", "identity"}.intersection(signature.parameters)
+        for name in injected:
+            param = signature.parameters[name]
+            if (
+                param.default is not inspect.Parameter.empty
+                or get_origin(param.annotation) is Annotated
+            ):
+                raise TypeError(f"Use a plain parameter for {name}; rename framework dependencies")
         params = [p for p in signature.parameters.values() if p.name not in injected]
-        if any(p.kind in (p.POSITIONAL_ONLY, p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params):
+        if any(
+            p.kind in (p.POSITIONAL_ONLY, p.VAR_POSITIONAL, p.VAR_KEYWORD)
+            for p in signature.parameters.values()
+        ):
             raise TypeError("FastAPI payment endpoints require named parameters")
 
         def framework_parameter(name: str, cls: type[Any]) -> str:
