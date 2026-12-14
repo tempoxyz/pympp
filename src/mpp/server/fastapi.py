@@ -2,7 +2,7 @@
 
 import inspect
 from collections.abc import Awaitable, Callable
-from functools import wraps
+from functools import partial, wraps
 from typing import Annotated, Any, TypeVar, get_origin
 
 from mpp import Credential, Receipt
@@ -40,7 +40,10 @@ def pay(
         # Payment annotations can be imported only for type checking. Keep application
         # bindings authoritative, including Annotated dependency metadata.
         namespace = {"Credential": Credential, "Receipt": Receipt, "Results": Results}
-        namespace.update(getattr(inspect.unwrap(endpoint), "__globals__", {}))
+        target = inspect.unwrap(endpoint)
+        while isinstance(target, partial):
+            target = inspect.unwrap(target.func)
+        namespace.update(getattr(target, "__globals__", {}))
         signature = inspect.signature(endpoint, eval_str=True, globals=namespace)
         injected = {"credential", "receipt", "identity"}.intersection(signature.parameters)
         for name in injected:

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 import httpx
 
+from mpp import Credential, Receipt
 from mpp._typing import is_dict, is_list
 from mpp.server.http import PaymentRequired, Request, Response
 from mpp.x402._server import X402Input
@@ -309,9 +310,15 @@ def pay(
         sig = inspect.signature(endpoint)
         injected = {"credential": "credential", "receipt": "receipt", "identity": "identity"}
         # Older endpoints may prefix either unused positional argument with "_".
-        for name in ("credential", "receipt"):
-            if name not in sig.parameters and "_" + name in sig.parameters:
-                injected["_" + name] = name
+        for name, model in (("credential", Credential), ("receipt", Receipt)):
+            alias = sig.parameters.get("_" + name)
+            if (
+                name not in sig.parameters
+                and alias is not None
+                and alias.default is inspect.Parameter.empty
+                and alias.annotation in (inspect.Parameter.empty, model, model.__name__)
+            ):
+                injected[alias.name] = name
         for name in injected.keys() & sig.parameters.keys():
             if sig.parameters[name].kind == inspect.Parameter.VAR_KEYWORD:
                 raise TypeError(f"Use a named payment parameter for {name}")

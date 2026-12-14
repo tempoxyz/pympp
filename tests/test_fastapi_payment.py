@@ -300,3 +300,40 @@ def test_fastapi_type_only_payment_imports():
     app.get("/items/{item}")(paid(handler)(namespace["view"]))
     params = app.openapi()["paths"]["/items/{item}"]["get"]["parameters"]
     assert [p["name"] for p in params] == ["item"]
+
+
+def test_partial_uses_application_annotations():
+    from functools import partial
+    from typing import Any
+
+    namespace: dict[str, Any] = {"Item": int}
+    exec(
+        "from __future__ import annotations\n"
+        "async def view(prefix: str, item: Item, receipt: Receipt): pass",
+        namespace,
+    )
+    app = FastAPI()
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+    app.get("/items/{item}")(paid(handler)(partial(namespace["view"], "prefix")))
+    params = app.openapi()["paths"]["/items/{item}"]["get"]["parameters"]
+    assert params[0]["schema"]["type"] == "integer"
+
+
+@pytest.mark.asyncio
+async def test_generic_alias_preserves_fastapi_dependency():
+    from fastapi import Depends, HTTPException
+
+    def check():
+        raise HTTPException(status_code=403)
+
+    app = FastAPI()
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+    dependency = Depends(check)
+
+    @app.get("/paid")
+    @pay(handler)
+    async def view(request: Request, _credential=dependency, receipt=None):
+        pytest.fail("unexpected endpoint call")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        assert (await client.get("https://example.com/paid")).status_code == 403
