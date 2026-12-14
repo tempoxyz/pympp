@@ -432,7 +432,7 @@ def test_legacy_alias_keeps_application_types(annotation):
     import inspect
     from functools import partial
 
-    namespace = {"Receipt": int}
+    namespace: dict[str, Any] = {"Receipt": int}
     exec("async def view(request, credential, _receipt): pass", namespace)
     endpoint = namespace["view"]
     endpoint.__annotations__["_receipt"] = annotation
