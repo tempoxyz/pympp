@@ -1599,6 +1599,9 @@ module mpp.server.decorator
     def to_framework_response(response: Response) -> Any
     def pay(handler: ComposedHandler) -> Callable[[Callable[..., Awaitable[R]]], Callable[..., Awaitable[R | Any]]]
 
+module mpp.server.fastapi
+    def payment(app: fastapi.applications.FastAPI, handler: mpp.server.compose.ComposedHandler) -> collections.abc.Callable[[starlette.requests.Request, starlette.responses.Response], collections.abc.Awaitable[mpp.Receipt]]
+
 module mpp.server.http
     logger: logging.Logger
     HeadersInput = httpx.Headers | collections.abc.Mapping[str, str] | collections.abc.Sequence[tuple[str, str]] | None
