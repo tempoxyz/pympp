@@ -249,6 +249,7 @@ markers = [
 # Mutation testing of the protocol-critical modules (`make mutation`). Runs
 # weekly in CI (mutation.yml), never on pull requests.
 [tool.mutmut]
+also_copy = ["scripts", "README.md"]
 source_paths = ["src"]
 only_mutate = [
     "src/mpp/_body_digest.py",
