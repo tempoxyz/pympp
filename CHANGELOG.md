@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.31.5 (2026-12-14)
+
+### Patch Changes
+
+- Updated `eth-abi` version constraint to support `<7` (previously `<6`) and bumped `diff-cover` dev dependency from `10.6.0` to `12.0.0`. (by @brendanjryan, [#552](https://github.com/tempoxyz/pympp/pull/552))
+- Added an async HTTPX client, a Server alias and Tempo charge shortcuts. Accepted Decimal route prices and exposed terminal responses on both payment result types. (by @brendanjryan, [#544](https://github.com/tempoxyz/pympp/pull/544))
+- Added a FastAPI payment decorator and let decorated endpoints declare only the payment arguments they use. Preserved framework path and query parameters. (by @brendanjryan, [#542](https://github.com/tempoxyz/pympp/pull/542))
+
 ## 0.31.4 (2026-12-14)
 
 ### Patch Changes
