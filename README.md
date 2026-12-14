@@ -46,6 +46,26 @@ async def handler(request: Request, credential: Credential, receipt: Receipt):
     return JSONResponse({"data": "...", "payer": receipt.payer})
 ```
 
+For FastAPI, apply the FastAPI decorator below the route decorator. It runs after
+FastAPI validates inputs. Return ordinary data or a response object. Declare only
+the payment parameters you use (`credential`, `receipt`, or `identity`).
+
+```python
+from mpp.server.fastapi import pay as paid
+
+
+@app.get("/report/{item}")
+@paid(server.charge(amount="0.50"))
+async def report(item: int, receipt: Receipt):
+    return {"item": item, "payer": receipt.payer}
+
+
+@app.get("/status")
+@paid(server.charge(amount="0.01"))
+async def status():
+    return {"status": "ok"}
+```
+
 Without a framework decorator, call the route handler with the framework-neutral
 `Request`. It returns `PaymentRequired` (a `402` response to send as-is) or
 `PaymentVerified`:
