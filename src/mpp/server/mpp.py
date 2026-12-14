@@ -19,7 +19,13 @@ from mpp import (
     _credential_expiry,
     _https,
 )
-from mpp._parsing import _PAYMENT_METHOD_ID_RE, ParseError, _b64_decode, _parse_timestamp
+from mpp._parsing import (
+    _PAYMENT_METHOD_ID_RE,
+    ParseError,
+    _b64_decode,
+    _escape_quoted,
+    _parse_timestamp,
+)
 from mpp._replay_store import check_fallback_allowed
 from mpp._typing import is_mapping
 from mpp._validation import Validation
@@ -277,6 +283,26 @@ def _check_input(method: ServerMethod, options: Mapping[str, Any]) -> None:
     method.method.normalize_request(input)
 
 
+def _validated_realm(realm: str) -> str:
+    """Return ``realm`` if a Challenge can carry it, else raise ``ValueError``.
+
+    Checked at startup rather than on every 402: the realm is bound into the
+    Challenge ID and a quoted-pair can only carry Latin-1.
+    """
+    if any(ord(character) > 0xFF for character in realm):
+        raise ValueError(
+            f"Invalid realm {realm!r}: use Latin-1 characters only (up to U+00FF), "
+            "such as the ASCII hostname."
+        )
+    try:
+        _escape_quoted(realm)
+    except ParseError:
+        raise ValueError(
+            f"Invalid realm {realm!r}: control characters are not allowed, use the ASCII hostname."
+        ) from None
+    return realm
+
+
 class Mpp:
     """Server-side payment engine.
 
@@ -348,7 +374,8 @@ class Mpp:
         Raises:
             RuntimeError: If a method has no store in a production runtime.
             ValueError: If a method name is not lowercase letters only, or a method
-                intent or the realm has characters above U+00FF.
+                intent or the realm has characters above U+00FF, or the realm has
+                control characters.
         """
         self.methods = _flatten(methods)
         self._compose_implicit = isinstance(methods, Sequence)
@@ -369,14 +396,7 @@ class Mpp:
             if method._has_store is not None and not method._has_store():
                 name = method.key.replace("/", ".")
                 check_fallback_allowed(name, f"{name}(store=...) or Mpp(store=...)")
-        self.realm = detect_realm() if realm is None else realm
-        # Fail at startup rather than on every 402: the realm is bound into the
-        # Challenge ID and a quoted-pair can only carry Latin-1.
-        if any(ord(character) > 0xFF for character in self.realm):
-            raise ValueError(
-                f"Invalid realm {self.realm!r}: use Latin-1 characters only (up to U+00FF), "
-                "such as the ASCII hostname."
-            )
+        self.realm = _validated_realm(detect_realm() if realm is None else realm)
         self._secret_keys = _secret_keys(detect_secret_key() if secret_key is None else secret_key)
         self.unique_challenges = unique_challenges
         if select_offers is not None and not callable(select_offers):

@@ -254,6 +254,53 @@ class TestChallenge:
     @pytest.mark.parametrize(
         "header",
         [
+            'Payment\tid="a", realm="api", method="tempo", intent="charge", request="e30"',
+            'Payment \tid="a", realm="api", method="tempo", intent="charge", request="e30"',
+            'Payment \u00a0\tid="a", realm="api", method="tempo", intent="charge", request="e30"',
+            'Payment id="a", realm="api", method="tempo", intent="charge", request="e30", '
+            'description="a\x01b"',
+            'Payment id="a", realm="api", method="tempo", intent="charge", request="e30", '
+            'description="a\\\x7fb"',
+            'Payment id="a", realm="api", method="tempo", intent="charge", request="e30", '
+            'description="a\nb"',
+        ],
+        ids=[
+            "tab-separator",
+            "tab-after-space",
+            "nbsp-after-space",
+            "control",
+            "escaped-delete",
+            "line-feed",
+        ],
+    )
+    def test_parse_rejects_challenge_grammar_violations(self, header: str) -> None:
+        """A tab cannot separate the scheme from its auth-params, and a quoted
+        value cannot hold a control character other than HTAB, as in mppx."""
+        with pytest.raises(ParseError):
+            Challenge.from_www_authenticate(header)
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            'Payment \t, id="a", realm="api", method="tempo", intent="charge", request="e30"',
+            'Payment id="a", realm="api", method="tempo", intent="charge", request="e30", '
+            'description="a\tb"',
+        ],
+        ids=["tab-before-empty-element", "quoted-tab"],
+    )
+    def test_parse_accepts_tabs_the_grammar_allows(self, header: str) -> None:
+        assert Challenge.from_www_authenticate(header).id == "a"
+
+    def test_format_rejects_control_characters(self) -> None:
+        challenge = Challenge.from_www_authenticate(
+            'Payment id="a", realm="api", method="tempo", intent="charge", request="e30"'
+        )
+        with pytest.raises(ParseError):
+            replace(challenge, description="a\x01b").to_www_authenticate("api")
+
+    @pytest.mark.parametrize(
+        "header",
+        [
             'Payment id="a", realm="api", method="tempo", intent="charge", request="e30", '
             'Basic realm="x"',
             "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, Bearer token68==",
