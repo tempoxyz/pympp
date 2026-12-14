@@ -4,9 +4,12 @@ Verifies that importing modules behind optional extras produces actionable
 error messages instead of cryptic ImportError tracebacks.
 """
 
+import runpy
 import subprocess
 import sys
 import textwrap
+
+import pytest
 
 
 def _run_python(script: str) -> subprocess.CompletedProcess[str]:
@@ -149,18 +152,18 @@ def test_stores_lazy_import():
     assert result.stdout.strip() == "MemoryStore"
 
 
-def test_tempo_server_install_hint():
-    result = _run_python(
-        "import sys; sys.modules['attrs'] = None; from mpp.methods.tempo import server"
-    )
-    assert result.returncode != 0
-    assert 'pip install "pympp[tempo]"' in result.stderr
+def test_tempo_server_install_hint(monkeypatch):
+    from mpp.methods.tempo import _fee_payer
+
+    # Run in a fresh namespace without disturbing the already imported module.
+    monkeypatch.setitem(sys.modules, "attrs", None)
+    with pytest.raises(ImportError, match=r"pympp\[tempo\]"):
+        runpy.run_path(_fee_payer.__file__)
 
 
-def test_tempo_account_install_hint():
-    result = _run_python(
-        "import sys; sys.modules['eth_account'] = None; "
-        "from mpp.methods.tempo import TempoAccount; TempoAccount.from_key('')"
-    )
-    assert result.returncode != 0
-    assert 'pip install "pympp[tempo]"' in result.stderr
+def test_tempo_account_install_hint(monkeypatch):
+    from mpp.methods.tempo import TempoAccount
+
+    monkeypatch.setitem(sys.modules, "eth_account", None)
+    with pytest.raises(ImportError, match=r"pympp\[tempo\]"):
+        TempoAccount.from_key("")
