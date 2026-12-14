@@ -1,6 +1,7 @@
 """Real ASGI requests exercise FastAPI signature inspection and response handling."""
 
 import sys
+from typing import Any, Optional
 
 import httpx
 import pytest
@@ -354,6 +355,9 @@ async def test_generic_alias_preserves_fastapi_dependency():
         "Any",
         "object",
         Receipt | None,
+        Optional["Receipt"],
+        Any | None,
+        object | None,
     ],
 )
 async def test_legacy_receipt_annotations(annotation):
@@ -421,3 +425,16 @@ def test_explicitly_quoted_payment_annotations():
     with pytest.raises(TypeError, match="plain parameter"):
         paid(handler)(namespace["view"])
     paid(handler)(namespace["plain"])
+
+
+@pytest.mark.parametrize("annotation", ["Union[Receipt, None]", "Unknown", "int | str"])
+def test_legacy_alias_keeps_application_types(annotation):
+    import inspect
+    from functools import partial
+
+    namespace = {"Receipt": int}
+    exec("async def view(request, credential, _receipt): pass", namespace)
+    endpoint = namespace["view"]
+    endpoint.__annotations__["_receipt"] = annotation
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+    assert "_receipt" in inspect.signature(pay(handler)(partial(endpoint))).parameters

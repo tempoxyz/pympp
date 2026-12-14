@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import inspect
+import typing
 from collections.abc import Awaitable, Callable
-from functools import wraps
-from types import UnionType
+from functools import partial, wraps
+from types import SimpleNamespace, UnionType
 from typing import TYPE_CHECKING, Any, TypeVar, Union, get_args, get_origin
 
 import httpx
 
+import mpp
 from mpp import Credential, Receipt
 from mpp._typing import is_dict, is_list
 from mpp.server.http import PaymentRequired, Request, Response
@@ -285,21 +287,33 @@ async def _run_payment(handler: ComposedHandler, request: Any) -> PaymentResult:
     )
 
 
-def _payment_alias(annotation: Any, model: type[Any]) -> bool:
-    """Recognize unused payment arguments without evaluating framework annotations."""
-    if isinstance(annotation, str):
-        name = annotation.strip("'\"").replace(" ", "")
-        name = name.removeprefix("typing.")
-        if name.startswith("Optional[") and name.endswith("]"):
-            name = name[9:-1]
-        elif name.startswith("Union[") and name.endswith("]"):
-            name = name[6:-1].removeprefix("None,").removesuffix(",None")
-        else:
-            name = name.removesuffix("|None").removeprefix("None|")
-        return name in ("Any", "object", model.__name__, f"mpp.{model.__name__}")
-    if get_origin(annotation) in (Union, UnionType):
-        return set(get_args(annotation)) == {model, type(None)}
-    return annotation in (inspect.Parameter.empty, model, Any, object)
+def _payment_alias(endpoint: Any, annotation: Any, model: type[Any]) -> bool:
+    """Resolve only the candidate alias, with application bindings taking precedence."""
+    if annotation is inspect.Parameter.empty:
+        return True
+    target = inspect.unwrap(endpoint)
+    while isinstance(target, partial):
+        target = inspect.unwrap(target.func)
+    namespace = {
+        "mpp": mpp,
+        "typing": typing,
+        "Any": Any,
+        "Optional": typing.Optional,
+        "Union": Union,
+        model.__name__: model,
+        **getattr(target, "__globals__", {}),
+    }
+    hints = SimpleNamespace(__annotations__={"value": annotation})
+    try:
+        value = typing.get_type_hints(hints, globalns=namespace, include_extras=True)["value"]
+    except (AttributeError, NameError, SyntaxError, TypeError):
+        return False
+    if get_origin(value) in (Union, UnionType):
+        args = get_args(value)
+        if len(args) != 2 or type(None) not in args:
+            return False
+        value = next(arg for arg in args if arg is not type(None))
+    return value is model or value is Any or value is object
 
 
 def pay(
@@ -335,7 +349,7 @@ def pay(
                 and alias is not None
                 and alias.kind in (alias.POSITIONAL_ONLY, alias.POSITIONAL_OR_KEYWORD)
                 and alias.default is inspect.Parameter.empty
-                and _payment_alias(alias.annotation, model)
+                and _payment_alias(endpoint, alias.annotation, model)
             ):
                 injected[alias.name] = name
         for name in injected.keys() & sig.parameters.keys():
