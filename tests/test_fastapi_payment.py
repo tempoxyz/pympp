@@ -192,6 +192,7 @@ async def test_positional_receipt_after_default():
 
     @pay(server.charge(amount="1"))
     async def endpoint(request, label="ok", receipt=None, /):
+        assert receipt is not None
         return JSONResponse([label, receipt.reference])
 
     unpaid = await endpoint(MockRequest(path="/paid"))
