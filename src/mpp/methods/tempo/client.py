@@ -2502,11 +2502,14 @@ class TempoMethod:
         epoch = state.search_epoch
 
         def searched_through(next_block: int | None) -> None:
+            nonlocal epoch
             if state.search_epoch != epoch:
                 return
             prior = state.search_progress
             if next_block is None:
+                # Older scans stop saving progress; this one keeps saving its own.
                 state.search_epoch += 1
+                epoch = state.search_epoch
                 if prior is not None and prior[0] == tags:
                     state.search_progress = None
                 return

@@ -5304,6 +5304,45 @@ class TestClientZoneRedactedOutbox:
         assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
+    async def test_a_scan_that_resets_a_stale_cursor_keeps_its_own_progress(self) -> None:
+        calls: list[str] = []
+        starts: list[int] = []
+        latest = 10_000
+        # Pages per attempt: the empty first sweep; two pages, then a failure; a lagging
+        # RPC behind the cursor, one page, then a failure; the resumed retry.
+        answers: list[Any] = [[], [], [], TimeoutError(), [], TimeoutError()]
+
+        def tempo_l1(method: str, params: list[Any]) -> Any:
+            if method == "eth_chainId":
+                return hex(MODERATO)
+            if method == "eth_blockNumber":
+                return hex(latest)
+            if method == "eth_getLogs":
+                starts.append(int(params[0]["fromBlock"], 16))
+                if answers:
+                    answer = answers.pop(0)
+                    if isinstance(answer, BaseException):
+                        raise answer
+                    return answer
+                return [processed_log(sender_tag=params[0]["topics"][2])]
+            raise AssertionError(method)
+
+        zone = replace(redacting_zone(calls), settlement_timeout=0)
+        method = payer_method(zone, rpc_client(tempo_l1))
+        issued = await zone_challenge([3])
+        for height in (10_000, 40_000, 16_000):
+            latest = height
+            assert isinstance(
+                await error_of(method.create_credential(issued)), ZoneSettlementPendingError
+            )
+        # The lagging scan reset the cursor, then covered its first page before failing.
+        assert starts[4] == starts[0]
+        credential = await method.create_credential(issued)
+        assert starts[6] == starts[5] - 64
+        assert credential.payload["senderTag"] == zone_lib.sender_tag(PAYER.address, REDACTED_TX, 5)
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
     async def test_a_failed_sender_tag_read_pins_the_settlement_search(self) -> None:
         calls: list[str] = []
         queries: list[dict[str, Any]] = []
