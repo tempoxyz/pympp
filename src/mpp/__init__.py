@@ -11,7 +11,7 @@ import hmac
 import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mpp._canonical import canonical_b64url
 from mpp._parsing import (
@@ -640,6 +640,29 @@ from .methods import Method  # noqa: E402
 from .runtime import ClientMethod, CredentialParams  # noqa: E402
 from .store import MemoryStore, Store  # noqa: E402
 
+if TYPE_CHECKING:
+    from mpp import tempo as tempo
+    from mpp.client._httpx import Client as Client
+    from mpp.server import Mpp as Server
+else:
+
+    def __getattr__(name: str) -> Any:
+        # Loading the server eagerly would pull it into every client-only import.
+        if name == "tempo":
+            from importlib import import_module
+
+            return import_module("mpp.tempo")
+        if name == "Client":
+            from mpp.client._httpx import Client
+
+            return Client
+        if name == "Server":
+            from mpp.server import Mpp
+
+            return Mpp
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "AUTHORIZATION_HEADER",
     "BadRequestError",
@@ -649,6 +672,7 @@ __all__ = [
     "CREDENTIAL_CREATED",
     "Challenge",
     "ChallengeEcho",
+    "Client",
     "ClientMethod",
     "Credential",
     "CredentialParams",
@@ -681,6 +705,7 @@ __all__ = [
     "PaymentRequiredError",
     "PaymentSimulationError",
     "Receipt",
+    "Server",
     "SpendingLimitExceededError",
     "Store",
     "VerificationFailedError",

@@ -15,6 +15,8 @@ import pytest
 CLIENT_MODULES = [
     "mpp",
     "mpp.client",
+    "mpp.tempo",
+    "mpp.client._httpx",
     "mpp.methods.tempo",
     "mpp.methods.tempo.client",
     "mpp.methods.tempo.intents",

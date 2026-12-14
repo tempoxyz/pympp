@@ -36,6 +36,8 @@ module mpp
         field opaque: str | None = None
         field header: str | None = None
         field description: str | None = None
+    class Client(httpx.AsyncClient)
+        def __init__(self, methods: mpp.runtime.ClientMethod | collections.abc.Sequence[mpp.runtime.ClientMethod | collections.abc.Sequence[mpp.runtime.ClientMethod]], *, allowed_origins: collections.abc.Sequence[str] | None = None, max_payment: collections.abc.Sequence[mpp.client.spend.AssetLimit] | None = None, authorize: collections.abc.Callable[[mpp.client.spend.Plan, mpp.client.spend.Context], collections.abc.Awaitable[None] | None] | None = None, base_url: str | httpx.URL = '', headers: dict[str, str] | None = None, timeout: float | httpx.Timeout | None = 5.0, transport: httpx.AsyncBaseTransport | None = None) -> None
     ClientMethod -> mpp.runtime.ClientMethod
     class Credential
         @dataclass(frozen=True, slots=True)
@@ -88,6 +90,17 @@ module mpp
         @classmethod def from_payment_receipt(cls, header: str) -> Receipt
         @classmethod def success(cls, reference: str, timestamp: datetime | None = None, method: str = 'tempo', external_id: str | None = None, subscription_id: str | None = None, funding_currency: str | None = None) -> Receipt
         def to_payment_receipt(self) -> str
+    class Server
+        def __init__(self, methods: ServerMethod | Sequence[ServerMethod | Sequence[ServerMethod]], *, realm: str | None = None, secret_key: str | Sequence[str] | None = None, store: Store | None = None, requires_auth: bool = False, unique_challenges: bool = True, select_offers: SelectOffers | None = None, require_https: bool | None = None) -> None
+        async def broadcast_credential(self, credential: Credential | str, *, intent: str | None = None, request: dict[str, Any] | None = None, meta: dict[str, str] | None = <unset>, body: str | bytes | dict[str, Any] | None = <unset>, http_request: Request | None = None, **method_options: Any) -> Receipt
+        def compose(self, *entries: tuple[Any, Mapping[str, Any]]) -> ComposedHandler
+        def on(self, name: str, handler: EventHandler) -> Unsubscribe
+        def on_challenge_created(self, handler: EventHandler) -> Unsubscribe
+        def on_payment_failed(self, handler: EventHandler) -> Unsubscribe
+        def on_payment_success(self, handler: EventHandler) -> Unsubscribe
+        property secret_key: str
+        property secret_keys: tuple[str, ...]
+        async def validate_credential(self, credential: Credential | str, *, intent: str | None = None, request: dict[str, Any] | None = None, meta: dict[str, str] | None = <unset>, body: str | bytes | dict[str, Any] | None = <unset>, http_request: Request | None = None, **method_options: Any) -> Validation
     SpendingLimitExceededError -> mpp.errors.SpendingLimitExceededError
     Store -> mpp.store.Store
     VerificationFailedError -> mpp.errors.VerificationFailedError
@@ -1625,6 +1638,7 @@ module mpp.server.http
         @dataclass(frozen=True, slots=True)
         field challenge: Response
         field kw_only rejection: Rejection | None = None
+        property response: Response
         property status: int
     class PaymentVerified
         @dataclass(frozen=True, slots=True)
@@ -1795,6 +1809,10 @@ module mpp.stores.sqlite
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
         async def put_until(self, key: str, value: Any, expires_at: float) -> None
+
+module mpp.tempo
+    TempoAccount -> mpp.methods.tempo.account.TempoAccount
+    def charge(*, account: TempoAccount | None = None, recipient: str | None = None, **options: Any) -> ClientMethod | list[ServerMethod]
 
 module mpp.x402
     EIP3009 = 'eip3009'

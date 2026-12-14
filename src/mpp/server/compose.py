@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
@@ -634,7 +635,16 @@ def _validate_options(  # pyright: ignore[reportUnusedFunction]  # used by mpp.s
         )
     ):
         raise ValueError("meta must be a dict[str, str]")
-    return dict(options)
+    result = dict(options)
+    amount = result.get("amount")
+    if isinstance(amount, Decimal):
+        if not amount.is_finite() or amount < 0:
+            raise ValueError("amount must be finite and non-negative")
+        # Preserve every digit without expanding an unbounded exponent.
+        result["amount"] = str(amount)
+    elif isinstance(amount, float):
+        raise ValueError("Pass amount as a string or Decimal, not a float")
+    return result
 
 
 class ComposedHandler:
