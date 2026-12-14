@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.31.4 (2026-12-14)
+
+### Patch Changes
+
+- Added isolated wheel checks for optional extras, the FastAPI quickstart and the minimum supported core dependencies. (by @brendanjryan, [#545](https://github.com/tempoxyz/pympp/pull/545))
+- Fixed key set fetching to skip payment when using an mpp `PaymentTransport` client, ensuring JWKS requests are never paid for by passing the `mpp.payment_attempted` extension flag. (by @brendanjryan, [#532](https://github.com/tempoxyz/pympp/pull/532))
+- Added FastAPI and card-only Stripe install options, kept the combined Stripe and Tempo extra, and allowed compatible dependency upgrades. Fixed the FastAPI quickstart and added install hints for missing Tempo dependencies. (by @brendanjryan, [#543](https://github.com/tempoxyz/pympp/pull/543))
+- Fixed parsing of `WWW-Authenticate` headers to reject challenges that violate the auth-param grammar. Added validation to disallow tab characters as the separator between the Payment scheme and its auth-params, and to reject control characters (other than HTAB) inside quoted-string values, including escaped ones. (by @brendanjryan, [#547](https://github.com/tempoxyz/pympp/pull/547))
+
 ## 0.31.3 (2026-12-13)
 
 ### Patch Changes
