@@ -116,9 +116,7 @@ class HandlerFactory:
         identity = Route.of(options.pop("identity", None))
         methods = _select(self.methods, options)
         # Decided per offered method: one _select dropped never changes what digest means.
-        offer_options = [
-            _digest_option(_normalize_amount(method, options), [method]) for method in methods
-        ]
+        offer_options = [_digest_option(options, [method]) for method in methods]
         for method, input in zip(methods, offer_options, strict=True):
             _check_input(method, input)
         _check_identity(self._server, methods, identity)
@@ -236,29 +234,6 @@ class _Namespace:
 
     def __contains__(self, name: object) -> bool:
         return name in self._entries
-
-
-def _normalize_amount(method: ServerMethod, options: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize display amounts without changing custom methods' input contracts."""
-    result = dict(options)
-    amount = result.get("amount")
-    if isinstance(amount, Decimal):
-        field = method.method.request_model.model_fields.get("amount")
-        if field is None or field.annotation is not str:
-            return result
-        if not amount.is_finite() or amount < 0:
-            raise ValueError("amount must be finite and non-negative")
-        # Session inputs require fixed point. Bound expansion before formatting:
-        # token precision fits uint8 and a uint256 has at most 78 integer digits.
-        if amount.is_zero():
-            result["amount"] = "0"
-        else:
-            exponent = amount.as_tuple().exponent
-            assert isinstance(exponent, int)
-            if amount.adjusted() >= 78 or exponent < -255:
-                raise ValueError("amount exceeds supported decimal range")
-            result["amount"] = format(amount, "f")
-    return result
 
 
 def _select(methods: Sequence[ServerMethod], options: Mapping[str, Any]) -> list[ServerMethod]:
@@ -907,11 +882,7 @@ async def _expected_request(
 ) -> dict[str, Any]:
     input = {
         **(method.defaults or {}),
-        **{
-            key: value
-            for key, value in _normalize_amount(method, request).items()
-            if value is not None
-        },
+        **{key: value for key, value in request.items() if value is not None},
     }
     if method.resolve_request is not None:
         input = await resolve(

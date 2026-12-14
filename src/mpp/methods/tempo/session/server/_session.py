@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mpp import Receipt
-from mpp._units import parse_units
+from mpp._units import normalize_amount, parse_units
 from mpp._validation import Validation
 from mpp.errors import VerificationFailedError
 from mpp.methods.tempo.session import _chain as chain
@@ -393,7 +393,7 @@ def session(
     }
 
     async def resolve_request(context: RequestContext) -> dict[str, Any]:
-        request = context.request
+        request = normalize_amount(context.request)
         if request.get("recipient") is None:
             raise ValueError("tempo.session() needs a recipient: pass account or recipient")
         resolved = resolve_session_payment_request(

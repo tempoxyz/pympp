@@ -15,6 +15,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from mpp._defaults import DEFAULT_TIMEOUT
+from mpp._units import normalize_amount
 from mpp.methods.stripe.connect import ConnectInput
 from mpp.methods.stripe.intents import ChargeIntent
 from mpp.methods.stripe.schemas import charge as definition
@@ -88,7 +89,11 @@ def charge(
     }
 
     def resolve_request(context: RequestContext) -> dict[str, Any]:
-        input = {key: value for key, value in context.request.items() if value is not None}
+        input = {
+            key: value
+            for key, value in normalize_amount(context.request).items()
+            if value is not None
+        }
         for key, value in fixed.items():
             if key in input and input[key] != value:
                 raise ValueError(f"{key} does not match the configured value")

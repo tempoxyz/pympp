@@ -14,7 +14,7 @@ from eth_utils.address import to_checksum_address
 from mpp import Challenge, Credential
 from mpp._parsing import assert_not_legacy_unicode_escaped
 from mpp._typing import is_list, is_mapping
-from mpp._units import parse_units
+from mpp._units import normalize_amount, parse_units
 from mpp.methods import CanOfferFn, PaymentSuccessHandler
 from mpp.methods.evm._eip3009 import (
     authorization_domain,
@@ -71,7 +71,7 @@ class _Config:
 
     def resolve_request(self, context: RequestContext) -> dict[str, Any]:
         """Turn route input (a display-unit ``amount`` and options) into the wire request."""
-        options = context.request
+        options = normalize_amount(context.request)
         unknown = options.keys() - _OPTION_KEYS
         if unknown:
             raise TypeError(f"unsupported option: {sorted(unknown, key=str)[0]}")

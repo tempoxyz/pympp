@@ -17,7 +17,12 @@ ADDRESS = "0x" + "12" * 20
 @pytest.mark.asyncio
 async def test_httpx_client():
     offer = Challenge(id="test-id", method="tempo", intent="charge", request={"amount": "1000"})
-    inner = MockTransport(
+
+    class FalseyTransport(MockTransport):
+        def __bool__(self):
+            return False
+
+    inner = FalseyTransport(
         [
             httpx.Response(
                 402, headers={"www-authenticate": offer.to_www_authenticate("example.com")}
@@ -111,9 +116,18 @@ def test_decimal_exponent_bounds(amount):
 async def test_decimal_selects_matching_offer(price):
     from dataclasses import replace
 
-    from tests.test_compose import MockMethod
+    from pydantic import field_validator
+
+    from tests.test_compose import MockInput, MockMethod
+
+    class Price(MockInput):
+        @field_validator("amount", mode="before")
+        @classmethod
+        def units(cls, value):
+            return str(value) if isinstance(value, Decimal) else "0"
 
     method = MockMethod("test", intent="session").server
+    method = replace(method, method=replace(method.method, request_model=Price))
     offers = [
         replace(
             method, defaults={**(method.defaults or {}), "recipient": recipient, "amount": value}
@@ -121,6 +135,7 @@ async def test_decimal_selects_matching_offer(price):
         for recipient, value in [("first", "1.00"), ("second", "2.00")]
     ]
     result = await Server(offers, secret_key="test").session(amount=Decimal(price))(http_request())
+    assert challenges(result)[0].request["amount"] == "200"
     assert [c.request["recipient"] for c in challenges(result)] == ["second"]
 
 
@@ -141,3 +156,18 @@ async def test_decimal_native_method_keeps_input_type():
     route = Server(method, secret_key="test").charge(amount=Decimal("1.20"))
     result = await route(http_request())
     assert challenges(result)[0].request["amount"] == "1.20"
+
+
+@pytest.mark.asyncio
+async def test_custom_resolver_receives_decimal_before_validation():
+    from dataclasses import replace
+
+    from tests.test_compose import MockMethod
+
+    def resolve(context):
+        assert isinstance(context.request["amount"], Decimal)
+        return {**context.request, "amount": "2.00"}
+
+    method = replace(MockMethod("custom").server, resolve_request=resolve)
+    result = await Server(method, secret_key="test").charge(amount=Decimal("2"))(http_request())
+    assert challenges(result)[0].request["amount"] == "200"
