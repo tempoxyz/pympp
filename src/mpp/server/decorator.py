@@ -5,7 +5,8 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable
 from functools import wraps
-from typing import TYPE_CHECKING, Any, TypeVar
+from types import UnionType
+from typing import TYPE_CHECKING, Any, TypeVar, Union, get_args, get_origin
 
 import httpx
 
@@ -284,6 +285,21 @@ async def _run_payment(handler: ComposedHandler, request: Any) -> PaymentResult:
     )
 
 
+def _payment_alias(annotation: Any, model: type[Any]) -> bool:
+    """Recognize unused payment arguments without evaluating framework annotations."""
+    if isinstance(annotation, str):
+        name = annotation.strip("'\"").replace(" ", "")
+        name = name.removeprefix("typing.")
+        if name.startswith("Optional[") and name.endswith("]"):
+            name = name[9:-1]
+        else:
+            name = name.removesuffix("|None").removeprefix("None|")
+        return name in ("Any", "object", model.__name__, f"mpp.{model.__name__}")
+    if get_origin(annotation) in (Union, UnionType):
+        return set(get_args(annotation)) == {model, type(None)}
+    return annotation in (inspect.Parameter.empty, model, Any, object)
+
+
 def pay(
     handler: ComposedHandler,
 ) -> Callable[
@@ -316,7 +332,7 @@ def pay(
                 name not in sig.parameters
                 and alias is not None
                 and alias.default is inspect.Parameter.empty
-                and alias.annotation in (inspect.Parameter.empty, model, model.__name__)
+                and _payment_alias(alias.annotation, model)
             ):
                 injected[alias.name] = name
         for name in injected.keys() & sig.parameters.keys():

@@ -340,3 +340,40 @@ async def test_generic_alias_preserves_fastapi_dependency():
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
         assert (await client.get("https://example.com/paid")).status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "annotation",
+    ["mpp.Receipt", "Optional[Receipt]", "Receipt | None", "Any", "object", Receipt | None],
+)
+async def test_legacy_receipt_annotations(annotation):
+    from tests import MockRequest
+
+    async def endpoint(request, credential, _receipt):
+        return JSONResponse(_receipt.reference)
+
+    endpoint.__annotations__["_receipt"] = annotation
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+    view = pay(handler)(endpoint)
+    unpaid = await view(MockRequest(path="/paid"))
+    offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+    request = MockRequest(path="/paid", authorization=credential(offer).to_authorization())
+    assert (await view(request)).body == b'"first"'
+
+
+def test_missing_fastapi_names_the_extra(monkeypatch):
+    import importlib
+
+    monkeypatch.delitem(sys.modules, "mpp.server.fastapi")
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    with pytest.raises(ImportError, match=r"pympp\[fastapi\]"):
+        importlib.import_module("mpp.server.fastapi")
+
+
+def test_unknown_application_annotation_is_not_a_payment_type():
+    namespace = {}
+    exec("async def view(item: 'UnknownItem', receipt): pass", namespace)
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+    with pytest.raises(NameError, match="UnknownItem"):
+        paid(handler)(namespace["view"])
