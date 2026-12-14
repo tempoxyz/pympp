@@ -643,7 +643,9 @@ from .store import MemoryStore, Store  # noqa: E402
 if TYPE_CHECKING:
     from mpp import tempo as tempo
     from mpp.client._httpx import Client as Client
-    from mpp.server import Mpp as Server
+    from mpp.server import Mpp as _Server
+
+    Server = _Server  # Explicit imports only: star imports must not load the server.
 else:
 
     def __getattr__(name: str) -> Any:
@@ -705,7 +707,6 @@ __all__ = [
     "PaymentRequiredError",
     "PaymentSimulationError",
     "Receipt",
-    "Server",
     "SpendingLimitExceededError",
     "Store",
     "VerificationFailedError",

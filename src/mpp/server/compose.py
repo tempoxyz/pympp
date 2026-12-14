@@ -635,15 +635,26 @@ def _validate_options(  # pyright: ignore[reportUnusedFunction]  # used by mpp.s
         )
     ):
         raise ValueError("meta must be a dict[str, str]")
+    return _normalize_amount(options)
+
+
+def _normalize_amount(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize display amounts without changing custom methods' input contracts."""
     result = dict(options)
     amount = result.get("amount")
     if isinstance(amount, Decimal):
         if not amount.is_finite() or amount < 0:
             raise ValueError("amount must be finite and non-negative")
-        # Preserve every digit without expanding an unbounded exponent.
-        result["amount"] = str(amount)
-    elif isinstance(amount, float):
-        raise ValueError("Pass amount as a string or Decimal, not a float")
+        # Session inputs require fixed point. Bound expansion before formatting:
+        # token precision fits uint8 and a uint256 has at most 78 integer digits.
+        if amount.is_zero():
+            result["amount"] = "0"
+        else:
+            exponent = amount.as_tuple().exponent
+            assert isinstance(exponent, int)
+            if amount.adjusted() >= 78 or exponent < -255:
+                raise ValueError("amount exceeds supported decimal range")
+            result["amount"] = format(amount, "f")
     return result
 
 

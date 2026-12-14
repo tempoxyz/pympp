@@ -6,6 +6,7 @@ import inspect
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
 from pydantic import AliasChoices, ValidationError
@@ -42,7 +43,13 @@ from mpp.events import (
 )
 from mpp.identity import Route
 from mpp.server._defaults import detect_realm, detect_secret_key
-from mpp.server.compose import ComposedHandler, SelectOffers, _Offer, _validate_options
+from mpp.server.compose import (
+    ComposedHandler,
+    SelectOffers,
+    _normalize_amount,
+    _Offer,
+    _validate_options,
+)
 from mpp.server.http import Request
 from mpp.server.method import (
     SETTLING_METHOD,
@@ -106,9 +113,13 @@ class HandlerFactory:
         any ``digest`` when a method's ``defaults`` or request model name one), is method
         input, merged over the method's ``defaults``.
         """
+        amount = options.get("amount")
         options = _validate_options(options)
         identity = Route.of(options.pop("identity", None))
-        methods = _select(self.methods, options)
+        selection_options = (
+            {**options, "amount": amount} if isinstance(amount, Decimal) else options
+        )
+        methods = _select(self.methods, selection_options)
         # Decided per offered method: one _select dropped never changes what digest means.
         offer_options = [_digest_option(options, [method]) for method in methods]
         for method, input in zip(methods, offer_options, strict=True):
@@ -249,6 +260,12 @@ def _select(methods: Sequence[ServerMethod], options: Mapping[str, Any]) -> list
 
 def _same(key: str, value: Any, other: Any) -> bool:
     """Whether two option values agree; currency addresses compare case-insensitively."""
+    if key == "amount" and isinstance(value, Decimal) and isinstance(other, str):
+        try:
+            default = Decimal(other)
+        except InvalidOperation:
+            return False
+        return default.is_finite() and value == default
     if key == "currency" and isinstance(value, str) and isinstance(other, str):
         return value.lower() == other.lower()
     return value == other
@@ -870,7 +887,7 @@ async def _expected_request(
 ) -> dict[str, Any]:
     input = {
         **(method.defaults or {}),
-        **{key: value for key, value in request.items() if value is not None},
+        **{key: value for key, value in _normalize_amount(request).items() if value is not None},
     }
     if method.resolve_request is not None:
         input = await resolve(

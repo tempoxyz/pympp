@@ -53,3 +53,14 @@ def test_client_import_does_not_load_server(client_module: str) -> None:
 
     leaked = json.loads(result.stdout.strip())
     assert leaked == [], f"Importing {client_module} pulled in server modules: {leaked}"
+
+
+def test_star_import_does_not_load_server():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from mpp import *; assert 'mpp.server' not in sys.modules",
+        ],
+        check=True,
+    )

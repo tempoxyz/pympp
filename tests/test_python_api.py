@@ -80,3 +80,45 @@ async def test_client_quickstart(monkeypatch, httpx_mock):
     exec("async def main():\n" + indent(code, "    ") + "    return response\n", scope)
     httpx_mock.add_response(url="https://mpp.dev/api/ping/paid", status_code=200)
     assert (await scope["main"]()).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_per_route_recipient():
+    server = Server(tempo.charge(chain_id=42431), secret_key="test")
+    result = await server.charge(recipient=ADDRESS, amount=Decimal("0.50"))(http_request())
+    assert {c.request["recipient"] for c in challenges(result)} == {ADDRESS}
+
+
+@pytest.mark.asyncio
+async def test_decimal_expected_request():
+    from tests.test_lifecycle import _bound, _server
+
+    server = _server()
+    await server.validate_credential(
+        _bound({"amount": "1000"}), request={"amount": Decimal("1000")}
+    )
+
+
+@pytest.mark.parametrize("amount", ["1E+999999999", "1E-999999999"])
+def test_decimal_exponent_bounds(amount):
+    server = Server(tempo.charge(recipient=ADDRESS), secret_key="test")
+    with pytest.raises(ValueError, match="decimal range"):
+        server.charge(amount=Decimal(amount))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("price", ["2", "2.0", "2.00"])
+async def test_decimal_selects_matching_offer(price):
+    from dataclasses import replace
+
+    from tests.test_compose import MockMethod
+
+    method = MockMethod("test", intent="session").server
+    offers = [
+        replace(
+            method, defaults={**(method.defaults or {}), "recipient": recipient, "amount": value}
+        )
+        for recipient, value in [("first", "1.00"), ("second", "2.00")]
+    ]
+    result = await Server(offers, secret_key="test").session(amount=Decimal(price))(http_request())
+    assert [c.request["recipient"] for c in challenges(result)] == ["second"]
