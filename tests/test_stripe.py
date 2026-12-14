@@ -977,7 +977,7 @@ class TestStripeFactory:
 @pytest.mark.parametrize(
     "status", ["succeeded", "requires_action", "processing", "requires_payment_method", "canceled"]
 )
-async def test_replayed_payment_intent_is_invalid_challenge_for_any_status(backend, status):
+async def test_replayed_payment_intent_preserves_pending_outcomes(backend, status):
     from mpp.server.verify import verify_or_challenge
     from tests import TEST_SECRET
 
@@ -1009,6 +1009,11 @@ async def test_replayed_payment_intent_is_invalid_challenge_for_any_status(backe
     challenge = await verify_or_challenge(authorization=None, **options)
     assert isinstance(challenge, Challenge)
     credential = Credential(challenge=challenge.to_echo(), payload={"spt": "spt_test_123"})
+    if status == "processing":
+        with pytest.raises(PaymentOutcomeUnknownError) as pending:
+            await verify_or_challenge(authorization=credential.to_authorization(), **options)
+        assert getattr(pending.value, "retry_challenge", None) is None
+        return
     with pytest.raises(CredentialReplayedError) as caught:
         await verify_or_challenge(authorization=credential.to_authorization(), **options)
     assert caught.value.status == 402
