@@ -3,6 +3,7 @@
 import asyncio
 import os
 import sys
+from importlib.metadata import metadata
 from pathlib import Path
 
 import httpx
@@ -10,7 +11,7 @@ import httpx
 
 async def quickstart() -> None:
     """Run the FastAPI server example and inspect the unpaid response."""
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    readme = metadata("pympp")["Description"]
     code = readme.split("### Server", 1)[1].split("```python\n", 1)[1].split("```", 1)[0]
     scope = {}
     exec(compile(code, "README.md", "exec", dont_inherit=True), scope)
