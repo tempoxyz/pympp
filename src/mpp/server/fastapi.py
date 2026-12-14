@@ -5,6 +5,8 @@ from collections.abc import Awaitable, Callable
 from functools import wraps
 from typing import Annotated, Any, TypeVar, get_origin
 
+from mpp import Credential, Receipt
+from mpp.identity import Results
 from mpp.server.compose import ComposedHandler
 from mpp.server.decorator import _run_payment, to_framework_response
 from mpp.server.http import PaymentRequired
@@ -35,7 +37,11 @@ def pay(
             raise TypeError("FastAPI payment endpoints require async def")
         if any(method.intent == "session" for method in handler.methods):
             raise TypeError("Use the MPP ASGI middleware for session routes")
-        signature = inspect.signature(endpoint, eval_str=True)
+        # Payment annotations can be imported only for type checking. Keep application
+        # bindings authoritative, including Annotated dependency metadata.
+        namespace = {"Credential": Credential, "Receipt": Receipt, "Results": Results}
+        namespace.update(getattr(inspect.unwrap(endpoint), "__globals__", {}))
+        signature = inspect.signature(endpoint, eval_str=True, globals=namespace)
         injected = {"credential", "receipt", "identity"}.intersection(signature.parameters)
         for name in injected:
             param = signature.parameters[name]

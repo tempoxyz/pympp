@@ -264,3 +264,39 @@ async def test_variadic_receipt():
     offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
     request = MockRequest(path="/paid", authorization=credential(offer).to_authorization())
     assert (await endpoint(request)).body == b'"first"'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unused", ["receipt", "credential"])
+async def test_one_unused_payment_argument(unused):
+    from tests import MockRequest
+
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+
+    async def with_receipt(request, _credential, receipt):
+        return JSONResponse(receipt.reference)
+
+    async def with_credential(request, credential, _receipt):
+        return JSONResponse(credential.challenge.method)
+
+    view = pay(handler)(with_receipt if unused == "credential" else with_credential)
+    unpaid = await view(MockRequest(path="/paid"))
+    offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+    request = MockRequest(path="/paid", authorization=credential(offer).to_authorization())
+    assert (await view(request)).body == b'"first"'
+
+
+def test_fastapi_type_only_payment_imports():
+    namespace = {}
+    exec(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n    from mpp import Credential, Receipt\n"
+        "async def view(item: int, receipt: Receipt, credential: Credential): pass",
+        namespace,
+    )
+    app = FastAPI()
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+    app.get("/items/{item}")(paid(handler)(namespace["view"]))
+    params = app.openapi()["paths"]["/items/{item}"]["get"]["parameters"]
+    assert [p["name"] for p in params] == ["item"]

@@ -308,9 +308,10 @@ def pay(
     def decorator(endpoint: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R | Any]]:
         sig = inspect.signature(endpoint)
         injected = {"credential": "credential", "receipt": "receipt", "identity": "identity"}
-        # Older endpoints often prefixed both unused positional arguments with "_".
-        if {"_credential", "_receipt"} <= sig.parameters.keys():
-            injected.update(_credential="credential", _receipt="receipt")
+        # Older endpoints may prefix either unused positional argument with "_".
+        for name in ("credential", "receipt"):
+            if name not in sig.parameters and "_" + name in sig.parameters:
+                injected["_" + name] = name
         for name in injected.keys() & sig.parameters.keys():
             if sig.parameters[name].kind == inspect.Parameter.VAR_KEYWORD:
                 raise TypeError(f"Use a named payment parameter for {name}")
