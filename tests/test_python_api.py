@@ -122,3 +122,22 @@ async def test_decimal_selects_matching_offer(price):
     ]
     result = await Server(offers, secret_key="test").session(amount=Decimal(price))(http_request())
     assert [c.request["recipient"] for c in challenges(result)] == ["second"]
+
+
+@pytest.mark.asyncio
+async def test_decimal_native_method_keeps_input_type():
+    from dataclasses import replace
+
+    from pydantic import BaseModel, ConfigDict
+
+    from tests.test_compose import MockMethod
+
+    class Price(BaseModel):
+        model_config = ConfigDict(strict=True)
+        amount: Decimal
+
+    method = MockMethod("custom").server
+    method = replace(method, method=replace(method.method, request_model=Price))
+    route = Server(method, secret_key="test").charge(amount=Decimal("1.20"))
+    result = await route(http_request())
+    assert challenges(result)[0].request["amount"] == "1.20"
