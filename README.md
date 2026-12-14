@@ -12,24 +12,37 @@ Full documentation, API reference, and guides are available at **[mpp.dev/sdk/py
 ## Install
 
 ```bash
-pip install pympp
+pip install "pympp[tempo,fastapi]"
 ```
+
+For a Tempo client alone, install `pympp[tempo]`. The base `pympp` package includes
+the protocol and server core. Use `pympp[stripe-card]` for Stripe without Tempo
+or `pympp[stripe]` for both. The `server` extra remains a compatibility alias.
+The `dev` extra is deprecated; contributors use `uv sync --all-extras --dev`.
 
 ## Quick Start
 
 ### Server
 
+Set `MPP_SECRET_KEY` to a persistent random secret shared by your server instances.
+Generate it once with `python -c "import secrets; print(secrets.token_hex(32))"`.
+Keep it out of source control.
+
 ```python
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
 from mpp import Credential, Receipt
 from mpp.server import Mpp, pay
 from mpp.methods.tempo import server as tempo
 
+app = FastAPI()
 server = Mpp(methods=tempo.charge(recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00"))
 
 
 @app.get("/paid")
 @pay(server.charge(amount="0.50"))
-async def handler(request, credential: Credential, receipt: Receipt):
+async def handler(request: Request, credential: Credential, receipt: Receipt):
     return JSONResponse({"data": "...", "payer": receipt.payer})
 ```
 
@@ -91,7 +104,7 @@ server = Mpp(
 
 @app.get("/paid")
 @pay(server.charge(amount="0.01"))
-async def handler(request, credential, receipt):
+async def handler(request: Request, credential, receipt):
     return JSONResponse({"data": "..."})
 ```
 

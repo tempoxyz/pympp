@@ -40,7 +40,10 @@ class TempoAccount:
         Returns:
             A TempoAccount instance.
         """
-        from eth_account import Account
+        try:
+            from eth_account import Account
+        except ModuleNotFoundError as exc:
+            raise ImportError('Install Tempo support with pip install "pympp[tempo]"') from exc
 
         return cls(_account=Account.from_key(private_key))
 
