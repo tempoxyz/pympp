@@ -1,5 +1,7 @@
 """Real ASGI requests exercise FastAPI signature inspection and response handling."""
 
+import sys
+
 import httpx
 import pytest
 from fastapi import FastAPI, Request
@@ -286,11 +288,12 @@ async def test_one_unused_payment_argument(unused):
     assert (await view(request)).body == b'"first"'
 
 
-def test_fastapi_type_only_payment_imports():
+@pytest.mark.parametrize("future", [True, False] if sys.version_info >= (3, 14) else [True])
+def test_fastapi_type_only_payment_imports(future):
     namespace = {}
     exec(
-        "from __future__ import annotations\n"
-        "from typing import TYPE_CHECKING\n"
+        ("from __future__ import annotations\n" if future else "")
+        + "from typing import TYPE_CHECKING\n"
         "if TYPE_CHECKING:\n    from mpp import Credential, Receipt\n"
         "async def view(item: int, receipt: Receipt, credential: Credential): pass",
         namespace,

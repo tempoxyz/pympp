@@ -1,6 +1,7 @@
 """Protect FastAPI endpoints after validation, before running application code."""
 
 import inspect
+import sys
 from collections.abc import Awaitable, Callable
 from functools import partial, wraps
 from typing import Annotated, Any, TypeVar, get_origin
@@ -44,7 +45,33 @@ def pay(
         while isinstance(target, partial):
             target = inspect.unwrap(target.func)
         namespace.update(getattr(target, "__globals__", {}))
-        signature = inspect.signature(endpoint, eval_str=True, globals=namespace)
+        try:
+            signature = inspect.signature(endpoint, eval_str=True, globals=namespace)
+        except NameError as exc:
+            # Python 3.14 evaluates deferred annotations in the original module before
+            # applying globals. Leave type-only payment parameters for injection below.
+            if sys.version_info < (3, 14) or exc.name not in {"Receipt", "Credential", "Results"}:
+                raise
+            from typing import evaluate_forward_ref
+
+            from annotationlib import Format, ForwardRef
+
+            signature = inspect.signature(endpoint, annotation_format=Format.FORWARDREF)
+
+            def resolve(value: Any) -> Any:
+                if isinstance(value, str):
+                    value = ForwardRef(value)
+                if isinstance(value, ForwardRef):
+                    return evaluate_forward_ref(value, globals=namespace)
+                return value
+
+            signature = signature.replace(
+                parameters=[
+                    p.replace(annotation=resolve(p.annotation))
+                    for p in signature.parameters.values()
+                ],
+                return_annotation=resolve(signature.return_annotation),
+            )
         injected = {"credential", "receipt", "identity"}.intersection(signature.parameters)
         for name in injected:
             param = signature.parameters[name]
