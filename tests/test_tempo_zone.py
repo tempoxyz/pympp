@@ -5189,10 +5189,10 @@ class TestClientZoneRedactedOutbox:
         assert calls.count("eth_sendRawTransactionSync") == 1
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("missed", "lagging"), [(False, False), (True, False), (False, True)])
-    async def test_retry_resumes_after_empty_pages_without_resending(
-        self, missed: bool, lagging: bool
-    ) -> None:
+    @pytest.mark.parametrize("scenario", ["resume", "missed", "lagging", "malformed"])
+    async def test_retry_resumes_after_empty_pages_without_resending(self, scenario: str) -> None:
+        missed = scenario in ("missed", "malformed")
+        lagging = scenario == "lagging"
         calls: list[str] = []
         starts: list[int] = []
         latest = 10_000
@@ -5206,6 +5206,8 @@ class TestClientZoneRedactedOutbox:
                 starts.append(int(params[0]["fromBlock"], 16))
                 if len(starts) == 3:
                     raise TimeoutError
+                if len(starts) == 4 and scenario == "malformed":
+                    return [{}]
                 if len(starts) == 4 and not missed or len(starts) > 4 and starts[-1] == starts[0]:
                     return [processed_log(sender_tag=params[0]["topics"][2])]
                 return []

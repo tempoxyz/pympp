@@ -661,12 +661,11 @@ async def wait_for_settled_withdrawal(
                 tag = _log_sender_tag(log, tags)
                 if isinstance(tx_hash, str) and callback_success is not None and tag is not None:
                     return Settlement(tx_hash, callback_success), tag
-            if to_block == latest and on_search_progress is not None:
+            # A malformed page invalidates previously saved progress, even before the tip.
+            if on_search_progress is not None and (to_block == latest or logs != []):
                 on_search_progress(None)
                 on_search_progress = None
-            if logs != []:
-                on_search_progress = None
-            elif on_search_progress is not None and to_block < latest:
+            elif on_search_progress is not None:
                 # Recheck the page boundary on retry, including recent blocks.
                 on_search_progress(to_block + 1 - min(64, LOOKBACK_BLOCKS // 2))
             from_block = to_block + 1
