@@ -345,7 +345,16 @@ async def test_generic_alias_preserves_fastapi_dependency():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "annotation",
-    ["mpp.Receipt", "Optional[Receipt]", "Receipt | None", "Any", "object", Receipt | None],
+    [
+        "Union[Receipt, None]",
+        "typing.Union[None, mpp.Receipt]",
+        "mpp.Receipt",
+        "Optional[Receipt]",
+        "Receipt | None",
+        "Any",
+        "object",
+        Receipt | None,
+    ],
 )
 async def test_legacy_receipt_annotations(annotation):
     from tests import MockRequest
@@ -377,3 +386,38 @@ def test_unknown_application_annotation_is_not_a_payment_type():
     handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
     with pytest.raises(NameError, match="UnknownItem"):
         paid(handler)(namespace["view"])
+
+
+@pytest.mark.asyncio
+async def test_nonpositional_payment_aliases_are_framework_inputs():
+    from typing import Any
+
+    from tests import MockRequest
+
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+
+    @pay(handler)
+    async def view(request, *, _receipt: Any, **_credential: Any):
+        return JSONResponse([_receipt, _credential])
+
+    unpaid = await view(MockRequest(path="/paid"), _receipt="app")
+    offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+    request = MockRequest(path="/paid", authorization=credential(offer).to_authorization())
+    assert (await view(request, _receipt="app", extra=1)).body == b'["app",{"extra":1}]'
+
+
+def test_explicitly_quoted_payment_annotations():
+    namespace = {}
+    exec(
+        "from __future__ import annotations\n"
+        "from typing import Annotated\n"
+        "from fastapi import Depends\n"
+        "async def check(): pass\n"
+        'async def view(identity: "Annotated[str, Depends(check)]"): pass\n'
+        'async def plain(receipt: "Receipt"): pass',
+        namespace,
+    )
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+    with pytest.raises(TypeError, match="plain parameter"):
+        paid(handler)(namespace["view"])
+    paid(handler)(namespace["plain"])

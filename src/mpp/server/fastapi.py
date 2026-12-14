@@ -75,10 +75,16 @@ def pay(
         injected = {"credential", "receipt", "identity"}.intersection(signature.parameters)
         for name in injected:
             param = signature.parameters[name]
-            if (
-                param.default is not inspect.Parameter.empty
-                or get_origin(param.annotation) is Annotated
-            ):
+            # A quoted annotation under postponed evaluation can still be a string.
+            # Resolve only this parameter, keeping dependency metadata intact.
+            annotation = param.annotation
+            if isinstance(annotation, str):
+                from types import SimpleNamespace
+                from typing import get_type_hints
+
+                hints = SimpleNamespace(__annotations__={name: annotation})
+                annotation = get_type_hints(hints, globalns=namespace, include_extras=True)[name]
+            if param.default is not inspect.Parameter.empty or get_origin(annotation) is Annotated:
                 raise TypeError(f"Use a plain parameter for {name}; rename framework dependencies")
         params = [p for p in signature.parameters.values() if p.name not in injected]
         if any(

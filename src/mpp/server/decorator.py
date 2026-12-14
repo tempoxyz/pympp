@@ -292,6 +292,8 @@ def _payment_alias(annotation: Any, model: type[Any]) -> bool:
         name = name.removeprefix("typing.")
         if name.startswith("Optional[") and name.endswith("]"):
             name = name[9:-1]
+        elif name.startswith("Union[") and name.endswith("]"):
+            name = name[6:-1].removeprefix("None,").removesuffix(",None")
         else:
             name = name.removesuffix("|None").removeprefix("None|")
         return name in ("Any", "object", model.__name__, f"mpp.{model.__name__}")
@@ -331,6 +333,7 @@ def pay(
             if (
                 name not in sig.parameters
                 and alias is not None
+                and alias.kind in (alias.POSITIONAL_ONLY, alias.POSITIONAL_OR_KEYWORD)
                 and alias.default is inspect.Parameter.empty
                 and _payment_alias(alias.annotation, model)
             ):
