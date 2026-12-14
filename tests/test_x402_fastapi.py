@@ -297,6 +297,15 @@ async def test_encoded_path_delimiters_keep_distinct_challenge_scopes() -> None:
     assert facilitator.calls.count("settle") == 1
 
 
+async def test_description_drops_control_characters() -> None:
+    route = {**ROUTES["GET /paid"], "description": "Premium\x7f data\r\n"}
+    async with client(create_app(Facilitator(), routes={"GET /paid": route})) as http:
+        response = await http.get("/paid")
+    assert response.status_code == 402
+    challenge = Challenge.from_www_authenticate(response.headers["www-authenticate"])
+    assert challenge.description == "Premium data"
+
+
 async def test_challenge_keeps_atomic_amounts_beyond_decimal_precision() -> None:
     amount = "123456789012345678901234567891"
     accepts = {**ROUTES["GET /paid"]["accepts"]}

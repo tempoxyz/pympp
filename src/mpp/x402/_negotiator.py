@@ -190,7 +190,7 @@ class Negotiator:
         resource = payment_required.resource
         result = await payment.evm.charge(
             amount=_format_units(int(requirement.amount), decimals),
-            description=(resource.description if resource else None) or None,
+            description=_display_text(resource.description if resource else None),
             expires=_expires.seconds(requirement.max_timeout_seconds),
         )(request)
         if isinstance(result, PaymentVerified):
@@ -200,6 +200,19 @@ class Negotiator:
         if result.status != 402:
             return Negotiation("handled", result.challenge)
         return Negotiation("handled", _merge_challenge(result.challenge, unpaid))
+
+
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+
+
+def _display_text(value: str | None) -> str | None:
+    """The x402 route's description as Challenge display text.
+
+    A quoted-string cannot carry control characters other than HTAB, and the
+    x402 route config is never checked for them, so drop them rather than fail
+    every 402 for a display-only field.
+    """
+    return _CONTROL_RE.sub("", value or "") or None
 
 
 def x402_credential(request: Request) -> str | None:
