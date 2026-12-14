@@ -49,9 +49,15 @@ def assert_only_parse_error(parse: Any, header: str) -> None:
 
 # Strategies -----------------------------------------------------------------
 
-# Quoted auth-params carry Latin-1 only; characters above it are rejected on format.
+# Quoted auth-params carry Latin-1 only, without control characters other than HTAB;
+# anything else is rejected on format.
 header_text = st.text(st.characters(max_codepoint=0xFF)).filter(
-    lambda value: "\r" not in value and "\n" not in value
+    lambda value: (
+        not any(
+            (ord(character) < 0x20 and character != "\t") or ord(character) == 0x7F
+            for character in value
+        )
+    )
 )
 nonempty_header_text = header_text.filter(bool)
 scheme_like_text = st.tuples(
