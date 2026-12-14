@@ -294,6 +294,8 @@ def _payment_alias(endpoint: Any, annotation: Any, model: type[Any]) -> bool:
     target = inspect.unwrap(endpoint)
     while isinstance(target, partial):
         target = inspect.unwrap(target.func)
+    if not inspect.isroutine(target):
+        target = inspect.unwrap(target.__call__)
     namespace = {
         "mpp": mpp,
         "typing": typing,

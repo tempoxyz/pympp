@@ -4,7 +4,7 @@ import inspect
 import sys
 from collections.abc import Awaitable, Callable
 from functools import partial, wraps
-from typing import Annotated, Any, TypeVar, get_origin
+from typing import Annotated, Any, TypeVar, get_args, get_origin
 
 from mpp import Credential, Receipt
 from mpp.identity import Results
@@ -95,7 +95,10 @@ def pay(
 
         def framework_parameter(name: str, cls: type[Any]) -> str:
             for p in params:
-                if p.annotation is cls:
+                annotation = p.annotation
+                if get_origin(annotation) is Annotated:
+                    annotation = get_args(annotation)[0]
+                if annotation is cls:
                     return p.name
             if name in signature.parameters:
                 raise TypeError(f"{name} is reserved for FastAPI")

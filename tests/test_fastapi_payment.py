@@ -1,7 +1,7 @@
 """Real ASGI requests exercise FastAPI signature inspection and response handling."""
 
 import sys
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 import httpx
 import pytest
@@ -438,3 +438,45 @@ def test_legacy_alias_keeps_application_types(annotation):
     endpoint.__annotations__["_receipt"] = annotation
     handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
     assert "_receipt" in inspect.signature(pay(handler)(partial(endpoint))).parameters
+
+
+def test_callable_alias_uses_call_module():
+    import inspect
+    from functools import partial
+
+    namespace: dict[str, Any] = {"Receipt": int}
+    exec(
+        "from __future__ import annotations\n"
+        "class View:\n"
+        "    async def __call__(self, request, credential, _receipt: Receipt): pass",
+        namespace,
+    )
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+    endpoint = namespace["View"]()
+    for view in (endpoint, partial(endpoint)):
+        assert "_receipt" in inspect.signature(pay(handler)(view)).parameters
+
+
+@pytest.mark.asyncio
+async def test_annotated_framework_parameters():
+    app = FastAPI()
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+
+    @app.get("/paid")
+    @paid(handler)
+    async def view(
+        req: Annotated[Request, "incoming"], res: Annotated[FrameworkResponse, "outgoing"]
+    ):
+        res.headers["x-handler"] = "called"
+        return req.url.path
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        url = "https://example.com/paid"
+        unpaid = await client.get(url)
+        offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+        response = await client.get(
+            url, headers={"Authorization": credential(offer).to_authorization()}
+        )
+    assert response.json() == "/paid"
+    assert response.headers["x-handler"] == "called"
+    assert response.headers["payment-receipt"]
