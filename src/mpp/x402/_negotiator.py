@@ -35,8 +35,9 @@ from mpp.errors import InternalPaymentError, VerificationFailedError
 from mpp.methods.evm import server as evm
 from mpp.methods.evm.client import AuthorizationConfig
 from mpp.methods.evm.intents import Authorization, _fallback_store
+from mpp.server._defaults import detect_realm
 from mpp.server.http import PaymentVerified, Request, Response, make_headers
-from mpp.server.mpp import Mpp
+from mpp.server.mpp import Mpp, _validated_realm
 from mpp.store import Store
 from mpp.x402._types import EIP3009, PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER
 
@@ -93,7 +94,8 @@ class Negotiator:
             raise ValueError("secret_key must contain at least 32 bytes")
         self.server = server
         self.secret_key = secret_key
-        self.realm = realm
+        # Fail here rather than on every unpaid request, where each offer builds an Mpp.
+        self.realm = _validated_realm(detect_realm() if realm is None else realm)
         self.paywall_config = paywall_config
         self.store: Store = store if store is not None else _fallback_store("Negotiator(store=...)")
         self.http_server = x402HTTPResourceServer(server, routes)

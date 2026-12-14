@@ -235,6 +235,13 @@ async def test_skip_handler_hooks_apply_to_mpp_credentials() -> None:
     assert facilitator.calls == ["verify", "settle"]
 
 
+@pytest.mark.parametrize("realm", ["api\x7f.example.com", "api\r\n.example.com", "api\u2014x"])
+def test_rejects_an_invalid_realm_at_configuration(realm: str) -> None:
+    server = x402ResourceServer(Facilitator())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid realm"):
+        Negotiator(ROUTES, server, secret_key=SECRET_KEY, realm=realm)
+
+
 def test_requires_a_strong_secret_key() -> None:
     server = x402ResourceServer(Facilitator())  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="32 bytes"):
