@@ -1009,7 +1009,7 @@ async def test_replayed_payment_intent_preserves_pending_outcomes(backend, statu
     challenge = await verify_or_challenge(authorization=None, **options)
     assert isinstance(challenge, Challenge)
     credential = Credential(challenge=challenge.to_echo(), payload={"spt": "spt_test_123"})
-    if status == "processing":
+    if status in {"processing", "requires_action"}:
         with pytest.raises(PaymentOutcomeUnknownError) as pending:
             await verify_or_challenge(authorization=credential.to_authorization(), **options)
         assert getattr(pending.value, "retry_challenge", None) is None
