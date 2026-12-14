@@ -437,7 +437,7 @@ def _check_payment_scheme_separator(rest: str) -> None:
     """
     after_spaces = rest.lstrip(" ")
     if not rest.startswith(" ") or (
-        after_spaces.startswith("\t") and not _EMPTY_ELEMENT_RE.match(after_spaces)
+        after_spaces[:1].isspace() and not _EMPTY_ELEMENT_RE.match(after_spaces)
     ):
         raise ParseError("Invalid Payment scheme separator")
 

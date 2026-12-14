@@ -256,6 +256,7 @@ class TestChallenge:
         [
             'Payment\tid="a", realm="api", method="tempo", intent="charge", request="e30"',
             'Payment \tid="a", realm="api", method="tempo", intent="charge", request="e30"',
+            'Payment \u00a0\tid="a", realm="api", method="tempo", intent="charge", request="e30"',
             'Payment id="a", realm="api", method="tempo", intent="charge", request="e30", '
             'description="a\x01b"',
             'Payment id="a", realm="api", method="tempo", intent="charge", request="e30", '
@@ -263,7 +264,7 @@ class TestChallenge:
             'Payment id="a", realm="api", method="tempo", intent="charge", request="e30", '
             'description="a\nb"',
         ],
-        ids=["tab-separator", "tab-after-space", "control", "escaped-delete", "line-feed"],
+        ids=["tab-separator", "tab-after-space", "nbsp-after-space", "control", "escaped-delete", "line-feed"],
     )
     def test_parse_rejects_challenge_grammar_violations(self, header: str) -> None:
         """A tab cannot separate the scheme from its auth-params, and a quoted
