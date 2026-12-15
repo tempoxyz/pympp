@@ -300,10 +300,22 @@ class ChargeIntent:
         except (Exception, asyncio.CancelledError) as err:
             error_body = getattr(err, "json_body", None)
             error_detail = error_body.get("error") if is_dict(error_body) else None
-            idempotency_error = type(err).__name__ == "IdempotencyError" or (
-                is_dict(error_detail) and error_detail.get("type") == "idempotency_error"
-            )
-            if not idempotency_error and getattr(err, "http_status", None) in {
+            # The first request with this key may still complete, and a different
+            # Challenge uses a different key, so this credential is spent, as in mppx.
+            if (
+                type(err).__name__ == "IdempotencyError"
+                or getattr(err, "http_status", None) == 409
+                or getattr(err, "code", None) == "idempotency_key_in_use"
+                or (
+                    is_dict(error_detail)
+                    and (
+                        error_detail.get("type") == "idempotency_error"
+                        or error_detail.get("code") == "idempotency_key_in_use"
+                    )
+                )
+            ):
+                raise CredentialReplayedError("Payment is already being processed") from err
+            if getattr(err, "http_status", None) in {
                 400,
                 401,
                 402,
@@ -371,6 +383,23 @@ class ChargeIntent:
         except (Exception, asyncio.CancelledError) as err:
             raise _StripeOutcomeUnknown() from err
 
+        if not response.is_success:
+            # A 409 means the first request with this key is still in flight; a
+            # replayed error is its final answer. A different Challenge uses a
+            # different key, so this credential is spent, as in mppx.
+            if response.status_code == 409:
+                raise CredentialReplayedError("Payment is already being processed")
+            if _is_idempotent_replay(response.headers):
+                raise CredentialReplayedError("Payment has already been processed")
+            try:
+                error_detail = response.json().get("error")
+            except Exception:
+                error_detail = None
+            if is_dict(error_detail) and (
+                error_detail.get("type") == "idempotency_error"
+                or error_detail.get("code") == "idempotency_key_in_use"
+            ):
+                raise CredentialReplayedError("Payment is already being processed")
         if not response.is_success and response.status_code not in {
             400,
             401,
@@ -381,15 +410,6 @@ class ChargeIntent:
             429,
         }:
             raise _StripeOutcomeUnknown("Stripe settlement requires reconciliation")
-        if response.status_code == 400:
-            try:
-                idempotency_error = (
-                    response.json().get("error", {}).get("type") == "idempotency_error"
-                )
-            except Exception:
-                idempotency_error = False
-            if idempotency_error:
-                raise _StripeOutcomeUnknown("Stripe idempotency conflict requires reconciliation")
         if not response.is_success:
             # Stripe's text can echo server-only options and Connect accounts.
             if not payment_options and settlement is None:

@@ -1027,7 +1027,6 @@ async def test_cached_stripe_success_never_issues_replacement_challenge(backend,
         "405",
         "408",
         "425",
-        "idempotency",
         "processing",
         "requires_capture",
         "malformed",
@@ -1045,12 +1044,6 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
             import asyncio
 
             client.payment_intents.create_async.side_effect = asyncio.CancelledError()
-        elif outcome == "idempotency":
-
-            class IdempotencyError(RuntimeError):
-                http_status = 400
-
-            client.payment_intents.create_async.side_effect = IdempotencyError()
         elif outcome in {"500", "302", "405", "408", "425"}:
 
             class ServerError(RuntimeError):
@@ -1066,10 +1059,6 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
             import asyncio
 
             client.post.side_effect = asyncio.CancelledError()
-        elif outcome == "idempotency":
-            client.post.return_value = httpx.Response(
-                400, json={"error": {"type": "idempotency_error"}}
-            )
         else:
             client.post.return_value = httpx.Response(
                 int(outcome) if outcome.isdigit() else 200,
@@ -1090,6 +1079,59 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
         await verify_or_challenge(authorization=credential.to_authorization(), **options)
     assert caught.value.retry_challenge is None
     assert caught.value.credential.payload == credential.payload
+
+
+@pytest.mark.parametrize(
+    ("backend", "status", "error", "replayed", "detail"),
+    [
+        ("sdk", 409, {"code": "idempotency_key_in_use"}, False, "already being processed"),
+        ("sdk", 400, {"type": "idempotency_error"}, False, "already being processed"),
+        ("sdk", 400, None, False, "already being processed"),
+        ("http", 409, {"code": "idempotency_key_in_use"}, False, "already being processed"),
+        ("http", 500, {}, True, "already been processed"),
+        ("http", 400, {"type": "idempotency_error"}, False, "already being processed"),
+        ("http", 400, {"code": "idempotency_key_in_use"}, False, "already being processed"),
+    ],
+)
+async def test_stripe_idempotency_conflict_is_invalid_challenge(
+    backend, status, error, replayed, detail
+):
+    from mpp.server.verify import verify_or_challenge
+    from tests import TEST_SECRET
+
+    if backend == "sdk":
+        client = FakeAsyncStripeClient(FakePaymentIntent(status="succeeded"))
+
+        class IdempotencyError(RuntimeError):
+            http_status = status
+            json_body = None if error is None else {"error": error}
+
+        # Without a JSON body, the Stripe SDK's error class name marks the conflict.
+        client.payment_intents.create_async.side_effect = IdempotencyError()
+        intent = ChargeIntent(client=client)
+    else:
+        client = AsyncMock(spec=httpx.AsyncClient)
+        client.post.return_value = httpx.Response(
+            status,
+            json={"error": error} if error else {},
+            headers={"idempotent-replayed": "true"} if replayed else {},
+        )
+        intent = ChargeIntent(secret_key="sk_test", http_client=client)
+    options: dict[str, Any] = {
+        "intent": intent,
+        "request": SAMPLE_REQUEST,
+        "realm": "test",
+        "secret_key": TEST_SECRET,
+        "method": "stripe",
+    }
+    challenge = await verify_or_challenge(authorization=None, **options)
+    assert isinstance(challenge, Challenge)
+    credential = Credential(challenge=challenge.to_echo(), payload={"spt": "spt_test"})
+    with pytest.raises(CredentialReplayedError) as caught:
+        await verify_or_challenge(authorization=credential.to_authorization(), **options)
+    assert detail in str(caught.value)
+    assert caught.value.type == "https://paymentauth.org/problems/invalid-challenge"
+    assert caught.value.retry_challenge is not None
 
 
 @pytest.mark.parametrize("backend", ["sdk", "http"])
