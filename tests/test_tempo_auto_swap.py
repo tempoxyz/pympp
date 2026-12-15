@@ -629,7 +629,7 @@ async def test_access_key_charge_in_another_currency_leaves_the_fee_token_to_the
 @pytest.mark.asyncio
 async def test_access_key_swaps_from_a_currency_its_limits_cover() -> None:
     # The root account holds OUSD, but the key may only spend pathUSD.
-    calls, _ = await sign(
+    calls, fee_token = await sign(
         True,
         {OUSD: 5_000_000, PATH_USD: 5_000_000},
         {OUSD: AMOUNT, PATH_USD: AMOUNT},
@@ -639,6 +639,8 @@ async def test_access_key_swaps_from_a_currency_its_limits_cover() -> None:
     )
 
     assert calls[0][0] == PATH_USD.lower()
+    # Gas is not paid in OUSD either, which the key's limits do not cover.
+    assert fee_token == PATH_USD.lower()
 
 
 @pytest.mark.asyncio

@@ -647,6 +647,12 @@ class TempoMethod:
             return self.chain_id
         return self._cached_chain_ids.get(self.rpc_url)
 
+    def _supported_fee_tokens(self, chain_id: int) -> tuple[str, ...]:
+        """Fee tokens a swapping payer may pay gas in, in preference order."""
+        if self.root_account:
+            return access_key_fee_tokens(chain_id)
+        return fee_tokens_for_chain(chain_id)
+
     async def _resolve_supported_fee_token(
         self,
         *,
@@ -659,9 +665,11 @@ class TempoMethod:
         """Return a stablecoin that can cover the transaction fee.
 
         ``reserved`` maps lowercase token addresses to balance the transaction's
-        calls already spend, which is not available for fees.
+        calls already spend, which is not available for fees. An access key
+        tries only :func:`access_key_fee_tokens`, since its spending limits may
+        not cover OUSD.
         """
-        for token in fee_tokens_for_chain(chain_id):
+        for token in self._supported_fee_tokens(chain_id):
             spent = (reserved or {}).get(token.lower(), 0)
             try:
                 balance = await _tip20_balance(rpc_url, token, account, **self._rpc)
@@ -1613,7 +1621,8 @@ class TempoMethod:
                         reserved=swap_spent,
                     )
                 except TransactionError:
-                    if currency.lower() not in (t.lower() for t in fee_tokens_for_chain(chain_id)):
+                    supported = self._supported_fee_tokens(chain_id)
+                    if currency.lower() not in (t.lower() for t in supported):
                         raise
                     # The payment spends all the currency the payer holds: buy the fee too.
                     swap_calls, swap_spent = await find_swap_calls(
