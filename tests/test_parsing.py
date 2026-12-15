@@ -1997,3 +1997,13 @@ def test_a_settled_receipt_that_is_not_success_is_still_sent(method: str) -> Non
     decoded = json.loads(base64.urlsafe_b64decode(header + "=" * (-len(header) % 4)))
     assert decoded["status"] == "pending"
     assert decoded["method"] == "tempo"
+
+
+@pytest.mark.parametrize("request_b64", ["eyJhbW91bnQiOiI5In0=", "e3+/fQ", "eyJhbW91bnQiOiI5In0=="])
+def test_parse_www_authenticate_rejects_padded_or_standard_base64_request(request_b64: str) -> None:
+    header = (
+        'Payment id="abc", realm="api.example.com", method="tempo", '
+        f'intent="charge", request="{request_b64}"'
+    )
+    with pytest.raises(ParseError, match="Invalid base64url request encoding"):
+        Challenge.from_www_authenticate(header)
