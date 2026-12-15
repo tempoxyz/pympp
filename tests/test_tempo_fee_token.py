@@ -133,6 +133,16 @@ class TestResolveFeeToken:
             == OUSD
         )
 
+    async def test_keeps_the_largest_funded_balance_below_an_estimated_budget(self) -> None:
+        tokens = default_fee_tokens(CHAIN_ID)
+        balance_of = balances({OUSD: 1, USDC: RuntimeError("unreadable"), PATH_USD: 10_000})
+        assert (
+            await resolve_fee_token(
+                tokens, balance_of, DEFAULT_FEE_BUDGET, min_balance_is_estimate=True
+            )
+            == PATH_USD
+        )
+
     async def test_prefers_an_unread_path_usd_fallback_below_an_estimated_budget(self) -> None:
         tokens = default_fee_tokens(CHAIN_ID)
         balance_of = balances({OUSD: 1, USDC: 0, PATH_USD: RuntimeError("unreadable")})

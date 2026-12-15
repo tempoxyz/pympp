@@ -88,14 +88,18 @@ async def resolve_fee_token(
     beats it: the fallback (:func:`fallback_fee_token`) when its own balance
     could not be read, else the first unread token. With
     ``min_balance_is_estimate``, ``min_balance`` is a fixed estimate made before
-    gas estimation, so a funded balance below it may still pay: it is kept over
-    an unread token other than the fallback, as mppx's ``minBalanceIsEstimate``.
+    gas estimation, so a funded balance below it may still pay: the largest one
+    is kept over an unread token other than the fallback, as mppx's
+    ``minBalanceIsEstimate``.
     With nothing funded, the fallback, unless its balance was read as zero while
     another balance could not be read: then the first token whose balance could
     not be read.
     """
     tokens = _unique(tokens)
     funded: str | None = None
+    # The largest funded balance below an estimated budget: the likeliest to pay.
+    largest: str | None = None
+    largest_balance = 0
     unread: list[str] = []
     empty: set[str] = set()
     for token in tokens:
@@ -110,14 +114,17 @@ async def resolve_fee_token(
         if min_balance is None or balance >= min_balance:
             return token
         funded = funded or token
+        if balance > largest_balance:
+            largest, largest_balance = token, balance
     fallback = fallback_fee_token(tokens)
     first_unread = next((t for t in tokens if unread and t.lower() == unread[0]), None)
     if funded is not None:
+        best = (largest or funded) if min_balance_is_estimate else funded
         if first_unread is None:
-            return funded
+            return best
         if fallback and fallback.lower() in unread:
             return fallback
-        return funded if min_balance_is_estimate else first_unread
+        return best if min_balance_is_estimate else first_unread
     if first_unread and fallback and fallback.lower() in empty:
         return first_unread
     return fallback
