@@ -385,6 +385,7 @@ module mpp.events
         request: dict[str, Any]
         credential: Credential | None
         error: Exception
+        stage: NotRequired[str]
     class ServerPaymentSuccessPayload(mpp.events.ServerChallengeCreatedPayload)
         challenge: Challenge
         intent: str

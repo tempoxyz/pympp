@@ -21,6 +21,7 @@ from mpp import (
     _challenge_mac,
     _constant_time_equal,
     _credential_expiry,
+    _payment_stage,
 )
 from mpp._canonical import canonical_b64url
 from mpp._parsing import (
@@ -339,6 +340,7 @@ async def _verify_or_challenge(
                     "intent": intent.name,
                     "method": method_name,
                     "request": event_request,
+                    **_payment_stage.failure_fields(error),
                 },
             )
 
