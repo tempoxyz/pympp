@@ -42,6 +42,7 @@ from mpp.server._identity import (
     IdentityContext,
     IdentityRejectedError,
 )
+from mpp.server._problem import problem_details
 from mpp.server.http import PaymentRequired, PaymentResult, PaymentVerified, Request, Response
 from mpp.server.method import (
     SETTLING_METHOD,
@@ -910,10 +911,16 @@ class ComposedHandler:
                 headers.append((PAYMENT_REQUIRED_HEADER, x402))
         # A channel that is gone (session channel-not-found or channel-finalized) answers 410
         # as mppx's HTTP transport does; every other rejection stays a retryable 402.
+        # Over HTTP the hint quotes every offer and says how to recover, as mppx's does.
+        details = (
+            problem_details(problem, challenges)
+            if request.url.startswith(("http://", "https://"))
+            else problem.to_problem_details(challenges[0].id)
+        )
         return Response(
             status=410 if problem.status == 410 else 402,
             headers=headers,
-            body=json.dumps(problem.to_problem_details(challenges[0].id)),
+            body=json.dumps(details),
         )
 
     async def _available(self, offer: _PreparedOffer) -> bool:

@@ -315,7 +315,12 @@ class MalformedCredentialError(PaymentError):
     hint = Hints.malformed_credential
 
     def __init__(self, reason: str | None = None) -> None:
-        msg = f"Credential is malformed: {reason}." if reason else "Credential is malformed."
+        # A reason that ends a sentence keeps one period, as mppx does.
+        msg = (
+            f"Credential is malformed: {reason.removesuffix('.')}."
+            if reason
+            else "Credential is malformed."
+        )
         super().__init__(msg)
 
 
