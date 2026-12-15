@@ -497,6 +497,69 @@ class Challenge:
             description=self.description,
         )
 
+    def is_same_payment(self, other: Challenge) -> bool:
+        """Whether ``other`` asks for the same payment as this approved challenge.
+
+        A credential for ``other`` then pays what the payer approved, as mppx's
+        ``Challenge.isSamePayment``. Servers issue a new challenge on every 402, so its
+        ``id`` and ``expires`` change, and they add issuance-only metadata to ``opaque``
+        (the per-issuance nonce ``_mpp_nonce``, mppx's legacy ``_mppx_nonce`` and
+        ``_mppx_identity``, and the expiry grace marker). Tempo sessions also advance
+        ``methodDetails.sessionSnapshot``. This ignores those and compares everything else:
+        realm, method, intent, request, description, digest, credential header and the
+        server's own metadata.
+
+        Use it when a payer approves a challenge, then fetches a fresh one before paying.
+
+        Args:
+            other: The freshly issued challenge.
+
+        Returns:
+            True when both challenges ask for the same payment.
+        """
+        return _json_equal(_payment_terms(self), _payment_terms(other))
+
+
+_ISSUANCE_META_KEYS = frozenset(
+    # The last is _credential_expiry.EXPIRY_GRACE_KEY, which imports this module.
+    {"_mpp_nonce", "_mppx_nonce", "_mppx_identity", "_mppx_expiry_grace"}
+)
+"""Reserved opaque keys servers set on each issuance, as mppx's ``ChallengeMeta.routeMeta``."""
+
+
+def _payment_terms(challenge: Challenge) -> dict[str, object]:
+    """A challenge's payment terms, without the fields that change on every issuance."""
+    request: dict[str, Any] = dict(challenge.request)
+    if challenge.method == "tempo" and challenge.intent == "session":
+        details = request.get("methodDetails")
+        if isinstance(details, dict):
+            # Snapshots advance session state; the session method validates them against
+            # the unchanged payment terms before authorizing the next credential.
+            details = {
+                key: value
+                for key, value in cast("dict[str, object]", details).items()
+                if key != "sessionSnapshot"
+            }
+            if details:
+                request["methodDetails"] = details
+            else:
+                del request["methodDetails"]
+    opaque = {
+        key: value
+        for key, value in (challenge.opaque or {}).items()
+        if key not in _ISSUANCE_META_KEYS
+    }
+    return {
+        "realm": challenge.realm,
+        "method": challenge.method,
+        "intent": challenge.intent,
+        "request": request,
+        "description": challenge.description,
+        "digest": challenge.digest,
+        "header": advertised_credential_header(challenge.header),
+        "opaque": opaque or None,
+    }
+
 
 @dataclass(frozen=True, slots=True)
 class ChallengeEcho:
