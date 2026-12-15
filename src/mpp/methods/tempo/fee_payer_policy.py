@@ -42,13 +42,31 @@ POLICY_BY_CHAIN_ID: dict[int, Policy] = {
 }
 
 
-def get_policy(chain_id: int, overrides: Mapping[str, int] | None = None) -> Policy:
+# Installing a scoped access key writes its limits and permissions on first use.
+DEFAULT_KEY_AUTHORIZATION_MAX_GAS = 8_000_000
+
+
+def get_policy(
+    chain_id: int,
+    overrides: Mapping[str, int] | None = None,
+    *,
+    has_key_authorization: bool = False,
+) -> Policy:
+    """The sponsor policy for ``chain_id``, with ``overrides`` applied.
+
+    A transaction that carries an inline key authorization
+    (``has_key_authorization``) may use up to
+    :data:`DEFAULT_KEY_AUTHORIZATION_MAX_GAS` gas by default; a ``max_gas``
+    override still replaces that default.
+    """
     base = POLICY_BY_CHAIN_ID.get(chain_id, DEFAULT_POLICY)
-    if not overrides:
+    max_gas = DEFAULT_KEY_AUTHORIZATION_MAX_GAS if has_key_authorization else base.max_gas
+    if not overrides and max_gas == base.max_gas:
         return base
+    overrides = overrides or {}
 
     return Policy(
-        max_gas=overrides.get("max_gas", base.max_gas),
+        max_gas=overrides.get("max_gas", max_gas),
         max_fee_per_gas=overrides.get("max_fee_per_gas", base.max_fee_per_gas),
         max_priority_fee_per_gas=overrides.get(
             "max_priority_fee_per_gas", base.max_priority_fee_per_gas

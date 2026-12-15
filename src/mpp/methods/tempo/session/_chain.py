@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import os
 import random
 import time
@@ -798,7 +799,7 @@ def _cosign(
     return _fee_payer.cosign_fee_payer_envelope(
         parsed.raw,
         fee_payer=fee_payer,
-        policy=lambda chain: get_policy(chain, fee_payer_policy),
+        policy=functools.partial(get_policy, overrides=fee_payer_policy),
         fee_token=allowed_fee_tokens[0] if allowed_fee_tokens else None,
         validate_calls=validate_calls,
         require_remaining_validity=require_remaining_validity,
@@ -1065,7 +1066,14 @@ async def send_credential_transaction(
                 challenge_expires=challenge_expires,
             )
             sponsored = _fee_payer.local_sponsored_simulation_request(
-                cosigned, sender, fee_payer, get_policy(chain_id, fee_payer_policy)
+                cosigned,
+                sender,
+                fee_payer,
+                get_policy(
+                    chain_id,
+                    fee_payer_policy,
+                    has_key_authorization=key_authorization is not None,
+                ),
             )
             if before_sponsor_exposure is not None:
                 await before_sponsor_exposure()
