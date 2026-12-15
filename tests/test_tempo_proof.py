@@ -937,6 +937,28 @@ class TestPushSafety:
         build.assert_not_called()
         send.assert_not_called()
 
+    async def test_refuses_to_push_a_payment_whose_credential_would_be_too_large(self) -> None:
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, mode="push")
+        offer = _challenge("1000")
+        offer = Challenge(
+            id=offer.id,
+            method=offer.method,
+            intent=offer.intent,
+            realm=offer.realm,
+            request=offer.request,
+            expires=offer.expires,
+            description="x" * (70 * 1024),
+        )
+        with (
+            patch.object(
+                method, "_build_tempo_transfer", new=AsyncMock(return_value=("0xraw", CHAIN))
+            ),
+            patch("mpp.methods.tempo.client._send_raw_transaction_sync", new=AsyncMock()) as send,
+            pytest.raises(ValueError, match="would be too large to send, so it was not paid"),
+        ):
+            await method.create_credential(offer)
+        send.assert_not_called()
+
 
 class TestZeroAmountSplits:
     def test_routes_reject_splits_that_leave_nothing(self) -> None:
