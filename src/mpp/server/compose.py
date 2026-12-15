@@ -258,6 +258,13 @@ class _X402MethodIntent(_MethodIntent):
         assert self._method.x402 is not None
         return self._method.x402.x402_credential_payload(payment, request)
 
+    async def x402_offers_network(self, request: dict[str, Any]) -> bool:
+        """Whether the method offers x402 for this request's network (its facilitator's check)."""
+        offers_network = getattr(self._method.x402, "x402_offers_network", None)
+        if offers_network is None:
+            return True
+        return bool(await offers_network(request))
+
     @property
     def siwx(self) -> SiwxOptions | None:
         """The method's x402 ``sign-in-with-x`` options, when it accepts SIWX."""
@@ -768,7 +775,7 @@ class ComposedHandler:
         except PaymentError as error:
             if isinstance(error.retry_challenge, Challenge):
                 return PaymentRequired(
-                    self._challenge_response(request, (error.retry_challenge,), error, call)
+                    await self._challenge_response(request, (error.retry_challenge,), error, call)
                 )
             if error.status == 403:
                 headers = {
@@ -787,7 +794,7 @@ class ComposedHandler:
             raise
         if isinstance(result, ComposedChallenges):
             return PaymentRequired(
-                self._challenge_response(
+                await self._challenge_response(
                     request, result.challenges, result.error, call, result.x402
                 )
             )
@@ -864,7 +871,7 @@ class ComposedHandler:
                 return response
         return None
 
-    def _challenge_response(
+    async def _challenge_response(
         self,
         request: Request,
         challenges: Sequence[Challenge],
@@ -898,8 +905,15 @@ class ComposedHandler:
                 (identity_requirements.HEADER, identity_requirements.serialize(requirements))
             )
         if request.url.startswith(("http://", "https://")):
+            # Withhold only the x402 offers whose facilitator doesn't settle their network:
+            # the MPP offers and other x402 offers still go out.
+            offered = [
+                challenge
+                for challenge in (challenges if x402_challenges is None else x402_challenges)
+                if await _x402_offers_network(call, challenge)
+            ]
             x402 = challenges_payment_required_header(
-                challenges if x402_challenges is None else x402_challenges,
+                offered,
                 lambda challenge: _x402_accepts(call, challenge),
                 request.url,
                 request.method,
@@ -1362,6 +1376,20 @@ def _x402_accepts(call: _Call, challenge: Challenge) -> PaymentRequirements | No
         ):
             return prepared.intent.x402_requirements(challenge.request)
     return None
+
+
+async def _x402_offers_network(call: _Call, challenge: Challenge) -> bool:
+    """Whether the offer that issued a challenge still offers x402 on its network.
+
+    Only offers that advertise x402 at all (see :func:`_x402_accepts`) ask their facilitator.
+    """
+    for prepared in _issuers(call, (challenge,)):
+        if (
+            isinstance(prepared.intent, _X402MethodIntent)
+            and prepared.offer.identity.payment is None
+        ):
+            return await prepared.intent.x402_offers_network(challenge.request)
+    return True
 
 
 def _siwx_reads_body(method: Any) -> bool:

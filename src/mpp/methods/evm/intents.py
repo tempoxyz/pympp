@@ -14,11 +14,13 @@ import json
 import logging
 import re
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
+import anyio
 import rfc8785
 from eth_utils.address import to_checksum_address
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
@@ -416,6 +418,7 @@ class ChargeIntent:
         self.domain_name = name
         self.domain_version = version
         self.facilitator = facilitator
+        self._support_check: _SupportCheck | None = None
         self.settle = settle
         self.max_timeout_seconds = max_timeout_seconds
         self._store = store
@@ -479,6 +482,23 @@ class ChargeIntent:
                 "version": self.domain_version,
             },
         }
+
+    async def x402_offers_network(self, request: dict[str, Any]) -> bool:
+        """Whether to offer x402 for a charge request on its network.
+
+        Before offering x402, a charge settled by its facilitator checks that the
+        facilitator lists ``exact`` x402 v2 payments on the network in ``GET /supported``.
+        Otherwise a misconfigured server, such as a Base mainnet charge on a testnet
+        facilitator, would offer a payment that fails only after the buyer signed it.
+        A custom ``settle`` hook, a facilitator without ``supported()`` and a route with
+        SIWX (whose sign-in challenge rides on the x402 offer) skip the check.
+        """
+        if self.settle is not None or self.siwx is not None or self.facilitator is None:
+            return True
+        # Follow a facilitator swapped in after construction.
+        if self._support_check is None or self._support_check.facilitator is not self.facilitator:
+            self._support_check = _support_check(self.facilitator)
+        return await self._support_check.supports(network_of(self._chain_id(request)))
 
     def x402_credential_payload(
         self, payment: PaymentPayload, request: dict[str, Any]
@@ -731,6 +751,106 @@ class ChargeIntent:
                 "facilitator reported success without a transaction"
             )
         return settled["transaction"], settled.get("extensions")
+
+
+_SUPPORT_CHECK_TTL_SECONDS = 60.0
+"""How long an answer that omits a network, or a failed check, is remembered."""
+
+_SUPPORTED_TIMEOUT_SECONDS = 5.0
+"""How long to wait for ``GET /supported`` before offering without the check."""
+
+
+class _SupportCheck:
+    """A facilitator's ``GET /supported`` check, shared by every offer that uses it.
+
+    A supported network is remembered for the process. An unsupported one, and a
+    check that fails, times out or returns something unreadable, are remembered for
+    a minute, so a facilitator outage costs at most one wait a minute rather than
+    one on every 402. Failed checks never withhold the offer.
+    """
+
+    def __init__(self, facilitator: Facilitator) -> None:
+        self.facilitator = facilitator
+        self._supported: set[str] = set()
+        self._unsupported_until: dict[str, float] = {}
+        self._unchecked_until: dict[str, float] = {}
+        self._pending: dict[str, anyio.Event] = {}
+
+    async def supports(self, network: str) -> bool:
+        while True:
+            if network in self._supported:
+                return True
+            now = time.monotonic()
+            if self._unsupported_until.get(network, 0.0) > now:
+                return False
+            if self._unchecked_until.get(network, 0.0) > now:
+                return True
+            pending = self._pending.get(network)
+            if pending is None:
+                break
+            # Concurrent 402s share one request; read its answer once it lands.
+            await pending.wait()
+        event = self._pending[network] = anyio.Event()
+        try:
+            return await self._ask(network)
+        finally:
+            del self._pending[network]
+            event.set()
+
+    async def _ask(self, network: str) -> bool:
+        supported = getattr(self.facilitator, "supported", None)
+        if not callable(supported):
+            self._supported.add(network)
+            return True
+        response: Any = None
+        try:
+            with anyio.move_on_after(_SUPPORTED_TIMEOUT_SECONDS):
+                # The protocol declares it async, but accept a custom client's plain method too.
+                response = supported()
+                if inspect.isawaitable(response):
+                    response = await response
+        except Exception:
+            response = None
+        kinds = response.get("kinds") if is_mapping(response) else None
+        if not is_list(kinds):
+            self._unchecked_until[network] = time.monotonic() + _SUPPORT_CHECK_TTL_SECONDS
+            return True
+        networks = [
+            kind.get("network")
+            for kind in kinds
+            if is_mapping(kind)
+            and kind.get("scheme") == EXACT_SCHEME
+            and kind.get("x402Version") == X402_VERSION
+        ]
+        if network in networks:
+            self._supported.add(network)
+            return True
+        self._unsupported_until[network] = time.monotonic() + _SUPPORT_CHECK_TTL_SECONDS
+        listed = ", ".join(str(item) for item in networks) or "none"
+        logger.warning(
+            "the x402 facilitator does not support exact payments on %s, so routes on it "
+            "offer no x402 payment. It supports: %s.",
+            network,
+            listed,
+        )
+        return False
+
+
+_support_checks: weakref.WeakKeyDictionary[Any, _SupportCheck] = weakref.WeakKeyDictionary()
+
+
+def _support_check(facilitator: Facilitator) -> _SupportCheck:
+    """The ``GET /supported`` check of a facilitator client, shared by every offer using it.
+
+    A client that can't be weakly referenced or hashed gets a check of its own.
+    """
+    try:
+        check = _support_checks.get(facilitator)
+        if check is None:
+            check = _support_checks[facilitator] = _SupportCheck(facilitator)
+    except TypeError:
+        return _SupportCheck(facilitator)
+    return check
 
 
 class _X402ExtraError(ValueError):

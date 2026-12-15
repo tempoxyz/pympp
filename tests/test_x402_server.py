@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+import anyio
 import pytest
 from eth_account import Account
 
@@ -14,6 +15,8 @@ from mpp import Challenge, ChallengeEcho, Credential, Receipt
 from mpp.errors import VerificationFailedError
 from mpp.events import PAYMENT_FAILED, EventDispatcher
 from mpp.methods.evm import BASE_SEPOLIA_USDC, evm
+from mpp.methods.evm import intents as evm_intents
+from mpp.methods.evm.intents import ChargeIntent
 from mpp.methods.evm.server import charge as evm_charge
 from mpp.methods.evm.server import facilitator_pay_to
 from mpp.methods.tempo import ChargeIntent as TempoChargeIntent
@@ -21,11 +24,13 @@ from mpp.methods.tempo import server as tempo_server
 from mpp.server import Mpp, PaymentRequired, PaymentVerified
 from mpp.server.method import RequestContext
 from mpp.server.verify import verify_or_challenge
+from mpp.store import MemoryStore
 from mpp.x402 import (
     X402Input,
     decode_payment_required,
     decode_payment_response,
     payment_response_header,
+    siwx,
 )
 from tests import MockRequest, challenge, challenges, http_request
 from tests.x402_harness import sign_x402_payment
@@ -567,6 +572,224 @@ async def test_x402_settlement_failure_rebuilds_the_retry_challenge() -> None:
     header = payment_required(result)
     assert header is not None
     assert decode_payment_required(header)["accepts"][0]["amount"] == "20000"
+
+
+class SupportedFacilitator:
+    """A facilitator whose ``GET /supported`` answer is configurable; it counts the calls."""
+
+    def __init__(self, supported: Any = None, *, delay: float = 0.0) -> None:
+        self.answer = supported
+        self.delay = delay
+        self.calls = 0
+
+    async def verify(self, payment_payload: Any, payment_requirements: Any) -> Any:
+        return {"isValid": True, "payer": PAYER.address}
+
+    async def settle(self, payment_payload: Any, payment_requirements: Any) -> Any:
+        return {"success": True, "transaction": "0x" + "cd" * 32, "network": "eip155:84532"}
+
+    async def supported(self) -> Any:
+        self.calls += 1
+        if self.delay:
+            await anyio.sleep(self.delay)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def kinds(*networks: str, version: int = 2, scheme: str = "exact") -> dict[str, Any]:
+    return {
+        "kinds": [
+            {"x402Version": version, "scheme": scheme, "network": network} for network in networks
+        ]
+    }
+
+
+def facilitator_method(facilitator: Any, **kwargs: Any):
+    return evm_charge(
+        currency=BASE_SEPOLIA_USDC, recipient=RECIPIENT, facilitator=facilitator, **kwargs
+    )
+
+
+async def unpaid(server: Mpp) -> PaymentRequired:
+    result = await server.charge(amount="0.01")(x402_request())
+    assert isinstance(result, PaymentRequired), result
+    return result
+
+
+class TestFacilitatorNetworkCheck:
+    """x402 is offered only on networks the facilitator lists in GET /supported (mppx#1534)."""
+
+    async def test_withholds_x402_on_a_network_the_facilitator_does_not_support(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        facilitator = SupportedFacilitator(kinds("eip155:8453"))
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+
+        with caplog.at_level("WARNING"):
+            result = await unpaid(server)
+
+        assert result.challenge.headers.get("PAYMENT-REQUIRED") is None
+        assert [c.method for c in challenges(result)] == ["evm"]
+        assert (
+            "does not support exact payments on eip155:84532, so routes on it offer no x402 "
+            "payment. It supports: eip155:8453." in caplog.text
+        )
+
+    async def test_offers_x402_on_a_supported_network_and_asks_once(self) -> None:
+        facilitator = SupportedFacilitator(kinds("eip155:8453", "eip155:84532"))
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+
+        assert payment_required(await unpaid(server)) is not None
+        assert payment_required(await unpaid(server)) is not None
+        assert facilitator.calls == 1
+
+    @pytest.mark.parametrize(
+        "answer",
+        [kinds("eip155:84532", version=1), kinds("eip155:84532", scheme="upto"), kinds()],
+    )
+    async def test_counts_only_exact_x402_v2_kinds(self, answer: dict[str, Any]) -> None:
+        server = Mpp(
+            methods=facilitator_method(SupportedFacilitator(answer)), realm=REALM, secret_key="k"
+        )
+        assert payment_required(await unpaid(server)) is None
+
+    async def test_asks_again_a_minute_after_an_unsupported_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = [1000.0]
+        monkeypatch.setattr(evm_intents.time, "monotonic", lambda: now[0])
+        facilitator = SupportedFacilitator(kinds("eip155:8453"))
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+
+        assert payment_required(await unpaid(server)) is None
+        now[0] += 59
+        assert payment_required(await unpaid(server)) is None
+        assert facilitator.calls == 1
+
+        facilitator.answer = kinds("eip155:84532")
+        now[0] += 2
+        assert payment_required(await unpaid(server)) is not None
+        assert facilitator.calls == 2
+
+    @pytest.mark.parametrize(
+        "answer", [RuntimeError("facilitator down"), {"kinds": "nope"}, None, "unreadable"]
+    )
+    async def test_offers_when_the_check_fails_and_remembers_it_for_a_minute(
+        self, answer: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = [1000.0]
+        monkeypatch.setattr(evm_intents.time, "monotonic", lambda: now[0])
+        facilitator = SupportedFacilitator(answer)
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+
+        assert payment_required(await unpaid(server)) is not None
+        assert payment_required(await unpaid(server)) is not None
+        assert facilitator.calls == 1
+
+        now[0] += 61
+        assert payment_required(await unpaid(server)) is not None
+        assert facilitator.calls == 2
+
+    async def test_offers_when_the_check_times_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(evm_intents, "_SUPPORTED_TIMEOUT_SECONDS", 0.05)
+        facilitator = SupportedFacilitator(kinds("eip155:8453"), delay=5)
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+
+        with anyio.fail_after(2):
+            assert payment_required(await unpaid(server)) is not None
+            assert payment_required(await unpaid(server)) is not None
+        assert facilitator.calls == 1
+
+    async def test_concurrent_402s_share_one_check(self) -> None:
+        facilitator = SupportedFacilitator(kinds("eip155:8453"), delay=0.05)
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+        headers: list[str | None] = []
+
+        async def ask() -> None:
+            headers.append(payment_required(await unpaid(server)))
+
+        async with anyio.create_task_group() as group:
+            for _ in range(3):
+                group.start_soon(ask)
+
+        assert headers == [None, None, None]
+        assert facilitator.calls == 1
+
+    async def test_keeps_the_mpp_and_other_x402_offers(self) -> None:
+        unsupported = SupportedFacilitator(kinds("eip155:8453"))
+        supported = SupportedFacilitator(kinds("eip155:84532"))
+        withheld = facilitator_method(unsupported)
+        offered = facilitator_method(supported)
+        server = Mpp(methods=[tempo_method(), withheld, offered], realm=REALM, secret_key="k")
+        handler = server.compose(
+            ("tempo/charge", {"amount": "0.01"}),
+            (withheld, {"amount": "0.01"}),
+            (offered, {"amount": "0.02"}),
+        )
+
+        result = await handler(x402_request())
+
+        methods = [c.method for c in challenges(result)]
+        assert "tempo" in methods
+        assert methods.count("evm") == 2
+        header = payment_required(result)
+        assert header is not None
+        assert [a["amount"] for a in decode_payment_required(header)["accepts"]] == ["20000"]
+
+    async def test_offers_sharing_a_facilitator_share_its_check(self) -> None:
+        facilitator = SupportedFacilitator(kinds("eip155:84532"))
+        first = facilitator_method(facilitator)
+        second = facilitator_method(facilitator)
+        server = Mpp(methods=[first, second], realm=REALM, secret_key="k")
+        handler = server.compose((first, {"amount": "0.01"}), (second, {"amount": "0.02"}))
+
+        header = payment_required(await handler(x402_request()))
+
+        assert header is not None
+        assert len(decode_payment_required(header)["accepts"]) == 2
+        assert facilitator.calls == 1
+
+    async def test_follows_a_facilitator_swapped_into_the_intent(self) -> None:
+        method = facilitator_method(SupportedFacilitator(kinds("eip155:8453")))
+        server = Mpp(methods=method, realm=REALM, secret_key="k")
+        assert payment_required(await unpaid(server)) is None
+
+        assert isinstance(method.x402, ChargeIntent)
+        method.x402.facilitator = SupportedFacilitator(kinds("eip155:84532"))  # type: ignore[assignment]
+        assert payment_required(await unpaid(server)) is not None
+
+    async def test_a_custom_settle_skips_the_check(self) -> None:
+        facilitator = SupportedFacilitator(kinds("eip155:8453"))
+        method = facilitator_method(facilitator, settle=lambda authorization: "0x" + "cd" * 32)
+        server = Mpp(methods=method, realm=REALM, secret_key="k")
+
+        assert payment_required(await unpaid(server)) is not None
+        assert facilitator.calls == 0
+
+    async def test_a_siwx_route_keeps_its_x402_offer(self) -> None:
+        facilitator = SupportedFacilitator(kinds("eip155:8453"))
+        options = siwx.SiwxOptions(origin=URL, store=MemoryStore(), grant=lambda *_: True)
+        server = Mpp(
+            methods=facilitator_method(facilitator, siwx=options), realm=REALM, secret_key="k"
+        )
+
+        header = payment_required(await unpaid(server))
+
+        assert header is not None
+        assert siwx.EXTENSION_KEY in decode_payment_required(header).get("extensions", {})
+        assert facilitator.calls == 0
+
+    async def test_a_facilitator_without_supported_is_not_checked(self) -> None:
+        class Plain:
+            async def verify(self, payment_payload: Any, payment_requirements: Any) -> Any:
+                return {"isValid": True}
+
+            async def settle(self, payment_payload: Any, payment_requirements: Any) -> Any:
+                return {"success": True, "transaction": "0x" + "cd" * 32}
+
+        server = Mpp(methods=facilitator_method(Plain()), realm=REALM, secret_key="k")
+        assert payment_required(await unpaid(server)) is not None
 
 
 class TestComposedDigestSettings:

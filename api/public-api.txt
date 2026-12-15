@@ -751,6 +751,7 @@ module mpp.methods.evm.intents
         name = 'charge'
         async def validate(self, credential: Credential, request: dict[str, Any]) -> Validation
         def x402_credential_payload(self, payment: PaymentPayload, request: dict[str, Any]) -> tuple[dict[str, Any], str | None]
+        async def x402_offers_network(self, request: dict[str, Any]) -> bool
         def x402_requirements(self, request: dict[str, Any]) -> PaymentRequirements
 
 module mpp.methods.evm.server
