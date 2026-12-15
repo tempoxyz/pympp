@@ -147,11 +147,10 @@ async def access_key_fee_token(
     :func:`default_fee_tokens`, if usable for ``amount`` plus
     :data:`DEFAULT_FEE_BUDGET`. Otherwise the first other token of
     :func:`access_key_fee_tokens` usable for the budget. Else the currency, also
-    when its balance cannot be read. When the key's limits cannot be read
-    (``limits`` raises), the key keeps the currency unless its balance leaves
-    nothing for gas after ``amount``, since another token's limit is unknown
-    and the budget is only an estimate. Returns ``None`` for any other
-    currency, leaving the choice to the chain.
+    when its balance cannot be read. Returns ``None``, leaving the choice to
+    the chain as mppx does for access keys, for any other currency, when the
+    key cannot be read (``limits`` raises), and when no token is usable but a
+    token's limit (left out of ``limits``) or balance could not be read.
     """
     currency_fee_token = next(
         (t for t in default_fee_tokens(chain_id) if t.lower() == currency.lower()), None
@@ -165,12 +164,17 @@ async def access_key_fee_token(
     try:
         spendable = await limits()
     except Exception:
-        if currency_balance > amount:
-            return currency_fee_token
-        spendable = None
+        return None
+    unread = False
 
     def limit_covers(token: str, need: int) -> bool:
-        return spendable is None or spendable.get(token.lower(), 0) >= need
+        nonlocal unread
+        if spendable is None:
+            return True
+        if token.lower() not in spendable:
+            unread = True
+            return False
+        return spendable[token.lower()] >= need
 
     need = amount + DEFAULT_FEE_BUDGET
     if currency_balance >= need and limit_covers(currency_fee_token, need):
@@ -183,8 +187,8 @@ async def access_key_fee_token(
             if await balance_of(token) >= DEFAULT_FEE_BUDGET:
                 return token
         except Exception:
-            continue
-    return currency_fee_token
+            unread = True
+    return None if unread else currency_fee_token
 
 
 def user_token_call(account: str) -> dict[str, str]:

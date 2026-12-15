@@ -56,7 +56,7 @@ async def sign(
     batch_gas: int | Callable[[list[dict[str, str]]], int] = 200_000,
     signed_fields: list[Any] | None = None,
     user_token: str | Exception | None = None,
-    key_limits: dict[str, int] | None = None,
+    key_limits: dict[str, int | Exception] | None = None,
     key_error: Exception | None = None,
     gas_price: int = GAS_PRICE,
     **method_options: Any,
@@ -88,7 +88,10 @@ async def sign(
                 )
             assert data.startswith("0x63b4290d")  # getRemainingLimit
             limits = {t.lower(): v for t, v in (key_limits or {}).items()}
-            return hex(limits.get("0x" + data[-40:], 0))
+            limit = limits.get("0x" + data[-40:], 0)
+            if isinstance(limit, Exception):
+                raise limit
+            return hex(limit)
         if name == "eth_call":
             assert params[0]["to"] == STABLECOIN_DEX
             data = params[0]["data"]
@@ -654,37 +657,40 @@ async def test_access_key_pays_gas_in_path_usd_when_its_ousd_limit_covers_only_t
 
 
 @pytest.mark.asyncio
-async def test_access_key_pays_gas_in_a_funded_token_when_its_key_cannot_be_read() -> None:
-    # OUSD is known to be short of the amount plus gas, while an unread key
-    # rules no token out, so the funded pathUSD pays gas.
+@pytest.mark.parametrize("ousd", [AMOUNT, AMOUNT + 1_000, AMOUNT + DEFAULT_FEE_BUDGET])
+async def test_access_key_leaves_the_fee_token_to_the_chain_when_its_key_cannot_be_read(
+    ousd: int,
+) -> None:
+    # Without the key's limits no token is known to pay gas, as in mppx.
+    calls, fee_token = await sign(
+        False,
+        {OUSD: ousd, PATH_USD: 2_000_000},
+        {},
+        currency=OUSD,
+        root_account=ROOT,
+        key_error=RuntimeError("rpc failure"),
+    )
+
+    assert [to for to, _, _ in calls] == [OUSD.lower()]
+    assert fee_token == "0x"
+
+
+@pytest.mark.asyncio
+async def test_access_key_leaves_the_fee_token_to_the_chain_when_a_gas_limit_cannot_be_read() -> (
+    None
+):
+    # OUSD cannot cover gas, and pathUSD's limit is unknown, so neither is chosen.
     calls, fee_token = await sign(
         False,
         {OUSD: AMOUNT, PATH_USD: 2_000_000},
         {},
         currency=OUSD,
         root_account=ROOT,
-        key_error=RuntimeError("rpc failure"),
+        key_limits={OUSD: 10_000_000, PATH_USD: RuntimeError("rpc failure")},
     )
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
-    assert fee_token == PATH_USD.lower()
-
-
-@pytest.mark.asyncio
-async def test_access_key_keeps_a_currency_that_may_cover_gas_when_its_key_cannot_be_read() -> None:
-    # OUSD covers the amount and some gas, short of the fee estimate. An unread
-    # key may leave pathUSD no limit, so the key keeps the currency.
-    calls, fee_token = await sign(
-        False,
-        {OUSD: AMOUNT + 1_000, PATH_USD: 2_000_000},
-        {},
-        currency=OUSD,
-        root_account=ROOT,
-        key_error=RuntimeError("rpc failure"),
-    )
-
-    assert [to for to, _, _ in calls] == [OUSD.lower()]
-    assert fee_token == OUSD.lower()
+    assert fee_token == "0x"
 
 
 @pytest.mark.asyncio
