@@ -143,14 +143,14 @@ async def access_key_fee_token(
     The chain charges a key's fees to its spending limit in the fee token, so a
     token is usable when the root's balance and the key's remaining limit
     (``limits``, lowercase token to limit, ``None`` for a key without limits)
-    both cover what it pays. The charge currency, when it is one of
-    :func:`default_fee_tokens`, if usable for ``amount`` plus
-    :data:`DEFAULT_FEE_BUDGET`. Otherwise the first other token of
-    :func:`access_key_fee_tokens` usable for the budget. Else the currency, also
-    when its balance cannot be read. Returns ``None``, leaving the choice to
-    the chain as mppx does for access keys, for any other currency, when the
-    key cannot be read (``limits`` raises), and when no token is usable but a
-    token's limit (left out of ``limits``) or balance could not be read.
+    both cover what it pays: ``amount`` plus :data:`DEFAULT_FEE_BUDGET`
+    for the charge currency, the budget for another token. A balance or limit
+    that cannot be read (``limits`` raises, or leaves a token out) may cover
+    it. Picks the currency, when it is one of :func:`default_fee_tokens`, if
+    known usable, else the first known-usable other token of
+    :func:`access_key_fee_tokens`, else the first that may be usable in the
+    same order, else the currency. Returns ``None`` for any other currency,
+    leaving the choice to the chain.
     """
     currency_fee_token = next(
         (t for t in default_fee_tokens(chain_id) if t.lower() == currency.lower()), None
@@ -158,37 +158,35 @@ async def access_key_fee_token(
     if currency_fee_token is None:
         return None
     try:
-        currency_balance = await balance_of(currency_fee_token)
+        spendable: Mapping[str, int] | None = await limits()
+        key_read = True
     except Exception:
-        return currency_fee_token
-    try:
-        spendable = await limits()
-    except Exception:
-        return None
-    unread = False
+        spendable, key_read = None, False
 
-    def limit_covers(token: str, need: int) -> bool:
-        nonlocal unread
-        if spendable is None:
-            return True
-        if token.lower() not in spendable:
-            unread = True
+    async def usable(token: str, need: int) -> bool | None:
+        """Whether ``token`` covers ``need``: ``None`` when that is unknown."""
+        known = True
+        if not key_read or (spendable is not None and token.lower() not in spendable):
+            known = False
+        elif spendable is not None and spendable[token.lower()] < need:
             return False
-        return spendable[token.lower()] >= need
-
-    need = amount + DEFAULT_FEE_BUDGET
-    if currency_balance >= need and limit_covers(currency_fee_token, need):
-        return currency_fee_token
-    others = [t for t in access_key_fee_tokens(chain_id) if t.lower() != currency_fee_token.lower()]
-    for token in others:
-        if not limit_covers(token, DEFAULT_FEE_BUDGET):
-            continue
         try:
-            if await balance_of(token) >= DEFAULT_FEE_BUDGET:
-                return token
+            if await balance_of(token) < need:
+                return False
         except Exception:
-            unread = True
-    return None if unread else currency_fee_token
+            known = False
+        return True if known else None
+
+    others = [t for t in access_key_fee_tokens(chain_id) if t.lower() != currency_fee_token.lower()]
+    maybe: str | None = None
+    for token in [currency_fee_token, *others]:
+        need = amount + DEFAULT_FEE_BUDGET if token is currency_fee_token else DEFAULT_FEE_BUDGET
+        result = await usable(token, need)
+        if result:
+            return token
+        if result is None and maybe is None:
+            maybe = token
+    return maybe or currency_fee_token
 
 
 def user_token_call(account: str) -> dict[str, str]:

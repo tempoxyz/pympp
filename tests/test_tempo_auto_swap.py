@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -56,7 +56,7 @@ async def sign(
     batch_gas: int | Callable[[list[dict[str, str]]], int] = 200_000,
     signed_fields: list[Any] | None = None,
     user_token: str | Exception | None = None,
-    key_limits: dict[str, int | Exception] | None = None,
+    key_limits: Mapping[str, int | Exception] | None = None,
     key_error: Exception | None = None,
     gas_price: int = GAS_PRICE,
     **method_options: Any,
@@ -657,11 +657,15 @@ async def test_access_key_pays_gas_in_path_usd_when_its_ousd_limit_covers_only_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ousd", [AMOUNT, AMOUNT + 1_000, AMOUNT + DEFAULT_FEE_BUDGET])
-async def test_access_key_leaves_the_fee_token_to_the_chain_when_its_key_cannot_be_read(
-    ousd: int,
+@pytest.mark.parametrize(
+    ("ousd", "expected"),
+    [(AMOUNT, PATH_USD), (AMOUNT + 1_000, PATH_USD), (AMOUNT + DEFAULT_FEE_BUDGET, OUSD)],
+)
+async def test_access_key_pays_gas_in_a_token_that_may_cover_it_when_its_key_cannot_be_read(
+    ousd: int, expected: str
 ) -> None:
-    # Without the key's limits no token is known to pay gas, as in mppx.
+    # An unread key rules no token out, so the key pays gas in OUSD when it
+    # covers the amount plus gas, else in funded pathUSD, never in a known-short OUSD.
     calls, fee_token = await sign(
         False,
         {OUSD: ousd, PATH_USD: 2_000_000},
@@ -672,14 +676,12 @@ async def test_access_key_leaves_the_fee_token_to_the_chain_when_its_key_cannot_
     )
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
-    assert fee_token == "0x"
+    assert fee_token == expected.lower()
 
 
 @pytest.mark.asyncio
-async def test_access_key_leaves_the_fee_token_to_the_chain_when_a_gas_limit_cannot_be_read() -> (
-    None
-):
-    # OUSD cannot cover gas, and pathUSD's limit is unknown, so neither is chosen.
+async def test_access_key_pays_gas_in_path_usd_when_its_limit_cannot_be_read() -> None:
+    # OUSD cannot cover gas, and pathUSD's unread limit may, so pathUSD pays gas.
     calls, fee_token = await sign(
         False,
         {OUSD: AMOUNT, PATH_USD: 2_000_000},
@@ -690,7 +692,27 @@ async def test_access_key_leaves_the_fee_token_to_the_chain_when_a_gas_limit_can
     )
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
-    assert fee_token == "0x"
+    assert fee_token == PATH_USD.lower()
+
+
+@pytest.mark.asyncio
+async def test_access_key_pays_gas_in_path_usd_when_its_ousd_balance_cannot_be_read() -> None:
+    # The OUSD balance is unknown, but the key's OUSD limit covers only the
+    # amount, so gas comes from funded pathUSD.
+    def unreadable() -> int:
+        raise RuntimeError("rpc failure")
+
+    calls, fee_token = await sign(
+        False,
+        {OUSD: unreadable, PATH_USD: 2_000_000},
+        {},
+        currency=OUSD,
+        root_account=ROOT,
+        key_limits={OUSD: AMOUNT, PATH_USD: 10_000_000},
+    )
+
+    assert [to for to, _, _ in calls] == [OUSD.lower()]
+    assert fee_token == PATH_USD.lower()
 
 
 @pytest.mark.asyncio
