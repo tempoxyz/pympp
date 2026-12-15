@@ -34,9 +34,9 @@ DEFAULT_ACCEPTED_CURRENCIES: MappingProxyType[int, tuple[str, ...]] = MappingPro
     }
 )
 
-# Chain ID -> tokens a payer pays gas in by default, in preference order. Any
-# TIP-20 whose currency is USD can pay fees; MACH is closed-loop payment credit,
-# not a supported Tempo gas token.
+# Chain ID -> tokens a payer pays gas in by default, in preference order (as
+# mppx's defaultFeeTokens): OUSD, the chain's default currency, then pathUSD.
+# MACH is closed-loop payment credit, not a supported Tempo gas token.
 FEE_TOKENS: MappingProxyType[int, tuple[str, ...]] = MappingProxyType(
     {
         CHAIN_ID: (OUSD, USDC, PATH_USD),
@@ -103,10 +103,11 @@ def default_currencies_for_chain(chain_id: int | None) -> tuple[str, ...]:
 def fee_tokens_for_chain(chain_id: int) -> tuple[str, ...]:
     """Return supported Tempo fee tokens in preference order.
 
-    Returns OUSD, USDC.e, then pathUSD for mainnet (4217) and OUSD then pathUSD
-    for Moderato (42431). Unknown chains use only pathUSD.
+    Returns OUSD, the chain's default currency, then pathUSD: OUSD, USDC.e,
+    then pathUSD for mainnet (4217) and OUSD then pathUSD for Moderato (42431)
+    and other chains.
     """
-    return FEE_TOKENS.get(chain_id, (PATH_USD,))
+    return FEE_TOKENS.get(chain_id, (OUSD, PATH_USD))
 
 
 def escrow_contract_for_chain(chain_id: int) -> str:

@@ -10,7 +10,8 @@ import pytest
 import rlp
 
 from mpp import Challenge
-from mpp.methods.tempo import CHAIN_ID, OUSD, PATH_USD, TESTNET_CHAIN_ID, USDC, TempoAccount
+from mpp.methods.tempo import CHAIN_ID, MACH, OUSD, PATH_USD, TESTNET_CHAIN_ID, USDC, TempoAccount
+from mpp.methods.tempo._fee_token import DEFAULT_FEE_BUDGET, FEE_MANAGER
 from mpp.methods.tempo.client import (
     AutoSwap,
     InsufficientFundsError,
@@ -27,7 +28,6 @@ CURRENCY = "0x20c0000000000000000000000000000000000001"
 NON_FEE_TOKEN = "0x20c0000000000000000000000000000000000002"
 AMOUNT = 1_000_000
 ROOT = "0x975937feafc6869a260c176854dda8764a78e122"
-ACCOUNT_KEYCHAIN = "0xaAAAaaAA00000000000000000000000000000000"
 
 
 # With a 1_000_000 gas limit, this gas price makes the fee 1_000 token units.
@@ -54,7 +54,7 @@ async def sign(
     gas_estimates: list[list[dict[str, str]]] | None = None,
     batch_gas: int | Callable[[list[dict[str, str]]], int] = 200_000,
     signed_fields: list[Any] | None = None,
-    key_limits: dict[str, int] | None = None,
+    user_token: str | Exception | None = None,
     **method_options: Any,
 ) -> tuple[list[tuple[str, int, str]], str]:
     """Sign a charge and return its calls as (to, value, data) and its fee token."""
@@ -69,15 +69,11 @@ async def sign(
     quoted_amounts: list[int] = []
 
     async def fake_rpc_call(_url: str, name: str, params: list[Any], **_: Any) -> str:
-        if name == "eth_call" and params[0]["to"].lower() == ACCOUNT_KEYCHAIN.lower():
-            data = params[0]["data"]
-            if data.startswith("0xbc298553"):  # getKey: enforceLimits is the fourth word
-                return "0x" + "".join(
-                    f"{int(i == 3 and key_limits is not None):064x}" for i in range(5)
-                )
-            assert data.startswith("0x63b4290d")  # getRemainingLimit
-            limits = {t.lower(): v for t, v in (key_limits or {}).items()}
-            return hex(limits.get("0x" + data[-40:], 0))
+        if name == "eth_call" and params[0]["to"].lower() == FEE_MANAGER.lower():
+            assert params[0]["data"].startswith("0xed498fa8")  # userTokens(address)
+            if isinstance(user_token, Exception):
+                raise user_token
+            return "0x" + (user_token or "0x").removeprefix("0x").lower().zfill(64)
         if name == "eth_call":
             assert params[0]["to"] == STABLECOIN_DEX
             data = params[0]["data"]
@@ -155,7 +151,8 @@ async def test_no_swap_when_currency_is_funded() -> None:
     calls, fee_token = await sign(True, {CURRENCY: AMOUNT, PATH_USD: 2_000_000}, {})
 
     assert [to for to, _, _ in calls] == [CURRENCY]
-    assert fee_token == CURRENCY
+    # As mppx, a currency outside the default fee tokens leaves the fee token to the chain.
+    assert fee_token == "0x"
 
 
 @pytest.mark.asyncio
@@ -513,17 +510,20 @@ async def test_payer_holding_only_ousd_pays_an_unsponsored_fee_in_ousd() -> None
 async def test_ousd_charge_pays_the_fee_in_another_token_when_ousd_covers_only_the_charge(
     auto_swap: bool,
 ) -> None:
-    # OUSD covers the payment but not the payment plus the fee: gas comes from USDC.e.
-    calls, fee_token = await sign(auto_swap, {OUSD: AMOUNT, USDC: 2_000_000}, {}, currency=OUSD)
+    # As mppx's payerFeeToken: OUSD covers the payment but not the payment plus the
+    # default gas budget, so gas comes from the first other fee token covering it.
+    calls, fee_token = await sign(
+        auto_swap, {OUSD: AMOUNT, USDC: 1, PATH_USD: DEFAULT_FEE_BUDGET}, {}, currency=OUSD
+    )
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
-    assert fee_token == USDC.lower()
+    assert fee_token == PATH_USD.lower()
 
 
 @pytest.mark.asyncio
 async def test_ousd_charge_pays_the_fee_in_ousd_when_it_covers_the_charge_and_the_fee() -> None:
     calls, fee_token = await sign(
-        False, {OUSD: AMOUNT + FEE, PATH_USD: 2_000_000}, {}, currency=OUSD
+        False, {OUSD: AMOUNT + DEFAULT_FEE_BUDGET, PATH_USD: 2_000_000}, {}, currency=OUSD
     )
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
@@ -531,139 +531,72 @@ async def test_ousd_charge_pays_the_fee_in_ousd_when_it_covers_the_charge_and_th
 
 
 @pytest.mark.asyncio
-async def test_ousd_charge_pays_the_fee_in_another_token_when_the_ousd_balance_is_unread() -> None:
+async def test_ousd_charge_keeps_ousd_when_its_balance_is_unread() -> None:
     def unread() -> int:
         raise RuntimeError("balance unavailable")
 
-    calls, fee_token = await sign(False, {OUSD: unread, USDC: 2_000_000}, {}, currency=OUSD)
+    _, fee_token = await sign(False, {OUSD: unread, USDC: 2_000_000}, {}, currency=OUSD)
 
-    assert [to for to, _, _ in calls] == [OUSD.lower()]
-    assert fee_token == USDC.lower()
+    assert fee_token == OUSD.lower()
 
 
 @pytest.mark.asyncio
 async def test_ousd_charge_keeps_ousd_when_no_other_token_covers_the_fee() -> None:
-    _, fee_token = await sign(False, {OUSD: AMOUNT, PATH_USD: 1}, {}, currency=OUSD)
+    _, fee_token = await sign(
+        False, {OUSD: AMOUNT, PATH_USD: DEFAULT_FEE_BUDGET - 1}, {}, currency=OUSD
+    )
 
     assert fee_token == OUSD.lower()
 
 
 @pytest.mark.asyncio
-async def test_access_key_swaps_from_and_pays_the_fee_in_tokens_its_limits_cover() -> None:
-    # The root account holds OUSD, but the key may only spend pathUSD.
-    calls, fee_token = await sign(
-        True,
-        {OUSD: 5_000_000, PATH_USD: 5_000_000},
-        {OUSD: AMOUNT, PATH_USD: AMOUNT},
-        currency=USDC,
-        root_account=ROOT,
-        key_limits={PATH_USD: 10_000_000},
-    )
+async def test_charge_pays_the_fee_in_the_payers_preferred_token() -> None:
+    _, fee_token = await sign(False, {OUSD: 2_000_000}, {}, currency=OUSD, user_token=PATH_USD)
 
-    assert calls[0][0] == PATH_USD.lower()
     assert fee_token == PATH_USD.lower()
 
 
 @pytest.mark.asyncio
-async def test_access_key_pinned_fee_token_keeps_the_fee_within_its_limit() -> None:
-    # The key's OUSD limit covers the swap but not the swap plus the OUSD fee:
-    # the swap moves to pathUSD so the fee fits.
-    calls, fee_token = await sign(
-        True,
-        {OUSD: 50_000_000, PATH_USD: 5_000_000},
-        {OUSD: AMOUNT, PATH_USD: AMOUNT},
-        currency=USDC,
-        root_account=ROOT,
-        key_limits={OUSD: AMOUNT + FEE // 2, PATH_USD: 10_000_000},
-        payer_fee_token=OUSD,
+async def test_unreadable_preference_leaves_the_fee_token_to_the_chain() -> None:
+    _, fee_token = await sign(
+        False, {OUSD: 2_000_000}, {}, currency=OUSD, user_token=RuntimeError("rpc failure")
     )
 
-    assert calls[0][0] == PATH_USD.lower()
-    assert fee_token == OUSD.lower()
+    assert fee_token == "0x"
 
 
 @pytest.mark.asyncio
-async def test_access_key_pinned_fee_token_rejects_an_over_limit_rebuild() -> None:
-    # Neither the OUSD swap plus fee nor a pathUSD swap fits the key's limits.
-    with pytest.raises(TransactionError):
-        await sign(
-            True,
-            {OUSD: 50_000_000, PATH_USD: 5_000_000},
-            {OUSD: AMOUNT, PATH_USD: AMOUNT},
-            currency=USDC,
-            root_account=ROOT,
-            key_limits={OUSD: AMOUNT + FEE // 2, PATH_USD: AMOUNT // 2},
-            payer_fee_token=OUSD,
-        )
-
-
-@pytest.mark.asyncio
-async def test_access_key_without_limits_keeps_ousd_first() -> None:
+async def test_access_key_charge_leaves_the_fee_token_to_the_chain() -> None:
+    # As mppx: an access key's spending limits may not cover another token.
     calls, fee_token = await sign(
-        True,
-        {OUSD: 5_000_000, PATH_USD: 5_000_000},
-        {OUSD: AMOUNT, PATH_USD: AMOUNT},
-        currency=USDC,
-        root_account=ROOT,
-    )
-
-    assert calls[0][0] == OUSD.lower()
-    assert fee_token == OUSD.lower()
-
-
-@pytest.mark.asyncio
-async def test_access_key_ousd_charge_pays_the_fee_in_a_token_its_limits_cover() -> None:
-    # The key's OUSD limit covers the payment but not the fee as well.
-    calls, fee_token = await sign(
-        False,
-        {OUSD: 5_000_000, PATH_USD: 5_000_000},
-        {},
-        currency=OUSD,
-        root_account=ROOT,
-        key_limits={OUSD: AMOUNT, PATH_USD: 10_000_000},
+        False, {OUSD: AMOUNT, PATH_USD: 2_000_000}, {}, currency=OUSD, root_account=ROOT
     )
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
+    assert fee_token == "0x"
+
+
+@pytest.mark.asyncio
+async def test_access_key_mach_charge_pays_the_fee_in_path_usd_before_ousd() -> None:
+    # As mppx's accessKeyFeeTokens: OUSD is never tried for an access key.
+    _, fee_token = await sign(
+        False,
+        {MACH: 2_000_000, OUSD: 2_000_000, PATH_USD: DEFAULT_FEE_BUDGET},
+        {},
+        currency=MACH,
+        root_account=ROOT,
+    )
+
     assert fee_token == PATH_USD.lower()
 
 
 @pytest.mark.asyncio
-async def test_access_key_whose_limits_cover_nothing_keeps_the_balance_order() -> None:
-    calls, fee_token = await sign(
-        True,
-        {OUSD: 5_000_000, PATH_USD: 5_000_000},
-        {OUSD: AMOUNT, PATH_USD: AMOUNT},
-        currency=USDC,
-        root_account=ROOT,
-        key_limits={},
+async def test_mach_charge_pays_the_fee_in_ousd_first() -> None:
+    _, fee_token = await sign(
+        False,
+        {MACH: 2_000_000, OUSD: DEFAULT_FEE_BUDGET, PATH_USD: DEFAULT_FEE_BUDGET},
+        {},
+        currency=MACH,
     )
 
-    assert calls[0][0] == OUSD.lower()
     assert fee_token == OUSD.lower()
-
-
-@pytest.mark.asyncio
-async def test_access_key_limits_that_cannot_be_read_are_ignored() -> None:
-    method = _tempo_method(
-        account=ACCOUNT, root_account=ROOT, chain_id=CHAIN_ID, rpc_url="https://rpc.test"
-    )
-
-    async def unreadable_key(_url: str, _name: str, _params: list[Any], **_: Any) -> str:
-        raise RuntimeError("rpc failure")
-
-    with patch("mpp.methods.tempo.client._rpc_call", side_effect=unreadable_key):
-        assert await method._access_key_limits("https://rpc.test", [OUSD]) is None
-
-    async def unreadable_limit(_url: str, _name: str, params: list[Any], **_: Any) -> str:
-        if params[0]["data"].startswith("0xbc298553"):
-            return "0x" + "".join(f"{int(i == 3):064x}" for i in range(5))
-        if params[0]["data"].endswith(OUSD[2:].lower()):
-            raise RuntimeError("rpc failure")
-        return hex(7)
-
-    with patch("mpp.methods.tempo.client._rpc_call", side_effect=unreadable_limit):
-        limits = await method._access_key_limits("https://rpc.test", [OUSD, PATH_USD])
-    assert limits == {PATH_USD.lower(): 7}
-
-    plain = _tempo_method(account=ACCOUNT, chain_id=CHAIN_ID, rpc_url="https://rpc.test")
-    assert await plain._access_key_limits("https://rpc.test", [OUSD]) is None

@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added OUSD as a supported Tempo fee token, now prioritized first in `FEE_TOKENS` and `AUTO_SWAP_CURRENCIES` for both mainnet and testnet. OUSD can now fund both swap payments and transaction fees directly. An OUSD charge pays gas in OUSD only when the balance covers the payment plus the fee, otherwise in the first supported fee token that covers the fee. Access-key payers prefer fee tokens and swap currencies their key's spending limits cover. Local fee payers pick the first allowed token covering the gas budget, then one they hold any of, then pathUSD.
+Changed the default Tempo token order to OUSD, then USDC.e, then pathUSD, so auto-swap and fee-token selection now spend and pay gas in OUSD first. Fee-token selection now matches mppx: payers pay gas in the charge currency only when it covers the amount plus gas, access keys pay MACH fees in pathUSD first, and fee sponsors fall back to pathUSD when balances cannot be read.

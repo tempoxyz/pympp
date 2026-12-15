@@ -1541,16 +1541,14 @@ async def resolve_fee_token(
     *,
     client: httpx.AsyncClient | None = None,
 ) -> str | None:
-    """The first candidate fee token `account` holds, else the first candidate."""
+    """The first candidate fee token `account` holds, else the fallback (mppx's resolveFeeToken)."""
+    from mpp.methods.tempo._fee_token import resolve_fee_token as _resolve
     from mpp.methods.tempo._rpc import _tip20_balance  # pyright: ignore[reportPrivateUsage]
 
-    for token in candidates:
-        try:
-            if await _tip20_balance(rpc_url, token, account, client=client) > 0:
-                return token
-        except Exception:
-            continue
-    return candidates[0] if candidates else None
+    async def balance_of(token: str) -> int:
+        return await _tip20_balance(rpc_url, token, account, client=client)
+
+    return await _resolve(candidates, balance_of)
 
 
 async def _send_precompile_transaction(
@@ -1569,7 +1567,7 @@ async def _send_precompile_transaction(
     before_sponsor_exposure: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """Sign and send one escrow call from `account`, sponsored by `fee_payer` when given."""
-    from mpp.methods.tempo._defaults import fee_tokens_for_chain
+    from mpp.methods.tempo._defaults import DEFAULT_CURRENCIES, fee_tokens_for_chain
     from mpp.methods.tempo.fee_payer_policy import get_policy
 
     sponsored = fee_payer is not None and not _same_address(fee_payer.address, account.address)
@@ -1578,7 +1576,9 @@ async def _send_precompile_transaction(
         candidates = candidate_fee_tokens
         if candidates is None:
             chain_id = int(await _rpc(rpc_url, "eth_chainId", [], client), 16)
-            candidates = fee_tokens_for_chain(chain_id)
+            # As mppx, the chain's default currency comes before the default fee tokens.
+            default = DEFAULT_CURRENCIES.get(chain_id)
+            candidates = (*((default,) if default else ()), *fee_tokens_for_chain(chain_id))
         resolved_fee_token = await resolve_fee_token(
             rpc_url, fee_payer.address, candidates, client=client
         )

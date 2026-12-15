@@ -192,7 +192,7 @@ class TestDefaults:
         }
         assert fee_tokens_for_chain(CHAIN_ID) == (OUSD, USDC, PATH_USD)
         assert fee_tokens_for_chain(TESTNET_CHAIN_ID) == (OUSD, PATH_USD)
-        assert fee_tokens_for_chain(31337) == (PATH_USD,)
+        assert fee_tokens_for_chain(31337) == (OUSD, PATH_USD)
         for tokens in FEE_TOKENS.values():
             assert MACH.lower() not in {token.lower() for token in tokens}
 
@@ -933,10 +933,20 @@ class TestSponsoredFeeToken:
 
     @pytest.mark.asyncio
     async def test_no_token_covering_the_gas_budget_falls_back_to_a_held_token(self) -> None:
-        balance, _ = balances({OUSD.lower(): -1, USDC.lower(): 1})
+        balance, _ = balances({USDC.lower(): 1})
         with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
             fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request(), 1_000)
         assert fee_token == USDC
+
+    @pytest.mark.asyncio
+    async def test_an_unread_balance_prefers_the_path_usd_fallback_over_a_short_token(
+        self,
+    ) -> None:
+        # As mppx: a token known to be below the budget fails the preflight.
+        balance, _ = balances({OUSD.lower(): -1, USDC.lower(): 1})
+        with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
+            fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request(), 1_000)
+        assert fee_token == PATH_USD
 
     @pytest.mark.asyncio
     async def test_dust_does_not_replace_an_unread_path_usd_fallback(self) -> None:
@@ -956,7 +966,7 @@ class TestSponsoredFeeToken:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "chain_id,expected",
-        [(TESTNET_CHAIN_ID, [OUSD, PATH_USD]), (31337, [PATH_USD])],
+        [(TESTNET_CHAIN_ID, [OUSD, PATH_USD]), (31337, [OUSD, PATH_USD])],
     )
     async def test_default_allowed_tokens_follow_fee_tokens_for_chain(
         self, chain_id: int, expected: list[str]
