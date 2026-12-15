@@ -3334,6 +3334,186 @@ class TestClientZoneOneWithdrawalPerIntent:
         assert error.challenge_id == first.id
         assert calls.count("eth_sendRawTransactionSync") == 2
 
+    @staticmethod
+    def on_tempo(method: Any, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """Record each Tempo transfer built, signed as `0x76` without touching the RPC."""
+        built: list[str] = []
+
+        async def build(**options: Any) -> tuple[str, int]:
+            built.append(options["recipient"])
+            return "0x76", MODERATO
+
+        monkeypatch.setattr(method, "_build_tempo_transfer", build)
+        return built
+
+    @staticmethod
+    def offer(challenge: Challenge, name: str, **details: Any) -> Challenge:
+        """A newly issued Challenge for the same payment, with changed `methodDetails`."""
+        method_details = {
+            key: value
+            for key, value in challenge.request["methodDetails"].items()
+            if key != "zones"
+        }
+        return replace(
+            challenge,
+            id=name,
+            expires=iso(time.time() + 600),
+            request={**challenge.request, "methodDetails": {**method_details, **details}},
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "details",
+        [{}, {"supportedModes": ["push"]}, {"zones": [ZONE_ID], "supportedModes": ["pull"]}],
+        ids=["no-zones", "push-without-zones", "zones-without-push"],
+    )
+    @pytest.mark.parametrize("origin", [ORIGIN, None])
+    async def test_an_offer_the_zone_does_not_pay_never_pays_on_tempo_while_a_withdrawal_may_pay(
+        self, monkeypatch: pytest.MonkeyPatch, details: dict[str, Any], origin: str | None
+    ) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        built = self.on_tempo(method, monkeypatch)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        # The retry's offer no longer lets the Zone pay, but asks the same recipient for the
+        # payment the withdrawal may already have made.
+        changed = self.offer(first, "changed", **details)
+        error = await error_of(method.create_credential(changed, origin=origin))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        assert not error.redeemed_late
+        assert built == []
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
+    async def test_concurrent_offers_the_zone_does_not_pay_all_wait_for_a_withdrawal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        built = self.on_tempo(method, monkeypatch)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        offers = [self.offer(first, f"changed-{n}", supportedModes=["push"]) for n in range(3)]
+        errors = await asyncio.gather(
+            *(error_of(method.create_credential(offer, origin=ORIGIN)) for offer in offers)
+        )
+        assert all(isinstance(error, ZoneSettlementPendingError) for error in errors)
+        assert built == []
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
+    async def test_a_challenge_whose_withdrawal_was_sent_never_pays_on_tempo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        built = self.on_tempo(method, monkeypatch)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+
+        async def not_from_the_zone(*_: Any, **__: Any) -> None:
+            return None
+
+        # Even if the Zone no longer pays it, its own withdrawal may have paid it.
+        monkeypatch.setattr(method, "_zone_payment", not_from_the_zone)
+        error = await error_of(method.create_credential(first, origin=ORIGIN))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        assert built == []
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
+    @pytest.mark.asyncio
+    async def test_an_offer_for_another_payment_still_pays_on_tempo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        method = self.stalled(calls, lambda: False)
+        built = self.on_tempo(method, monkeypatch)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        other = self.offer(first, "other-recipient")
+        other = replace(other, request={**other.request, "recipient": OTHER})
+        credential = await method.create_credential(other, origin=ORIGIN)
+        assert credential.challenge.id == other.id
+        assert credential.payload == {"type": "transaction", "signature": "0x76"}
+        assert built == [OTHER]
+
+    @pytest.mark.asyncio
+    async def test_an_offer_the_zone_does_not_pay_pays_on_tempo_once_a_withdrawal_bounced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        settled = False
+        method = self.stalled(calls, lambda: settled, lambda: False)
+        built = self.on_tempo(method, monkeypatch)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        changed = self.offer(first, "changed")
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        self.past_redemption(monkeypatch, first)
+        # Expiry doesn't prove the withdrawal paid nothing: it is looked up first.
+        error = await error_of(method.create_credential(changed, origin=ORIGIN))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        assert built == []
+        # It bounced back to the Zone balance, so the offer is paid on Tempo.
+        settled = True
+        credential = await method.create_credential(changed, origin=ORIGIN)
+        assert credential.challenge.id == changed.id
+        assert credential.payload["type"] == "transaction"
+        assert built == [MERCHANT]
+        assert calls.count("eth_sendRawTransactionSync") == 1
+        assert not method._zone_withdrawals  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.asyncio
+    async def test_an_offer_the_zone_does_not_pay_is_told_a_withdrawal_settled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        settled = False
+        method = self.stalled(calls, lambda: settled)
+        built = self.on_tempo(method, monkeypatch)
+        server = setup(zones=[3])
+        first, _ = await issue(server)
+        changed = self.offer(first, "changed", supportedModes=["push"])
+        assert isinstance(
+            await error_of(method.create_credential(first, origin=ORIGIN)),
+            ZoneSettlementPendingError,
+        )
+        self.past_redemption(monkeypatch, first)
+        # It paid the merchant after its Challenge could no longer be redeemed: reported to
+        # reconcile, with its sender tag, instead of paid again on Tempo.
+        settled = True
+        error = await error_of(method.create_credential(changed, origin=ORIGIN))
+        assert isinstance(error, ZoneSettlementPendingError)
+        assert error.challenge_id == first.id
+        assert error.redeemed_late
+        assert not error.redeemable
+        assert error.sender_tag is not None
+        assert built == []
+        assert calls.count("eth_sendRawTransactionSync") == 1
+
     @pytest.mark.asyncio
     async def test_an_unredeemable_withdrawal_not_yet_settled_holds_other_terms_back_for_a_grace(
         self, monkeypatch: pytest.MonkeyPatch
