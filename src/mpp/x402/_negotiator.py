@@ -39,9 +39,12 @@ from mpp.server._defaults import detect_realm
 from mpp.server.http import PaymentVerified, Request, Response, make_headers
 from mpp.server.mpp import Mpp, _validated_realm
 from mpp.store import Store
-from mpp.x402._types import EIP3009, PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER
-
-LEGACY_PAYMENT_SIGNATURE_HEADER = "X-PAYMENT"
+from mpp.x402._types import (
+    EIP3009,
+    LEGACY_PAYMENT_SIGNATURE_HEADER,
+    PAYMENT_REQUIRED_HEADER,
+    PAYMENT_SIGNATURE_HEADER,
+)
 
 _ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 _DIGITS = re.compile(r"[0-9]+")

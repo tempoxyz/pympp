@@ -22,6 +22,9 @@ PAYMENT_REQUIRED_HEADER = "PAYMENT-REQUIRED"
 PAYMENT_SIGNATURE_HEADER = "PAYMENT-SIGNATURE"
 """HTTP header carrying a base64-encoded x402 payment payload."""
 
+LEGACY_PAYMENT_SIGNATURE_HEADER = "X-PAYMENT"
+"""Header carrying an x402 version 1 payment payload."""
+
 PAYMENT_RESPONSE_HEADER = "PAYMENT-RESPONSE"
 """HTTP header carrying a base64-encoded x402 settlement response."""
 
