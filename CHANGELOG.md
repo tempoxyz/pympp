@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.6 (2026-12-15)
+
+### Patch Changes
+
+- Challenge parsing rejected a padded or standard-alphabet base64 `request`, matching mppx. (by @brendanjryan, [#555](https://github.com/tempoxyz/pympp/pull/555))
+
 ## 0.31.5 (2026-12-14)
 
 ### Patch Changes
