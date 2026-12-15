@@ -20,11 +20,15 @@ from mpp.client.transport import Mpp, PaymentTransport
 from mpp.methods.tempo._rpc import _rpc_call  # pyright: ignore[reportPrivateUsage]
 
 PROXY = "http://proxy.test:3128"
-# A common NO_PROXY value: the last entry is the Tailscale IPv6 range, which httpx can't parse.
+# A common NO_PROXY value, ending with the Tailscale ranges: httpx reads 100.64.0.0/10 as one
+# host and can't parse the IPv6 range at all.
 NO_PROXY = (
     "localhost,127.0.0.1,::1,.svc,.cluster.local,example.org,100.64.0.0/10,fd7a:115c:a1e0::/48"
 )
-PARSEABLE_NO_PROXY = NO_PROXY.rsplit(",", 1)[0]
+# The same hosts without the ranges, which httpx routes like pympp.
+HOST_NO_PROXY = NO_PROXY.rsplit(",", 2)[0]
+# A NO_PROXY entry that is neither a host nor a valid range.
+BAD_ENTRY = "fd7a:115c:a1e0::/200"
 
 _PROXY_VARIABLES = ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "REQUEST_METHOD")
 
@@ -60,14 +64,40 @@ URLS = [
 ]
 
 
+# With NO_PROXY set to NO_PROXY and an HTTP and HTTPS proxy.
+DIRECT_URLS = [
+    "http://localhost:8000/",
+    "https://api.default.svc/",
+    "http://100.64.0.1/",
+    "http://100.127.255.254:8080/",
+    "http://[fd7a:115c:a1e0::1]/",
+    "https://[fd7a:115c:a1e0:ab12::53]:8443/",
+]
+PROXIED_URLS = [
+    "https://mpp.dev/",
+    "http://100.128.0.1/",
+    "http://[fd7a:115c:a1e1::1]/",
+    "http://[2001:db8::1]/",
+]
+
+
 def _is_direct_in_httpx(client: httpx.AsyncClient, url: str) -> bool:
     transport_for_url = client._transport_for_url  # pyright: ignore[reportPrivateUsage]
     return transport_for_url(httpx.URL(url)) is client._transport  # pyright: ignore[reportPrivateUsage]
 
 
+def _is_direct_in_client(client: httpx.AsyncClient, url: str) -> bool:
+    """Whether ``client`` sends a request to ``url`` direct (httpx mounts or ours)."""
+    transport = client._transport  # pyright: ignore[reportPrivateUsage]
+    if isinstance(transport, EnvironmentProxyTransport):
+        direct = transport.transport_for(httpx.URL("http://localhost/"))
+        return transport.transport_for(httpx.URL(url)) is direct
+    return _is_direct_in_httpx(client, url)
+
+
 class TestEnvironmentProxies:
     def test_matches_httpx_routes(self, proxy_env) -> None:
-        proxy_env(HTTPS_PROXY=PROXY, HTTP_PROXY="proxy.test:3128", NO_PROXY=PARSEABLE_NO_PROXY)
+        proxy_env(HTTPS_PROXY=PROXY, HTTP_PROXY="proxy.test:3128", NO_PROXY=NO_PROXY)
         routes, skipped = environment_proxies()
         assert skipped == ()
         assert routes == {
@@ -79,38 +109,47 @@ class TestEnvironmentProxies:
             "all://*.svc": None,
             "all://*.cluster.local": None,
             "all://*example.org": None,
-            "all://100.64.0.0/10": None,
         }
 
     def test_skips_entries_httpx_cannot_parse_and_warns_once(
         self, proxy_env, caplog: pytest.LogCaptureFixture
     ) -> None:
-        proxy_env(HTTPS_PROXY=PROXY, NO_PROXY=NO_PROXY)
+        proxy_env(HTTPS_PROXY=PROXY, NO_PROXY=f"{NO_PROXY},{BAD_ENTRY}")
         with pytest.raises(httpx.InvalidURL):
             httpx.AsyncClient()
         with caplog.at_level(logging.WARNING, logger="mpp._proxy"):
             routes, skipped = environment_proxies()
             environment_proxies()
-        assert skipped == ("fd7a:115c:a1e0::/48",)
+        assert skipped == (BAD_ENTRY,)
         assert "all://localhost" in routes
         assert not any("fd7a" in pattern for pattern in routes)
         warnings = [r.getMessage() for r in caplog.records if r.name == "mpp._proxy"]
         assert len(warnings) == 1
-        assert "Ignoring NO_PROXY entry 'fd7a:115c:a1e0::/48'" in warnings[0]
+        assert f"Ignoring NO_PROXY entry '{BAD_ENTRY}'" in warnings[0]
+
+    def test_ranges_are_networks_not_routes(self, proxy_env) -> None:
+        proxy_env(HTTPS_PROXY=PROXY, NO_PROXY=NO_PROXY)
+        routes, skipped = environment_proxies()
+        assert skipped == ()
+        assert not any("100.64" in pattern or "fd7a" in pattern for pattern in routes)
+        assert [str(n) for n in _proxy.no_proxy_networks()] == [
+            "100.64.0.0/10",
+            "fd7a:115c:a1e0::/48",
+        ]
 
     def test_does_not_warn_without_a_proxy(
         self, proxy_env, caplog: pytest.LogCaptureFixture
     ) -> None:
-        proxy_env(NO_PROXY=NO_PROXY)
+        proxy_env(NO_PROXY=f"{NO_PROXY},{BAD_ENTRY}")
         with caplog.at_level(logging.WARNING, logger="mpp._proxy"):
             routes, skipped = environment_proxies()
-        assert skipped == ("fd7a:115c:a1e0::/48",)
+        assert skipped == (BAD_ENTRY,)
         assert all(proxy is None for proxy in routes.values())
         assert not [r for r in caplog.records if r.name == "mpp._proxy"]
 
     def test_no_proxy_wildcard_turns_proxies_off(self, proxy_env) -> None:
-        proxy_env(HTTPS_PROXY=PROXY, NO_PROXY="fd7a:115c:a1e0::/48,*")
-        assert environment_proxies() == ({}, ("fd7a:115c:a1e0::/48",))
+        proxy_env(HTTPS_PROXY=PROXY, NO_PROXY=f"{BAD_ENTRY},*")
+        assert environment_proxies() == ({}, (BAD_ENTRY,))
 
     def test_full_url_entries_are_kept(self, proxy_env) -> None:
         proxy_env(ALL_PROXY=PROXY, NO_PROXY="https://internal.test:8443")
@@ -123,12 +162,13 @@ class TestAsyncClient:
         proxy_env(HTTPS_PROXY=PROXY, HTTP_PROXY=PROXY, NO_PROXY=NO_PROXY)
         async with async_client(timeout=5, verify=True) as client:
             assert client.timeout == httpx.Timeout(5)
-            assert _is_direct_in_httpx(client, "http://localhost:8000/")
-            assert _is_direct_in_httpx(client, "https://api.default.svc/")
-            assert not _is_direct_in_httpx(client, "https://mpp.dev/")
+            for url in DIRECT_URLS:
+                assert _is_direct_in_client(client, url), url
+            for url in PROXIED_URLS:
+                assert not _is_direct_in_client(client, url), url
 
     async def test_is_a_plain_client_when_nothing_is_skipped(self, proxy_env) -> None:
-        proxy_env(HTTPS_PROXY=PROXY, NO_PROXY=PARSEABLE_NO_PROXY)
+        proxy_env(HTTPS_PROXY=PROXY, NO_PROXY=HOST_NO_PROXY)
         async with async_client() as client, httpx.AsyncClient() as plain:
             for url in URLS:
                 assert _is_direct_in_httpx(client, url) == _is_direct_in_httpx(plain, url), url
@@ -154,7 +194,7 @@ class TestAsyncTransport:
         assert type(async_transport()) is httpx.AsyncHTTPTransport
 
     async def test_routes_like_an_httpx_client(self, proxy_env) -> None:
-        proxy_env(HTTPS_PROXY=PROXY, HTTP_PROXY=PROXY, NO_PROXY=PARSEABLE_NO_PROXY)
+        proxy_env(HTTPS_PROXY=PROXY, HTTP_PROXY=PROXY, NO_PROXY=HOST_NO_PROXY)
         transport = async_transport()
         assert isinstance(transport, EnvironmentProxyTransport)
         direct = transport.transport_for(httpx.URL("http://localhost/"))
@@ -163,6 +203,17 @@ class TestAsyncTransport:
                 ours = transport.transport_for(httpx.URL(url)) is direct
                 assert ours == _is_direct_in_httpx(plain, url), url
             assert transport.transport_for(httpx.URL("https://mpp.dev/")) is not direct
+
+    async def test_no_proxy_ranges_go_direct(self, proxy_env) -> None:
+        proxy_env(HTTPS_PROXY=PROXY, HTTP_PROXY=PROXY, NO_PROXY=NO_PROXY)
+        transport = async_transport()
+        assert isinstance(transport, EnvironmentProxyTransport)
+        direct = transport.transport_for(httpx.URL("http://localhost/"))
+        async with transport:
+            for url in DIRECT_URLS:
+                assert transport.transport_for(httpx.URL(url)) is direct, url
+            for url in PROXIED_URLS:
+                assert transport.transport_for(httpx.URL(url)) is not direct, url
 
     async def test_more_specific_routes_win(self, proxy_env) -> None:
         transport = EnvironmentProxyTransport(
@@ -386,5 +437,5 @@ class TestUnusableProxies:
         async with SessionManager(account=ACCOUNT):
             pass
         async with async_client() as client:
-            assert _is_direct_in_httpx(client, "http://mpp.dev/")
-            assert not _is_direct_in_httpx(client, "https://mpp.dev/")
+            assert _is_direct_in_client(client, "http://mpp.dev/")
+            assert not _is_direct_in_client(client, "https://mpp.dev/")

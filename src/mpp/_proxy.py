@@ -2,10 +2,12 @@
 
 An ``httpx.AsyncClient`` built without a transport reads ``HTTP_PROXY``, ``HTTPS_PROXY``,
 ``ALL_PROXY`` and ``NO_PROXY`` (``trust_env``), but a bare ``httpx.AsyncHTTPTransport``
-ignores them, and a ``NO_PROXY`` entry httpx can't parse as a URL host (such as the IPv6
-CIDR ``fd7a:115c:a1e0::/48``) makes client construction raise ``httpx.InvalidURL``, as does a
-proxy httpx can't use (``ALL_PROXY=socks://...``, or ``socks5://`` without ``socksio``). These
-helpers route requests as ``httpx.AsyncClient`` does and skip such settings with a warning.
+ignores them. httpx also treats a ``NO_PROXY`` address range such as ``100.64.0.0/10`` as one
+host, and an IPv6 range such as ``fd7a:115c:a1e0::/48`` makes client construction raise
+``httpx.InvalidURL``, as does a proxy httpx can't use (``ALL_PROXY=socks://...``, or
+``socks5://`` without ``socksio``). These helpers route requests as ``httpx.AsyncClient``
+does, send every address in a ``NO_PROXY`` range direct, and skip settings httpx can't use
+with a warning.
 """
 
 from __future__ import annotations
@@ -48,6 +50,22 @@ def _no_proxy_pattern(entry: str) -> str:
     if entry.lower() == "localhost":
         return f"all://{entry}"
     return f"all://*{entry}"
+
+
+def _no_proxy_network(entry: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """The address range a ``NO_PROXY`` entry such as ``10.0.0.0/8`` names, or ``None``."""
+    if "/" not in entry or "://" in entry:
+        return None
+    try:
+        return ipaddress.ip_network(entry.strip("[]"), strict=False)
+    except ValueError:
+        return None
+
+
+def no_proxy_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """The address ranges in ``NO_PROXY``, whose addresses always go direct."""
+    entries = (part.strip() for part in getproxies().get("no", "").split(","))
+    return tuple(network for entry in entries if (network := _no_proxy_network(entry)))
 
 
 def _has_socksio() -> bool:
@@ -120,7 +138,8 @@ def environment_proxies() -> tuple[dict[str, str | None], tuple[str, ...]]:
         if entry == "*":
             # As in curl and httpx, NO_PROXY=* turns every proxy off.
             return {}, tuple(skipped)
-        if not entry:
+        if not entry or _no_proxy_network(entry) is not None:
+            # Address ranges are matched by no_proxy_networks, not by a mount pattern.
             continue
         pattern = _no_proxy_pattern(entry)
         if _parses(pattern):
@@ -132,7 +151,7 @@ def environment_proxies() -> tuple[dict[str, str | None], tuple[str, ...]]:
             _warn_once(
                 entry,
                 "Ignoring NO_PROXY entry %r: httpx can't parse it, so requests to it use "
-                "the configured proxy. List host names or addresses instead of IPv6 ranges.",
+                "the configured proxy.",
                 entry,
             )
     return routes, tuple(skipped)
@@ -146,13 +165,13 @@ def async_client(**kwargs: Any) -> httpx.AsyncClient:
     """
     if kwargs.get("trust_env", True) and not kwargs.keys() & {"transport", "proxy", "mounts"}:
         routes, skipped = environment_proxies()
-        if skipped:
+        networks = no_proxy_networks()
+        if skipped or networks:
             options = {key: kwargs.pop(key) for key in _TRANSPORT_OPTIONS if key in kwargs}
-            kwargs["transport"] = httpx.AsyncHTTPTransport(**options)
-            kwargs["mounts"] = {
-                pattern: None if proxy is None else httpx.AsyncHTTPTransport(proxy=proxy, **options)
-                for pattern, proxy in routes.items()
-            }
+            if all(proxy is None for proxy in routes.values()):
+                kwargs["transport"] = httpx.AsyncHTTPTransport(**options)
+            else:
+                kwargs["transport"] = EnvironmentProxyTransport(routes, networks, **options)
     return httpx.AsyncClient(**kwargs)
 
 
@@ -166,7 +185,7 @@ def async_transport() -> httpx.AsyncBaseTransport:
     routes, _ = environment_proxies()
     if all(proxy is None for proxy in routes.values()):
         return httpx.AsyncHTTPTransport()
-    return EnvironmentProxyTransport(routes)
+    return EnvironmentProxyTransport(routes, no_proxy_networks())
 
 
 class _Pattern:
@@ -206,16 +225,26 @@ class EnvironmentProxyTransport(httpx.AsyncBaseTransport):
     """Send each request directly or through a proxy by its URL, as httpx client mounts do.
 
     ``routes`` maps httpx mount patterns to a proxy URL or ``None`` (direct), as
-    :func:`environment_proxies` returns them. Requests to loopback hosts (``localhost``,
+    :func:`environment_proxies` returns them, and requests to an address in ``networks``
+    (the ``NO_PROXY`` ranges) go direct. Requests to loopback hosts (``localhost``,
     ``*.localhost``, ``127.0.0.0/8``, ``::1``) always go direct, whatever ``NO_PROXY``
     says: HTTPS-only mode lets credentials go to them over plain HTTP because the traffic
-    stays on the host.
+    stays on the host. ``options`` (such as ``verify``) configure every inner transport.
     """
 
-    def __init__(self, routes: dict[str, str | None]) -> None:
-        self._direct: httpx.AsyncBaseTransport = httpx.AsyncHTTPTransport()
+    def __init__(
+        self,
+        routes: dict[str, str | None],
+        networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+        **options: Any,
+    ) -> None:
+        self._direct: httpx.AsyncBaseTransport = httpx.AsyncHTTPTransport(**options)
+        self._networks = networks
         mounts: list[tuple[_Pattern, httpx.AsyncBaseTransport | None]] = [
-            (_Pattern(pattern), None if proxy is None else httpx.AsyncHTTPTransport(proxy=proxy))
+            (
+                _Pattern(pattern),
+                None if proxy is None else httpx.AsyncHTTPTransport(proxy=proxy, **options),
+            )
             for pattern, proxy in routes.items()
         ]
         self._mounts: list[tuple[_Pattern, httpx.AsyncBaseTransport | None]] = sorted(
@@ -224,12 +253,21 @@ class EnvironmentProxyTransport(httpx.AsyncBaseTransport):
 
     def transport_for(self, url: httpx.URL) -> httpx.AsyncBaseTransport:
         """The transport that sends a request to ``url``."""
-        if _is_loopback(url.host):
+        if _is_loopback(url.host) or self._in_networks(url.host):
             return self._direct
         for pattern, transport in self._mounts:
             if pattern.matches(url):
                 return self._direct if transport is None else transport
         return self._direct
+
+    def _in_networks(self, host: str) -> bool:
+        if not self._networks:
+            return False
+        try:
+            address = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            return False
+        return any(address in network for network in self._networks)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         return await self.transport_for(request.url).handle_async_request(request)
