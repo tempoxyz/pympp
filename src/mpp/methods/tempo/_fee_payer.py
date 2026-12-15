@@ -396,6 +396,21 @@ def sponsored_simulation_gas(gas_limit: int, max_fee_per_gas: int, policy: Polic
     return max(gas, gas_limit)
 
 
+def sponsored_preflight_gas(gas_limit: int, max_fee_per_gas: int, policy: Policy) -> int:
+    """The gas a local fee payer's sponsored preflight runs with (mppx's sponsoredPreflightGas).
+
+    :func:`sponsored_simulation_gas`, so fee-token selection budgets for the
+    same gas the preflight spends. A transaction the policy rejects keeps the
+    unclamped buffer here; the preflight rejects it with the policy error.
+    """
+    cap = policy.max_gas
+    if max_fee_per_gas > 0:
+        cap = min(cap, policy.max_total_fee // max_fee_per_gas)
+    if gas_limit > cap:
+        return gas_limit + SPONSORED_SIMULATION_GAS_BUFFER
+    return sponsored_simulation_gas(gas_limit, max_fee_per_gas, policy)
+
+
 def local_sponsored_simulation_request(
     cosigned: Any, sender: str, fee_payer: TempoAccount, policy: Policy
 ) -> dict[str, Any]:

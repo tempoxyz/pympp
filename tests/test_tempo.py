@@ -202,8 +202,8 @@ class TestTempoAccount:
 class TestTempoMethod:
     def test_mach_metadata_and_fee_tokens_are_public(self) -> None:
         assert MACH == "0x20c000000000000000000000f37de3740ADec032"
-        assert fee_tokens_for_chain(CHAIN_ID) == (PATH_USD, USDC)
-        assert fee_tokens_for_chain(TESTNET_CHAIN_ID) == (PATH_USD,)
+        assert fee_tokens_for_chain(CHAIN_ID) == (OUSD, USDC, PATH_USD)
+        assert fee_tokens_for_chain(TESTNET_CHAIN_ID) == (OUSD, PATH_USD)
 
     def test_tempo_factory(self) -> None:
         """_tempo_method() should create a TempoMethod."""
@@ -309,7 +309,7 @@ class TestTempoMethod:
         assert method.rpc_url == "https://custom.rpc"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("currency", [MACH, OUSD])
+    @pytest.mark.parametrize("currency", [MACH])
     async def test_mach_access_key_uses_root_balance_for_fee_token(self, currency: str) -> None:
         access_key = TempoAccount.from_key(TEST_PRIVATE_KEY)
         root = "0x975937feafc6869a260c176854dda8764a78e122"
@@ -360,8 +360,11 @@ class TestTempoMethod:
         assert credential.source.endswith(f":{root}")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("currency", [MACH, OUSD])
-    @pytest.mark.parametrize("chain_id,fee_token", [(CHAIN_ID, USDC), (TESTNET_CHAIN_ID, PATH_USD)])
+    @pytest.mark.parametrize("currency", [MACH])
+    @pytest.mark.parametrize(
+        "chain_id,fee_token",
+        [(CHAIN_ID, OUSD), (CHAIN_ID, USDC), (CHAIN_ID, PATH_USD), (TESTNET_CHAIN_ID, PATH_USD)],
+    )
     async def test_charge_selects_funded_supported_fee_token(
         self, currency: str, chain_id: int, fee_token: str
     ) -> None:
@@ -412,10 +415,12 @@ class TestTempoMethod:
         assert decoded[10] == bytes.fromhex(fee_token[2:])
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("currency", [MACH, OUSD])
-    async def test_mach_charge_skips_fee_token_that_cannot_cover_max_fee(
+    @pytest.mark.parametrize("currency", [MACH])
+    async def test_mach_charge_skips_fee_token_that_cannot_cover_the_default_fee_budget(
         self, currency: str
     ) -> None:
+        from mpp.methods.tempo._fee_token import DEFAULT_FEE_BUDGET
+
         account = TempoAccount.from_key(TEST_PRIVATE_KEY)
         method = _tempo_method(
             account=account,
@@ -448,7 +453,8 @@ class TestTempoMethod:
             }[method_name]
 
         async def fake_balance(_rpc_url: str, token: str, _address: str) -> int:
-            return 1 if token.lower() == PATH_USD.lower() else 1_000
+            # As mppx, MACH charges pick a fee token covering the default gas budget.
+            return 1 if token.lower() == OUSD.lower() else DEFAULT_FEE_BUDGET
 
         with (
             patch("mpp.methods.tempo.client._rpc_call", side_effect=fake_rpc_call),
@@ -577,8 +583,10 @@ class TestTempoMethod:
         balance.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("currency", [MACH, OUSD])
-    async def test_mach_charge_requires_a_funded_stablecoin_fee_token(self, currency: str) -> None:
+    @pytest.mark.parametrize("currency", [MACH])
+    async def test_mach_charge_without_a_funded_fee_token_falls_back_to_path_usd(
+        self, currency: str
+    ) -> None:
         account = TempoAccount.from_key(TEST_PRIVATE_KEY)
         method = _tempo_method(
             account=account,
@@ -612,9 +620,54 @@ class TestTempoMethod:
         with (
             patch("mpp.methods.tempo.client._rpc_call", side_effect=fake_rpc_call),
             patch("mpp.methods.tempo.client._tip20_balance", new=AsyncMock(return_value=0)),
+            patch("mpp.methods.tempo.client.estimate_gas", new=AsyncMock(return_value=100_000)),
         ):
-            with pytest.raises(TransactionError, match="funded supported stablecoin"):
-                await method.create_credential(challenge)
+            credential = await method.create_credential(challenge)
+
+        # As mppx's resolveFeeToken: pathUSD rather than a leading OUSD.
+        decoded = rlp.decode(bytes.fromhex(credential.payload["signature"][2:])[1:])
+        assert decoded[10] == bytes.fromhex(PATH_USD[2:])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("chain_id", [CHAIN_ID, TESTNET_CHAIN_ID])
+    async def test_ousd_charge_pays_fees_in_ousd(self, chain_id: int) -> None:
+        account = TempoAccount.from_key(TEST_PRIVATE_KEY)
+        method = _tempo_method(account=account, chain_id=chain_id, rpc_url="https://rpc.test")
+        challenge = Challenge(
+            id="ousd-fee-token",
+            method="tempo",
+            intent="charge",
+            request={
+                "amount": "1000",
+                "currency": OUSD,
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            },
+        )
+
+        async def fake_rpc_call(
+            _rpc_url: str,
+            method_name: str,
+            _params: list[object],
+            *,
+            client: object | None = None,
+        ) -> str:
+            del client
+            if method_name == "eth_call":  # FeeManager.userTokens: no preference
+                return "0x" + "0" * 64
+            return {"eth_chainId": hex(chain_id), "eth_gasPrice": "0x1"}[method_name]
+
+        async def fake_balance(_rpc_url: str, token: str, _address: str) -> int:
+            return 1_000_000
+
+        with (
+            patch("mpp.methods.tempo.client._rpc_call", side_effect=fake_rpc_call),
+            patch("mpp.methods.tempo.client._tip20_balance", side_effect=fake_balance),
+            patch("mpp.methods.tempo.client.estimate_gas", new=AsyncMock(return_value=100_000)),
+        ):
+            credential = await method.create_credential(challenge)
+
+        decoded = rlp.decode(bytes.fromhex(credential.payload["signature"][2:])[1:])
+        assert decoded[10] == bytes.fromhex(OUSD[2:])
 
     @pytest.mark.asyncio
     async def test_create_credential_no_account(self) -> None:
@@ -6785,6 +6838,12 @@ class TestChainIdPropagation:
             url="https://rpc.custom",
             json={"jsonrpc": "2.0", "result": "0x186a0", "id": 1},
         )
+        # FeeManager.userTokens and the fee-token balance reads: none set or held.
+        for _ in range(4):
+            httpx_mock.add_response(
+                url="https://rpc.custom",
+                json={"jsonrpc": "2.0", "result": "0x" + "0" * 64, "id": 1},
+            )
 
         challenge = Challenge(
             id="test-bad-chain-id",
@@ -6856,16 +6915,21 @@ class TestAccessKeySigning:
             rpc_url="https://rpc.test",
         )
 
-        # Mock RPC: chain_id (4217=0x1079), gas_price, estimateGas
-        httpx_mock.add_response(
-            url="https://rpc.test",
-            json={"jsonrpc": "2.0", "result": "0x1079", "id": 1},
-        )
-        for _ in range(2):
-            httpx_mock.add_response(
-                url="https://rpc.test",
-                json={"jsonrpc": "2.0", "result": "0x1", "id": 1},
-            )
+        # Mock RPC: chain_id (4217=0x1079), a key without limits (getKey) and
+        # 0x1 for everything else (balances, nonce, gas).
+        def rpc(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            data = (body.get("params") or [{}])[0]
+            data = data.get("data", "") if isinstance(data, dict) else ""
+            if body["method"] == "eth_chainId":
+                result = "0x1079"
+            elif data.startswith("0xbc298553"):
+                result = "0x" + "0" * 320
+            else:
+                result = "0x1"
+            return httpx.Response(200, json={"jsonrpc": "2.0", "result": result, "id": 1})
+
+        httpx_mock.add_callback(rpc, url="https://rpc.test", is_reusable=True)
 
         challenge = Challenge(
             id="test-access-key",
@@ -6949,6 +7013,12 @@ class TestAccessKeySigning:
             httpx_mock.add_response(
                 url="https://rpc.test",
                 json={"jsonrpc": "2.0", "result": "0x1", "id": 1},
+            )
+        # FeeManager.userTokens and the fee-token balance reads: none set or held.
+        for _ in range(4):
+            httpx_mock.add_response(
+                url="https://rpc.test",
+                json={"jsonrpc": "2.0", "result": "0x" + "0" * 64, "id": 1},
             )
 
         challenge = Challenge(

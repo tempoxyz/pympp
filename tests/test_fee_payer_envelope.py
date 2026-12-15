@@ -889,6 +889,25 @@ class TestSponsoredSimulationGas:
         policy = self._policy(max_total_fee=104_000 * 7 + 3)
         assert sponsored_simulation_gas(100_000, 7, policy) == 104_000
 
+    def test_sponsored_preflight_gas_matches_the_preflight(self) -> None:
+        from mpp.methods.tempo._fee_payer import (
+            SPONSORED_SIMULATION_GAS_BUFFER,
+            sponsored_preflight_gas,
+            sponsored_simulation_gas,
+        )
+
+        fee = 20 * 10**9
+        # Below the caps the preflight runs with the full buffer.
+        assert sponsored_preflight_gas(100_000, fee, self._policy()) == (
+            100_000 + SPONSORED_SIMULATION_GAS_BUFFER
+        )
+        # At the gas cap the preflight adds no gas.
+        policy = self._policy(max_gas=100_000)
+        assert sponsored_preflight_gas(100_000, fee, policy) == 100_000
+        assert sponsored_preflight_gas(100_000, fee, policy) == sponsored_simulation_gas(
+            100_000, fee, policy
+        )
+
     def test_never_below_the_signed_gas(self) -> None:
         from mpp.methods.tempo._fee_payer import sponsored_simulation_gas
 

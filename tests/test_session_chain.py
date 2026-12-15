@@ -1275,13 +1275,26 @@ class TestContractCalls:
         assert rpc.methods("eth_getTransactionReceipt")
 
     async def test_sponsor_defaults_to_the_chain_fee_tokens(self, rpc: FakeRpc) -> None:
-        from mpp.methods.tempo._defaults import fee_tokens_for_chain
+        from mpp.methods.tempo._defaults import DEFAULT_CURRENCIES, fee_tokens_for_chain
 
         await chain.settle_on_chain(
             RPC, PAYEE, DESCRIPTOR, 5, SIGNATURE, fee_payer=SPONSOR, client=rpc.client
         )
         balance_reads = [p[0]["to"] for p in rpc.methods("eth_call")]
+        # As mppx, a known chain's default currency comes first.
+        assert CHAIN_ID not in DEFAULT_CURRENCIES
         assert balance_reads == list(fee_tokens_for_chain(CHAIN_ID))
+
+    async def test_sponsor_reads_the_chain_default_currency_first(self) -> None:
+        from mpp.methods.tempo import CHAIN_ID as MAINNET
+        from mpp.methods.tempo import OUSD, PATH_USD, USDC
+
+        rpc = FakeRpc(chain_id=MAINNET)
+        await chain.settle_on_chain(
+            RPC, PAYEE, DESCRIPTOR, 5, SIGNATURE, fee_payer=SPONSOR, client=rpc.client
+        )
+        balance_reads = [p[0]["to"] for p in rpc.methods("eth_call")]
+        assert balance_reads == [USDC, OUSD, PATH_USD]
 
     async def test_self_sponsored_send_is_unsponsored(self, rpc: FakeRpc) -> None:
         await chain.settle_on_chain(

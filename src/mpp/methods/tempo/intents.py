@@ -37,6 +37,7 @@ from mpp.errors import (
 from mpp.methods.tempo import _fee_payer, _machine_token, _sponsored_admission
 from mpp.methods.tempo import sponsor_budget as _sponsor_budget
 from mpp.methods.tempo._defaults import fee_tokens_for_chain, rpc_url_for_chain
+from mpp.methods.tempo._fee_token import fee_budget, resolve_fee_token
 from mpp.methods.tempo._rpc import (
     RpcError,
     _post,
@@ -2674,8 +2675,16 @@ class ChargeIntent:
                 except ValueError as error:
                     raise VerificationError(str(error)) from error
                 max_fee = int.from_bytes(fields[2], "big") * int.from_bytes(fields[3], "big")
-                # Gas prices are attodollars; TIP-20 balances are microdollars.
-                required_balance = max(1, (max_fee + 10**12 - 1) // 10**12)
+                # The fee token must cover the gas of the sponsored preflight,
+                # clamped to the sponsor policy exactly as the preflight is.
+                required_balance = fee_budget(
+                    _fee_payer.sponsored_preflight_gas(
+                        int.from_bytes(fields[3], "big"),
+                        int.from_bytes(fields[2], "big"),
+                        get_policy(int.from_bytes(fields[0], "big")),
+                    ),
+                    int.from_bytes(fields[2], "big"),
+                )
                 sponsored_fee = max_fee
                 sponsor = self.fee_payer.address
                 prior_transaction: Any = None
@@ -3355,12 +3364,15 @@ class ChargeIntent:
                 await self._store.delete(broadcast_key)
 
     async def _resolve_fee_token(
-        self, client: Any, request: ChargeRequest, required_balance: int = 1
+        self, client: Any, request: ChargeRequest, required_balance: int | None = None
     ) -> str:
         """Choose the token a local fee payer pays gas in.
 
-        Uses the configured ``fee_token``, else the first allowed fee token the
-        fee payer holds enough of to cover the gas budget, else the first allowed fee token.
+        Uses the configured ``fee_token``, else (as mppx's ``resolveFeeToken``) the
+        first allowed fee token whose balance covers ``required_balance``, then the
+        first it holds any of, then the fallback: pathUSD when the allowed tokens
+        start with OUSD, else the first allowed token. A token known to be below
+        the budget loses to the fallback when another balance could not be read.
         """
         fee_payer = self.fee_payer
         if fee_payer is None:
@@ -3374,16 +3386,13 @@ class ChargeIntent:
                 )
             return configured
         rpc_url = self._get_rpc_url()
-        for token in allowed:
-            try:
-                if (
-                    await _tip20_balance(rpc_url, token, fee_payer.address, client=client)
-                    >= required_balance
-                ):
-                    return token
-            except Exception:
-                continue
-        return allowed[0]
+
+        async def balance_of(token: str) -> int:
+            return await _tip20_balance(rpc_url, token, fee_payer.address, client=client)
+
+        token = await resolve_fee_token(allowed, balance_of, required_balance)
+        assert token is not None  # allowed is never empty
+        return token
 
     def _cosign_as_fee_payer(
         self,
