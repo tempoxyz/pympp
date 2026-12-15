@@ -14,6 +14,7 @@ from mpp import Challenge, Credential
 from mpp._parsing import (
     is_legacy_unicode_escaped,
     is_valid_payment_method_id,
+    parse_received_authorization,
     validate_payment_method_id,
 )
 from mpp.errors import (
@@ -340,7 +341,8 @@ class PaymentRuntime:
                 # x402 methods return the PAYMENT-SIGNATURE header value.
                 credential = x402_credential(challenge, serialized)
             else:
-                credential = Credential.from_authorization(serialized)
+                # A custom method may already have paid before returning legacy padding.
+                credential = parse_received_authorization(serialized)
         try:
             await self.events.emit(
                 CREDENTIAL_CREATED,

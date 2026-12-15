@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from mpp import Challenge, ChallengeEcho, Credential, Receipt
+from mpp import Challenge, ChallengeEcho, Credential, Receipt, _parsing
 from mpp._parsing import (
     MAX_AUTHORIZATION_SIZE,
     MAX_HEADER_PAYLOAD_SIZE,
@@ -17,6 +17,7 @@ from mpp._parsing import (
     _unescape_quoted_text,
     is_legacy_unicode_escaped,
     parse_formatted_description,
+    parse_received_authorization,
 )
 from mpp.errors import LegacyUnicodeEscapedChallengeError
 from mpp.server.verify import _extract_payment_scheme
@@ -1021,12 +1022,73 @@ class TestCredential:
         with pytest.raises(ParseError, match="Invalid base64"):
             Credential.from_authorization("Payment " + mutate(token))
 
-    def test_parse_accepts_trailing_padding(self) -> None:
+    def test_parse_rejects_trailing_padding(self) -> None:
+        token = make_credential({"k": "v"}).to_authorization().removeprefix("Payment ")
+
+        with pytest.raises(ParseError, match="Invalid base64"):
+            Credential.from_authorization("Payment " + token + "=" * max(1, -len(token) % 4))
+
+    def test_server_parse_accepts_trailing_padding_with_one_warning(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_parsing, "_warned_legacy_credential", False)
         credential = make_credential({"k": "v"})
         token = credential.to_authorization().removeprefix("Payment ")
+        padded = "Payment " + token + "=" * max(1, -len(token) % 4)
 
-        padded = Credential.from_authorization("Payment " + token + "=" * (-len(token) % 4))
-        assert padded.challenge.id == credential.challenge.id
+        with caplog.at_level("WARNING", logger="mpp._parsing"):
+            first = parse_received_authorization(padded)
+            second = parse_received_authorization(padded)
+
+        assert first == second == Credential.from_authorization("Payment " + token)
+        assert [record.getMessage() for record in caplog.records] == [
+            "Received a nonstandard Payment Credential. "
+            "Use spaces, unpadded base64url and a lowercase method name."
+        ]
+
+    def test_server_parse_does_not_warn_for_a_standard_credential(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_parsing, "_warned_legacy_credential", False)
+        header = make_credential({"k": "v"}).to_authorization()
+
+        with caplog.at_level("WARNING", logger="mpp._parsing"):
+            parse_received_authorization(header)
+
+        assert caplog.records == []
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            lambda header: header.replace(" ", "\t", 1),
+            lambda header: header[:20] + "+/" + header[20:],
+            lambda header: header + "===",
+        ],
+        ids=["scheme-tab", "standard-alphabet", "over-padded"],
+    )
+    def test_server_parse_keeps_rejecting_other_encodings(self, mutate) -> None:
+        header = make_credential({"k": "v"}).to_authorization()
+
+        with pytest.raises(ParseError):
+            parse_received_authorization(mutate(header))
+
+    @pytest.mark.parametrize("method", INVALID_PAYMENT_METHOD_IDS)
+    def test_server_parse_rejects_invalid_challenge_method_id(self, method: str) -> None:
+        header = "Payment " + _b64_json(
+            {
+                "challenge": {
+                    "id": "test-id",
+                    "realm": "api.example.com",
+                    "method": method,
+                    "intent": "charge",
+                    "request": "e30",
+                },
+                "payload": {},
+            }
+        )
+
+        with pytest.raises(ParseError, match="Invalid payment method id"):
+            parse_received_authorization(header)
 
     @pytest.mark.parametrize("method", INVALID_PAYMENT_METHOD_IDS)
     def test_parse_rejects_invalid_challenge_method_id(self, method: str) -> None:
@@ -1196,6 +1258,12 @@ class TestReceipt:
 
         with pytest.raises(ParseError, match="Invalid base64"):
             Receipt.from_payment_receipt(header[:8] + inserted + header[8:])
+
+    def test_parse_rejects_trailing_padding(self) -> None:
+        header = Receipt.success("0xabc").to_payment_receipt()
+
+        with pytest.raises(ParseError, match="Invalid base64"):
+            Receipt.from_payment_receipt(header + "=" * max(1, -len(header) % 4))
 
     def test_parse_invalid_status(self) -> None:
         """Should reject invalid status values."""
