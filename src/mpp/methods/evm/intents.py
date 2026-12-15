@@ -44,6 +44,7 @@ from mpp.methods.evm._eip3009 import (
 )
 from mpp.store import MemoryStore
 from mpp.x402._server import RouteBinding, is_x402_credential
+from mpp.x402._tempo_settlement import SALT_KEY as TEMPO_SETTLEMENT_SALT
 from mpp.x402._types import (
     EIP3009,
     EXACT_SCHEME,
@@ -280,6 +281,9 @@ def _parse_authorization_payload(payload: Any) -> dict[str, Any]:
         value = payload.get(key)
         if not isinstance(value, str) or not pattern.fullmatch(value):
             raise InvalidPayloadError(f"EVM charge payload {key} is malformed")
+    salt = payload.get(TEMPO_SETTLEMENT_SALT)
+    if salt is not None and (not isinstance(salt, str) or not _HASH_RE.fullmatch(salt)):
+        raise InvalidPayloadError(f"EVM charge payload {TEMPO_SETTLEMENT_SALT} is malformed")
     for key in ("value", "validAfter", "validBefore"):
         if int(payload[key]) > _UINT256_MAX:
             raise InvalidPayloadError(f"EVM charge payload {key} is out of range")
@@ -299,6 +303,9 @@ class AuthorizationPayload(BaseModel):
     valid_before: str = Field(alias="validBefore")
     nonce: str
     signature: str
+    tempo_settlement_salt: str | None = Field(default=None, alias="tempoSettlementSalt")
+    """Salt of the Tempo facilitator's ``nonce-v1`` recipient binding, set only on
+    credentials converted from an x402 payment and forwarded to the facilitator."""
 
     @model_validator(mode="before")
     @classmethod
@@ -504,26 +511,34 @@ class ChargeIntent:
             "nonce": authorization["nonce"],
             "signature": parsed["signature"],
         }
+        # The Tempo facilitator recomputes the buyer's recipient commitment from this salt.
+        if parsed.get(TEMPO_SETTLEMENT_SALT) is not None:
+            payload[TEMPO_SETTLEMENT_SALT] = parsed[TEMPO_SETTLEMENT_SALT]
         return payload, to_source(address=authorization["from"], chain_id=self._chain_id(request))
 
     def _facilitator_payment(
-        self, payload: Mapping[str, Any], request: dict[str, Any]
+        self, credential: Credential, payload: Mapping[str, Any], request: dict[str, Any]
     ) -> tuple[PaymentPayload, PaymentRequirements]:
         requirements = self.x402_requirements(request)
+        body: dict[str, Any] = {
+            "authorization": {
+                "from": payload["from"],
+                "to": payload["to"],
+                "value": payload["value"],
+                "validAfter": payload["validAfter"],
+                "validBefore": payload["validBefore"],
+                "nonce": payload["nonce"],
+            },
+            "signature": payload["signature"],
+        }
+        # Forward the x402 client's Tempo recipient-binding salt, as mppx does.
+        salt = payload.get(TEMPO_SETTLEMENT_SALT)
+        if is_x402_credential(credential) and isinstance(salt, str):
+            body[TEMPO_SETTLEMENT_SALT] = salt
         payment: PaymentPayload = {
             "x402Version": X402_VERSION,
             "accepted": requirements,
-            "payload": {
-                "authorization": {
-                    "from": payload["from"],
-                    "to": payload["to"],
-                    "value": payload["value"],
-                    "validAfter": payload["validAfter"],
-                    "validBefore": payload["validBefore"],
-                    "nonce": payload["nonce"],
-                },
-                "signature": payload["signature"],
-            },
+            "payload": body,
         }
         return payment, requirements
 
@@ -598,7 +613,7 @@ class ChargeIntent:
             raise CredentialReplayedError("EVM authorization has already been used")
 
         if self.settle is None and self.facilitator is not None:
-            payment, requirements = self._facilitator_payment(payload, request)
+            payment, requirements = self._facilitator_payment(credential, payload, request)
             try:
                 verified = await self.facilitator.verify(payment, requirements)
             except FacilitatorError as error:
@@ -707,7 +722,7 @@ class ChargeIntent:
             return reference, extensions
 
         assert self.facilitator is not None
-        payment, requirements = self._facilitator_payment(payload, request)
+        payment, requirements = self._facilitator_payment(credential, payload, request)
         try:
             settled = await self.facilitator.settle(payment, requirements)
         except FacilitatorError as error:

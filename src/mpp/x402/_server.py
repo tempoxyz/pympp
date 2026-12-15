@@ -34,6 +34,7 @@ from mpp import ChallengeEcho, Credential, _body_digest, canonical_b64url
 from mpp._parsing import ParseError, _b64_decode
 from mpp._typing import is_mapping
 from mpp.errors import MalformedCredentialError, VerificationFailedError
+from mpp.x402 import _tempo_settlement
 from mpp.x402._header import (
     MAX_HEADER_SIZE,
     InvalidHeaderError,
@@ -287,10 +288,25 @@ def x402_credential(
     payload, source = intent.x402_credential_payload(payment, request)
     if is_route_bound:
         assert is_mapping(echoed_extensions)
-        expected_nonce = route_nonce(
+        route_bound_nonce = route_nonce(
             accepted=requirements, resource=expected_resource, extensions=echoed_extensions
         )
-        if str(payload.get("nonce", "")).lower() != expected_nonce:
+        # Under the Tempo facilitator's binding the client salts its recipient commitment with
+        # the route-bound nonce, so the payload carries the route nonce as its salt.
+        tempo_recipient = _tempo_settlement.recipient_of(requirements)
+        expected_nonce: str | None = route_bound_nonce
+        if tempo_recipient is not None:
+            salt = payment["payload"].get(_tempo_settlement.SALT_KEY)
+            expected_nonce = (
+                _tempo_settlement.nonce(
+                    chain_id=int(requirements["network"].split(":", 1)[1]),
+                    recipient=tempo_recipient,
+                    salt=route_bound_nonce,
+                )
+                if isinstance(salt, str) and salt.lower() == route_bound_nonce
+                else None
+            )
+        if expected_nonce is None or str(payload.get("nonce", "")).lower() != expected_nonce:
             raise VerificationFailedError("x402 authorization nonce does not match route binding")
 
     payment_digest = hashlib.sha256(

@@ -14,10 +14,12 @@ from mpp import Challenge, ChallengeEcho, Credential, Receipt
 from mpp.errors import VerificationFailedError
 from mpp.events import PAYMENT_FAILED, EventDispatcher
 from mpp.methods.evm import BASE_SEPOLIA_USDC, evm
+from mpp.methods.evm import client as evm_client
 from mpp.methods.evm.server import charge as evm_charge
 from mpp.methods.evm.server import facilitator_pay_to
 from mpp.methods.tempo import ChargeIntent as TempoChargeIntent
 from mpp.methods.tempo import server as tempo_server
+from mpp.runtime import CredentialParams
 from mpp.server import Mpp, PaymentRequired, PaymentVerified
 from mpp.server.method import RequestContext
 from mpp.server.verify import verify_or_challenge
@@ -25,7 +27,9 @@ from mpp.x402 import (
     X402Input,
     decode_payment_required,
     decode_payment_response,
+    decode_payment_signature,
     payment_response_header,
+    x402_challenges,
 )
 from tests import MockRequest, challenge, challenges, http_request
 from tests.x402_harness import sign_x402_payment
@@ -34,6 +38,7 @@ PAYER = Account.from_key("0x" + "11" * 32)
 RECIPIENT = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
 URL = "https://api.example.com/paid"
 REALM = "api.example.com"
+TEMPO_PAYOUT = "0x" + "55" * 20
 
 
 def evm_method(**kwargs: Any):
@@ -415,6 +420,80 @@ class TestX402Extra:
         assert isinstance(result, PaymentVerified), result
         assert settled[0]["payTo"].lower() == deposit
         assert settled[0]["extra"]["tempoSettlement"] == "0x" + "55" * 20
+
+    @staticmethod
+    def _tempo_bound_server(calls: list[tuple[str, dict[str, Any]]]) -> Mpp:
+        class RecordingFacilitator:
+            async def verify(self, payment_payload: Any, payment_requirements: Any) -> Any:
+                calls.append(("verify", dict(payment_payload["payload"])))
+                return {"isValid": True, "payer": PAYER.address}
+
+            async def settle(self, payment_payload: Any, payment_requirements: Any) -> Any:
+                calls.append(("settle", dict(payment_payload["payload"])))
+                return {
+                    "success": True,
+                    "transaction": "0x" + "cd" * 32,
+                    "network": "eip155:84532",
+                    "payer": PAYER.address,
+                }
+
+        return Mpp(
+            methods=evm_charge(
+                currency=BASE_SEPOLIA_USDC,
+                recipient=RECIPIENT,
+                facilitator=RecordingFacilitator(),  # type: ignore[arg-type]
+                x402_extra={"tempoSettlement": TEMPO_PAYOUT, "tempoSettlementBinding": "nonce-v1"},
+            ),
+            realm=REALM,
+            secret_key="k",
+        )
+
+    async def test_route_bound_tempo_commitment_is_accepted_and_its_salt_forwarded(
+        self,
+    ) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        server = self._tempo_bound_server(calls)
+        handler = server.charge(amount="0.01")
+        header = payment_required(await handler(x402_request()))
+        assert header is not None
+        client = evm_client.charge(currency=BASE_SEPOLIA_USDC, account=PAYER)
+        signature = await client.create_credential(
+            CredentialParams(challenge=x402_challenges(header)[0])
+        )
+        salt = decode_payment_signature(signature)["payload"]["tempoSettlementSalt"]
+
+        result = await handler(x402_request(signature))
+
+        assert isinstance(result, PaymentVerified), result
+        assert [name for name, _ in calls] == ["verify", "settle"]
+        assert all(payload["tempoSettlementSalt"] == salt for _, payload in calls)
+
+    async def test_route_bound_nonce_without_the_tempo_commitment_is_rejected(self) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        server = self._tempo_bound_server(calls)
+        result = await server.charge(amount="0.01")(x402_request(await signed(server)))
+        assert isinstance(result, PaymentRequired)
+        assert "does not match route binding" in (result.challenge.body or b"").decode()
+        assert calls == []
+
+    async def test_native_credentials_do_not_forward_a_salt(self) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        server = self._tempo_bound_server(calls)
+        issued = await server.charge(amount="0.01")(x402_request())
+        assert isinstance(issued, PaymentRequired)
+        client = evm_client.charge(currency=BASE_SEPOLIA_USDC, account=PAYER)
+        native = challenge(issued)
+        authorization = await client.create_credential(CredentialParams(challenge=native))
+        credential = Credential.from_authorization(authorization)
+        payload = {**credential.payload, "tempoSettlementSalt": "0x" + "ab" * 32}
+        salted = Credential(
+            challenge=credential.challenge, payload=payload, source=credential.source
+        )
+        result = await server.charge(amount="0.01")(
+            http_request(salted.to_authorization(), url=URL)
+        )
+        assert isinstance(result, PaymentVerified), result
+        assert calls and all("tempoSettlementSalt" not in payload for _, payload in calls)
 
     @staticmethod
     def _extensions_facilitator(extensions: dict[str, Any] | None) -> Any:

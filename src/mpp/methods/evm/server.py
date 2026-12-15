@@ -56,7 +56,7 @@ async def facilitator_pay_to(
             currency=BASE_USDC,
             recipient=recipient,
             facilitator=FACILITATOR_URL,
-            x402_extra={"tempoSettlement": "0x..."},
+            x402_extra={"tempoSettlement": "0x...", "tempoSettlementBinding": "nonce-v1"},
         )
 
     Raises:
@@ -173,5 +173,5 @@ def _native(credential: Credential) -> Credential:
     """The credential with its parsed payload as the wire object the intent checks."""
     payload: Any = credential.payload
     if isinstance(payload, BaseModel):
-        payload = payload.model_dump(mode="json", by_alias=True)
+        payload = payload.model_dump(mode="json", by_alias=True, exclude_none=True)
     return replace(credential, payload=payload)
