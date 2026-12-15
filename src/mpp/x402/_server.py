@@ -303,7 +303,13 @@ def x402_credential(
         intent=intent.name,
         request=canonical_b64url(request),
     )
-    return Credential(challenge=echo, payload=payload, source=source)
+    # Facilitators read the payload's extensions and resource (Bazaar catalogs resources from
+    # them), so the credential keeps the payload, with the route's resource when it had none.
+    forwarded: dict[str, Any] = {
+        **payment,
+        "resource": resource if resource is not None else expected_resource,
+    }
+    return Credential(challenge=echo, payload=payload, source=source, _x402_payment=forwarded)
 
 
 def unique_requirements(
@@ -357,6 +363,7 @@ def challenges_payment_required_header(
     http_method: str,
     error: str | None = None,
     siwx_for: Callable[[Any], Mapping[str, Any] | None] | None = None,
+    extensions_for: Callable[[Any], Mapping[str, Any] | None] | None = None,
 ) -> str | None:
     """Build ``PAYMENT-REQUIRED`` for issued challenges, with their route binding.
 
@@ -370,6 +377,10 @@ def challenges_payment_required_header(
     Like mppx, offers' SIWX extensions merge into the first one with every offer's
     chains, since a nonce isn't tied to the offer that issued it.
 
+    ``extensions_for`` returns the extensions an offer declares (such as ``bazaar``).
+    They sit beside the route binding, which they can't override. Offers that declare
+    different extensions merge them, unless two declare the same key differently.
+
     Raises:
         TypeError: When offers that can't share the header differ in whether
             they bind the request body (``digest``): one header carries one
@@ -380,17 +391,26 @@ def challenges_payment_required_header(
         accepted = accepts_for(challenge)
         if accepted is None:
             continue
-        offers.append((challenge, accepted, challenge_route_extensions(challenge, http_method)))
-    extensions = offers[0][2] if offers else None
-    compatible = [offer for offer in offers if _json_equal(offer[2], extensions)]
+        declared = extensions_for(challenge) if extensions_for is not None else None
+        route = challenge_route_extensions(challenge, http_method)
+        offers.append((challenge, accepted, {**(declared or {}), **route}))
+    extensions: dict[str, Any] | None = None
+    compatible: list[tuple[Any, PaymentRequirements, dict[str, Any]]] = []
+    rejected: list[tuple[Any, PaymentRequirements, dict[str, Any]]] = []
+    for offer in offers:
+        merged = offer[2] if extensions is None else _merge_extensions(extensions, offer[2])
+        if merged is None:
+            rejected.append(offer)
+            continue
+        extensions = merged
+        compatible.append(offer)
     advertised = [accepted for _, accepted, _ in compatible]
     incompatible = [
         offer
-        for offer in offers
-        if not _json_equal(offer[2], extensions)
-        and not any(requirements_match(offer[1], other) for other in advertised)
+        for offer in rejected
+        if not any(requirements_match(offer[1], other) for other in advertised)
     ]
-    first_digest = _binding_digest(extensions)
+    first_digest = _binding_digest(offers[0][2] if offers else None)
     if any((_binding_digest(offer[2]) is None) != (first_digest is None) for offer in incompatible):
         raise TypeError(
             "x402 offers advertised together in a composed route must use the same "
@@ -420,6 +440,23 @@ def challenges_payment_required_header(
     if siwx is not None and extensions is not None:
         extensions = {**extensions, SIWX_EXTENSION: siwx}
     return payment_required_header(accepts, resource_url, error, extensions)
+
+
+def _merge_extensions(first: Mapping[str, Any], other: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Merge two offers' extensions, or ``None`` when they can't share one header.
+
+    x402 extensions sit beside every offer, so composed offers share one map. Offers may
+    declare different extensions (one declares ``bazaar``, another none); they merge
+    unless both declare the same key differently, or their route bindings differ.
+    """
+    if not _json_equal(first.get(ROUTE_BINDING_EXTENSION), other.get(ROUTE_BINDING_EXTENSION)):
+        return None
+    merged = dict(first)
+    for key, value in other.items():
+        if key in merged and not _json_equal(merged[key], value):
+            return None
+        merged[key] = value
+    return merged
 
 
 def _binding_digest(extensions: Mapping[str, Any] | None) -> Any:

@@ -259,6 +259,11 @@ class _X402MethodIntent(_MethodIntent):
         return self._method.x402.x402_credential_payload(payment, request)
 
     @property
+    def extensions(self) -> Mapping[str, Any] | None:
+        """The x402 extensions the method declares in ``PAYMENT-REQUIRED``, if any."""
+        return getattr(self._method.x402, "x402_extensions", None) or None
+
+    @property
     def siwx(self) -> SiwxOptions | None:
         """The method's x402 ``sign-in-with-x`` options, when it accepts SIWX."""
         return getattr(self._method.x402, "siwx", None)
@@ -905,6 +910,7 @@ class ComposedHandler:
                 request.method,
                 str(error) if error is not None else None,
                 lambda challenge: _x402_siwx(call, challenge, request.url),
+                lambda challenge: _x402_extensions(call, challenge),
             )
             if x402 is not None:
                 headers.append((PAYMENT_REQUIRED_HEADER, x402))
@@ -1361,6 +1367,14 @@ def _x402_accepts(call: _Call, challenge: Challenge) -> PaymentRequirements | No
             and prepared.offer.identity.payment is None
         ):
             return prepared.intent.x402_requirements(challenge.request)
+    return None
+
+
+def _x402_extensions(call: _Call, challenge: Challenge) -> Mapping[str, Any] | None:
+    """Return the x402 extensions the offer that issued a challenge declares."""
+    for prepared in _issuers(call, (challenge,)):
+        if isinstance(prepared.intent, _X402MethodIntent):
+            return prepared.intent.extensions
     return None
 
 
