@@ -580,7 +580,25 @@ async def test_unreadable_preference_leaves_the_fee_token_to_the_chain() -> None
 @pytest.mark.asyncio
 async def test_access_key_charge_pays_the_fee_in_the_charge_currency() -> None:
     # An access key's spending limits may not cover the root's fee-token
-    # preference, so it pays in the currency its limits are set for.
+    # preference, so it pays in the currency its limits are set for when
+    # that covers the amount plus gas.
+    calls, fee_token = await sign(
+        False,
+        {OUSD: AMOUNT + DEFAULT_FEE_BUDGET, PATH_USD: 2_000_000},
+        {},
+        currency=OUSD,
+        root_account=ROOT,
+        user_token=USDC,
+    )
+
+    assert [to for to, _, _ in calls] == [OUSD.lower()]
+    assert fee_token == OUSD.lower()
+
+
+@pytest.mark.asyncio
+async def test_access_key_charge_pays_the_fee_in_path_usd_when_ousd_covers_only_the_amount() -> (
+    None
+):
     calls, fee_token = await sign(
         False,
         {OUSD: AMOUNT, PATH_USD: 2_000_000},
@@ -591,7 +609,7 @@ async def test_access_key_charge_pays_the_fee_in_the_charge_currency() -> None:
     )
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
-    assert fee_token == OUSD.lower()
+    assert fee_token == PATH_USD.lower()
 
 
 @pytest.mark.asyncio

@@ -984,7 +984,8 @@ class TestSponsoredFeeToken:
             fee_token = await sponsor_intent(chain_id)._resolve_fee_token(
                 None, charge_request(chain_id)
             )
-        assert fee_token == PATH_USD
+        # pathUSD read as zero, so the fallback is the first allowed token.
+        assert fee_token == OUSD
         assert queried == expected
 
     @pytest.mark.asyncio

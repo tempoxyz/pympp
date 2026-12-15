@@ -46,6 +46,7 @@ from mpp.methods.tempo._defaults import (
 )
 from mpp.methods.tempo._fee_token import (
     DEFAULT_FEE_BUDGET,
+    access_key_fee_token,
     access_key_fee_tokens,
     decode_user_token,
     default_fee_tokens,
@@ -1582,13 +1583,15 @@ class TempoMethod:
             elif not swapping:
                 # As mppx, a payer pays in the token the chain would pick, or in
                 # another default fee token when the currency cannot also cover gas.
-                # An access key's spending limits may not cover another token, so it
-                # pays in the charge currency when that is a default fee token (as
-                # mpp-rs and mpp-go do), not in the root's FeeManager preference.
+                # An access key's spending limits may not cover the root's FeeManager
+                # preference or OUSD, so it pays in the charge currency when that
+                # covers the amount plus gas, else in a funded access-key fee token.
                 fee_token = (
-                    next(
-                        (t for t in default_fee_tokens(chain_id) if t.lower() == currency.lower()),
-                        None,
+                    await access_key_fee_token(
+                        amount=int(amount),
+                        balance_of=balance_of,
+                        chain_id=chain_id,
+                        currency=currency,
                     )
                     if self.root_account
                     else await payer_fee_token(

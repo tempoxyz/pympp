@@ -120,9 +120,14 @@ class TestResolveFeeToken:
         balance_of = balances({OUSD: 2, USDC: RuntimeError("unreadable"), PATH_USD: 1})
         assert await resolve_fee_token(tokens, balance_of, DEFAULT_FEE_BUDGET) == PATH_USD
 
-    async def test_falls_back_to_path_usd_rather_than_ousd_when_no_token_is_funded(self) -> None:
+    async def test_keeps_the_first_token_when_every_balance_reads_zero(self) -> None:
         tokens = default_fee_tokens(CHAIN_ID)
-        assert await resolve_fee_token(tokens, balances({}), DEFAULT_FEE_BUDGET) == PATH_USD
+        assert await resolve_fee_token(tokens, balances({}), DEFAULT_FEE_BUDGET) == OUSD
+
+    async def test_skips_a_path_usd_fallback_read_as_zero_for_an_unread_token(self) -> None:
+        tokens = default_fee_tokens(TESTNET_CHAIN_ID)
+        balance_of = balances({OUSD: RuntimeError("unreadable"), PATH_USD: 0})
+        assert await resolve_fee_token(tokens, balance_of, DEFAULT_FEE_BUDGET) == OUSD
 
     async def test_without_a_budget_picks_the_first_funded_token(self) -> None:
         tokens = default_fee_tokens(CHAIN_ID)

@@ -82,17 +82,19 @@ async def resolve_fee_token(
     token with any balance. A balance known to be below the budget fails the
     preflight, so when another balance could not be read the fallback
     (:func:`fallback_fee_token`) beats it, unless the fallback's own balance
-    was read as zero. With nothing funded, the fallback.
+    was read as zero. With nothing funded, the fallback, unless its balance was
+    read as zero: then the first token whose balance could not be read, else
+    the first token.
     """
     tokens = _unique(tokens)
     funded: str | None = None
-    unread = False
+    unread: str | None = None
     empty: set[str] = set()
     for token in tokens:
         try:
             balance = await balance_of(token)
         except Exception:
-            unread = True
+            unread = unread or token
             continue
         if balance <= 0:
             empty.add(token.lower())
@@ -109,7 +111,45 @@ async def resolve_fee_token(
         and fallback.lower() not in empty
     ):
         return fallback
-    return funded or fallback
+    if funded is not None:
+        return funded
+    if fallback and fallback.lower() in empty:
+        return unread or tokens[0]
+    return fallback
+
+
+async def access_key_fee_token(
+    *, amount: int, balance_of: BalanceOf, chain_id: int | None, currency: str
+) -> str | None:
+    """The fee token for an access key's charge that needs no swap.
+
+    The charge currency when it is one of :func:`default_fee_tokens` and the
+    root's balance of it covers ``amount`` plus :data:`DEFAULT_FEE_BUDGET`, or
+    cannot be read. Otherwise the first other token of
+    :func:`access_key_fee_tokens` whose balance covers the budget, else the
+    currency. Returns ``None`` for any other currency, leaving the choice to the
+    chain. OUSD is never picked unless it is the currency, since a key's
+    spending limits may not cover it.
+    """
+    currency_fee_token = next(
+        (t for t in default_fee_tokens(chain_id) if t.lower() == currency.lower()), None
+    )
+    if currency_fee_token is None:
+        return None
+    try:
+        if await balance_of(currency_fee_token) >= amount + DEFAULT_FEE_BUDGET:
+            return currency_fee_token
+    except Exception:
+        return currency_fee_token
+    for token in access_key_fee_tokens(chain_id):
+        if token.lower() == currency_fee_token.lower():
+            continue
+        try:
+            if await balance_of(token) >= DEFAULT_FEE_BUDGET:
+                return token
+        except Exception:
+            continue
+    return currency_fee_token
 
 
 def user_token_call(account: str) -> dict[str, str]:
