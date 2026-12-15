@@ -12,6 +12,7 @@ import gc
 import json
 import os
 import sys
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -46,6 +47,7 @@ from mpp.methods.tempo.session._protocol import (
 from mpp.methods.tempo.session._voucher import sign_voucher, verify_voucher
 from mpp.methods.tempo.session.client import (
     ChannelEntry,
+    ChannelOpening,
     SessionManager,
     SessionMethod,
     UncertainFundingError,
@@ -62,6 +64,7 @@ from mpp.methods.tempo.session.client._manager import (
     _zero_amount_charge,  # pyright: ignore[reportPrivateUsage]
 )
 from mpp.methods.tempo.session.client._ops import (
+    create_open_payload,
     read_optional_address,
     resolve_escrow,
     serialize_credential,
@@ -2555,3 +2558,125 @@ class TestOriginBinding:
         assert payload_of(sent.headers["authorization"])["action"] == "topUp"
         entry = store.get(KEY)
         assert entry is not None and entry.origin == ORIGIN and entry.deposit == 200
+
+
+# ── open validBefore and onChannelOpening (mppx#1538) ────────────────
+
+
+class TestOpenValidBefore:
+    async def open_valid_before(self, fake_chain: Calls, deadline: int | None) -> Any:
+        fake_chain["open"].clear()
+        await create_open_payload(
+            ACCOUNT,
+            rpc_url="http://rpc.test",
+            chain_id=CHAIN_ID,
+            deposit=100,
+            initial_amount=1,
+            payee=PAYEE,
+            token=TOKEN,
+            valid_before=deadline,
+        )
+        return fake_chain["open"][0]["valid_before"]
+
+    async def test_bounds_an_open_by_a_caller_valid_before(self, fake_chain: Calls) -> None:
+        now = int(time.time())
+        assert await self.open_valid_before(fake_chain, None) is None
+        assert await self.open_valid_before(fake_chain, now + 30) == now + 30
+        bounded = await self.open_valid_before(fake_chain, now + 3_600)
+        assert bounded <= now + 1 + chain.EXPIRING_NONCE_VALID_BEFORE_SECS
+
+    @pytest.mark.parametrize(
+        ("offset", "message"),
+        [
+            (-1, "Channel open valid_before has already passed."),
+            (0.5, "valid_before must be whole Unix seconds."),
+        ],
+    )
+    async def test_rejects_an_unusable_valid_before(
+        self, fake_chain: Calls, offset: float, message: str
+    ) -> None:
+        fake_chain["open"].clear()
+        with pytest.raises(ValueError, match=message):
+            await self.open_valid_before(fake_chain, cast(int, int(time.time()) + offset))
+        assert fake_chain["open"] == []
+
+
+class TestOnChannelOpening:
+    async def test_calls_the_hook_with_the_signed_open_before_returning_it(
+        self, fake_chain: Calls
+    ) -> None:
+        openings: list[ChannelOpening] = []
+        method = SessionMethod(
+            account=ACCOUNT, max_deposit="1000", on_channel_opening=openings.append
+        )
+        valid_before = int(time.time()) + 60
+        first = payload_of(
+            await method.create_session_credential(
+                make_challenge(suggested_deposit="10000"), SessionContext(valid_before=valid_before)
+            )
+        )
+        assert (await pay(method))["action"] == "voucher"
+        assert first["action"] == "open"
+        assert len(openings) == 1
+        assert openings[0].transaction == first["transaction"]
+        assert openings[0].entry.channel_id == first["channelId"]
+        assert fake_chain["open"][0]["valid_before"] == valid_before
+
+    async def test_aborted_open_is_not_returned_kept_or_reported(self, fake_chain: Calls) -> None:
+        opened: list[str] = []
+        updates: list[str] = []
+
+        async def on_channel_opening(opening: ChannelOpening) -> None:
+            opened.append(opening.entry.channel_id)
+            raise RuntimeError("could not persist channel")
+
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            on_channel_update=lambda entry: updates.append(entry.channel_id),
+            on_channel_opening=on_channel_opening,
+        )
+        for _ in range(2):
+            # The next attempt opens a new channel instead of reusing one that was never sent.
+            with pytest.raises(RuntimeError, match="could not persist channel"):
+                await pay(method)
+        assert len(set(opened)) == 2
+        assert updates == []
+        assert method.store.get(KEY) is None
+
+    async def test_undoes_an_open_the_hook_stored_before_raising(self, fake_chain: Calls) -> None:
+        store = create_channel_store()
+
+        async def on_channel_opening(opening: ChannelOpening) -> None:
+            await persist_channel(store, opening.entry)
+            raise RuntimeError("could not persist channel")
+
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            channel_store=store,
+            on_channel_opening=on_channel_opening,
+        )
+        with pytest.raises(RuntimeError, match="could not persist channel"):
+            await pay(method)
+        assert store.get(KEY) is None
+
+        # An entry the open would have replaced (another payer's channel) is restored.
+        prior = entry_for(account=OTHER)
+        await persist_channel(store, prior)
+        with pytest.raises(RuntimeError, match="could not persist channel"):
+            await pay(method)
+        restored = store.get(KEY)
+        assert restored is not None and restored.channel_id == prior.channel_id
+
+    async def test_reports_an_open_only_after_the_hook_accepts_it(self, fake_chain: Calls) -> None:
+        events: list[str] = []
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            on_channel_update=lambda _: events.append("update"),
+            on_channel_opening=lambda _: events.append("opening"),
+        )
+        await pay(method)
+        assert events == ["opening", "update"]
+        assert method.store.get(KEY) is not None

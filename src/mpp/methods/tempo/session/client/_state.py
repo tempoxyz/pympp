@@ -69,7 +69,9 @@ class SessionContext:
     Omit ``action`` for automatic open/recover/voucher management. Amount fields
     are human-readable (parsed with the method's decimals); their ``_raw``
     variants are raw token units and take precedence. ``auto_swap`` overrides the
-    method's auto-swap for this credential (``False`` disables it).
+    method's auto-swap for this credential (``False`` disables it). ``valid_before`` is the
+    latest time, in Unix seconds, at which an automatic open transaction may land on chain: the
+    open's expiring-nonce ``valid_before`` is the sooner of it and the default window.
     """
 
     action: SessionAction | None = None
@@ -82,6 +84,7 @@ class SessionContext:
     additional_deposit_raw: str | None = None
     deposit_raw: str | None = None
     auto_swap: bool | AutoSwap | None = None
+    valid_before: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -786,6 +789,7 @@ async def execute_credential_plan(
             client=client,
             voucher_signer=voucher_signer,
             configurable_vouchers=resolved.configurable_vouchers,
+            valid_before=plan.context.valid_before if plan.context else None,
         )
         await _store_channel_entry(
             sink,
