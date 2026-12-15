@@ -1,0 +1,287 @@
+"""Routes with ``settle="after-handler"``: evm charges that settle only after a handler succeeds."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Any
+
+import pytest
+from eth_account import Account
+
+from mpp.events import PAYMENT_SUCCESS
+from mpp.methods.evm import BASE_SEPOLIA_USDC
+from mpp.methods.evm import client as evm_client
+from mpp.methods.evm import server as evm_server
+from mpp.methods.tempo import server as tempo_server
+from mpp.runtime import CredentialParams
+from mpp.server import Mpp, PaymentRequired, PaymentVerified, Response, compose, pay
+from mpp.server.compose import _CredentialClaims
+from mpp.store import MemoryStore
+from mpp.x402 import FacilitatorError
+from tests import MockRequest, challenge, http_request
+from tests.test_evm import FakeFacilitator
+from tests.test_x402_server import payment_required, x402_request
+from tests.x402_harness import sign_x402_payment
+
+PAYER = Account.from_key("0x" + "11" * 32)
+RECIPIENT = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+REALM = "api.example.com"
+URL = "https://api.example.com/paid"
+
+
+def make_server(facilitator: Any = None, **kwargs: Any) -> tuple[Mpp, FakeFacilitator]:
+    facilitator = facilitator or FakeFacilitator()
+    method = evm_server.charge(
+        currency=BASE_SEPOLIA_USDC, recipient=RECIPIENT, facilitator=facilitator, **kwargs
+    )
+    return Mpp(methods=method, realm=REALM, secret_key="k", store=MemoryStore()), facilitator
+
+
+def route(server: Mpp) -> Any:
+    return server.charge(amount="0.01", settle="after-handler")
+
+
+async def paid_request(server: Mpp) -> Any:
+    issued = challenge(await route(server)(http_request(url=URL)))
+    client = evm_client.charge(currency=BASE_SEPOLIA_USDC, account=PAYER)
+    authorization = await client.create_credential(CredentialParams(challenge=issued))
+    return http_request(authorization, url=URL)
+
+
+class TestSettleAfterHandler:
+    async def test_settles_only_when_the_handler_response_succeeds(self) -> None:
+        server, facilitator = make_server()
+        settled: list[Any] = []
+        server.on(PAYMENT_SUCCESS, settled.append)
+
+        result = await route(server)(await paid_request(server))
+
+        assert isinstance(result, PaymentVerified)
+        # Nothing has settled yet.
+        receipt: Any = result.receipt
+        assert receipt is None
+        assert len(facilitator.verified) == 1
+        assert facilitator.settled == []
+        assert settled == []
+
+        response = await result.with_receipt(Response.json({"data": "paid"}))
+
+        assert response.status == 200
+        assert response.body == b'{"data": "paid"}'
+        assert "Payment-Receipt" in response.headers
+        assert "private" in response.headers["Cache-Control"]
+        assert len(facilitator.settled) == 1
+        assert len(settled) == 1
+        assert settled[0]["receipt"].reference == "0x" + "ab" * 32
+        # Settles once, however often it is called.
+        assert await result.with_receipt(Response(200)) is response
+        assert len(facilitator.settled) == 1
+
+    async def test_failing_handler_charges_nothing_and_frees_the_credential(self) -> None:
+        server, facilitator = make_server()
+        paid = await paid_request(server)
+        result = await route(server)(paid)
+        assert isinstance(result, PaymentVerified)
+
+        response = await result.with_receipt(
+            Response(500, headers={"Cache-Control": "public, max-age=60"}, body="boom")
+        )
+
+        assert response.status == 500
+        assert response.body == b"boom"
+        assert "Payment-Receipt" not in response.headers
+        assert response.headers["Cache-Control"] == "private, max-age=60"
+        assert facilitator.settled == []
+        # Nothing was charged, so the same Credential can pay again.
+        again = await route(server)(paid)
+        assert isinstance(again, PaymentVerified)
+        await again.with_receipt(Response(200))
+        assert len(facilitator.settled) == 1
+
+    async def test_a_copy_of_the_credential_runs_the_handler_once(self) -> None:
+        server, facilitator = make_server()
+        paid = await paid_request(server)
+        result = await route(server)(paid)
+        assert isinstance(result, PaymentVerified)
+
+        # In flight: the copy is refused before the facilitator is asked.
+        assert isinstance(await route(server)(paid), PaymentRequired)
+        assert len(facilitator.verified) == 1
+
+        await result.with_receipt(Response(200))
+        assert isinstance(await route(server)(paid), PaymentRequired)
+        assert len(facilitator.settled) == 1
+
+    async def test_failed_settlement_replaces_the_response_with_a_402(self) -> None:
+        server, facilitator = make_server(
+            FakeFacilitator(settle={"success": False, "errorReason": "insufficient_funds"})
+        )
+        paid = await paid_request(server)
+        result = await route(server)(paid)
+        assert isinstance(result, PaymentVerified)
+
+        response = await result.with_receipt(Response.json({"data": "paid"}))
+
+        assert response.status == 402
+        assert "WWW-Authenticate" in response.headers
+        assert len(facilitator.settled) == 1
+        # The claim was released: a retry is checked again rather than refused as a copy.
+        facilitator.settle_response = {
+            "success": True,
+            "transaction": "0x" + "ab" * 32,
+            "network": "eip155:84532",
+        }
+        again = await route(server)(paid)
+        assert isinstance(again, PaymentVerified)
+
+    async def test_a_failed_verify_runs_no_handler(self) -> None:
+        server, facilitator = make_server(
+            FakeFacilitator(verify={"isValid": False, "invalidReason": "x"})
+        )
+        paid = await paid_request(server)
+
+        assert isinstance(await route(server)(paid), PaymentRequired)
+        # The claim was released, so the Credential is checked again (not called a copy).
+        assert isinstance(await route(server)(paid), PaymentRequired)
+        assert len(facilitator.verified) == 2
+
+    async def test_an_outcome_unknown_settlement_raises(self) -> None:
+        server, _ = make_server(FakeFacilitator(settle=FacilitatorError("timeout")))
+        result = await route(server)(await paid_request(server))
+        assert isinstance(result, PaymentVerified)
+
+        with pytest.raises(Exception, match="internal payment error"):
+            await result.with_receipt(Response(200))
+
+    async def test_refuses_an_authorization_about_to_expire(self) -> None:
+        server, facilitator = make_server()
+        # The native client signs until the Challenge expires: 30 seconds is too short.
+        short = server.charge(
+            amount="0.01", settle="after-handler", expires_in=timedelta(seconds=30)
+        )
+        issued = challenge(await short(http_request(url=URL)))
+        client = evm_client.charge(currency=BASE_SEPOLIA_USDC, account=PAYER)
+        authorization = await client.create_credential(CredentialParams(challenge=issued))
+
+        result = await short(http_request(authorization, url=URL))
+
+        assert isinstance(result, PaymentRequired)
+        assert facilitator.verified == []
+
+    async def test_x402_payments_settle_after_the_handler(self) -> None:
+        server, facilitator = make_server()
+        header = payment_required(await route(server)(x402_request()))
+        assert header is not None
+        from mpp.x402 import decode_payment_required
+
+        required = decode_payment_required(header)
+        signature = sign_x402_payment(
+            PAYER,
+            dict(required["accepts"][0]),
+            URL,
+            extensions=dict(required.get("extensions", {})),
+        )
+
+        result = await route(server)(x402_request(signature))
+
+        assert isinstance(result, PaymentVerified)
+        assert facilitator.settled == []
+        response = await result.with_receipt(Response(200))
+        assert "PAYMENT-RESPONSE" in response.headers
+        assert len(facilitator.settled) == 1
+
+    async def test_with_receipt_needs_the_handler_response(self) -> None:
+        server, _ = make_server()
+        result = await route(server)(await paid_request(server))
+        assert isinstance(result, PaymentVerified)
+
+        with pytest.raises(TypeError, match="needs the handler's response"):
+            result.with_receipt()
+
+
+class TestRefusals:
+    def test_refuses_a_custom_settle_hook(self) -> None:
+        method = evm_server.charge(
+            currency=BASE_SEPOLIA_USDC, recipient=RECIPIENT, settle=lambda a: "0x1"
+        )
+        server = Mpp(methods=method, realm=REALM, secret_key="k", store=MemoryStore())
+        with pytest.raises(TypeError, match="x402 facilitator only"):
+            route(server)
+
+    def test_refuses_a_short_x402_timeout(self) -> None:
+        server, _ = make_server(max_timeout_seconds=60)
+        with pytest.raises(TypeError, match="at least 120"):
+            route(server)
+
+    def test_refuses_other_methods(self) -> None:
+        # One of the methods tempo charge configures (one per currency).
+        [tempo, *_] = tempo_server.charge(recipient=RECIPIENT, chain_id=42431)
+        server = Mpp(
+            methods=tempo,
+            realm=REALM,
+            secret_key="k",
+            store=MemoryStore(),
+        )
+        with pytest.raises(TypeError, match="tempo/charge can't settle after the handler"):
+            route(server)
+
+    def test_refuses_an_invalid_value(self) -> None:
+        server, _ = make_server()
+        with pytest.raises(TypeError, match="Invalid settle option"):
+            server.charge(amount="0.01", settle="later")
+
+    def test_before_handler_is_the_default(self) -> None:
+        server, _ = make_server()
+        server.charge(amount="0.01", settle="before-handler")
+
+    def test_refuses_an_intent_offering_several_methods(self) -> None:
+        evm = evm_server.charge(
+            currency=BASE_SEPOLIA_USDC, recipient=RECIPIENT, facilitator=FakeFacilitator()
+        )
+        tempo = tempo_server.charge(recipient=RECIPIENT, chain_id=42431)
+        server = Mpp(methods=[tempo, evm], realm=REALM, secret_key="k", store=MemoryStore())
+        with pytest.raises(TypeError, match="needs a route with one method"):
+            route(server)
+        server["evm/charge"](amount="0.01", settle="after-handler")
+
+    def test_refuses_compose(self) -> None:
+        server, _ = make_server()
+        with pytest.raises(TypeError, match="compose"):
+            compose(route(server))
+
+    async def test_refuses_mcp(self) -> None:
+        server, _ = make_server()
+        with pytest.raises(TypeError, match="HTTP transport"):
+            await route(server)(http_request(url="mcp:tools/call"))
+
+    async def test_refuses_pay(self) -> None:
+        server, _ = make_server()
+
+        async def handler(request: Any) -> Response:
+            return Response(200)
+
+        with pytest.raises(TypeError, match="settle='after-handler'"):
+            await pay(route(server))(handler)(MockRequest())
+
+
+class TestCredentialClaims:
+    def test_refuses_new_claims_when_pending_claims_are_full(self) -> None:
+        claims = _CredentialClaims(max_claims=2)
+        assert claims.claim("a", None) is True
+        assert claims.claim("b", None) is True
+        assert claims.claim("c", None) == "full"
+        claims.release("a")
+        assert claims.claim("c", None) is True
+
+    def test_evicts_the_oldest_settled_claims(self) -> None:
+        claims = _CredentialClaims(max_claims=2)
+        for key in ("a", "b", "c"):
+            assert claims.claim(key, None) is True
+            claims.settle(key)
+        assert claims.claim("a", None) is True
+        assert claims.claim("c", None) == "replayed"
+
+    def test_a_claim_without_a_future_expiry_lasts_15_minutes(self) -> None:
+        claims = _CredentialClaims()
+        assert claims.claim("a", "2000-01-01T00:00:00Z") is True
+        assert claims.claim("a", None) == "replayed"

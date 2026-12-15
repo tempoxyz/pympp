@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias
 
@@ -160,6 +160,13 @@ class PaymentVerified:
 
     ``identity`` holds the verified values of the route's identity verifiers and payment check:
     ``result.identity.get(verifier)``.
+
+    On a ``settle="after-handler"`` route, nothing has settled yet: ``receipt`` is ``None`` and
+    ``with_receipt(response)`` returns an awaitable that settles the payment, unless the
+    handler's response failed (status 400 or more), and resolves to the response with the
+    receipt attached, or to a 402 when settlement fails::
+
+        return await result.with_receipt(Response.json(content()))
     """
 
     credential: Credential
@@ -205,6 +212,25 @@ class PaymentVerified:
         except (TypeError, AttributeError):
             pass
         return response
+
+
+@dataclass(frozen=True, slots=True)
+class _DeferredPaymentVerified(PaymentVerified):
+    """A checked Credential of a ``settle="after-handler"`` route: ``with_receipt`` settles."""
+
+    settle: Callable[[Any], Awaitable[Any]] = field(kw_only=True, repr=False)
+
+    def with_receipt(self, response: Any = None) -> Any:
+        """Settle unless ``response`` failed, then attach the receipt (an awaitable).
+
+        Raises:
+            TypeError: If called without the handler's response, which decides settlement.
+        """
+        if response is None:
+            raise TypeError(
+                "with_receipt() needs the handler's response on a settle='after-handler' route"
+            )
+        return self.settle(response)
 
 
 PaymentResult: TypeAlias = PaymentRequired | PaymentVerified

@@ -184,6 +184,12 @@ class ServerMethod:
     # Internal: sees the final Receipt of a payment `settle` broadcast (the validation's payer
     # merged), such as to keep it for `_recover`.
     _on_settled: Callable[[VerifyContext, Receipt], Awaitable[None]] | None = None
+    # Internal: whether ``validate`` checks that the payer can pay (an x402 facilitator's
+    # ``/verify``), so a route may run its handler before settling (``settle="after-handler"``).
+    _verifies_before_settle: bool = False
+    # Internal: the x402 ``maxTimeoutSeconds`` the method offers, which bounds how long an
+    # authorization stays valid after an x402 client signs it.
+    _max_timeout_seconds: int | None = None
     credential_options: tuple[str, ...] = ()
     needs_request_body: bool = False
     respond: RespondFn | None = None

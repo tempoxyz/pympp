@@ -81,6 +81,12 @@ async def _settle(intent: Any, credential: Credential, request: dict[str, Any]) 
     )
 
 
+def _settles_later(intent: Any) -> bool:
+    """Whether the intent only checked the Credential and settles after the route's handler
+    (``settle="after-handler"``), so ``payment.success`` waits for that settlement."""
+    return getattr(intent, "deferred", None) is not None
+
+
 async def _recover_settled(intent: Any, credential: Credential, *, take: bool) -> Receipt | None:
     """The Receipt a route intent recovers for an already settled ``credential``, if any.
 
@@ -385,7 +391,7 @@ async def _verify_or_challenge(
         except Exception as error:
             await emit_failure(error, submitted_challenge, credential)
             raise
-        if events is not None:
+        if events is not None and not _settles_later(intent):
             await events.emit(
                 PAYMENT_SUCCESS,
                 {
@@ -578,7 +584,7 @@ async def _verify_or_challenge(
         await emit_failure(error, submitted_challenge, credential)
         raise
 
-    if events is not None and not recovered:
+    if events is not None and not recovered and not _settles_later(intent):
         await events.emit(
             PAYMENT_SUCCESS,
             {

@@ -6,12 +6,13 @@ import contextlib
 import inspect
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import anyio
 from pydantic import ValidationError
@@ -22,15 +23,18 @@ from mpp._typing import is_dict, is_mapping
 from mpp._validation import Validation
 from mpp.errors import (
     BadRequestError,
+    CredentialReplayedError,
+    InternalPaymentError,
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
     MultipleCredentialsError,
     PaymentError,
+    PaymentOutcomeUnknownError,
     PaymentRequiredError,
     VerificationFailedError,
 )
-from mpp.events import PAYMENT_FAILED
+from mpp.events import PAYMENT_FAILED, PAYMENT_SUCCESS
 from mpp.identity import _EMPTY_ROUTE, PaymentCheck, PaymentCheckInput, Rejected, Results, Route
 from mpp.identity import _requirements as identity_requirements
 from mpp.server import _payment_replay
@@ -42,13 +46,22 @@ from mpp.server._identity import (
     IdentityContext,
     IdentityRejectedError,
 )
-from mpp.server.http import PaymentRequired, PaymentResult, PaymentVerified, Request, Response
+from mpp.server.http import (
+    PaymentRequired,
+    PaymentResult,
+    PaymentVerified,
+    Request,
+    Response,
+    _DeferredPaymentVerified,
+    _private,
+)
 from mpp.server.method import (
     SETTLING_METHOD,
     PreflightContext,
     RequestContext,
     RespondContext,
     ServerMethod,
+    ValidateContext,
     VerifyContext,
     resolve,
 )
@@ -108,6 +121,114 @@ class ComposedChallenges:
 ComposedResult: TypeAlias = ComposedChallenges | tuple[Credential, Receipt]
 
 
+_AFTER_HANDLER_MIN_VALID_SECONDS = 60
+"""Seconds an after-handler authorization must stay valid past admission, to settle it later."""
+
+_MAX_AFTER_HANDLER_CLAIMS = 100_000
+"""Most pending claims, and most settled claims, kept at once (each key is under 200 bytes)."""
+
+
+class _CredentialClaims:
+    """Process-local claims on Credentials answered by ``settle="after-handler"`` routes, so one
+    Credential runs the paid handler once (mppx ``createCredentialClaims``).
+
+    Shared by every route in the process. A claim ends when it is released (nothing was charged)
+    or when its Challenge expires (default: 15 minutes). Pending claims (handler not settled yet)
+    are never evicted: when they are full, new Credentials are refused until some finish. Settled
+    claims are evicted oldest first, since the token has spent their nonce and the facilitator's
+    ``/verify`` refuses a copy anyway.
+    """
+
+    def __init__(self, max_claims: int = _MAX_AFTER_HANDLER_CLAIMS) -> None:
+        self._max = max_claims
+        self._pending: dict[str, float] = {}
+        self._settled: dict[str, float] = {}
+        # Expired claims are swept at most once a minute, so a claim costs O(1) on average.
+        self._next_sweep = 0.0
+        self._next_full_sweep = 0.0
+
+    def _sweep(self, now: float) -> None:
+        for claims in (self._pending, self._settled):
+            for key in [key for key, until in claims.items() if until <= now]:
+                del claims[key]
+
+    def claim(self, key: str, expires: str | None) -> Literal[True, "full", "replayed"]:
+        """Claim ``key``: ``"replayed"`` for a live claim, ``"full"`` when too many are pending."""
+        now = time.time()
+        if now >= self._next_sweep:
+            self._sweep(now)
+            self._next_sweep = now + 60
+        for claims in (self._pending, self._settled):
+            until = claims.get(key)
+            if until is None:
+                continue
+            if until > now:
+                return "replayed"
+            del claims[key]
+        # When full, expired claims are swept at most once a second, so refusing stays O(1).
+        if len(self._pending) >= self._max and now >= self._next_full_sweep:
+            self._sweep(now)
+            self._next_full_sweep = now + 1
+        if len(self._pending) >= self._max:
+            return "full"
+        until = _expiry_timestamp(expires)
+        self._pending[key] = until if until is not None and until > now else now + 15 * 60
+        return True
+
+    def settle(self, key: str) -> None:
+        """Mark a claim as settled, which lets it be evicted once settled claims are full."""
+        until = self._pending.pop(key, None)
+        if until is None:
+            return
+        self._settled[key] = until
+        if len(self._settled) <= self._max:
+            return
+        # Evicts the oldest tenth in one pass, so eviction costs O(1) per claim on average.
+        for evicted in list(self._settled)[: max(1, self._max // 10)]:
+            del self._settled[evicted]
+
+    def release(self, key: str) -> None:
+        """End a pending claim: nothing was charged, so the Credential can be used again."""
+        self._pending.pop(key, None)
+
+
+def _expiry_timestamp(expires: str | None) -> float | None:
+    try:
+        return datetime.fromisoformat((expires or "").replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+_after_handler_claims = _CredentialClaims()
+
+
+def _authorization_claim_key(payload: Any, request: Mapping[str, Any]) -> str:
+    """Key on what the token spends once (chain, token, payer and EIP-3009 nonce), which a
+    copy repeats however its payload is re-encoded or its Challenge rebuilt (x402)."""
+    details = request.get("methodDetails")
+    chain_id = details.get("chainId") if is_mapping(details) else None
+    fields: Mapping[str, Any] = cast("Mapping[str, Any]", payload) if is_mapping(payload) else {}
+    parts = (
+        "evm/charge",
+        chain_id,
+        request.get("currency"),
+        fields.get("from"),
+        fields.get("nonce"),
+    )
+    return ":".join(str(part).lower() for part in parts)
+
+
+@dataclass(frozen=True, slots=True)
+class _Deferred:
+    """A ``settle="after-handler"`` Credential that passed its checks and waits to settle."""
+
+    context: VerifyContext
+    credential: Credential
+    request: dict[str, Any]
+    claim: str
+    match: _PayerMatch
+
+
 class _MethodIntent:
     """Runs a server method's hooks for one prepared offer."""
 
@@ -121,8 +242,13 @@ class _MethodIntent:
         input: dict[str, Any],
         http_request: Request | None = None,
         gate: _PaymentGate | None = None,
+        after_handler: bool = False,
     ) -> None:
         self.name = method.intent
+        # settle="after-handler": verify checks the Credential and leaves settlement to
+        # ``deferred``, run by the result's with_receipt().
+        self._after_handler = after_handler
+        self.deferred: _Deferred | None = None
         self._method = method
         self._credential_grace = method._credential_grace
         self._issue_expiry_grace = method._issue_expiry_grace
@@ -175,7 +301,9 @@ class _MethodIntent:
         """
         recover = self._method._recover
         request = self._http_request
-        if recover is None or request is None:
+        # A copy of an after-handler Credential gets no Receipt replay, which would run the
+        # handler without settling.
+        if recover is None or request is None or self._after_handler:
             return None
         if not _payment_replay.applies(request, credential.challenge):
             return None
@@ -205,6 +333,8 @@ class _MethodIntent:
         The payload is validated and the route's payment check runs first, so a failed check
         leaves the one replay for a retry.
         """
+        if self._after_handler:
+            return None
         context = self._context(credential, request)
         self._match = (
             await self._gate(context.credential, context.challenge)
@@ -219,6 +349,8 @@ class _MethodIntent:
         if self._gate is not None:
             match = await self._gate(context.credential, context.challenge)
         self._match = match
+        if self._after_handler:
+            return await self._check(context, credential, request, match)
         receipt, _ = await self._method.settle(context, before_broadcast=match.before_broadcast)
         self.settled = True
         match.after_settle(receipt)
@@ -239,6 +371,202 @@ class _MethodIntent:
                 raise TypeError("respond must return a Response or None")
             self.response = response
         return receipt
+
+    async def _check(
+        self,
+        context: VerifyContext,
+        credential: Credential,
+        request: dict[str, Any],
+        match: _PayerMatch,
+    ) -> Receipt:
+        """Check an after-handler Credential without spending it, and claim it.
+
+        The claim stops a copy, sent again or concurrently, from running the paid handler while
+        this one is in flight or after it settled. It lives in this process: across instances,
+        settlement still accepts the authorization only once. Returns a placeholder Receipt that
+        never leaves the engine: nothing has settled until the deferred settlement runs.
+        """
+        payload: Any = credential.payload
+        if not is_mapping(payload):
+            payload = context.credential.payload
+            dump = getattr(payload, "model_dump", None)
+            payload = dump(mode="json", by_alias=True) if callable(dump) else {}
+        # The authorization must outlive the handler, or it could expire before it settles and
+        # the handler would have run unpaid.
+        try:
+            valid_before = int(str(payload.get("validBefore")))
+        except ValueError:
+            valid_before = None
+        if (
+            valid_before is None
+            or valid_before < int(time.time()) + _AFTER_HANDLER_MIN_VALID_SECONDS
+        ):
+            raise VerificationFailedError(
+                f"authorization must stay valid at least {_AFTER_HANDLER_MIN_VALID_SECONDS} "
+                "seconds to settle after the handler"
+            )
+        claim = _authorization_claim_key(payload, request)
+        claimed = _after_handler_claims.claim(claim, credential.challenge.expires)
+        if claimed == "replayed":
+            raise CredentialReplayedError()
+        if claimed == "full":
+            raise VerificationFailedError("too many payments are settling", retry_after=1)
+        assert self._method.validate is not None
+        try:
+            validation = await self._method.validate(
+                ValidateContext(
+                    credential=context.credential,
+                    request=context.request,
+                    challenge=context.challenge,
+                    input=context.input,
+                    _http_request=context._http_request,
+                    operation="validate",
+                )
+            )
+            if not isinstance(validation, Validation):
+                raise VerificationFailedError("Intent returned an invalid validation result")
+            match.before_broadcast(validation)
+        except BaseException:
+            _after_handler_claims.release(claim)
+            raise
+        self.deferred = _Deferred(context, credential, request, claim, match)
+        return Receipt(
+            status="success",
+            timestamp=datetime.now(UTC),
+            reference="",
+            method=credential.challenge.method,
+            payer=validation.payer,
+        )
+
+
+class _AfterHandlerSettlement:
+    """Settles a ``settle="after-handler"`` payment in ``with_receipt()`` (mppx ``withReceipt``).
+
+    A handler response with status 400 or more charges nothing and releases the claim. Any other
+    settles once: later calls get the same outcome.
+    """
+
+    def __init__(
+        self,
+        handler: ComposedHandler,
+        request: Request,
+        call: _Call,
+        offer: _PreparedOffer,
+        deferred: _Deferred,
+    ) -> None:
+        self._handler = handler
+        self._request = request
+        self._call = call
+        self._offer = offer
+        self._deferred = deferred
+        self._lock = anyio.Lock()
+        self._outcome: Any = None
+        self._started = False
+
+    def __call__(self, response: Any) -> Awaitable[Any]:
+        status = getattr(response, "status", None)
+        if not isinstance(status, int):
+            status = getattr(response, "status_code", None)
+        if isinstance(status, bool) or not isinstance(status, int):
+            raise TypeError("with_receipt() needs a response with an HTTP status")
+        if status >= 400:
+            # Nothing was charged, so the Credential can be used again.
+            if not self._started:
+                _after_handler_claims.release(self._deferred.claim)
+            return _resolved(_private_response(response))
+        self._started = True
+        return self._settle_once(response)
+
+    async def _settle_once(self, response: Any) -> Any:
+        async with self._lock:
+            if self._outcome is None:
+                self._outcome = await self._settle(response)
+            return self._outcome
+
+    async def _settle(self, response: Any) -> Any:
+        deferred = self._deferred
+        offer = self._offer
+        method = offer.offer.method
+        events = offer.offer.server._events
+        token = SETTLING_METHOD.set(method)
+        try:
+            try:
+                receipt, _ = await method.settle(
+                    deferred.context, before_broadcast=deferred.match.before_broadcast
+                )
+                deferred.match.after_settle(receipt)
+            except Exception as error:
+                _after_handler_claims.release(deferred.claim)
+                await events.emit(
+                    PAYMENT_FAILED,
+                    {
+                        "challenge": deferred.context.challenge,
+                        "credential": deferred.credential,
+                        "error": error,
+                        "intent": method.intent,
+                        "method": method.name,
+                        "request": deferred.request,
+                    },
+                )
+                if isinstance(error, PaymentError):
+                    failed = await self._failure(error)
+                    if failed is not None:
+                        return failed
+                raise
+            _after_handler_claims.settle(deferred.claim)
+            await events.emit(
+                PAYMENT_SUCCESS,
+                {
+                    "challenge": deferred.context.challenge,
+                    "credential": deferred.credential,
+                    "intent": method.intent,
+                    "method": method.name,
+                    "receipt": receipt,
+                    "request": deferred.request,
+                },
+            )
+        finally:
+            SETTLING_METHOD.reset(token)
+        return PaymentVerified(credential=deferred.credential, receipt=receipt).with_receipt(
+            response
+        )
+
+    async def _failure(self, error: PaymentError) -> Response | None:
+        """The response replacing the handler's when settlement failed, as before the handler.
+
+        A payment that may have landed (``InternalPaymentError``, ``PaymentOutcomeUnknownError``)
+        is raised, as it is on a route that settles first, rather than invite a second payment.
+        """
+        if isinstance(error, (InternalPaymentError, PaymentOutcomeUnknownError)):
+            return None
+        if error.status == 403:
+            headers = {"Cache-Control": "no-store", "Content-Type": "application/problem+json"}
+            if error.retry_after is not None:
+                headers["Retry-After"] = str(error.retry_after)
+            return Response(
+                status=403, headers=headers, body=json.dumps(error.to_problem_details())
+            )
+        challenge = await self._offer.verify(None)
+        if not isinstance(challenge, Challenge):
+            return None
+        return self._handler._challenge_response(self._request, (challenge,), error, self._call)
+
+
+async def _resolved(value: Any) -> Any:
+    return value
+
+
+def _private_response(response: Any) -> Any:
+    """Keep a failed after-handler response, answered for one payer, out of shared caches."""
+    if isinstance(response, Response):
+        headers = response.headers.copy()
+        headers["Cache-Control"] = _private(headers.get("cache-control"))
+        return response.copy(headers=headers)
+    target = getattr(response, "headers", None)
+    with contextlib.suppress(TypeError, AttributeError):
+        if target is not None:
+            target["Cache-Control"] = _private(target.get("cache-control"))
+    return response
 
 
 class _X402MethodIntent(_MethodIntent):
@@ -311,6 +639,8 @@ class _Offer:
     options: dict[str, Any]
     selection: object | None = None
     identity: Route = _EMPTY_ROUTE
+    # Whether the route settles after its handler (settle="after-handler").
+    after_handler: bool = False
 
     def owns(self, credential: Credential) -> bool:
         """Return whether this offer's server authenticated the credential."""
@@ -535,7 +865,7 @@ async def _prepare_offer(
     header = None if mcp else offer.server.credential_header
     prepared = _PreparedOffer(
         offer,
-        _intent(method, input, request, call.gate(offer, request)),
+        _intent(method, input, request, call.gate(offer, request), offer.after_handler),
         wire,
         expires,
         call.bodies[key],
@@ -607,11 +937,15 @@ def _offer_expires(offer: _Offer) -> str | None:
 
 
 def _intent(
-    method: ServerMethod, input: dict[str, Any], request: Request, gate: _PaymentGate | None
+    method: ServerMethod,
+    input: dict[str, Any],
+    request: Request,
+    gate: _PaymentGate | None,
+    after_handler: bool = False,
 ) -> _MethodIntent:
     if method.x402 is not None:
-        return _X402MethodIntent(method, input, request, gate)
-    return _MethodIntent(method, input, request, gate)
+        return _X402MethodIntent(method, input, request, gate, after_handler)
+    return _MethodIntent(method, input, request, gate, after_handler)
 
 
 def _validate_options(  # pyright: ignore[reportUnusedFunction]  # used by mpp.server.mpp
@@ -659,6 +993,8 @@ class ComposedHandler:
         if any(not isinstance(handler, ComposedHandler) for handler in handlers):
             raise TypeError("compose() accepts only configured handlers")
         self._offers = tuple(offer for handler in handlers for offer in handler._offers)
+        if any(offer.after_handler for offer in self._offers):
+            raise TypeError("compose() doesn't support routes with settle='after-handler' yet.")
         self._composed = True
         _check_identity_composition(self._offers)
 
@@ -710,6 +1046,10 @@ class ComposedHandler:
             not offer.identity.empty for offer in self._offers
         ):
             raise TypeError("Route identity requires the HTTP transport.")
+        if request.url.startswith(MCP_URL_PREFIX) and any(
+            offer.after_handler for offer in self._offers
+        ):
+            raise TypeError("settle='after-handler' needs the HTTP transport.")
         call = _Call(identity=IdentityContext(request))
         try:
             return await self._call(request, call)
@@ -797,6 +1137,15 @@ class ComposedHandler:
             requested = await call.request_identity(call.settled.offer)
             assert isinstance(requested, Results)
             identity = Results({**requested.values, **call.checked})
+            deferred = call.settled.intent.deferred
+            if deferred is not None:
+                # Nothing has settled: the result's with_receipt() settles after the handler.
+                return _DeferredPaymentVerified(
+                    credential=credential,
+                    receipt=None,  # pyright: ignore[reportArgumentType]
+                    identity=identity,
+                    settle=_AfterHandlerSettlement(self, request, call, call.settled, deferred),
+                )
         verified = PaymentVerified(credential=credential, receipt=receipt, identity=identity)
         response = next(
             (offer.intent.response for offer in call.prepared if offer.intent.response is not None),

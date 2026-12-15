@@ -117,8 +117,21 @@ class HandlerFactory:
         ``digest`` route option. Every other option, including a non-boolean ``digest`` (or
         any ``digest`` when a method's ``defaults`` or request model name one), is method
         input, merged over the method's ``defaults``.
+
+        ``settle`` says when the payment settles, like mppx's ``settle`` route option.
+        ``"before-handler"`` (the default) settles before the route's handler runs.
+        ``"after-handler"`` checks the Credential first without spending it, runs the
+        handler, and settles in ``await result.with_receipt(response)`` only when the
+        handler's response status is under 400, so a failing handler charges nothing. One
+        Credential runs the handler once. It supports ``evm`` charges settled by an x402
+        facilitator only, since its ``/verify`` checks the payer can pay before the handler
+        runs, and the authorization must stay valid at least 60 seconds after the request
+        (x402 ``max_timeout_seconds`` of at least 120). Other methods, custom ``settle``
+        hooks, routes offering several methods, ``compose()``, MCP, ``pay()``, the FastAPI
+        integration and ``PaymentMiddleware`` refuse it.
         """
         options = _validate_options(options)
+        after_handler = _settle_option(options, self.methods)
         identity = Route.of(options.pop("identity", None))
         methods = _select(self.methods, options)
         # Decided per offered method: one _select dropped never changes what digest means.
@@ -130,7 +143,7 @@ class HandlerFactory:
         selection = object() if composed and self._server.select_offers is not None else None
         return ComposedHandler._from_offers(
             [
-                _Offer(self._server, method, input, selection, identity)
+                _Offer(self._server, method, input, selection, identity, after_handler)
                 for method, input in zip(methods, offer_options, strict=True)
             ],
             composed=composed,
@@ -160,9 +173,58 @@ def _digest_option(options: Mapping[str, Any], methods: Sequence[ServerMethod]) 
     return options
 
 
-def _takes_digest(method: ServerMethod) -> bool:
-    """Whether the method reads ``digest`` as its own input."""
-    if "digest" in (method.defaults or {}):
+_AFTER_HANDLER_MIN_TIMEOUT_SECONDS = 120
+"""Least x402 ``maxTimeoutSeconds`` for ``settle="after-handler"``: twice the 60 seconds an
+authorization must stay valid past admission, leaving room to sign, send and run the handler."""
+
+
+def _settle_option(options: dict[str, Any], methods: Sequence[ServerMethod]) -> bool:
+    """Pop the ``settle`` route option; whether the route settles after its handler.
+
+    A method whose ``defaults`` or request model name ``settle`` takes it as method input.
+    """
+    if "settle" not in options or any(_takes_digest(m, "settle") for m in methods):
+        return False
+    settle = options.pop("settle")
+    if settle is None or settle == "before-handler":
+        return False
+    if settle != "after-handler":
+        raise TypeError(
+            f"Invalid settle option {settle!r}: use 'before-handler' or 'after-handler'."
+        )
+    if len(methods) > 1:
+        names = ", ".join(method.key for method in methods)
+        first = methods[0]
+        raise TypeError(
+            f"settle='after-handler' needs a route with one method, but {first.intent}() "
+            f"offers {len(methods)}: {names}. Use one of them, such as "
+            f"mpp['{first.key}'](), instead."
+        )
+    method = methods[0]
+    if (
+        method.name != "evm"
+        or method.intent != "charge"
+        or not method._verifies_before_settle
+        or method.validate is None
+        or method.broadcast is None
+        or method.respond is not None
+    ):
+        raise TypeError(
+            f"{method.key} can't settle after the handler: settle='after-handler' supports "
+            "evm charges settled by an x402 facilitator only."
+        )
+    timeout = method._max_timeout_seconds
+    if timeout is not None and timeout < _AFTER_HANDLER_MIN_TIMEOUT_SECONDS:
+        raise TypeError(
+            f"settle='after-handler' needs x402 max_timeout_seconds of at least "
+            f"{_AFTER_HANDLER_MIN_TIMEOUT_SECONDS}, but the evm charge has {timeout}."
+        )
+    return True
+
+
+def _takes_digest(method: ServerMethod, key: str = "digest") -> bool:
+    """Whether the method reads ``key`` (``digest`` by default) as its own input."""
+    if key in (method.defaults or {}):
         return True
     model = method.method.request_model
     config = model.model_config
@@ -175,7 +237,7 @@ def _takes_digest(method: ServerMethod) -> bool:
     # A model with validate_by_alias=False validates no field from its alias.
     by_alias = model.model_config.get("validate_by_alias") is not False
     return any(
-        "digest" in _input_keys(name, field, by_name, by_alias)
+        key in _input_keys(name, field, by_name, by_alias)
         for name, field in model.model_fields.items()
     )
 

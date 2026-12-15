@@ -166,6 +166,9 @@ def charge(
         x402=intent,
         use_store=use_store,
         _has_store=lambda: intent._store is not None,
+        # A custom settle hook has no facilitator /verify to check the payer can pay.
+        _verifies_before_settle=settle is None and facilitator is not None,
+        _max_timeout_seconds=max_timeout_seconds,
     )
 
 
