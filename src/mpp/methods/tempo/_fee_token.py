@@ -80,21 +80,21 @@ async def resolve_fee_token(
     With ``min_balance`` (the transaction's gas budget), the first token whose
     balance covers it, then the first with any balance. Without it, the first
     token with any balance. A balance known to be below the budget fails the
-    preflight, so when another balance could not be read the fallback
-    (:func:`fallback_fee_token`) beats it, unless the fallback's own balance
-    was read as zero. With nothing funded, the fallback, unless its balance was
-    read as zero while another balance could not be read: then the first
-    token whose balance could not be read.
+    preflight, so when another balance could not be read an unread token
+    beats it: the fallback (:func:`fallback_fee_token`) when its own balance
+    could not be read, else the first unread token. With nothing funded, the
+    fallback, unless its balance was read as zero while another balance could
+    not be read: then the first token whose balance could not be read.
     """
     tokens = _unique(tokens)
     funded: str | None = None
-    unread: str | None = None
+    unread: list[str] = []
     empty: set[str] = set()
     for token in tokens:
         try:
             balance = await balance_of(token)
         except Exception:
-            unread = unread or token
+            unread.append(token.lower())
             continue
         if balance <= 0:
             empty.add(token.lower())
@@ -103,18 +103,15 @@ async def resolve_fee_token(
             return token
         funded = funded or token
     fallback = fallback_fee_token(tokens)
-    if (
-        funded is not None
-        and unread
-        and fallback
-        and fallback.lower() != funded.lower()
-        and fallback.lower() not in empty
-    ):
-        return fallback
+    first_unread = next((t for t in tokens if unread and t.lower() == unread[0]), None)
     if funded is not None:
-        return funded
-    if unread and fallback and fallback.lower() in empty:
-        return unread
+        if first_unread is None:
+            return funded
+        if fallback and fallback.lower() in unread:
+            return fallback
+        return first_unread
+    if first_unread and fallback and fallback.lower() in empty:
+        return first_unread
     return fallback
 
 

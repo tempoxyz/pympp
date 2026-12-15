@@ -939,22 +939,20 @@ class TestSponsoredFeeToken:
         assert fee_token == USDC
 
     @pytest.mark.asyncio
-    async def test_an_unread_balance_prefers_the_path_usd_fallback_over_a_short_token(
-        self,
-    ) -> None:
+    async def test_an_unread_balance_beats_short_tokens(self) -> None:
         # As mppx: a token known to be below the budget fails the preflight.
         balance, _ = balances({OUSD.lower(): -1, USDC.lower(): 1, PATH_USD.lower(): 2})
         with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
             fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request(), 1_000)
-        assert fee_token == PATH_USD
+        assert fee_token == OUSD
 
     @pytest.mark.asyncio
-    async def test_an_empty_path_usd_fallback_keeps_the_short_token(self) -> None:
+    async def test_an_empty_path_usd_fallback_prefers_the_unread_token(self) -> None:
         # A pathUSD balance read as zero cannot pay gas either.
         balance, _ = balances({OUSD.lower(): -1, USDC.lower(): 1})
         with patch("mpp.methods.tempo.intents._tip20_balance", new=balance):
             fee_token = await sponsor_intent()._resolve_fee_token(None, charge_request(), 1_000)
-        assert fee_token == USDC
+        assert fee_token == OUSD
 
     @pytest.mark.asyncio
     async def test_dust_does_not_replace_an_unread_path_usd_fallback(self) -> None:
