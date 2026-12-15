@@ -3,12 +3,14 @@
 An ``httpx.AsyncClient`` built without a transport reads ``HTTP_PROXY``, ``HTTPS_PROXY``,
 ``ALL_PROXY`` and ``NO_PROXY`` (``trust_env``), but a bare ``httpx.AsyncHTTPTransport``
 ignores them, and a ``NO_PROXY`` entry httpx can't parse as a URL host (such as the IPv6
-CIDR ``fd7a:115c:a1e0::/48``) makes client construction raise ``httpx.InvalidURL``. These
-helpers route requests as ``httpx.AsyncClient`` does and skip such entries with a warning.
+CIDR ``fd7a:115c:a1e0::/48``) makes client construction raise ``httpx.InvalidURL``, as does a
+proxy httpx can't use (``ALL_PROXY=socks://...``, or ``socks5://`` without ``socksio``). These
+helpers route requests as ``httpx.AsyncClient`` does and skip such settings with a warning.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import ipaddress
 import logging
 import re
@@ -16,6 +18,8 @@ from typing import Any
 from urllib.request import getproxies
 
 import httpx
+
+from mpp import _https
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +50,33 @@ def _no_proxy_pattern(entry: str) -> str:
     return f"all://*{entry}"
 
 
+def _has_socksio() -> bool:
+    return importlib.util.find_spec("socksio") is not None
+
+
+def _proxy_problem(url: str) -> str | None:
+    """Why httpx can't build a transport for proxy ``url``, or ``None`` when it can."""
+    try:
+        scheme = httpx.Proxy(url).url.scheme
+    except (httpx.InvalidURL, ValueError, TypeError):
+        return "httpx supports only http, https, socks5 and socks5h proxy URLs"
+    if scheme in ("socks5", "socks5h") and not _has_socksio():
+        return "SOCKS proxies need the socksio package (pip install 'httpx[socks]')"
+    return None
+
+
+def _is_loopback(host: str) -> bool:
+    """Whether ``host`` is loopback: ``localhost``, ``*.localhost``, ``127.0.0.0/8`` or ``::1``."""
+    host = host.lower().rstrip(".")
+    return host.endswith(".localhost") or _https.is_loopback(host)
+
+
+def _warn_once(key: str, message: str, *args: object) -> None:
+    if key not in _warned_entries:
+        _warned_entries.add(key)
+        logger.warning(message, *args)
+
+
 def _parses(pattern: str) -> bool:
     try:
         httpx.URL(pattern)
@@ -55,20 +86,36 @@ def _parses(pattern: str) -> bool:
 
 
 def environment_proxies() -> tuple[dict[str, str | None], tuple[str, ...]]:
-    """Return the proxy routes httpx builds from the environment, and the entries skipped.
+    """Return the proxy routes httpx builds from the environment, and the settings skipped.
 
     Routes map an httpx mount pattern to a proxy URL, or to ``None`` for a ``NO_PROXY``
     entry that goes direct, as httpx's ``trust_env`` does. A ``NO_PROXY`` entry httpx
     can't parse is left out, with a warning logged once per entry, and returned as skipped.
+    So is a proxy httpx can't use, returned by its variable name (such as ``ALL_PROXY``):
+    requests it would carry go direct.
     """
     info = getproxies()
     routes: dict[str, str | None] = {}
+    skipped: list[str] = []
     for scheme in ("http", "https", "all"):
         proxy = info.get(scheme)
-        if proxy:
-            routes[f"{scheme}://"] = proxy if "://" in proxy else f"http://{proxy}"
+        if not proxy:
+            continue
+        url = proxy if "://" in proxy else f"http://{proxy}"
+        problem = _proxy_problem(url)
+        if problem is None:
+            routes[f"{scheme}://"] = url
+            continue
+        variable = f"{scheme.upper()}_PROXY"
+        skipped.append(variable)
+        # The URL may carry credentials, so the warning names only the variable.
+        _warn_once(
+            f"{variable}={url}",
+            "Ignoring %s: %s, so requests it would carry go direct.",
+            variable,
+            problem,
+        )
     proxied = bool(routes)
-    skipped: list[str] = []
     for entry in (part.strip() for part in info.get("no", "").split(",")):
         if entry == "*":
             # As in curl and httpx, NO_PROXY=* turns every proxy off.
@@ -81,9 +128,9 @@ def environment_proxies() -> tuple[dict[str, str | None], tuple[str, ...]]:
             continue
         skipped.append(entry)
         # Without a proxy the entry changes nothing, so only a proxied setup hears of it.
-        if proxied and entry not in _warned_entries:
-            _warned_entries.add(entry)
-            logger.warning(
+        if proxied:
+            _warn_once(
+                entry,
                 "Ignoring NO_PROXY entry %r: httpx can't parse it, so requests to it use "
                 "the configured proxy. List host names or addresses instead of IPv6 ranges.",
                 entry,
@@ -92,7 +139,7 @@ def environment_proxies() -> tuple[dict[str, str | None], tuple[str, ...]]:
 
 
 def async_client(**kwargs: Any) -> httpx.AsyncClient:
-    """Create ``httpx.AsyncClient(**kwargs)``, skipping ``NO_PROXY`` entries httpx can't parse.
+    """Create ``httpx.AsyncClient(**kwargs)``, skipping proxy settings httpx can't use.
 
     Without a ``transport``, ``proxy`` or ``mounts`` option, and unless ``trust_env`` is
     false, the client honors the environment's proxies like a plain ``httpx.AsyncClient``.
@@ -113,7 +160,8 @@ def async_transport() -> httpx.AsyncBaseTransport:
     """Return a transport that sends requests as ``httpx.AsyncClient()`` would.
 
     Requests go through the proxy the environment names for their URL, as with
-    ``trust_env``; without proxy settings this is a plain ``httpx.AsyncHTTPTransport``.
+    ``trust_env``, except that loopback hosts always go direct; without proxy settings this
+    is a plain ``httpx.AsyncHTTPTransport``.
     """
     routes, _ = environment_proxies()
     if all(proxy is None for proxy in routes.values()):
@@ -158,19 +206,26 @@ class EnvironmentProxyTransport(httpx.AsyncBaseTransport):
     """Send each request directly or through a proxy by its URL, as httpx client mounts do.
 
     ``routes`` maps httpx mount patterns to a proxy URL or ``None`` (direct), as
-    :func:`environment_proxies` returns them.
+    :func:`environment_proxies` returns them. Requests to loopback hosts (``localhost``,
+    ``*.localhost``, ``127.0.0.0/8``, ``::1``) always go direct, whatever ``NO_PROXY``
+    says: HTTPS-only mode lets credentials go to them over plain HTTP because the traffic
+    stays on the host.
     """
 
     def __init__(self, routes: dict[str, str | None]) -> None:
-        self._direct = httpx.AsyncHTTPTransport()
-        mounts = [
+        self._direct: httpx.AsyncBaseTransport = httpx.AsyncHTTPTransport()
+        mounts: list[tuple[_Pattern, httpx.AsyncBaseTransport | None]] = [
             (_Pattern(pattern), None if proxy is None else httpx.AsyncHTTPTransport(proxy=proxy))
             for pattern, proxy in routes.items()
         ]
-        self._mounts = sorted(mounts, key=lambda mount: mount[0].priority)
+        self._mounts: list[tuple[_Pattern, httpx.AsyncBaseTransport | None]] = sorted(
+            mounts, key=lambda mount: mount[0].priority
+        )
 
     def transport_for(self, url: httpx.URL) -> httpx.AsyncBaseTransport:
         """The transport that sends a request to ``url``."""
+        if _is_loopback(url.host):
+            return self._direct
         for pattern, transport in self._mounts:
             if pattern.matches(url):
                 return self._direct if transport is None else transport

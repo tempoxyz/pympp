@@ -13,6 +13,7 @@ Implements automatic 402 Payment Required handling by:
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import inspect
 import json
@@ -44,7 +45,7 @@ from mpp._parsing import (
     split_payment_challenges,
 )
 from mpp._pending_settlement import resume as resume_pending_settlement
-from mpp._proxy import async_transport
+from mpp._proxy import EnvironmentProxyTransport, async_transport
 from mpp._spend_fee import limit_fee
 from mpp._typing import is_dict
 from mpp.client import spend
@@ -463,7 +464,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
     as the server's window. Every other request uses the client's timeout.
 
     Without ``inner``, requests use the proxies the environment names (``HTTP_PROXY``,
-    ``HTTPS_PROXY``, ``ALL_PROXY``, ``NO_PROXY``), as ``httpx.AsyncClient`` does.
+    ``HTTPS_PROXY``, ``ALL_PROXY``, ``NO_PROXY``), as ``httpx.AsyncClient`` does, unless
+    ``trust_env`` is false. Requests to loopback hosts always go direct.
 
     Example:
         transport = PaymentTransport(
@@ -491,10 +493,14 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         require_https: bool | None = None,
         max_payment: Sequence[AssetLimit] | None = None,
         authorize: Authorize | None = None,
+        trust_env: bool = True,
     ) -> None:
         """Initialize the transport.
 
         Args:
+            inner: The transport that sends requests. By default a new one that honors the
+                environment's proxy settings, or a plain ``httpx.AsyncHTTPTransport`` when
+                ``trust_env`` is false.
             allowed_origins: Exact HTTP(S) origins authorized for automatic payments.
                 Includes scheme and port. An empty sequence denies all payments;
                 ``None`` preserves unrestricted origin selection. Configure method
@@ -534,6 +540,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 Challenge with the larger total, which replaces the first: the payment spends
                 only that one.
                 Neither option reads a challenge's description.
+            trust_env: Whether the default ``inner`` transport reads proxy settings from the
+                environment, like httpx's ``trust_env``. Ignored when ``inner`` is given.
         """
         if (methods is None) == (runtime is None):
             raise TypeError("Provide exactly one of methods or runtime")
@@ -547,7 +555,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         for origin, realm in (trusted_tempo_realms or {}).items():
             _payment_origins([origin], parameter="trusted_tempo_realms")
             self._trusted_tempo_realms[_origin(httpx.URL(origin))] = realm
-        self._inner = inner if inner is not None else async_transport()
+        if inner is None:
+            inner = async_transport() if trust_env else httpx.AsyncHTTPTransport()
+        self._inner = inner
         self._events = self._runtime.events
         self._max_payment_retries = max_payment_retries
         self._paid_retry_timeout = paid_retry_timeout
@@ -562,6 +572,15 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         self._require_https = _https.required() if require_https is None else require_https
         self._max_payment = tuple(max_payment) if max_payment is not None else None
         self._authorize = authorize
+
+    def _direct(self) -> PaymentTransport:
+        """This transport, or a copy sharing its settings and runtime that sends requests
+        directly when this one routes them by the environment's proxy settings."""
+        if not isinstance(self._inner, EnvironmentProxyTransport):
+            return self
+        direct = copy.copy(self)
+        direct._inner = httpx.AsyncHTTPTransport()
+        return direct
 
     async def _send(
         self,
@@ -1517,7 +1536,8 @@ class Mpp:
 
     The paid retry may wait up to the server's confirmation window, so unless
     ``paid_retry_timeout`` is set its read timeout is at least 35s; see
-    ``PaymentTransport``.
+    ``PaymentTransport``. Requests use the environment's proxy settings unless
+    ``trust_env`` is false.
 
     Example:
         async with Mpp(methods=[tempo.charge(account=account)]) as mpp:
@@ -1538,6 +1558,7 @@ class Mpp:
         require_https: bool | None = None,
         max_payment: Sequence[AssetLimit] | None = None,
         authorize: Authorize | None = None,
+        trust_env: bool = True,
     ) -> None:
         self.payment_transport = PaymentTransport(
             methods,
@@ -1551,6 +1572,7 @@ class Mpp:
             require_https=require_https,
             max_payment=max_payment,
             authorize=authorize,
+            trust_env=trust_env,
         )
         self._client: httpx.AsyncClient | None = None
 
@@ -1562,9 +1584,13 @@ class Mpp:
     def client(self, **kwargs: Any) -> httpx.AsyncClient:
         """Create an ``httpx.AsyncClient`` that pays through this engine.
 
-        The caller owns the returned client and closes it.
+        The caller owns the returned client and closes it. With ``trust_env=False`` its
+        requests go direct, ignoring the environment's proxy settings.
         """
-        return httpx.AsyncClient(transport=self.payment_transport, **kwargs)
+        transport = self.payment_transport
+        if not kwargs.get("trust_env", True):
+            transport = transport._direct()  # pyright: ignore[reportPrivateUsage]
+        return httpx.AsyncClient(transport=transport, **kwargs)
 
     async def fetch(
         self, url: str | httpx.URL, *, method: str = "GET", **kwargs: Any

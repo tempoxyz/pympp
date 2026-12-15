@@ -230,6 +230,7 @@ class SessionManager:
         trusted_tempo_realms: Mapping[str, str] | None = None,
         voucher_signer: ConfigurableAccount | None = None,
         require_https: bool | None = None,
+        trust_env: bool = True,
     ) -> None:
         from mpp.client.transport import PaymentTransport
 
@@ -259,7 +260,9 @@ class SessionManager:
         self._method._defer_opens = False  # pyright: ignore[reportPrivateUsage]
         self._decimals = decimals
         self._max_voucher_cumulative = self._method.max_deposit
-        self._inner = transport if transport is not None else async_transport()
+        if transport is None:
+            transport = async_transport() if trust_env else httpx.AsyncHTTPTransport()
+        self._inner = transport
         self._payment_transport = PaymentTransport(
             methods=[self._method.client_method()],
             inner=self._inner,
@@ -832,6 +835,7 @@ def session_manager(
     trusted_tempo_realms: Mapping[str, str] | None = None,
     voucher_signer: ConfigurableAccount | None = None,
     require_https: bool | None = None,
+    trust_env: bool = True,
 ) -> SessionManager:
     """Create a :class:`SessionManager` (mppx ``tempo.session.manager``).
 
@@ -847,6 +851,9 @@ def session_manager(
     - ``require_https``: HTTPS-only mode, like mppx's ``requireHttps``: send no bootstrap proof
       or payment Credential to an ``http:`` URL on a host other than loopback. Defaults to
       the ``MPP_REQUIRE_HTTPS`` environment variable.
+    - ``trust_env``: whether the default transport, used without ``transport``, sends requests
+      through the proxies the environment names (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``,
+      ``NO_PROXY``), like httpx's ``trust_env``. Requests to loopback hosts always go direct.
 
     Example:
         from mpp.methods.tempo import TempoAccount
@@ -874,4 +881,5 @@ def session_manager(
         trusted_tempo_realms=trusted_tempo_realms,
         voucher_signer=voucher_signer,
         require_https=require_https,
+        trust_env=trust_env,
     )

@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 
 import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
-from mpp import _proxy
+from mpp import _https, _proxy
 from mpp._proxy import (
     EnvironmentProxyTransport,
     async_client,
     async_transport,
     environment_proxies,
 )
-from mpp.client.transport import PaymentTransport
+from mpp.client.transport import Mpp, PaymentTransport
 from mpp.methods.tempo._rpc import _rpc_call  # pyright: ignore[reportPrivateUsage]
 
 PROXY = "http://proxy.test:3128"
@@ -204,3 +205,186 @@ class TestAsyncTransport:
         httpx_mock.add_response(url="https://mpp.dev/api/ping", text="pong")
         async with httpx.AsyncClient(transport=PaymentTransport(methods=[])) as client:
             assert (await client.get("https://mpp.dev/api/ping")).text == "pong"
+
+
+LOOPBACK_URLS = [
+    "http://localhost:8000/paid",
+    "http://LOCALHOST/paid",
+    "http://app.localhost:3000/paid",
+    "http://127.0.0.1:4003/v1/fortune",
+    "http://127.10.20.30/paid",
+    "http://[::1]:4003/v1/fortune",
+]
+
+
+class _Recorder(httpx.AsyncBaseTransport):
+    """Answers every request with 200 and remembers the URLs it was sent."""
+
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.urls.append(str(request.url))
+        return httpx.Response(200)
+
+
+def _record_routes(transport: EnvironmentProxyTransport) -> tuple[_Recorder, _Recorder]:
+    """Swap the transport's direct and proxied transports for recorders."""
+    direct, proxied = _Recorder(), _Recorder()
+    transport._direct = direct  # pyright: ignore[reportPrivateUsage]
+    transport._mounts = [  # pyright: ignore[reportPrivateUsage]
+        (pattern, None if inner is None else proxied)
+        for pattern, inner in transport._mounts  # pyright: ignore[reportPrivateUsage]
+    ]
+    return direct, proxied
+
+
+class TestLoopback:
+    @pytest.mark.parametrize("url", LOOPBACK_URLS)
+    async def test_loopback_goes_direct_without_no_proxy(self, proxy_env, url: str) -> None:
+        proxy_env(HTTP_PROXY=PROXY, HTTPS_PROXY=PROXY, ALL_PROXY=PROXY)
+        transport = async_transport()
+        assert isinstance(transport, EnvironmentProxyTransport)
+        async with transport:
+            direct = transport.transport_for(httpx.URL(url))
+            assert direct is transport.transport_for(httpx.URL("http://localhost/"))
+            assert transport.transport_for(httpx.URL("https://mpp.dev/")) is not direct
+
+    async def test_loopback_lookalikes_use_the_proxy(self, proxy_env) -> None:
+        proxy_env(HTTP_PROXY=PROXY)
+        transport = async_transport()
+        assert isinstance(transport, EnvironmentProxyTransport)
+        async with transport:
+            direct = transport.transport_for(httpx.URL("http://localhost/"))
+            for url in ("http://localhost.example.com/", "http://127.0.0.1.nip.io/"):
+                assert transport.transport_for(httpx.URL(url)) is not direct, url
+
+    async def test_require_https_payments_to_loopback_stay_on_the_host(self, proxy_env) -> None:
+        # HTTPS-only mode lets Credentials go to loopback over plain HTTP, so those
+        # requests must never leave the host through the proxy.
+        proxy_env(HTTP_PROXY=PROXY, HTTPS_PROXY=PROXY)
+        payments = PaymentTransport(methods=[], require_https=True)
+        inner = payments._inner  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(inner, EnvironmentProxyTransport)
+        direct, proxied = _record_routes(inner)
+        async with httpx.AsyncClient(transport=payments) as client:
+            for url in LOOPBACK_URLS:
+                assert (await client.get(url)).status_code == 200
+            await client.get("https://mpp.dev/api/ping")
+        assert len(direct.urls) == len(LOOPBACK_URLS)
+        exempt = [url for url in direct.urls if _https.is_secure_url(url)]
+        assert len(exempt) >= 4  # localhost, 127.0.0.0/8 and ::1
+        assert proxied.urls == ["https://mpp.dev/api/ping"]
+
+
+class TestTrustEnv:
+    def test_payment_transport_opt_out_is_direct(self, proxy_env) -> None:
+        proxy_env(HTTPS_PROXY=PROXY)
+        transport = PaymentTransport(methods=[], trust_env=False)
+        assert type(transport._inner) is httpx.AsyncHTTPTransport  # pyright: ignore[reportPrivateUsage]
+
+    def test_mpp_opt_out_is_direct(self, proxy_env) -> None:
+        proxy_env(HTTPS_PROXY=PROXY)
+        mpp = Mpp(methods=[], trust_env=False)
+        inner = mpp.payment_transport._inner  # pyright: ignore[reportPrivateUsage]
+        assert type(inner) is httpx.AsyncHTTPTransport
+
+    async def test_mpp_client_trust_env_false_is_direct(self, proxy_env) -> None:
+        proxy_env(HTTPS_PROXY=PROXY)
+        mpp = Mpp(methods=[])
+        shared = mpp.payment_transport
+        assert isinstance(shared._inner, EnvironmentProxyTransport)  # pyright: ignore[reportPrivateUsage]
+        async with mpp.client(trust_env=False) as client:
+            payments = client._transport  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(payments, PaymentTransport)
+            assert payments is not shared
+            assert payments._runtime is shared._runtime  # pyright: ignore[reportPrivateUsage]
+            assert type(payments._inner) is httpx.AsyncHTTPTransport  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(shared._inner, EnvironmentProxyTransport)  # pyright: ignore[reportPrivateUsage]
+        async with mpp.client() as client:
+            assert client._transport is shared  # pyright: ignore[reportPrivateUsage]
+
+    async def test_mpp_client_trust_env_false_without_proxies_shares_the_transport(
+        self, proxy_env
+    ) -> None:
+        mpp = Mpp(methods=[])
+        async with mpp.client(trust_env=False) as client:
+            assert client._transport is mpp.payment_transport  # pyright: ignore[reportPrivateUsage]
+
+    async def test_session_manager_opt_out_is_direct(self, proxy_env) -> None:
+        from mpp.methods.tempo.session.client import SessionManager
+        from tests.test_session_client import ACCOUNT
+
+        proxy_env(HTTPS_PROXY=PROXY)
+        async with SessionManager(account=ACCOUNT) as proxied:
+            assert isinstance(proxied._inner, EnvironmentProxyTransport)  # pyright: ignore[reportPrivateUsage]
+        async with SessionManager(account=ACCOUNT, trust_env=False) as direct:
+            assert type(direct._inner) is httpx.AsyncHTTPTransport  # pyright: ignore[reportPrivateUsage]
+
+    def test_siwx_transport_opt_out_is_direct(self, proxy_env) -> None:
+        from mpp.x402.siwx import SiwxTransport
+
+        proxy_env(HTTPS_PROXY=PROXY)
+        proxied = SiwxTransport(account=object())
+        assert isinstance(proxied._inner, EnvironmentProxyTransport)  # pyright: ignore[reportPrivateUsage]
+        direct = SiwxTransport(account=object(), trust_env=False)
+        assert type(direct._inner) is httpx.AsyncHTTPTransport  # pyright: ignore[reportPrivateUsage]
+
+
+class TestUnusableProxies:
+    @pytest.mark.parametrize(
+        "proxy",
+        ["socks://user:secret@proxy.test:1080/", "ftp://proxy.test", "http://proxy.test:port"],
+    )
+    def test_skips_proxies_httpx_cannot_use_and_warns_once(
+        self, proxy_env, caplog: pytest.LogCaptureFixture, proxy: str
+    ) -> None:
+        proxy_env(ALL_PROXY=proxy, HTTPS_PROXY=PROXY, NO_PROXY=NO_PROXY)
+        with pytest.raises((ValueError, httpx.InvalidURL)):
+            httpx.AsyncClient()
+        with caplog.at_level(logging.WARNING, logger="mpp._proxy"):
+            routes, skipped = environment_proxies()
+            environment_proxies()
+        assert "all://" not in routes
+        assert routes["https://"] == PROXY
+        assert skipped[0] == "ALL_PROXY"
+        warnings = [r.getMessage() for r in caplog.records if r.name == "mpp._proxy"]
+        assert len([w for w in warnings if "ALL_PROXY" in w]) == 1
+        assert not any("secret" in w for w in warnings)
+
+    def test_skips_socks5_without_socksio(
+        self, proxy_env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(_proxy, "_has_socksio", lambda: False)
+        proxy_env(ALL_PROXY="socks5://proxy.test:1080")
+        with caplog.at_level(logging.WARNING, logger="mpp._proxy"):
+            assert environment_proxies() == ({}, ("ALL_PROXY",))
+        assert "httpx[socks]" in caplog.text
+        assert type(async_transport()) is httpx.AsyncHTTPTransport
+
+    def test_detects_socksio(self) -> None:
+        assert _proxy._has_socksio() == (importlib.util.find_spec("socksio") is not None)  # pyright: ignore[reportPrivateUsage]
+
+    def test_keeps_socks5_with_socksio(self, proxy_env, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_proxy, "_has_socksio", lambda: True)
+        proxy_env(ALL_PROXY="socks5h://proxy.test:1080")
+        assert environment_proxies() == ({"all://": "socks5h://proxy.test:1080"}, ())
+
+    async def test_transports_and_clients_build_with_an_unusable_proxy(self, proxy_env) -> None:
+        from mpp.methods.tempo.session.client import SessionManager
+        from mpp.x402.siwx import SiwxTransport
+        from tests.test_session_client import ACCOUNT
+
+        proxy_env(ALL_PROXY="socks://proxy.test:1080", HTTPS_PROXY=PROXY)
+        payments = PaymentTransport(methods=[])
+        inner = payments._inner  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(inner, EnvironmentProxyTransport)
+        direct = inner.transport_for(httpx.URL("http://mpp.dev/"))
+        assert inner.transport_for(httpx.URL("https://mpp.dev/")) is not direct
+        await payments.aclose()
+        await SiwxTransport(account=object()).aclose()
+        async with SessionManager(account=ACCOUNT):
+            pass
+        async with async_client() as client:
+            assert _is_direct_in_httpx(client, "http://mpp.dev/")
+            assert not _is_direct_in_httpx(client, "https://mpp.dev/")

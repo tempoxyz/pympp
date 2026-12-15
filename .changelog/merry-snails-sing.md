@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added proxy environment variable support (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) across all internal httpx clients, with graceful skipping of unparseable `NO_PROXY` entries. Added `rejection_reason` callback to `ClientMethod` and a `reasons` attribute to `NoMethodFoundError` to explain why each offered challenge was declined, and added `format_units` as a new public utility function.
+Fixed the client's default transport and internal HTTP clients ignoring `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` and failing on `NO_PROXY` entries or proxy URLs httpx can't use; loopback hosts always go direct, and `trust_env=False` turns proxies off. Added the reason each offered challenge was rejected to `NoMethodFoundError`, and changed `InsufficientBalanceError` to show amounts in token units.

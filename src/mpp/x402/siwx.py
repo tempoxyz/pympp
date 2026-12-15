@@ -770,11 +770,21 @@ class SiwxTransport(httpx.AsyncBaseTransport):
             ``sign_message``) that signs SIWX challenges.
         inner: The transport that sends requests (by default a new one that honors the
             environment's proxy settings, as ``httpx.AsyncClient`` does).
+        trust_env: Whether the default ``inner`` transport reads proxy settings from the
+            environment, like httpx's ``trust_env``. Ignored when ``inner`` is given.
     """
 
-    def __init__(self, *, account: Any, inner: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        account: Any,
+        inner: httpx.AsyncBaseTransport | None = None,
+        trust_env: bool = True,
+    ) -> None:
         self._account = account
-        self._inner = inner if inner is not None else async_transport()
+        if inner is None:
+            inner = async_transport() if trust_env else httpx.AsyncHTTPTransport()
+        self._inner = inner
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         # As PaymentTransport: an async streaming body passes through unbuffered and
