@@ -584,7 +584,7 @@ class TestTempoMethod:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("currency", [MACH])
-    async def test_mach_charge_without_a_funded_fee_token_keeps_the_first_fee_token(
+    async def test_mach_charge_without_a_funded_fee_token_falls_back_to_path_usd(
         self, currency: str
     ) -> None:
         account = TempoAccount.from_key(TEST_PRIVATE_KEY)
@@ -624,9 +624,9 @@ class TestTempoMethod:
         ):
             credential = await method.create_credential(challenge)
 
-        # pathUSD read as zero, so the fallback is the first fee token, not pathUSD.
+        # As mppx's resolveFeeToken: pathUSD rather than a leading OUSD.
         decoded = rlp.decode(bytes.fromhex(credential.payload["signature"][2:])[1:])
-        assert decoded[10] == bytes.fromhex(OUSD[2:])
+        assert decoded[10] == bytes.fromhex(PATH_USD[2:])
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("chain_id", [CHAIN_ID, TESTNET_CHAIN_ID])

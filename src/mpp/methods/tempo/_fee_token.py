@@ -83,8 +83,8 @@ async def resolve_fee_token(
     preflight, so when another balance could not be read the fallback
     (:func:`fallback_fee_token`) beats it, unless the fallback's own balance
     was read as zero. With nothing funded, the fallback, unless its balance was
-    read as zero: then the first token whose balance could not be read, else
-    the first token.
+    read as zero while another balance could not be read: then the first
+    token whose balance could not be read.
     """
     tokens = _unique(tokens)
     funded: str | None = None
@@ -113,8 +113,8 @@ async def resolve_fee_token(
         return fallback
     if funded is not None:
         return funded
-    if fallback and fallback.lower() in empty:
-        return unread or tokens[0]
+    if unread and fallback and fallback.lower() in empty:
+        return unread
     return fallback
 
 
