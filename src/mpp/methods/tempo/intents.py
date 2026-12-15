@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from eth_abi.abi import decode
 from eth_abi.exceptions import DecodingError
-from pydantic import ValidationError
+from pydantic import AliasPath, Field, ValidationError
 
 from mpp import Credential, Receipt
 from mpp._defaults import DEFAULT_CONFIRMATION_TIMEOUT, DEFAULT_PAID_RETRY_TIMEOUT, DEFAULT_TIMEOUT
@@ -834,6 +834,23 @@ def _calls_funding_currency(
     return request.currency
 
 
+class _VerificationRequest(ChargeRequest):
+    """Keep the primary memo for verification without changing the public request schema."""
+
+    primary_memo: object = Field(
+        default=None, validation_alias=AliasPath("methodDetails", "memo"), exclude=True
+    )
+
+
+def _primary_memo(request: ChargeRequest) -> str | None:
+    if not isinstance(request, _VerificationRequest) or request.primary_memo is None:
+        return None
+    # Proofs have no transfer. Only parse the memo when matching a payment.
+    if not isinstance(request.primary_memo, str):
+        raise VerificationError("Invalid primary memo")
+    return "0x" + _strip_0x(request.primary_memo).lower()
+
+
 def _match_machine_token_route(
     calls: list[tuple[str, int, str]], request: ChargeRequest
 ) -> _machine_token.Route | None:
@@ -851,6 +868,7 @@ def _match_machine_token_route(
         currency=request.currency,
         amount=amount,
         recipient=request.recipient,
+        memo=_primary_memo(request),
     )
 
 
@@ -920,7 +938,7 @@ def _validate_normalized_calls(
     expected = get_transfers(
         int(request.amount),
         request.recipient,
-        None,
+        _primary_memo(request),
         request.methodDetails.splits,
     )
 
@@ -1198,7 +1216,7 @@ class ChargeIntent:
         request: dict[str, Any],
     ) -> tuple[ChargeRequest, CredentialPayload]:
         """Parse the charge request and credential payload."""
-        req = ChargeRequest.model_validate(request)
+        req = _VerificationRequest.model_validate(request)
 
         # Expiry is conveyed via the challenge-level expires auth-param,
         # not inside the request body.  Fail closed: reject if missing.
@@ -1270,6 +1288,12 @@ class ChargeIntent:
         if isinstance(payload, HashCredentialPayload) and _has_server_memo(request, credential):
             raise VerificationError(
                 "Hash credentials are not supported for a challenge with a memo."
+            )
+        # A Zone withdrawal carries the challenge-bound attribution memo, so it can't
+        # carry the server memo either.
+        if isinstance(payload, ZoneCredentialPayload) and _has_server_memo(request, credential):
+            raise VerificationError(
+                "Zone credentials are not supported for a challenge with a memo."
             )
         # A Zone withdrawal's sender is encrypted, so nothing binds a claimed payer
         # identity to it: refuse one rather than pass it on unverified.
@@ -2363,7 +2387,7 @@ class ChargeIntent:
         expected = get_transfers(
             int(request.amount),
             request.recipient,
-            None,
+            _primary_memo(request),
             request.methodDetails.splits,
         )
 

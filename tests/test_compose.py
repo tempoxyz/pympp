@@ -146,6 +146,10 @@ def test_compose_validates_public_entries_at_configuration_time() -> None:
         server.compose((configured, {"amount": "1", "ammount": "1"}))
     with pytest.raises(ValueError, match=r"meta must be a dict\[str, str\]"):
         server.compose((configured, {"amount": "1", "meta": {"plan": 1}}))
+    for description in ("plan\x7f", "plan\x00", "plan\r\nX-Injected: 1"):
+        with pytest.raises(ValueError, match="description must not contain control characters"):
+            server.compose((configured, {"amount": "1", "description": description}))
+    server.compose((configured, {"amount": "1", "description": "plan\tpremium caf\u00e9 \u2014"}))
     with pytest.raises(ValueError, match="not registered"):
         server.compose(("first/refund", {"amount": "1"}))
     with pytest.raises(ValueError, match="not registered"):

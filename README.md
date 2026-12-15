@@ -12,25 +12,58 @@ Full documentation, API reference, and guides are available at **[mpp.dev/sdk/py
 ## Install
 
 ```bash
-pip install pympp
+pip install "pympp[tempo,fastapi]"
 ```
+
+For a Tempo client alone, install `pympp[tempo]`. The base `pympp` package includes
+the protocol and server core. Use `pympp[stripe-card]` for Stripe without Tempo
+or `pympp[stripe]` for both. The `server` extra remains a compatibility alias.
+The `dev` extra is deprecated; contributors use `uv sync --all-extras --dev`.
 
 ## Quick Start
 
 ### Server
 
+Set `MPP_SECRET_KEY` to a persistent random secret shared by your server instances.
+Generate it once with `python -c "import secrets; print(secrets.token_hex(32))"`.
+Keep it out of source control.
+
 ```python
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
 from mpp import Credential, Receipt
 from mpp.server import Mpp, pay
 from mpp.methods.tempo import server as tempo
 
+app = FastAPI()
 server = Mpp(methods=tempo.charge(recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00"))
 
 
 @app.get("/paid")
 @pay(server.charge(amount="0.50"))
-async def handler(request, credential: Credential, receipt: Receipt):
+async def handler(request: Request, credential: Credential, receipt: Receipt):
     return JSONResponse({"data": "...", "payer": receipt.payer})
+```
+
+For FastAPI, apply the FastAPI decorator below the route decorator. It runs after
+FastAPI validates inputs. Return ordinary data or a response object. Declare only
+the payment parameters you use (`credential`, `receipt`, or `identity`).
+
+```python
+from mpp.server.fastapi import pay as paid
+
+
+@app.get("/report/{item}")
+@paid(server.charge(amount="0.50"))
+async def report(item: int, receipt: Receipt):
+    return {"item": item, "payer": receipt.payer}
+
+
+@app.get("/status")
+@paid(server.charge(amount="0.01"))
+async def status():
+    return {"status": "ok"}
 ```
 
 Without a framework decorator, call the route handler with the framework-neutral
@@ -38,15 +71,17 @@ Without a framework decorator, call the route handler with the framework-neutral
 `PaymentVerified`:
 
 ```python
+from decimal import Decimal
+
 from mpp.server import Request, Response
+
+charge = server.charge(amount=Decimal("0.50"))
 
 
 async def handle(request: Request) -> Response:
-    result = await server.charge(amount="0.50")(request)
-    if result.status != 200:
-        return result.challenge
+    result = await charge(request)
     if result.response is not None:
-        return result.response  # the method handled it, such as a session top-up or close
+        return result.response  # a Challenge, rejection or method-handled response
     return result.with_receipt(Response.json({"data": "..."}))
 ```
 
@@ -91,7 +126,7 @@ server = Mpp(
 
 @app.get("/paid")
 @pay(server.charge(amount="0.01"))
-async def handler(request, credential, receipt):
+async def handler(request: Request, credential, receipt):
     return JSONResponse({"data": "..."})
 ```
 
@@ -124,18 +159,19 @@ response object rather than plain data.
 ### Client
 
 ```python
-from mpp.client import Mpp
-from mpp.methods.tempo import TempoAccount
-from mpp.methods.tempo import client as tempo
+from mpp import Client, tempo
 
-account = TempoAccount.from_key("0x...")
+account = tempo.TempoAccount.from_env()  # reads TEMPO_PRIVATE_KEY explicitly
 
-async with Mpp(methods=[tempo.charge(account=account)]) as mpp:
-    response = await mpp.fetch("https://mpp.dev/api/ping/paid")
+async with Client(tempo.charge(account=account)) as client:
+    response = await client.get("https://mpp.dev/api/ping/paid")
 ```
 
-To use your own `httpx.AsyncClient`, pass it `transport=mpp.payment_transport`, or
-call `mpp.client()`.
+`Client` is an async HTTPX client. Pass one method or a list. Use `allowed_origins`
+to restrict where the client pays and `max_payment` to limit spending.
+
+For a custom runtime or payment events, use `from mpp.client import Mpp`.
+Pass `transport=mpp.payment_transport` to your own HTTPX client or call `mpp.client()`.
 
 A `402` with no challenge a configured method can pay raises `NoMethodFoundError`
 (a `PaymentError`), as mppx does; a `402` answering a paid retry is returned. To
@@ -144,6 +180,8 @@ choose among payable challenges, pass `order_challenges`: it gets the
 preference order, and the first is paid.
 
 ```python
+from mpp.client import Mpp
+
 mpp = Mpp(
     methods=[tempo.charge(account=account)],
     order_challenges=lambda candidates: [

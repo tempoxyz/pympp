@@ -256,6 +256,14 @@ class TestProofVerification:
             "data": encode_get_config_commitment(ROOT.address),
         }
 
+    async def test_proof_ignores_unused_primary_memo(self) -> None:
+        intent = _intent()
+        _keychain_rpc(intent, expiry=0)
+        credential = _proof_credential(VIEM_SIGNATURE)
+        request = _request(memo=123)
+        assert (await intent.validate(credential, request)).details["mode"] == "proof"
+        assert (await intent.broadcast(credential, request)).reference == CHALLENGE_ID
+
     async def test_root_key_proof_without_configurable_accounts(self) -> None:
         # A chain without the configurable account precompile answers no data.
         intent = _intent()

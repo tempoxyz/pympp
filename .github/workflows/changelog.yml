@@ -10,7 +10,12 @@ jobs:
   changelog:
     # Dependabot runs get no ANTHROPIC_API_KEY, so the AI changelog step can
     # only fail there and block the Dependabot merge; skip them, as mpp-rs does.
-    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    # Release PRs consume changelog entries. Adding one to them leaves a pending
+    # entry on main, so merging the release opens another release PR instead of
+    # publishing.
+    if: >-
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      !startsWith(github.head_ref, 'changelog-release/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -41,6 +46,14 @@ jobs:
           CODE_CHANGES=$(echo "$CHANGED" | grep -vE '^(\.changelog/|\.github/|\.gitignore|README\.md|AGENTS\.md)' || true)
           if [ -z "$CODE_CHANGES" ]; then
             echo "No code changes requiring changelog, skipping"
+            exit 0
+          fi
+          # A replacement PR can carry the fragment already generated for it.
+          # Ignore edits and deletions, including consumed release entries.
+          ADDED=$(git diff --name-only --diff-filter=A "origin/${BASE_REF}...HEAD" -- '.changelog/*.md' ':!.changelog/README.md')
+          # Inherited fragments on stacked branches do not cover this PR.
+          if [ -n "$ADDED" ] && [ "$(git rev-list --count "origin/${BASE_REF}..HEAD")" = 1 ]; then
+            echo "Changelog fragment already added, skipping generation"
             exit 0
           fi
           ~/.local/bin/changelogs add --ecosystem python --ai "$CLAUDE" --ref "origin/${BASE_REF}"

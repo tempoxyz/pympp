@@ -134,6 +134,11 @@ class PaymentRequired:
     rejection: Rejection | None = field(default=None, kw_only=True)
 
     @property
+    def response(self) -> Response:
+        """Return the terminal response without running the endpoint."""
+        return self.challenge
+
+    @property
     def status(self) -> int:
         return self.challenge.status
 

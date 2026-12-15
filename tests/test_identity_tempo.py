@@ -938,6 +938,40 @@ async def test_a_key_set_body_without_keys_is_empty(issuer: Issuer) -> None:
     assert await jwt.KeySet(ISSUER, http).get("key-1") is None
 
 
+async def test_the_key_set_is_fetched_without_payment_through_a_paying_client() -> None:
+    from mpp import Challenge, Credential
+    from mpp.client import PaymentTransport
+    from mpp.methods import Method
+    from mpp.runtime import ClientMethod
+
+    paid: list[str] = []
+
+    async def create(params: Any) -> str:
+        paid.append(params.challenge.id)
+        return Credential(challenge=params.challenge.to_echo(), payload={}).to_authorization()
+
+    method = ClientMethod(
+        method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
+        create_credential=create,
+    )
+    offer = Challenge(id="jwks", realm="id.tempo.xyz", method="tempo", intent="charge", request={})
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            402, headers={"WWW-Authenticate": offer.to_www_authenticate("id.tempo.xyz")}
+        )
+
+    transport = PaymentTransport([method])
+    transport._inner = httpx.MockTransport(handle)  # pyright: ignore[reportPrivateUsage]
+    keys = jwt.KeySet(ISSUER, httpx.AsyncClient(transport=transport))
+    with pytest.raises(RuntimeError, match="402"):
+        await keys.get("key-1")
+    assert paid == []
+    assert len(requests) == 1
+
+
 def test_the_tempo_module_loads_its_submodules_lazily() -> None:
     assert tempo.server.create is create
     with pytest.raises(AttributeError, match="no attribute"):

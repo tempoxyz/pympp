@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import ValidationError
 
 from mpp._defaults import DEFAULT_CONFIRMATION_TIMEOUT, DEFAULT_TIMEOUT
+from mpp._units import normalize_amount
 from mpp.methods.tempo import _settled
 from mpp.methods.tempo._fee_payer import resolve_fee_payer
 from mpp.methods.tempo.client import _CHAIN_ID_UNSET, _tempo_method
@@ -209,7 +210,11 @@ def charge(
             intent._store = store
 
     def resolve_request(context: RequestContext) -> dict[str, Any]:
-        input = {key: value for key, value in context.request.items() if value is not None}
+        input = {
+            key: value
+            for key, value in normalize_amount(context.request).items()
+            if value is not None
+        }
         input.setdefault("recipient", config.recipient)
         input.setdefault("chain_id", config.chain_id)
         input.setdefault("decimals", config.decimals)

@@ -14,12 +14,15 @@ import time
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
-import attrs
-
 from mpp._typing import is_dict, is_list
 from mpp.errors import InternalPaymentError, VerificationError
 from mpp.methods.tempo._defaults import PATH_USD
 from mpp.methods.tempo.fee_payer_policy import MIN_REMAINING_VALIDITY_SECONDS, Policy
+
+try:
+    import attrs
+except ModuleNotFoundError as exc:
+    raise ImportError('Install Tempo support with pip install "pympp[tempo]"') from exc
 
 if TYPE_CHECKING:
     from mpp.methods.tempo.account import TempoAccount

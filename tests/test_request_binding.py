@@ -9,6 +9,8 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from mpp import Challenge, Credential, Receipt
+from mpp.errors import VerificationError
+from mpp.events import PAYMENT_FAILED, PAYMENT_SUCCESS, EventDispatcher
 from mpp.server import Mpp, PaymentRequired, PaymentVerified, pay
 from mpp.server.verify import verify_or_challenge
 from tests import MockRequest, challenge, challenge_from_402, http_request, server_method
@@ -235,6 +237,7 @@ async def test_custom_business_scope_cannot_be_overwritten(key):
 
     url = "https://testserver/paid?item=one"
     issued = challenge(await handler("invoice:42")(http_request(url=url)))
+    assert isinstance(issued, Challenge)
     authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
     rejected = await handler("invoice:43")(http_request(authorization, url=url))
     assert isinstance(rejected, PaymentRequired)
@@ -242,3 +245,220 @@ async def test_custom_business_scope_cannot_be_overwritten(key):
     paid_result = await handler("invoice:42")(http_request(authorization, url=url))
     assert isinstance(paid_result, PaymentVerified)
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_stable_binding_settles_against_the_issued_memo():
+    seen = []
+
+    class _Recording(_Paid):
+        async def verify(self, credential, request):
+            seen.append(request["methodDetails"].get("memo"))
+            return Receipt.success("paid")
+
+    def options(memo):
+        details = {"feePayer": True} if memo is None else {"feePayer": True, "memo": memo}
+        return {
+            "intent": _Recording(),
+            "request": {"amount": "100", "methodDetails": details},
+            "realm": "example.com",
+            "secret_key": "secret",
+            "stable_binding": lambda request: {"amount": request["amount"]},
+        }
+
+    issued = await verify_or_challenge(authorization=None, **options("0x" + "aa" * 32))
+    assert isinstance(issued, Challenge)
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    for current in ("0x" + "bb" * 32, None):
+        result = await verify_or_challenge(authorization=authorization, **options(current))
+        assert isinstance(result, tuple)
+    assert seen == ["0x" + "aa" * 32] * 2
+    # A Credential rejected after matching gets a Challenge for the route's current memo.
+    retry = await verify_or_challenge(
+        authorization=authorization, **options("0x" + "bb" * 32), meta={"order": "other"}
+    )
+    assert isinstance(retry, Challenge)
+    assert retry.request["methodDetails"]["memo"] == "0x" + "bb" * 32
+    issued = await verify_or_challenge(authorization=None, **options(None))
+    assert isinstance(issued, Challenge)
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    seen.clear()
+    assert isinstance(
+        await verify_or_challenge(authorization=authorization, **options("0x" + "bb" * 32)), tuple
+    )
+    assert seen == [None]
+
+
+@pytest.mark.asyncio
+async def test_stable_binding_memo_substitution_is_limited_to_checked_tempo_charges():
+    seen = []
+
+    class _Recording(_Paid):
+        async def verify(self, credential, request):
+            seen.append(request["methodDetails"].get("memo"))
+            return Receipt.success("paid")
+
+    def options(memo, binding, method=None):
+        return {
+            "intent": _Recording(),
+            "method": method,
+            "request": {"amount": "100", "methodDetails": {"feePayer": True, "memo": memo}},
+            "realm": "example.com",
+            "secret_key": "secret",
+            "stable_binding": binding,
+        }
+
+    def amount(request):
+        return {"amount": request["amount"]}
+
+    issued_memo, current = "0x" + "aa" * 32, "0x" + "bb" * 32
+    # Another method settles against the route's own request.
+    issued = await verify_or_challenge(authorization=None, **options(issued_memo, amount, "other"))
+    assert isinstance(issued, Challenge)
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    result = await verify_or_challenge(
+        authorization=authorization, **options(current, amount, "other")
+    )
+    assert isinstance(result, tuple)
+    assert seen == [current]
+
+    # A binding whose projection the substituted memo would change is refused.
+    def paired(request):
+        details = request["methodDetails"]
+        return {"amount": request["amount"], "paired": details["memo"] == details.get("tag")}
+
+    def tagged(memo):
+        values = options(memo, paired)
+        values["request"]["methodDetails"]["tag"] = memo
+        return values
+
+    issued = await verify_or_challenge(authorization=None, **tagged(issued_memo))
+    assert isinstance(issued, Challenge)
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    seen.clear()
+    retry = await verify_or_challenge(authorization=authorization, **tagged(current))
+    assert isinstance(retry, Challenge)
+    assert seen == []
+    # One it leaves unchanged settles against the issued memo.
+    issued = await verify_or_challenge(authorization=None, **options(issued_memo, amount))
+    assert isinstance(issued, Challenge)
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    assert isinstance(
+        await verify_or_challenge(authorization=authorization, **options(current, amount)), tuple
+    )
+    assert seen == [issued_memo]
+
+
+@pytest.mark.asyncio
+async def test_stable_binding_events_report_the_issued_memo():
+    events = EventDispatcher()
+    reported = []
+    events.on(
+        PAYMENT_SUCCESS, lambda p: reported.append(("ok", p["request"]["methodDetails"]["memo"]))
+    )
+    events.on(
+        PAYMENT_FAILED, lambda p: reported.append(("fail", p["request"]["methodDetails"]["memo"]))
+    )
+
+    class _Failing(_Paid):
+        async def verify(self, credential, request):
+            raise VerificationError("declined")
+
+    def options(intent, memo):
+        return {
+            "events": events,
+            "intent": intent,
+            "request": {"amount": "100", "methodDetails": {"feePayer": True, "memo": memo}},
+            "realm": "example.com",
+            "secret_key": "secret",
+            "stable_binding": lambda request: {"amount": request["amount"]},
+        }
+
+    issued = await verify_or_challenge(authorization=None, **options(_Paid(), "0x" + "aa" * 32))
+    assert isinstance(issued, Challenge)
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    current = "0x" + "bb" * 32
+    assert isinstance(
+        await verify_or_challenge(authorization=authorization, **options(_Paid(), current)), tuple
+    )
+    with pytest.raises(VerificationError):
+        await verify_or_challenge(authorization=authorization, **options(_Failing(), current))
+    issued_memo = "0x" + "aa" * 32
+    assert reported == [("ok", issued_memo), ("fail", issued_memo)]
+    # A Credential the route refuses before settlement is reported, and
+    # challenged again, with the route's own memo.
+    reported.clear()
+    retry = await verify_or_challenge(
+        authorization=authorization, **options(_Paid(), current), meta={"order": "other"}
+    )
+    assert isinstance(retry, Challenge)
+    assert retry.request["methodDetails"]["memo"] == current
+    assert reported == [("fail", current)]
+
+
+@pytest.mark.asyncio
+async def test_composed_stable_binding_settles_against_the_whole_echoed_request():
+    seen = []
+
+    async def verify(context):
+        seen.append(context.challenge.request["methodDetails"]["memo"])
+        return Receipt.success("paid")
+
+    def paired(request):
+        details = request["methodDetails"]
+        return {"amount": request["amount"], "paired": details["memo"] == details.get("tag")}
+
+    def gate(memo):
+        details = {"feePayer": True, "memo": memo, "tag": memo}
+        method = server_method(
+            request={"methodDetails": details}, stable_binding=paired, verify=verify
+        )
+        payment = _mpp(method)
+        return payment.compose((payment.methods[0], {"amount": "1.00"}))
+
+    issued_memo, current = "0x" + "aa" * 32, "0x" + "bb" * 32
+    issued = challenge(await gate(issued_memo)(http_request()))
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    # The echoed request and the route's current one agree under the binding, so the
+    # composed offer settles against the echoed request instead of a mix of the two.
+    result = await gate(current)(http_request(authorization))
+    assert isinstance(result, PaymentVerified)
+    assert seen == [issued_memo]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_composed_stable_binding_events_report_the_echoed_request(fails):
+    reported = []
+
+    async def verify(context):
+        if fails:
+            raise VerificationError("transfer not found")
+        return Receipt.success("paid")
+
+    def paired(request):
+        details = request["methodDetails"]
+        return {"amount": request["amount"], "paired": details["memo"] == details.get("tag")}
+
+    def gate(memo):
+        details = {"feePayer": True, "memo": memo, "tag": memo}
+        method = server_method(
+            request={"methodDetails": details}, stable_binding=paired, verify=verify
+        )
+        payment = _mpp(method)
+        for name in (PAYMENT_SUCCESS, PAYMENT_FAILED):
+            payment.on(name, lambda payload, name=name: reported.append((name, payload)))
+        return payment.compose((payment.methods[0], {"amount": "1.00"}))
+
+    issued_memo, current = "0x" + "aa" * 32, "0x" + "bb" * 32
+    issued = challenge(await gate(issued_memo)(http_request()))
+    authorization = Credential(challenge=issued.to_echo(), payload={}).to_authorization()
+    await gate(current)(http_request(authorization))
+    # Settlement events name the memo the payment settled against, not the route's
+    # current one.
+    settled = [
+        payload["request"]["methodDetails"]["memo"]
+        for name, payload in reported
+        if name == (PAYMENT_FAILED if fails else PAYMENT_SUCCESS)
+    ]
+    assert settled == [issued_memo]

@@ -114,6 +114,7 @@ def _b64_encode(data: dict[str, Any], *, sort_keys: bool = True) -> str:
 # base64url (RFC 4648 §5). Trailing padding is still accepted, as mppx does. The
 # possessive quantifier keeps rejection linear: no backtracking on a bad suffix.
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]++={0,2}")
+_UNPADDED_BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def _b64_decode(encoded: str, max_size: int = MAX_HEADER_PAYLOAD_SIZE) -> dict[str, Any]:
@@ -162,10 +163,13 @@ def _escape_quoted_text(s: str) -> str:
     Header values must be ByteStrings (code points up to U+00FF), so characters
     above Latin-1 are written as \\uXXXX UTF-16 escapes, as mppx does. Parsers
     follow quoted-pair semantics and read them back as ``uXXXX`` text, so use
-    this only for unbound display fields. Rejects CRLF.
+    this only for unbound display fields. Rejects CRLF and other control
+    characters except HTAB, which parsers refuse.
     """
     if "\r" in s or "\n" in s:
         raise ParseError("Header value contains invalid CRLF characters")
+    if _QUOTED_CONTROL_RE.search(s):
+        raise ParseError("Header value contains invalid control characters")
     escaped: list[str] = []
     for character in s:
         code = ord(character)
@@ -420,6 +424,23 @@ def assert_not_legacy_unicode_escaped(challenge: object) -> None:
 
 _PAYMENT_SCHEME = "payment"
 _TRAILING_SEPARATOR_RE = re.compile(r",\s*\Z")
+_QUOTED_CONTROL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+"""Control characters a quoted-string cannot hold: all but HTAB (RFC 9110 §5.6.4)."""
+_EMPTY_ELEMENT_RE = re.compile(r"[ \t]*,")
+
+
+def _check_payment_scheme_separator(rest: str) -> None:
+    """Check the separator after a Payment challenge scheme, as mppx does.
+
+    ``challenge = auth-scheme [ 1*SP ( token68 / #auth-param ) ]`` (RFC 9110 §11.3),
+    so a tab may not separate the scheme from its auth-params. A tab after the
+    spaces is OWS only before the comma of an empty list element.
+    """
+    after_spaces = rest.lstrip(" ")
+    if not rest.startswith(" ") or (
+        after_spaces[:1].isspace() and not _EMPTY_ELEMENT_RE.match(after_spaces)
+    ):
+        raise ParseError("Invalid Payment scheme separator")
 
 
 def _payment_scheme_starts(value: str) -> list[int]:
@@ -491,9 +512,14 @@ def parse_www_authenticate(header: str) -> Challenge:
     if not starts:
         raise ParseError("Expected 'Payment' authentication scheme")
 
-    params_str = header[starts[0] + len(_PAYMENT_SCHEME) :].strip()
+    rest = header[starts[0] + len(_PAYMENT_SCHEME) :]
+    _check_payment_scheme_separator(rest)
+    params_str = rest.strip()
     quoted_raw: dict[str, str] = {}
     params = _parse_auth_params(params_str, quoted_raw=quoted_raw)
+    # The raw value holds escaped characters too, so an escaped control is refused as well.
+    if any(_QUOTED_CONTROL_RE.search(raw) for raw in quoted_raw.values()):
+        raise ParseError("Invalid quoted-string value: control character")
 
     # Extract required fields
     id_ = params.get("id")
@@ -517,6 +543,10 @@ def parse_www_authenticate(header: str) -> Challenge:
     request_b64 = params.get("request")
     if not request_b64:
         raise ParseError("Missing 'request' field")
+
+    # Match mppx: a received request is unpadded base64url, so a padded value is rejected.
+    if not _UNPADDED_BASE64URL.fullmatch(request_b64):
+        raise ParseError("Invalid base64url request encoding")
 
     # Decode request JSON
     request = _b64_decode(request_b64)
@@ -695,11 +725,6 @@ def parse_authorization(header: str) -> Credential:
     if description is not None:
         # A retry can reflect this unsigned display field into WWW-Authenticate.
         _escape_quoted_text(description)
-        if any(
-            (ord(character) < 0x20 and character != "\t") or ord(character) == 0x7F
-            for character in description
-        ):
-            raise ParseError("Header value contains invalid control characters")
 
     echo = ChallengeEcho(
         id=challenge_data["id"],

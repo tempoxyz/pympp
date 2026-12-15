@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.31.5 (2026-12-14)
+
+### Patch Changes
+
+- Updated `eth-abi` version constraint to support `<7` (previously `<6`) and bumped `diff-cover` dev dependency from `10.6.0` to `12.0.0`. (by @brendanjryan, [#552](https://github.com/tempoxyz/pympp/pull/552))
+- Added an async HTTPX client, a Server alias and Tempo charge shortcuts. Accepted Decimal route prices and exposed terminal responses on both payment result types. (by @brendanjryan, [#544](https://github.com/tempoxyz/pympp/pull/544))
+- Added a FastAPI payment decorator and let decorated endpoints declare only the payment arguments they use. Preserved framework path and query parameters. (by @brendanjryan, [#542](https://github.com/tempoxyz/pympp/pull/542))
+
+## 0.31.4 (2026-12-14)
+
+### Patch Changes
+
+- Added isolated wheel checks for optional extras, the FastAPI quickstart and the minimum supported core dependencies. (by @brendanjryan, [#545](https://github.com/tempoxyz/pympp/pull/545))
+- Fixed key set fetching to skip payment when using an mpp `PaymentTransport` client, ensuring JWKS requests are never paid for by passing the `mpp.payment_attempted` extension flag. (by @brendanjryan, [#532](https://github.com/tempoxyz/pympp/pull/532))
+- Added FastAPI and card-only Stripe install options, kept the combined Stripe and Tempo extra, and allowed compatible dependency upgrades. Fixed the FastAPI quickstart and added install hints for missing Tempo dependencies. (by @brendanjryan, [#543](https://github.com/tempoxyz/pympp/pull/543))
+- Fixed parsing of `WWW-Authenticate` headers to reject challenges that violate the auth-param grammar. Added validation to disallow tab characters as the separator between the Payment scheme and its auth-params, and to reject control characters (other than HTAB) inside quoted-string values, including escaped ones. (by @brendanjryan, [#547](https://github.com/tempoxyz/pympp/pull/547))
+
+## 0.31.3 (2026-12-13)
+
+### Patch Changes
+
+- Fixed memo matching for Tempo charge transfers by passing the requested memo to transfer verification, ensuring the primary transfer is correctly matched against the memo specified in the charge request. (by @brendanjryan, [#539](https://github.com/tempoxyz/pympp/pull/539))
+- Refused Zone credentials for a Tempo charge challenge with a server memo, as hash credentials already are, and reported the issued memo in payment events under stable binding. (by @brendanjryan, [#539](https://github.com/tempoxyz/pympp/pull/539))
+
+## 0.31.2 (2026-12-11)
+
+### Patch Changes
+
+- Fixed a bug where the 402 response connection was not released before quoting a Zone fee, which could deadlock when the fee quote shared the same connection pool. The 402 response body is now buffered and the connection freed prior to any fee quote call. (by @brendanjryan, [#530](https://github.com/tempoxyz/pympp/pull/530))
+
 ## 0.31.1 (2026-12-11)
 
 ### Patch Changes

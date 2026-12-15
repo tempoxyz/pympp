@@ -22,6 +22,7 @@ import httpx
 import pytest
 
 from mpp.errors import BadRequestError, VerificationFailedError
+from mpp.events import PAYMENT_SUCCESS
 from mpp.methods.tempo import server as tempo_server
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._channel import compute_channel_id
@@ -1481,6 +1482,14 @@ async def pay(handler: Any, payload: Any, method: str = "GET", url: str = URL) -
 
 
 class TestSessionMethod:
+    async def test_decimal_session_price(self, life: Lifecycle) -> None:
+        from decimal import Decimal
+
+        server = make_server(life)
+        route = server.session(amount=Decimal("1E+2"), unit_type="request")
+        challenge = await challenge_for(route, Request("GET", URL))
+        assert challenge.request["amount"] == "100000000"
+
     async def test_chain_id_comes_from_the_rpc_once(self, life: Lifecycle) -> None:
         handler = handler_for(life)
         reads = len(life.rpc.methods("eth_chainId"))
@@ -1613,6 +1622,8 @@ class TestSessionMethod:
         challenge = await challenge_for(
             server.session(amount="0.0001", unit_type="request"), Request("GET", URL)
         )
+        reported: list[dict[str, Any]] = []
+        server.on(PAYMENT_SUCCESS, reported.append)
         # The route's price changed since the challenge was issued.
         pricier = server.session(amount="0.0003", unit_type="request")
         result = await pricier(
@@ -1624,6 +1635,9 @@ class TestSessionMethod:
         assert isinstance(result, PaymentVerified)
         # Charged the route's current price, not the challenge's quote.
         assert (await life.channel()).spent == 400
+        # The success event reports the price charged; its Challenge keeps the quote.
+        assert [p["request"]["amount"] for p in reported] == ["300"]
+        assert [p["challenge"].request["amount"] for p in reported] == ["100"]
         # Still bound to the route: another path is refused.
         other = await pricier(
             Request(

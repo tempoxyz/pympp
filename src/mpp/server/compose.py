@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -109,6 +110,10 @@ ComposedResult: TypeAlias = ComposedChallenges | tuple[Credential, Receipt]
 
 class _MethodIntent:
     """Runs a server method's hooks for one prepared offer."""
+
+    # With a stable binding, the hooks settle against the Credential's whole echoed
+    # request, not the route's current one (see _context).
+    _settles_echo = True
 
     def __init__(
         self,
@@ -622,6 +627,10 @@ def _validate_options(  # pyright: ignore[reportUnusedFunction]  # used by mpp.s
     expires_in = options.get("expires_in")
     if expires_in is not None and not isinstance(expires_in, timedelta):
         raise ValueError("expires_in must be a timedelta")
+    description = options.get("description")
+    if isinstance(description, str) and re.search(r"[\x00-\x08\x0a-\x1f\x7f]", description):
+        # The Challenge's quoted-string cannot carry control characters other than HTAB.
+        raise ValueError("description must not contain control characters")
     meta = options.get("meta")
     if meta is not None and (
         not is_dict(meta)

@@ -320,6 +320,10 @@ async def _verify_or_challenge(
             rejections.append(_without_tracebacks(error))
         return challenge
 
+    # Events report the route's own request until the credential passes every
+    # route-binding check, then the request it settles against (below).
+    event_request = request
+
     async def emit_failure(
         error: Exception,
         challenge: Challenge,
@@ -334,7 +338,7 @@ async def _verify_or_challenge(
                     "error": error,
                     "intent": intent.name,
                     "method": method_name,
-                    "request": request,
+                    "request": event_request,
                 },
             )
 
@@ -443,6 +447,27 @@ async def _verify_or_challenge(
             InvalidChallengeError(echo.id, "credential request does not match this route"),
             credential,
         )
+    # The binding may leave the memo out. Settle a Tempo charge against the
+    # memo this authenticated Challenge issued, as the compose path does. New
+    # Challenges keep the route's own request. The substituted request must
+    # still match the binding that was checked. A composed offer's intent
+    # already settles against the whole echoed request, which passed that
+    # check, so it needs neither the substitution nor the second check.
+    settle_request = request
+    if (
+        stable_binding is not None
+        and method_name == "tempo"
+        and intent.name == "charge"
+        and not getattr(intent, "_settles_echo", False)
+    ):
+        settle_request = _with_echoed_memo(request, echo_request)
+        if settle_request is not request and not _requests_match(
+            settle_request, request, stable_binding
+        ):
+            return await fail(
+                InvalidChallengeError(echo.id, "credential request does not match this route"),
+                credential,
+            )
 
     if _application_meta(echo_opaque) != _application_meta(meta):
         return await fail(
@@ -476,18 +501,31 @@ async def _verify_or_challenge(
         if await _recover_settled(intent, credential, take=False) is None:
             return await fail(expired, credential)
 
+    # Every route-binding check passed: from here on, failures concern the
+    # settlement, so events report the request it settles against. A composed
+    # Tempo charge with a stable binding settles against the whole echoed
+    # request. Other methods, such as a reusable Tempo session, still charge the
+    # route's current request, so their events report it.
+    event_request = (
+        echo_request
+        if stable_binding is not None
+        and method_name == "tempo"
+        and intent.name == "charge"
+        and getattr(intent, "_settles_echo", False)
+        else settle_request
+    )
     submitted_challenge = _challenge_from_echo(echo, echo_request, echo_opaque)
     # Set when the request recovers a payment that already settled: no new payment happened.
     recovered = False
     try:
         if expired is not None:
-            recovered_receipt = await _recover_expired(intent, credential, request)
+            recovered_receipt = await _recover_expired(intent, credential, settle_request)
             if recovered_receipt is None:
                 return await fail(expired, credential)
             receipt, recovered = recovered_receipt, True
         else:
             try:
-                receipt = await _settle(intent, credential, request)
+                receipt = await _settle(intent, credential, settle_request)
             except VerificationError as error:
                 # A duplicate of a Credential whose payment already settled for this request
                 # gets that payment's Receipt once instead, also when its Challenge expired
@@ -549,11 +587,26 @@ async def _verify_or_challenge(
                 "intent": intent.name,
                 "method": method_name,
                 "receipt": receipt,
-                "request": request,
+                "request": event_request,
             },
         )
 
     return (credential, receipt)
+
+
+def _with_echoed_memo(request: dict[str, Any], echoed: dict[str, Any]) -> dict[str, Any]:
+    """Return the request with the echoed request's primary memo."""
+    echoed_details: Any = echoed.get("methodDetails")
+    details: Any = request.get("methodDetails")
+    echoed_map = cast(dict[str, Any], echoed_details) if isinstance(echoed_details, dict) else {}
+    merged = dict(cast(dict[str, Any], details)) if isinstance(details, dict) else {}
+    if "memo" not in echoed_map and "memo" not in merged:
+        return request
+    if "memo" in echoed_map:
+        merged["memo"] = echoed_map["memo"]
+    else:
+        del merged["memo"]
+    return {**request, "methodDetails": merged}
 
 
 def _requests_match(

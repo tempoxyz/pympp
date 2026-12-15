@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import inspect
+import typing
 from collections.abc import Awaitable, Callable
-from functools import wraps
-from typing import TYPE_CHECKING, Any, TypeVar
+from functools import partial, wraps
+from types import SimpleNamespace, UnionType
+from typing import TYPE_CHECKING, Any, TypeVar, Union, get_args, get_origin
 
 import httpx
 
+import mpp
+from mpp import Credential, Receipt
 from mpp._typing import is_dict, is_list
 from mpp.server.http import PaymentRequired, Request, Response
 from mpp.x402._server import X402Input
@@ -16,6 +20,7 @@ from mpp.x402._types import PAYMENT_SIGNATURE_HEADER
 
 if TYPE_CHECKING:
     from mpp.server.compose import ComposedHandler
+    from mpp.server.http import PaymentResult
 
 R = TypeVar("R")
 
@@ -262,6 +267,57 @@ def to_framework_response(response: Response) -> Any:
     return result
 
 
+async def _run_payment(handler: ComposedHandler, request: Any) -> PaymentResult:
+    """Read only a body the offer needs and never ignore a failed bound-body read."""
+    read_body = getattr(handler, "needs_request_body", True)
+    if (
+        read_body
+        and getattr(request, "_stream_consumed", False) is True
+        and not hasattr(request, "_body")
+    ):
+        return PaymentRequired(
+            Response(400, body="Request body unavailable for payment. Use the MPP ASGI middleware.")
+        )
+    return await handler(
+        await _to_request(
+            request,
+            read_body=read_body,
+            strict=getattr(handler, "_binds_request_body", None) is True,
+        )
+    )
+
+
+def _payment_alias(endpoint: Any, annotation: Any, model: type[Any]) -> bool:
+    """Resolve only the candidate alias, with application bindings taking precedence."""
+    if annotation is inspect.Parameter.empty:
+        return True
+    target = inspect.unwrap(endpoint)
+    while isinstance(target, partial):
+        target = inspect.unwrap(target.func)
+    if not inspect.isroutine(target):
+        target = inspect.unwrap(target.__call__)
+    namespace = {
+        "mpp": mpp,
+        "typing": typing,
+        "Any": Any,
+        "Optional": typing.Optional,
+        "Union": Union,
+        model.__name__: model,
+        **getattr(target, "__globals__", {}),
+    }
+    hints = SimpleNamespace(__annotations__={"value": annotation})
+    try:
+        value = typing.get_type_hints(hints, globalns=namespace, include_extras=True)["value"]
+    except (AttributeError, NameError, SyntaxError, TypeError):
+        return False
+    if get_origin(value) in (Union, UnionType):
+        args = get_args(value)
+        if len(args) != 2 or type(None) not in args:
+            return False
+        value = next(arg for arg in args if arg is not type(None))
+    return value is model or value is Any or value is object
+
+
 def pay(
     handler: ComposedHandler,
 ) -> Callable[
@@ -271,10 +327,9 @@ def pay(
     """Require payment for a framework endpoint.
 
     Converts the framework request to a :class:`Request`, runs the route handler, and
-    returns its 402 challenge or calls the endpoint with ``(request, credential, receipt)``
-    and attaches the receipt to its response. The endpoint **must** name the injected
-    parameters ``credential`` and ``receipt``. An endpoint with an ``identity`` parameter also
-    receives the route's verified identity (:class:`~mpp.identity.Results`).
+    returns its Challenge or calls the endpoint and attaches the Receipt to its response.
+    Declare the request first. The endpoint can request ``credential``, ``receipt`` and
+    ``identity`` by name. Other parameters come from the framework.
 
     Example:
         mpp = Mpp(methods=tempo.charge(recipient="0x..."))
@@ -287,10 +342,33 @@ def pay(
 
     def decorator(endpoint: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R | Any]]:
         sig = inspect.signature(endpoint)
-        injected = ("credential", "receipt", "identity")
+        injected = {"credential": "credential", "receipt": "receipt", "identity": "identity"}
+        # Older endpoints may prefix either unused positional argument with "_".
+        for name, model in (("credential", Credential), ("receipt", Receipt)):
+            alias = sig.parameters.get("_" + name)
+            if (
+                name not in sig.parameters
+                and alias is not None
+                and alias.kind in (alias.POSITIONAL_ONLY, alias.POSITIONAL_OR_KEYWORD)
+                and alias.default is inspect.Parameter.empty
+                and _payment_alias(endpoint, alias.annotation, model)
+            ):
+                injected[alias.name] = name
+        for name in injected.keys() & sig.parameters.keys():
+            if sig.parameters[name].kind == inspect.Parameter.VAR_KEYWORD:
+                raise TypeError(f"Use a named payment parameter for {name}")
         params = [p for name, p in sig.parameters.items() if name not in injected]
-        wants_identity = "identity" in sig.parameters
+        public = sig.replace(parameters=params)
         request_param_name = params[0].name if params else "request"
+        # A transparent wrapper without @wraps hides the original positional contract.
+        opaque = (
+            bool(params)
+            and params[0].kind == inspect.Parameter.VAR_POSITIONAL
+            and not (sig.parameters.keys() & injected.keys())
+        )
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        positional = sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in params)
+        accepts_args = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
 
         @wraps(endpoint)
         async def wrapper(*args: Any, **kwargs: Any) -> R | Any:
@@ -300,24 +378,30 @@ def pay(
                     f"Missing request argument '{request_param_name}'. "
                     "The decorated handler must receive a request object as its first argument."
                 )
-            # Read the body only for an offer whose ``body`` option reads the request.
-            read_body = getattr(handler, "needs_request_body", True)
-            # An offer that reads the body (digest=True, a body callable) never sees a body
-            # it failed to read as an empty one: the read error propagates.
-            strict = getattr(handler, "_binds_request_body", None) is True
-            result = await handler(
-                await _to_request(request_obj, read_body=read_body, strict=strict)
-            )
+            if not accepts_kwargs:
+                kwargs = {k: v for k, v in kwargs.items() if k in public.parameters}
+            bound = public.bind(*(args if accepts_args else args[:positional]), **kwargs)
+            bound.apply_defaults()
+            result = await _run_payment(handler, request_obj)
             if isinstance(result, PaymentRequired):
                 return to_framework_response(result.challenge)
             if result.response is not None:
                 # The payment method handled the request (a management action).
                 return to_framework_response(result.response)
-            extra = {"identity": result.identity} if wants_identity else {}
-            response = await endpoint(request_obj, result.credential, result.receipt, **extra)
+            if opaque:
+                return result.with_receipt(
+                    await endpoint(request_obj, result.credential, result.receipt)
+                )
+            for name, attribute in injected.items():
+                if name in sig.parameters:
+                    value = getattr(result, attribute)
+                    variadic = sig.parameters[name].kind == inspect.Parameter.VAR_POSITIONAL
+                    bound.arguments[name] = (value,) if variadic else value
+            call = inspect.BoundArguments(sig, bound.arguments)
+            response = await endpoint(*call.args, **call.kwargs)
             return result.with_receipt(response)
 
-        wrapper.__signature__ = sig.replace(parameters=params)  # type: ignore[attr-defined]
+        wrapper.__signature__ = public  # type: ignore[attr-defined]
         return wrapper
 
     return decorator

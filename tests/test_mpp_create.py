@@ -92,6 +92,20 @@ class TestMppCreate:
         ):
             Mpp(methods=tempo_server.charge(), secret_key="test-secret")
 
+    @pytest.mark.parametrize(
+        "realm", ["merchant\x7f", "api\x00.example.com", "api\r\n.example.com"]
+    )
+    def test_create_rejects_realm_with_control_characters(self, realm: str) -> None:
+        with pytest.raises(ValueError, match="Invalid realm"):
+            Mpp(methods=tempo_server.charge(), realm=realm, secret_key="test-secret")
+
+    def test_create_rejects_detected_realm_with_control_characters(self) -> None:
+        with (
+            patch.dict(os.environ, {"MPP_REALM": "merchant\x7f"}, clear=True),
+            pytest.raises(ValueError, match="Invalid realm"),
+        ):
+            Mpp(methods=tempo_server.charge(), secret_key="test-secret")
+
     def test_create_rejects_intent_above_latin1(self) -> None:
         method = server_method(
             name="custom", intent="charge\u2014premium", verify=lambda *_args: None

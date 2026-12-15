@@ -235,6 +235,13 @@ async def test_skip_handler_hooks_apply_to_mpp_credentials() -> None:
     assert facilitator.calls == ["verify", "settle"]
 
 
+@pytest.mark.parametrize("realm", ["api\x7f.example.com", "api\r\n.example.com", "api\u2014x"])
+def test_rejects_an_invalid_realm_at_configuration(realm: str) -> None:
+    server = x402ResourceServer(Facilitator())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid realm"):
+        Negotiator(ROUTES, server, secret_key=SECRET_KEY, realm=realm)
+
+
 def test_requires_a_strong_secret_key() -> None:
     server = x402ResourceServer(Facilitator())  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="32 bytes"):
@@ -295,6 +302,15 @@ async def test_encoded_path_delimiters_keep_distinct_challenge_scopes() -> None:
         paid = await http.get("/files/x%2Fy", headers=headers)
     assert paid.json() == {"name": "x/y"}
     assert facilitator.calls.count("settle") == 1
+
+
+async def test_description_drops_control_characters() -> None:
+    route = {**ROUTES["GET /paid"], "description": "Premium\x7f data\r\n"}
+    async with client(create_app(Facilitator(), routes={"GET /paid": route})) as http:
+        response = await http.get("/paid")
+    assert response.status_code == 402
+    challenge = Challenge.from_www_authenticate(response.headers["www-authenticate"])
+    assert challenge.description == "Premium data"
 
 
 async def test_challenge_keeps_atomic_amounts_beyond_decimal_precision() -> None:

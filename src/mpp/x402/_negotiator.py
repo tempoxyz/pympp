@@ -35,8 +35,9 @@ from mpp.errors import InternalPaymentError, VerificationFailedError
 from mpp.methods.evm import server as evm
 from mpp.methods.evm.client import AuthorizationConfig
 from mpp.methods.evm.intents import Authorization, _fallback_store
+from mpp.server._defaults import detect_realm
 from mpp.server.http import PaymentVerified, Request, Response, make_headers
-from mpp.server.mpp import Mpp
+from mpp.server.mpp import Mpp, _validated_realm
 from mpp.store import Store
 from mpp.x402._types import EIP3009, PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER
 
@@ -93,7 +94,8 @@ class Negotiator:
             raise ValueError("secret_key must contain at least 32 bytes")
         self.server = server
         self.secret_key = secret_key
-        self.realm = realm
+        # Fail here rather than on every unpaid request, where each offer builds an Mpp.
+        self.realm = _validated_realm(detect_realm() if realm is None else realm)
         self.paywall_config = paywall_config
         self.store: Store = store if store is not None else _fallback_store("Negotiator(store=...)")
         self.http_server = x402HTTPResourceServer(server, routes)
@@ -190,7 +192,7 @@ class Negotiator:
         resource = payment_required.resource
         result = await payment.evm.charge(
             amount=_format_units(int(requirement.amount), decimals),
-            description=(resource.description if resource else None) or None,
+            description=_display_text(resource.description if resource else None),
             expires=_expires.seconds(requirement.max_timeout_seconds),
         )(request)
         if isinstance(result, PaymentVerified):
@@ -200,6 +202,19 @@ class Negotiator:
         if result.status != 402:
             return Negotiation("handled", result.challenge)
         return Negotiation("handled", _merge_challenge(result.challenge, unpaid))
+
+
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+
+
+def _display_text(value: str | None) -> str | None:
+    """The x402 route's description as Challenge display text.
+
+    A quoted-string cannot carry control characters other than HTAB, and the
+    x402 route config is never checked for them, so drop them rather than fail
+    every 402 for a display-only field.
+    """
+    return _CONTROL_RE.sub("", value or "") or None
 
 
 def x402_credential(request: Request) -> str | None:

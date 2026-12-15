@@ -150,6 +150,11 @@ def public_jwk(key: ec.EllipticCurvePublicKey) -> dict[str, str]:
     }
 
 
+# The request extension mpp's PaymentTransport reads as "already paid": it sends the request once
+# and returns a 402 instead of paying it (mppx's withoutPayment).
+_WITHOUT_PAYMENT = {"mpp.payment_attempted": True}
+
+
 class KeySet:
     """An issuer's RS256 keys by key ID, from ``<issuer>/oauth2/jwks``.
 
@@ -232,7 +237,10 @@ class KeySet:
             async with httpx.AsyncClient() as http:
                 response = await http.get(self.url, timeout=KEY_SET_TIMEOUT)
         else:
-            response = await self._http.get(self.url, timeout=KEY_SET_TIMEOUT)
+            # The configured client may pay 402s (an mpp client): the key set is never paid for.
+            response = await self._http.get(
+                self.url, timeout=KEY_SET_TIMEOUT, extensions=_WITHOUT_PAYMENT
+            )
         if not response.is_success:
             raise RuntimeError(f"the key set request failed with {response.status_code}")
         body: object = response.json()
