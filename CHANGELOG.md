@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.8 (2026-12-15)
+
+### Patch Changes
+
+- Fixed composed x402 routes whose offers differ in `digest`: requests with a body now get a 402 that keeps every Payment Challenge, not a `TypeError`. (by @brendanjryan, [#578](https://github.com/tempoxyz/pympp/pull/578))
+
 ## 0.31.7 (2026-12-15)
 
 ### Patch Changes
