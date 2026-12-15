@@ -70,6 +70,7 @@ async def test_defaults_are_spt_only_and_include_configured_metadata() -> None:
     assert [method.name for method in methods] == ["stripe"]
     assert (await wire(methods[0]))["recipient"] == "bn_test"
     assert request["methodDetails"] == {
+        "livemode": False,
         "metadata": {"order": "123"},
         "networkId": "bn_test",
         "paymentMethodTypes": ["card", "link"],

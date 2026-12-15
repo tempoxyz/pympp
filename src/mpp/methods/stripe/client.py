@@ -33,6 +33,8 @@ class OnChallengeParameters:
         network_id: Stripe Business Network profile ID.
         payment_method_types: Stripe payment method types allowed by the challenge.
         payment_method: Stripe payment method ID (e.g. ``"pm_card_visa"``).
+        livemode: Whether the seller's Stripe account is in live mode, when the
+            challenge says (``methodDetails.livemode``).
     """
 
     amount: str
@@ -44,6 +46,7 @@ class OnChallengeParameters:
     network_id: str
     payment_method_types: list[str]
     payment_method: str
+    livemode: bool | None = None
 
 
 CreateTokenFn = Callable[[OnChallengeParameters], Awaitable[str]]
@@ -57,6 +60,7 @@ class StripeMethod:
     create_token: CreateTokenFn | None = None
     payment_method: str | None = None
     external_id: str | None = None
+    livemode: bool | None = None
 
     async def create_credential(self, challenge: Challenge) -> Credential:
         """Create a credential to satisfy the given challenge.
@@ -71,7 +75,8 @@ class StripeMethod:
             A credential with the SPT payload.
 
         Raises:
-            ValueError: If no ``create_token`` callback or ``payment_method`` is configured.
+            ValueError: If no ``create_token`` callback or ``payment_method`` is
+                configured, or the challenge is for the other Stripe mode.
         """
         assert_not_legacy_unicode_escaped(challenge)
         if self.create_token is None:
@@ -79,6 +84,17 @@ class StripeMethod:
 
         request = challenge.request
         method_details = request.get("methodDetails", {})
+        raw_livemode = method_details.get("livemode") if is_dict(method_details) else None
+        challenge_livemode = raw_livemode if isinstance(raw_livemode, bool) else None
+        if (
+            self.livemode is not None
+            and challenge_livemode is not None
+            and self.livemode != challenge_livemode
+        ):
+            raise ValueError(
+                f"This client pays in {_mode(self.livemode)} mode, "
+                f"but the challenge is for {_mode(challenge_livemode)} mode."
+            )
 
         payment_method = self.payment_method
         if not payment_method:
@@ -122,6 +138,7 @@ class StripeMethod:
                 network_id=network_id,
                 payment_method_types=payment_method_types,
                 payment_method=payment_method,
+                livemode=challenge_livemode,
             )
         )
 
@@ -131,6 +148,11 @@ class StripeMethod:
         if payload_external_id is not None:
             payload["externalId"] = payload_external_id
         return Credential(challenge=challenge.to_echo(), payload=payload)
+
+
+def _mode(livemode: bool) -> str:
+    """Name a Stripe mode in errors."""
+    return "live" if livemode else "test"
 
 
 def _parse_iso_timestamp(iso_str: str) -> float:
@@ -146,6 +168,7 @@ def charge(
     create_token: CreateTokenFn,
     payment_method: str,
     external_id: str | None = None,
+    livemode: bool | None = None,
 ) -> ClientMethod:
     """Create the client method that pays Stripe charge challenges.
 
@@ -155,6 +178,10 @@ def charge(
         payment_method: Stripe payment method ID (e.g. ``"pm_card_visa"``).
         external_id: External reference echoed in credentials for challenges
             that carry no ``externalId``.
+        livemode: Whether this client pays with live (``True``) or test
+            (``False``) SPTs. A challenge whose ``methodDetails.livemode`` says
+            it is for the other mode is refused before ``create_token`` runs; a
+            challenge that does not say is paid as before.
 
     Example:
         from mpp.client import Mpp
@@ -168,7 +195,10 @@ def charge(
     from mpp.methods.stripe.schemas import charge as definition
 
     method = StripeMethod(
-        create_token=create_token, payment_method=payment_method, external_id=external_id
+        create_token=create_token,
+        payment_method=payment_method,
+        external_id=external_id,
+        livemode=livemode,
     )
 
     async def create_credential(params: CredentialParams) -> str:
