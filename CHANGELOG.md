@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.9 (2026-12-15)
+
+### Patch Changes
+
+- Fixed the Tempo client paying a retried purchase on Tempo while an earlier Zone withdrawal for it was still unresolved. (by @brendanjryan, [#584](https://github.com/tempoxyz/pympp/pull/584))
+
 ## 0.31.8 (2026-12-15)
 
 ### Patch Changes
