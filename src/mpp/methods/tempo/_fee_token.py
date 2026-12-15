@@ -147,8 +147,10 @@ async def access_key_fee_token(
     :func:`default_fee_tokens`, if usable for ``amount`` plus
     :data:`DEFAULT_FEE_BUDGET`. Otherwise the first other token of
     :func:`access_key_fee_tokens` usable for the budget. Else the currency, also
-    when its balance or the key's limits cannot be read (``limits`` raises).
-    Returns ``None`` for any other currency, leaving the choice to the chain.
+    when its balance cannot be read. Limits that cannot be read (``limits``
+    raises) are unknown, so they rule no token out: a funded token the key may
+    not spend beats a currency balance known to be short. Returns ``None`` for
+    any other currency, leaving the choice to the chain.
     """
     currency_fee_token = next(
         (t for t in default_fee_tokens(chain_id) if t.lower() == currency.lower()), None
@@ -157,9 +159,12 @@ async def access_key_fee_token(
         return None
     try:
         currency_balance = await balance_of(currency_fee_token)
-        spendable = await limits()
     except Exception:
         return currency_fee_token
+    try:
+        spendable = await limits()
+    except Exception:
+        spendable = None
 
     def limit_covers(token: str, need: int) -> bool:
         return spendable is None or spendable.get(token.lower(), 0) >= need

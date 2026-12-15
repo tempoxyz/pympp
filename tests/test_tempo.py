@@ -6915,16 +6915,21 @@ class TestAccessKeySigning:
             rpc_url="https://rpc.test",
         )
 
-        # Mock RPC: chain_id (4217=0x1079), gas_price, estimateGas
-        httpx_mock.add_response(
-            url="https://rpc.test",
-            json={"jsonrpc": "2.0", "result": "0x1079", "id": 1},
-        )
-        for _ in range(2):
-            httpx_mock.add_response(
-                url="https://rpc.test",
-                json={"jsonrpc": "2.0", "result": "0x1", "id": 1},
-            )
+        # Mock RPC: chain_id (4217=0x1079), a key without limits (getKey) and
+        # 0x1 for everything else (balances, nonce, gas).
+        def rpc(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            data = (body.get("params") or [{}])[0]
+            data = data.get("data", "") if isinstance(data, dict) else ""
+            if body["method"] == "eth_chainId":
+                result = "0x1079"
+            elif data.startswith("0xbc298553"):
+                result = "0x" + "0" * 320
+            else:
+                result = "0x1"
+            return httpx.Response(200, json={"jsonrpc": "2.0", "result": result, "id": 1})
+
+        httpx_mock.add_callback(rpc, url="https://rpc.test", is_reusable=True)
 
         challenge = Challenge(
             id="test-access-key",

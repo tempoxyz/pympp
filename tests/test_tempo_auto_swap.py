@@ -654,9 +654,9 @@ async def test_access_key_pays_gas_in_path_usd_when_its_ousd_limit_covers_only_t
 
 
 @pytest.mark.asyncio
-async def test_access_key_charge_keeps_the_currency_when_its_key_cannot_be_read() -> None:
-    # An unread key may enforce limits that leave pathUSD out, so the key keeps
-    # the currency rather than treating the failure as no limits.
+async def test_access_key_pays_gas_in_a_funded_token_when_its_key_cannot_be_read() -> None:
+    # OUSD is known to be short of the amount plus gas, while an unread key
+    # rules no token out, so the funded pathUSD pays gas.
     calls, fee_token = await sign(
         False,
         {OUSD: AMOUNT, PATH_USD: 2_000_000},
@@ -667,7 +667,7 @@ async def test_access_key_charge_keeps_the_currency_when_its_key_cannot_be_read(
     )
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
-    assert fee_token == OUSD.lower()
+    assert fee_token == PATH_USD.lower()
 
 
 @pytest.mark.asyncio
