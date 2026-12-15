@@ -28,6 +28,7 @@ CURRENCY = "0x20c0000000000000000000000000000000000001"
 NON_FEE_TOKEN = "0x20c0000000000000000000000000000000000002"
 AMOUNT = 1_000_000
 ROOT = "0x975937feafc6869a260c176854dda8764a78e122"
+ACCOUNT_KEYCHAIN = "0xaAAAaaAA00000000000000000000000000000000"
 
 
 # With a 1_000_000 gas limit, this gas price makes the fee 1_000 token units.
@@ -55,6 +56,8 @@ async def sign(
     batch_gas: int | Callable[[list[dict[str, str]]], int] = 200_000,
     signed_fields: list[Any] | None = None,
     user_token: str | Exception | None = None,
+    key_limits: dict[str, int] | None = None,
+    gas_price: int = GAS_PRICE,
     **method_options: Any,
 ) -> tuple[list[tuple[str, int, str]], str]:
     """Sign a charge and return its calls as (to, value, data) and its fee token."""
@@ -74,6 +77,15 @@ async def sign(
             if isinstance(user_token, Exception):
                 raise user_token
             return "0x" + (user_token or "0x").removeprefix("0x").lower().zfill(64)
+        if name == "eth_call" and params[0]["to"].lower() == ACCOUNT_KEYCHAIN.lower():
+            data = params[0]["data"]
+            if data.startswith("0xbc298553"):  # getKey: enforceLimits is the fourth word
+                return "0x" + "".join(
+                    f"{int(i == 3 and key_limits is not None):064x}" for i in range(5)
+                )
+            assert data.startswith("0x63b4290d")  # getRemainingLimit
+            limits = {t.lower(): v for t, v in (key_limits or {}).items()}
+            return hex(limits.get("0x" + data[-40:], 0))
         if name == "eth_call":
             assert params[0]["to"] == STABLECOIN_DEX
             data = params[0]["data"]
@@ -90,7 +102,7 @@ async def sign(
             if gas_estimates is not None:
                 gas_estimates.append(params[0]["calls"])
             return hex(batch_gas(params[0]["calls"]) if callable(batch_gas) else batch_gas)
-        return {"eth_chainId": hex(chain_id), "eth_gasPrice": hex(GAS_PRICE)}[name]
+        return {"eth_chainId": hex(chain_id), "eth_gasPrice": hex(gas_price)}[name]
 
     async def fake_balance(_url: str, token: str, address: str) -> int:
         assert address == method_options.get("root_account", ACCOUNT.address)
@@ -566,14 +578,132 @@ async def test_unreadable_preference_leaves_the_fee_token_to_the_chain() -> None
 
 
 @pytest.mark.asyncio
-async def test_access_key_charge_leaves_the_fee_token_to_the_chain() -> None:
-    # As mppx: an access key's spending limits may not cover another token.
+async def test_access_key_charge_pays_the_fee_in_the_charge_currency() -> None:
+    # An access key's spending limits may not cover the root's fee-token
+    # preference, so it pays in the currency its limits are set for.
     calls, fee_token = await sign(
-        False, {OUSD: AMOUNT, PATH_USD: 2_000_000}, {}, currency=OUSD, root_account=ROOT
+        False,
+        {OUSD: AMOUNT, PATH_USD: 2_000_000},
+        {},
+        currency=OUSD,
+        root_account=ROOT,
+        user_token=PATH_USD,
     )
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
+    assert fee_token == OUSD.lower()
+
+
+@pytest.mark.asyncio
+async def test_access_key_charge_in_another_currency_leaves_the_fee_token_to_the_chain() -> None:
+    calls, fee_token = await sign(
+        False,
+        {NON_FEE_TOKEN: AMOUNT, PATH_USD: 2_000_000},
+        {},
+        currency=NON_FEE_TOKEN,
+        root_account=ROOT,
+    )
+
+    assert [to for to, _, _ in calls] == [NON_FEE_TOKEN.lower()]
     assert fee_token == "0x"
+
+
+@pytest.mark.asyncio
+async def test_access_key_swaps_from_a_currency_its_limits_cover() -> None:
+    # The root account holds OUSD, but the key may only spend pathUSD.
+    calls, _ = await sign(
+        True,
+        {OUSD: 5_000_000, PATH_USD: 5_000_000},
+        {OUSD: AMOUNT, PATH_USD: AMOUNT},
+        currency=USDC,
+        root_account=ROOT,
+        key_limits={PATH_USD: 10_000_000},
+    )
+
+    assert calls[0][0] == PATH_USD.lower()
+
+
+@pytest.mark.asyncio
+async def test_access_key_without_limits_swaps_from_ousd_first() -> None:
+    calls, _ = await sign(
+        True,
+        {OUSD: 5_000_000, PATH_USD: 5_000_000},
+        {OUSD: AMOUNT, PATH_USD: AMOUNT},
+        currency=USDC,
+        root_account=ROOT,
+    )
+
+    assert calls[0][0] == OUSD.lower()
+
+
+@pytest.mark.asyncio
+async def test_access_key_whose_limits_cover_no_swap_keeps_the_balance_order() -> None:
+    calls, _ = await sign(
+        True,
+        {OUSD: 5_000_000, PATH_USD: 5_000_000},
+        {OUSD: AMOUNT, PATH_USD: AMOUNT},
+        currency=USDC,
+        root_account=ROOT,
+        key_limits={},
+    )
+
+    assert calls[0][0] == OUSD.lower()
+
+
+@pytest.mark.asyncio
+async def test_access_key_limits_that_cannot_be_read_are_ignored() -> None:
+    method = _tempo_method(
+        account=ACCOUNT, root_account=ROOT, chain_id=CHAIN_ID, rpc_url="https://rpc.test"
+    )
+
+    async def unreadable_key(_url: str, _name: str, _params: list[Any], **_: Any) -> str:
+        raise RuntimeError("rpc failure")
+
+    with patch("mpp.methods.tempo.client._rpc_call", side_effect=unreadable_key):
+        assert await method._access_key_limits("https://rpc.test", [OUSD]) is None
+
+    async def unreadable_limit(_url: str, _name: str, params: list[Any], **_: Any) -> str:
+        if params[0]["data"].startswith("0xbc298553"):
+            return "0x" + "".join(f"{int(i == 3):064x}" for i in range(5))
+        if params[0]["data"].endswith(OUSD[2:].lower()):
+            raise RuntimeError("rpc failure")
+        return hex(7)
+
+    with patch("mpp.methods.tempo.client._rpc_call", side_effect=unreadable_limit):
+        limits = await method._access_key_limits("https://rpc.test", [OUSD, PATH_USD])
+    assert limits == {PATH_USD.lower(): 7}
+
+    plain = _tempo_method(account=ACCOUNT, chain_id=CHAIN_ID, rpc_url="https://rpc.test")
+    assert await plain._access_key_limits("https://rpc.test", [OUSD]) is None
+
+
+@pytest.mark.asyncio
+async def test_mach_swap_keeps_the_swapped_balance_out_of_the_fee_token() -> None:
+    # The swap into MACH spends most of the OUSD: what is left cannot pay gas.
+    calls, fee_token = await sign(
+        True,
+        {OUSD: AMOUNT + 500, PATH_USD: DEFAULT_FEE_BUDGET},
+        {OUSD: AMOUNT - AMOUNT // 101},
+        currency=MACH,
+    )
+
+    assert calls[0][0] == OUSD.lower()
+    assert fee_token == PATH_USD.lower()
+
+
+@pytest.mark.asyncio
+async def test_mach_charge_sizes_the_fee_token_for_the_prepared_gas() -> None:
+    # The batch's gas costs more than the default budget: OUSD covers the
+    # budget but not the gas, pathUSD covers both.
+    _, fee_token = await sign(
+        False,
+        {MACH: 2_000_000, OUSD: DEFAULT_FEE_BUDGET, PATH_USD: 10 * DEFAULT_FEE_BUDGET},
+        {},
+        currency=MACH,
+        gas_price=10**11,
+    )
+
+    assert fee_token == PATH_USD.lower()
 
 
 @pytest.mark.asyncio

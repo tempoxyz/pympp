@@ -81,11 +81,13 @@ async def resolve_fee_token(
     balance covers it, then the first with any balance. Without it, the first
     token with any balance. A balance known to be below the budget fails the
     preflight, so when another balance could not be read the fallback
-    (:func:`fallback_fee_token`) beats it. With nothing funded, the fallback.
+    (:func:`fallback_fee_token`) beats it, unless the fallback's own balance
+    was read as zero. With nothing funded, the fallback.
     """
     tokens = _unique(tokens)
     funded: str | None = None
     unread = False
+    empty: set[str] = set()
     for token in tokens:
         try:
             balance = await balance_of(token)
@@ -93,12 +95,19 @@ async def resolve_fee_token(
             unread = True
             continue
         if balance <= 0:
+            empty.add(token.lower())
             continue
         if min_balance is None or balance >= min_balance:
             return token
         funded = funded or token
     fallback = fallback_fee_token(tokens)
-    if funded is not None and unread and fallback and fallback.lower() != funded.lower():
+    if (
+        funded is not None
+        and unread
+        and fallback
+        and fallback.lower() != funded.lower()
+        and fallback.lower() not in empty
+    ):
         return fallback
     return funded or fallback
 
