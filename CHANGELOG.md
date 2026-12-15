@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.32.0 (2026-12-15)
+
+### Minor Changes
+
+- Changed `Credential.from_authorization` and `Receipt.from_payment_receipt` to reject padded base64url tokens. Kept legacy padded Credentials working in server verification and custom payment methods with a one-time warning. (by @brendanjryan, [#583](https://github.com/tempoxyz/pympp/pull/583))
+
 ## 0.31.9 (2026-12-15)
 
 ### Patch Changes
