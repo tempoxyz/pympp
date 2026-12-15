@@ -6,7 +6,7 @@ its own RPC transport.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
 from mpp.methods.tempo._defaults import DEFAULT_CURRENCIES, OUSD, PATH_USD
 
@@ -73,7 +73,11 @@ def fallback_fee_token(tokens: Sequence[str]) -> str | None:
 
 
 async def resolve_fee_token(
-    tokens: Sequence[str], balance_of: BalanceOf, min_balance: int | None = None
+    tokens: Sequence[str],
+    balance_of: BalanceOf,
+    min_balance: int | None = None,
+    *,
+    min_balance_is_estimate: bool = False,
 ) -> str | None:
     """Pick a funded fee token from ``tokens``, in order.
 
@@ -82,9 +86,13 @@ async def resolve_fee_token(
     token with any balance. A balance known to be below the budget fails the
     preflight, so when another balance could not be read an unread token
     beats it: the fallback (:func:`fallback_fee_token`) when its own balance
-    could not be read, else the first unread token. With nothing funded, the
-    fallback, unless its balance was read as zero while another balance could
-    not be read: then the first token whose balance could not be read.
+    could not be read, else the first unread token. With
+    ``min_balance_is_estimate``, ``min_balance`` is a fixed estimate made before
+    gas estimation, so a funded balance below it may still pay: it is kept over
+    an unread token other than the fallback, as mppx's ``minBalanceIsEstimate``.
+    With nothing funded, the fallback, unless its balance was read as zero while
+    another balance could not be read: then the first token whose balance could
+    not be read.
     """
     tokens = _unique(tokens)
     funded: str | None = None
@@ -109,10 +117,54 @@ async def resolve_fee_token(
             return funded
         if fallback and fallback.lower() in unread:
             return fallback
-        return first_unread
+        return funded if min_balance_is_estimate else first_unread
     if first_unread and fallback and fallback.lower() in empty:
         return first_unread
     return fallback
+
+
+async def access_key_fee_token(
+    *,
+    amount: int,
+    balance_of: BalanceOf,
+    chain_id: int | None,
+    currency: str,
+    limits: Callable[[], Awaitable[Mapping[str, int] | None]],
+) -> str | None:
+    """The fee token for an access key's charge that needs no swap.
+
+    The charge currency when it is one of :func:`default_fee_tokens` and the
+    root's balance of it covers ``amount`` plus :data:`DEFAULT_FEE_BUDGET`, or
+    cannot be read. Otherwise the first other token of
+    :func:`access_key_fee_tokens` whose balance covers the budget and whose
+    remaining spending limit (``limits``, lowercase token to limit, ``None`` for a
+    key without limits) covers it too, since the chain charges a key's fees to
+    its limit in the fee token. Else the currency. Returns ``None`` for any
+    other currency, leaving the choice to the chain.
+    """
+    currency_fee_token = next(
+        (t for t in default_fee_tokens(chain_id) if t.lower() == currency.lower()), None
+    )
+    if currency_fee_token is None:
+        return None
+    try:
+        if await balance_of(currency_fee_token) >= amount + DEFAULT_FEE_BUDGET:
+            return currency_fee_token
+    except Exception:
+        return currency_fee_token
+    others = [t for t in access_key_fee_tokens(chain_id) if t.lower() != currency_fee_token.lower()]
+    if not others:
+        return currency_fee_token
+    spendable = await limits()
+    for token in others:
+        if spendable is not None and spendable.get(token.lower(), 0) < DEFAULT_FEE_BUDGET:
+            continue
+        try:
+            if await balance_of(token) >= DEFAULT_FEE_BUDGET:
+                return token
+        except Exception:
+            continue
+    return currency_fee_token
 
 
 def user_token_call(account: str) -> dict[str, str]:

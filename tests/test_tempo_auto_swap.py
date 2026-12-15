@@ -606,10 +606,31 @@ async def test_access_key_charge_pays_the_fee_in_the_currency_its_limits_cover()
         currency=OUSD,
         root_account=ROOT,
         user_token=PATH_USD,
+        key_limits={OUSD: 10_000_000},
     )
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
     assert fee_token == OUSD.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_limits", [None, {OUSD: 10_000_000, PATH_USD: 10_000_000}])
+async def test_access_key_charge_pays_the_fee_in_path_usd_when_ousd_covers_only_the_amount(
+    key_limits: dict[str, int] | None,
+) -> None:
+    # Without limits, or with a pathUSD limit that covers gas, the key pays gas
+    # in funded pathUSD rather than in an OUSD balance that cannot cover both.
+    calls, fee_token = await sign(
+        False,
+        {OUSD: AMOUNT, PATH_USD: 2_000_000},
+        {},
+        currency=OUSD,
+        root_account=ROOT,
+        key_limits=key_limits,
+    )
+
+    assert [to for to, _, _ in calls] == [OUSD.lower()]
+    assert fee_token == PATH_USD.lower()
 
 
 @pytest.mark.asyncio
