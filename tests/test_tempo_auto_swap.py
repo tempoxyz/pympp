@@ -671,6 +671,23 @@ async def test_access_key_pays_gas_in_a_funded_token_when_its_key_cannot_be_read
 
 
 @pytest.mark.asyncio
+async def test_access_key_keeps_a_currency_that_may_cover_gas_when_its_key_cannot_be_read() -> None:
+    # OUSD covers the amount and some gas, short of the fee estimate. An unread
+    # key may leave pathUSD no limit, so the key keeps the currency.
+    calls, fee_token = await sign(
+        False,
+        {OUSD: AMOUNT + 1_000, PATH_USD: 2_000_000},
+        {},
+        currency=OUSD,
+        root_account=ROOT,
+        key_error=RuntimeError("rpc failure"),
+    )
+
+    assert [to for to, _, _ in calls] == [OUSD.lower()]
+    assert fee_token == OUSD.lower()
+
+
+@pytest.mark.asyncio
 async def test_access_key_charge_in_another_currency_leaves_the_fee_token_to_the_chain() -> None:
     calls, fee_token = await sign(
         False,
