@@ -140,14 +140,15 @@ async def access_key_fee_token(
 ) -> str | None:
     """The fee token for an access key's charge that needs no swap.
 
-    The charge currency when it is one of :func:`default_fee_tokens` and the
-    root's balance of it covers ``amount`` plus :data:`DEFAULT_FEE_BUDGET`, or
-    cannot be read. Otherwise the first other token of
-    :func:`access_key_fee_tokens` whose balance covers the budget and whose
-    remaining spending limit (``limits``, lowercase token to limit, ``None`` for a
-    key without limits) covers it too, since the chain charges a key's fees to
-    its limit in the fee token. Else the currency. Returns ``None`` for any
-    other currency, leaving the choice to the chain.
+    The chain charges a key's fees to its spending limit in the fee token, so a
+    token is usable when the root's balance and the key's remaining limit
+    (``limits``, lowercase token to limit, ``None`` for a key without limits)
+    both cover what it pays. The charge currency, when it is one of
+    :func:`default_fee_tokens`, if usable for ``amount`` plus
+    :data:`DEFAULT_FEE_BUDGET`. Otherwise the first other token of
+    :func:`access_key_fee_tokens` usable for the budget. Else the currency, also
+    when its balance or the key's limits cannot be read (``limits`` raises).
+    Returns ``None`` for any other currency, leaving the choice to the chain.
     """
     currency_fee_token = next(
         (t for t in default_fee_tokens(chain_id) if t.lower() == currency.lower()), None
@@ -155,16 +156,20 @@ async def access_key_fee_token(
     if currency_fee_token is None:
         return None
     try:
-        if await balance_of(currency_fee_token) >= amount + DEFAULT_FEE_BUDGET:
-            return currency_fee_token
+        currency_balance = await balance_of(currency_fee_token)
+        spendable = await limits()
     except Exception:
         return currency_fee_token
-    others = [t for t in access_key_fee_tokens(chain_id) if t.lower() != currency_fee_token.lower()]
-    if not others:
+
+    def limit_covers(token: str, need: int) -> bool:
+        return spendable is None or spendable.get(token.lower(), 0) >= need
+
+    need = amount + DEFAULT_FEE_BUDGET
+    if currency_balance >= need and limit_covers(currency_fee_token, need):
         return currency_fee_token
-    spendable = await limits()
+    others = [t for t in access_key_fee_tokens(chain_id) if t.lower() != currency_fee_token.lower()]
     for token in others:
-        if spendable is not None and spendable.get(token.lower(), 0) < DEFAULT_FEE_BUDGET:
+        if not limit_covers(token, DEFAULT_FEE_BUDGET):
             continue
         try:
             if await balance_of(token) >= DEFAULT_FEE_BUDGET:

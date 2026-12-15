@@ -57,6 +57,7 @@ async def sign(
     signed_fields: list[Any] | None = None,
     user_token: str | Exception | None = None,
     key_limits: dict[str, int] | None = None,
+    key_error: Exception | None = None,
     gas_price: int = GAS_PRICE,
     **method_options: Any,
 ) -> tuple[list[tuple[str, int, str]], str]:
@@ -80,6 +81,8 @@ async def sign(
         if name == "eth_call" and params[0]["to"].lower() == ACCOUNT_KEYCHAIN.lower():
             data = params[0]["data"]
             if data.startswith("0xbc298553"):  # getKey: enforceLimits is the fourth word
+                if key_error is not None:
+                    raise key_error
                 return "0x" + "".join(
                     f"{int(i == 3 and key_limits is not None):064x}" for i in range(5)
                 )
@@ -631,6 +634,40 @@ async def test_access_key_charge_pays_the_fee_in_path_usd_when_ousd_covers_only_
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
     assert fee_token == PATH_USD.lower()
+
+
+@pytest.mark.asyncio
+async def test_access_key_pays_gas_in_path_usd_when_its_ousd_limit_covers_only_the_amount() -> None:
+    # The root's OUSD covers the amount plus gas, but the key's OUSD limit
+    # covers only the amount, so gas comes from pathUSD, which its limit covers.
+    calls, fee_token = await sign(
+        False,
+        {OUSD: AMOUNT + DEFAULT_FEE_BUDGET, PATH_USD: 2_000_000},
+        {},
+        currency=OUSD,
+        root_account=ROOT,
+        key_limits={OUSD: AMOUNT, PATH_USD: 10_000_000},
+    )
+
+    assert [to for to, _, _ in calls] == [OUSD.lower()]
+    assert fee_token == PATH_USD.lower()
+
+
+@pytest.mark.asyncio
+async def test_access_key_charge_keeps_the_currency_when_its_key_cannot_be_read() -> None:
+    # An unread key may enforce limits that leave pathUSD out, so the key keeps
+    # the currency rather than treating the failure as no limits.
+    calls, fee_token = await sign(
+        False,
+        {OUSD: AMOUNT, PATH_USD: 2_000_000},
+        {},
+        currency=OUSD,
+        root_account=ROOT,
+        key_error=RuntimeError("rpc failure"),
+    )
+
+    assert [to for to, _, _ in calls] == [OUSD.lower()]
+    assert fee_token == OUSD.lower()
 
 
 @pytest.mark.asyncio

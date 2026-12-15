@@ -681,13 +681,16 @@ class TempoMethod:
         raise TransactionError("Charges require a funded supported stablecoin for transaction fees")
 
     async def _access_key_limits(
-        self, rpc_url: str, tokens: Sequence[str]
+        self, rpc_url: str, tokens: Sequence[str], *, strict: bool = False
     ) -> dict[str, int] | None:
         """Return the signing access key's remaining spending limit per lowercase token.
 
         Returns ``None`` without an access key, when the key does not enforce
-        limits, or when the key cannot be read. Leaves out tokens whose limit
-        cannot be read.
+        limits, or when the key cannot be read and ``strict`` is false. Leaves
+        out tokens whose limit cannot be read.
+
+        Raises:
+            Exception: When ``strict`` and the key cannot be read.
         """
         if self.root_account is None or self.account is None:
             return None
@@ -707,9 +710,13 @@ class TempoMethod:
             )
             # KeyInfo(signatureType, keyId, expiry, enforceLimits, isRevoked)
             words = str(info).removeprefix("0x")
-            if len(words) < 320 or int(words[192:256], 16) == 0:
+            if len(words) < 320:
+                raise ValueError("getKey returned a malformed result")
+            if int(words[192:256], 16) == 0:
                 return None
         except Exception:
+            if strict:
+                raise
             return None
         unique = list(dict.fromkeys(token.lower() for token in tokens))
         limits = await asyncio.gather(
@@ -1602,7 +1609,9 @@ class TempoMethod:
                         chain_id=chain_id,
                         currency=currency,
                         limits=lambda: self._access_key_limits(
-                            resolved_rpc, access_key_fee_tokens(chain_id)
+                            resolved_rpc,
+                            [currency, *access_key_fee_tokens(chain_id)],
+                            strict=True,
                         ),
                     )
                     if self.root_account
