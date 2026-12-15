@@ -45,6 +45,11 @@ PAYER = Account.from_key("0x" + "11" * 32)
 OTHER = Account.from_key("0x" + "22" * 32)
 RECIPIENT = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
 REALM = "api.example.com"
+# A raw contract revert, as the x402.org facilitator returns in invalidMessage or errorMessage.
+UPSTREAM = (
+    'The contract function "transferWithAuthorization" reverted with the following reason:\n'
+    "ERC20: transfer amount exceeds balance\n\nContract Call:\n  args: (0xabc, 0xdef, 10000)"
+)
 
 
 def nested_object(levels: int) -> dict[str, Any]:
@@ -510,14 +515,29 @@ class TestValidate:
         with pytest.raises(VerificationFailedError, match="insufficient_funds"):
             await charge_intent(method).validate(native_credential(req), req)
 
-    async def test_facilitator_message_wins_over_reason(self) -> None:
+    async def test_facilitator_message_never_reaches_the_client(self) -> None:
         facilitator = FakeFacilitator(
-            verify={"isValid": False, "invalidReason": "r", "invalidMessage": "human message"}
+            verify={
+                "isValid": False,
+                "invalidReason": "insufficient_funds",
+                "invalidMessage": UPSTREAM,
+            }
         )
         method = server_method(facilitator)
         req = request(method)
-        with pytest.raises(VerificationFailedError, match="human message"):
+        with pytest.raises(VerificationFailedError) as raised:
             await charge_intent(method).validate(native_credential(req), req)
+        assert str(raised.value) == "Payment verification failed: insufficient_funds."
+
+    async def test_unusable_facilitator_reason_falls_back(self) -> None:
+        facilitator = FakeFacilitator(
+            verify={"isValid": False, "invalidReason": UPSTREAM, "invalidMessage": UPSTREAM}
+        )
+        method = server_method(facilitator)
+        req = request(method)
+        with pytest.raises(VerificationFailedError) as raised:
+            await charge_intent(method).validate(native_credential(req), req)
+        assert str(raised.value) == "Payment verification failed: EVM facilitator verify failed."
 
     async def test_facilitator_outage_is_an_internal_error(self) -> None:
         method = server_method(FakeFacilitator(verify=FacilitatorError("down")))
@@ -762,7 +782,8 @@ class TestBroadcast:
         facilitator = FakeFacilitator(
             settle={
                 "success": False,
-                "errorMessage": "nonce used",
+                "errorMessage": UPSTREAM,
+                "errorReason": "transaction_failed",
                 "transaction": "",
                 "network": "x",
             }
@@ -772,8 +793,9 @@ class TestBroadcast:
         intent._store = store
         req = request(method)
         credential = native_credential(req)
-        with pytest.raises(VerificationFailedError, match="nonce used"):
+        with pytest.raises(VerificationFailedError) as raised:
             await intent.broadcast(credential, req)
+        assert str(raised.value) == "Payment verification failed: transaction_failed."
         assert store._data == {}
 
         facilitator.settle_response = {
