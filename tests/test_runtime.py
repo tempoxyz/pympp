@@ -220,6 +220,17 @@ async def test_credential_creation_and_events_use_caller_loop() -> None:
     assert event_loops == [loop, loop]
 
 
+async def test_custom_method_can_return_padded_credential() -> None:
+    class LegacyMethod(MockMethod):
+        async def _create_credential(self, params: CredentialParams) -> str:
+            return (await super()._create_credential(params)) + "="
+
+    method = LegacyMethod()
+    runtime = PaymentRuntime([method.client])
+    credential = await runtime.create_credential(challenge(), method.client)
+    assert credential.payload == {"ok": True}
+
+
 async def test_challenge_handler_can_supply_credential() -> None:
     method = MockMethod()
     supplied = Credential(challenge=challenge("supplied").to_echo(), payload={"event": True})
