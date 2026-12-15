@@ -686,6 +686,21 @@ def _strip_0x(hex_str: str) -> str:
     return hex_str[2:] if hex_str.startswith(("0x", "0X")) else hex_str
 
 
+def _is_true(word: bytes | None) -> bool:
+    """Whether an ABI ``bool`` return value is ``true``."""
+    return word is not None and len(word) == 32 and int.from_bytes(word, "big") == 1
+
+
+def _is_false(word: bytes) -> bool:
+    """Whether an ABI ``bool`` return value is ``false``."""
+    return len(word) == 32 and int.from_bytes(word, "big") == 0
+
+
+async def _false_word() -> bytes:
+    """An ABI ``false``, for a read that need not be made."""
+    return bytes(32)
+
+
 def _decode_static_call_args(
     call_data_hex: str,
     arg_types: tuple[str, ...],
@@ -1764,10 +1779,13 @@ class ChargeIntent:
         access key the source account has authorized, not revoked and not expired
         (bare or wrapped in a Keychain envelope naming the source). The source
         account's own key counts only while it has no config commitment: an account
-        that registered a TIP-1107 config has retired its root key.
+        that registered a TIP-1107 config has retired its root key. A TIP-1165
+        pre-authorized signature may also come from an access key the chain has not
+        registered yet (see :meth:`_verify_pre_authorized`).
         """
         from eth_utils.address import is_address
 
+        from mpp.methods.tempo._pre_authorized import is_pre_authorized
         from mpp.methods.tempo._proof import proof_hash, recover_proof_signer
 
         if credential.source is None:
@@ -1782,8 +1800,14 @@ class ChargeIntent:
             challenge_id=credential.challenge.id,
             realm=credential.challenge.realm,
         )
-        signer = recover_proof_signer(payload.signature, account=source.address, digest=digest)
         payer = source.address.lower()
+        if is_pre_authorized(payload.signature):
+            if not await self._verify_pre_authorized(
+                payload.signature, account=source.address, digest=digest, chain_id=chain_id
+            ):
+                raise VerificationError("Proof signature does not match source.")
+            return payer
+        signer = recover_proof_signer(payload.signature, account=source.address, digest=digest)
         if signer is not None and not signer.keychain and signer.address.lower() == payer:
             if not await self._has_no_config_commitment(source.address, chain_id):
                 raise VerificationError("Proof signature does not match source.")
@@ -1793,6 +1817,114 @@ class ChargeIntent:
         ):
             raise VerificationError("Proof signature does not match source.")
         return payer
+
+    async def _verify_pre_authorized(
+        self, signature: str, *, account: str, digest: bytes, chain_id: int
+    ) -> bool:
+        """Verify a TIP-1165 pre-authorized proof signature, as viem's ``allowAccessKey`` mode.
+
+        An active registered access key verifies through its Keychain signature alone.
+        Otherwise the bundled key authorization must still be able to register the key:
+        the account's active root key signed it for this chain, it is unexpired and
+        registrable, its witness is unburned, and the key was never registered or revoked.
+        A reverted read fails verification; a failed RPC request raises
+        :class:`~mpp.errors.InternalPaymentError`.
+        """
+        from mpp.methods.tempo import _pre_authorized as pre_authorized
+        from mpp.methods.tempo._proof import recover_proof_signer
+
+        auth = pre_authorized.unwrap(signature)
+        if auth is None or auth.user != account.lower():
+            return False
+
+        # Registered path: an active registered access key needs no authorization.
+        signer = recover_proof_signer("0x" + auth.keychain.hex(), account=account, digest=digest)
+        if (
+            signer is not None
+            and signer.keychain
+            and await self._is_active_access_key(account, signer.address, chain_id)
+        ):
+            return True
+
+        if not pre_authorized.is_signed_by_key(auth, account=account, digest=digest):
+            return False
+        if not pre_authorized.is_registrable(auth, account):
+            return False
+        # Root signatures are primitive (``unwrap`` declines others), so SignatureVerifier
+        # checks them; the key must also never have been registered or revoked.
+        await self._assert_rpc_chain_id(chain_id)
+        if auth.chain_id != chain_id:
+            return False
+        key_data = "0x" + GET_KEY_SELECTOR + _strip_0x(account).lower().zfill(64)
+        key_data += _strip_0x(auth.key_id).zfill(64)
+        block, root_valid, root_active, key_id_active, key, burned = await asyncio.gather(
+            self._latest_block_timestamp(),
+            self._read_contract(
+                pre_authorized.SIGNATURE_VERIFIER,
+                pre_authorized.encode_verify(account, auth.sign_payload, auth.root_signature),
+            ),
+            # A configuration commitment retires the account's root key.
+            self._read_contract(
+                ACCOUNT_KEYCHAIN, pre_authorized.encode_is_admin_key(account, account)
+            ),
+            # `authorizeKey` refuses a retired root key as an access key.
+            self._read_contract(
+                ACCOUNT_KEYCHAIN, pre_authorized.encode_is_admin_key(auth.key_id, auth.key_id)
+            ),
+            self._read_contract(ACCOUNT_KEYCHAIN, key_data),
+            self._read_contract(
+                ACCOUNT_KEYCHAIN,
+                pre_authorized.encode_is_witness_burned(account, auth.witness),
+            )
+            if auth.witness is not None
+            else _false_word(),
+        )
+        if auth.expiry is not None and auth.expiry <= block:
+            return False
+        if not (_is_true(root_valid) and _is_true(root_active) and _is_true(key_id_active)):
+            return False
+        if key is None or burned is None or not _is_false(burned):
+            return False
+        try:
+            _, key_id, _, _, revoked = decode(["uint8", "address", "uint64", "bool", "bool"], key)
+        except (DecodingError, ValueError, OverflowError):
+            return False
+        # The access key was never registered and never revoked.
+        return str(key_id).lower() == ZERO_ADDRESS and not revoked
+
+    async def _read_contract(self, to: str, data: str) -> bytes | None:
+        """``eth_call`` at the latest block: the return data, or ``None`` if it reverts.
+
+        A failed request raises :class:`~mpp.errors.InternalPaymentError`.
+        """
+        try:
+            result = await _rpc_call(
+                self._get_rpc_url(),
+                "eth_call",
+                [{"to": to, "data": data}, "latest"],
+                client=await self._get_client(),
+            )
+        except RpcError:
+            return None
+        except Exception as error:
+            raise InternalPaymentError() from error
+        try:
+            return bytes.fromhex(_strip_0x(str(result)))
+        except ValueError:
+            return None
+
+    async def _latest_block_timestamp(self) -> int:
+        """The latest block's timestamp; a failed read raises ``InternalPaymentError``."""
+        try:
+            block = await _rpc_call(
+                self._get_rpc_url(),
+                "eth_getBlockByNumber",
+                ["latest", False],
+                client=await self._get_client(),
+            )
+            return int(block["timestamp"], 16)
+        except Exception as error:
+            raise InternalPaymentError() from error
 
     async def _has_no_config_commitment(self, account: str, chain_id: int) -> bool:
         """Whether ``account`` has no TIP-1107 config commitment, so its root key is active.
