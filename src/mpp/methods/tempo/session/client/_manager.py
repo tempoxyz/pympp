@@ -17,6 +17,7 @@ import httpx
 
 from mpp import AUTHORIZATION_HEADER, Challenge, Credential, _https
 from mpp._parsing import ParseError, is_legacy_unicode_escaped
+from mpp._proxy import async_transport
 from mpp._typing import is_dict
 from mpp._units import parse_units
 from mpp.events import CHALLENGE_RECEIVED
@@ -258,7 +259,7 @@ class SessionManager:
         self._method._defer_opens = False  # pyright: ignore[reportPrivateUsage]
         self._decimals = decimals
         self._max_voucher_cumulative = self._method.max_deposit
-        self._inner = transport if transport is not None else httpx.AsyncHTTPTransport()
+        self._inner = transport if transport is not None else async_transport()
         self._payment_transport = PaymentTransport(
             methods=[self._method.client_method()],
             inner=self._inner,

@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from mpp._proxy import async_transport
 from mpp.store import ExpiringStore
 from mpp.x402._header import MAX_HEADER_SIZE, decode_payment_required
 from mpp.x402._types import PAYMENT_REQUIRED_HEADER
@@ -767,13 +768,13 @@ class SiwxTransport(httpx.AsyncBaseTransport):
     Args:
         account: An eth-account ``LocalAccount`` (anything with ``address`` and
             ``sign_message``) that signs SIWX challenges.
-        inner: The transport that sends requests (a new ``httpx.AsyncHTTPTransport``
-            by default).
+        inner: The transport that sends requests (by default a new one that honors the
+            environment's proxy settings, as ``httpx.AsyncClient`` does).
     """
 
     def __init__(self, *, account: Any, inner: httpx.AsyncBaseTransport | None = None) -> None:
         self._account = account
-        self._inner = inner if inner is not None else httpx.AsyncHTTPTransport()
+        self._inner = inner if inner is not None else async_transport()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         # As PaymentTransport: an async streaming body passes through unbuffered and

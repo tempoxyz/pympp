@@ -94,6 +94,56 @@ def test_no_method_found_mirrors_mppx_message() -> None:
     assert isinstance(raised.value, ValueError)
 
 
+def test_no_method_found_lists_why_each_matching_challenge_was_rejected() -> None:
+    plain = MockMethod()
+    plain.currency = "usd"
+
+    def explain(offer: Challenge) -> str | None:
+        return f"currency {offer.request.get('currency')} is not usd."
+
+    explained = MockMethod()
+    explained.currency = "usd"
+    explained.client = ClientMethod(
+        method=explained.client.method,
+        create_credential=explained.client.create_credential,
+        can_handle_challenge=explained.client.can_handle_challenge,
+        rejection_reason=explain,
+    )
+    offered = [challenge(currency="eur"), challenge(method="stripe")]
+
+    with pytest.raises(NoMethodFoundError) as raised:
+        PaymentRuntime([plain.client, explained.client]).match_challenge(offered)
+
+    assert raised.value.reasons == (
+        "tempo.charge: the configured method declined it",
+        "tempo.charge: currency eur is not usd",
+    )
+    assert str(raised.value) == (
+        "No method found for challenges: tempo.charge, stripe.charge. "
+        "Available: tempo.charge, tempo.charge. Rejected: tempo.charge: the configured method "
+        "declined it; tempo.charge: currency eur is not usd"
+    )
+
+
+def test_no_method_found_survives_a_failing_rejection_reason() -> None:
+    def explain(offer: Challenge) -> str | None:
+        raise RuntimeError("boom")
+
+    method = MockMethod()
+    method.currency = "usd"
+    client = ClientMethod(
+        method=method.client.method,
+        create_credential=method.client.create_credential,
+        can_handle_challenge=method.client.can_handle_challenge,
+        rejection_reason=explain,
+    )
+    error = NoMethodFoundError([challenge(currency="eur")], [client])
+    assert error.reasons == ("tempo.charge: the configured method declined it",)
+    custom = NoMethodFoundError([challenge(currency="eur")], [client], message="custom")
+    assert str(custom) == "custom"
+    assert custom.reasons == error.reasons
+
+
 async def test_order_challenges_hook_reorders_and_filters_candidates() -> None:
     first, second = MockMethod(), MockMethod()
     runtime = PaymentRuntime([first.client, second.client])

@@ -1029,13 +1029,12 @@ async def send_credential_transaction(
     `SPONSORED_SIMULATION_GAS_BUFFER` more gas, within the sponsor policy) and
     checked for remaining validity before broadcast.
     """
-    import httpx
-
+    from mpp._proxy import async_client
     from mpp.methods.tempo import _fee_payer
     from mpp.methods.tempo.fee_payer_policy import get_policy
 
     owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=DEFAULT_TIMEOUT)
+    http = client or async_client(timeout=DEFAULT_TIMEOUT)
     try:
         raw = transaction.raw
         if fee_payer is not None:

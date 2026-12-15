@@ -44,6 +44,7 @@ from mpp._parsing import (
     split_payment_challenges,
 )
 from mpp._pending_settlement import resume as resume_pending_settlement
+from mpp._proxy import async_transport
 from mpp._spend_fee import limit_fee
 from mpp._typing import is_dict
 from mpp.client import spend
@@ -461,6 +462,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
     at least 35s; an explicit ``paid_retry_timeout`` should be at least as long
     as the server's window. Every other request uses the client's timeout.
 
+    Without ``inner``, requests use the proxies the environment names (``HTTP_PROXY``,
+    ``HTTPS_PROXY``, ``ALL_PROXY``, ``NO_PROXY``), as ``httpx.AsyncClient`` does.
+
     Example:
         transport = PaymentTransport(
             methods=[tempo.charge(account=account)],
@@ -543,7 +547,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         for origin, realm in (trusted_tempo_realms or {}).items():
             _payment_origins([origin], parameter="trusted_tempo_realms")
             self._trusted_tempo_realms[_origin(httpx.URL(origin))] = realm
-        self._inner = inner if inner is not None else httpx.AsyncHTTPTransport()
+        self._inner = inner if inner is not None else async_transport()
         self._events = self._runtime.events
         self._max_payment_retries = max_payment_retries
         self._paid_retry_timeout = paid_retry_timeout

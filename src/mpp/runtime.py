@@ -103,6 +103,9 @@ class ClientMethod:
             ``fee`` spending hook). It is called while an offer is selected, so an offer whose
             fee takes it over ``max_payment`` is skipped for the next one. A credential that
             only resumes a payment already made quotes 0.
+        rejection_reason: Optional explanation of why this method does not pay a challenge,
+            such as a currency outside the client's pins, or ``None`` when it would.
+            :class:`~mpp.errors.NoMethodFoundError` lists these reasons in its message.
     """
 
     method: MethodDefinition[Any, Any]
@@ -111,6 +114,7 @@ class ClientMethod:
     can_handle_request: Callable[[Challenge, Any], bool] | None = None
     transaction_hash: Callable[[Credential], str | None] | None = None
     spending_fee: Callable[[Challenge, Any], Awaitable[int]] | None = None
+    rejection_reason: Callable[[Challenge], str | None] | None = None
 
     @property
     def name(self) -> str:

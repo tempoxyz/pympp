@@ -1486,6 +1486,7 @@ module mpp.runtime
         field kw_only can_handle_request: Callable[[Challenge, Any], bool] | None = None
         field kw_only transaction_hash: Callable[[Credential], str | None] | None = None
         field kw_only spending_fee: Callable[[Challenge, Any], Awaitable[int]] | None = None
+        field kw_only rejection_reason: Callable[[Challenge], str | None] | None = None
         property intent: str
         property key: str
         property name: str
