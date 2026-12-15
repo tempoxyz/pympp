@@ -114,6 +114,7 @@ def _b64_encode(data: dict[str, Any], *, sort_keys: bool = True) -> str:
 # base64url (RFC 4648 §5). Trailing padding is still accepted, as mppx does. The
 # possessive quantifier keeps rejection linear: no backtracking on a bad suffix.
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]++={0,2}")
+_UNPADDED_BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def _b64_decode(encoded: str, max_size: int = MAX_HEADER_PAYLOAD_SIZE) -> dict[str, Any]:
@@ -542,6 +543,10 @@ def parse_www_authenticate(header: str) -> Challenge:
     request_b64 = params.get("request")
     if not request_b64:
         raise ParseError("Missing 'request' field")
+
+    # Match mppx: a received request is unpadded base64url, so a padded value is rejected.
+    if not _UNPADDED_BASE64URL.fullmatch(request_b64):
+        raise ParseError("Invalid base64url request encoding")
 
     # Decode request JSON
     request = _b64_decode(request_b64)
