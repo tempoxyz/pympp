@@ -212,9 +212,10 @@ mpp = Mpp(
 )
 ```
 
-The client uses the `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` environment variables as
-HTTPX does. A `NO_PROXY` entry HTTPX can't parse, such as an IPv6 range, is skipped with a
-warning.
+`Mpp` and `Client` use the `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` environment variables as
+HTTPX does, and addresses in a `NO_PROXY` range such as `100.64.0.0/10` go direct. A
+`PaymentTransport` you pass to your own `httpx` client goes direct unless you set
+`trust_env=True`.
 
 ### Testnet
 

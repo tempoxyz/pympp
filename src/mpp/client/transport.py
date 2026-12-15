@@ -463,9 +463,11 @@ class PaymentTransport(httpx.AsyncBaseTransport):
     at least 35s; an explicit ``paid_retry_timeout`` should be at least as long
     as the server's window. Every other request uses the client's timeout.
 
-    Without ``inner``, requests use the proxies the environment names (``HTTP_PROXY``,
-    ``HTTPS_PROXY``, ``ALL_PROXY``, ``NO_PROXY``), as ``httpx.AsyncClient`` does, unless
-    ``trust_env`` is false. Requests to loopback hosts always go direct.
+    Without ``inner``, requests go direct, as with any transport given to
+    ``httpx.AsyncClient``. With ``trust_env=True`` they use the proxies the environment
+    names (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``, ``NO_PROXY``), and requests to
+    loopback hosts still go direct. ``Mpp``, ``Client`` and ``SessionManager`` use the
+    environment's proxies by default.
 
     Example:
         transport = PaymentTransport(
@@ -493,14 +495,14 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         require_https: bool | None = None,
         max_payment: Sequence[AssetLimit] | None = None,
         authorize: Authorize | None = None,
-        trust_env: bool = True,
+        trust_env: bool = False,
     ) -> None:
         """Initialize the transport.
 
         Args:
-            inner: The transport that sends requests. By default a new one that honors the
-                environment's proxy settings, or a plain ``httpx.AsyncHTTPTransport`` when
-                ``trust_env`` is false.
+            inner: The transport that sends requests. By default a new
+                ``httpx.AsyncHTTPTransport``, or one that honors the environment's proxy
+                settings when ``trust_env`` is true.
             allowed_origins: Exact HTTP(S) origins authorized for automatic payments.
                 Includes scheme and port. An empty sequence denies all payments;
                 ``None`` preserves unrestricted origin selection. Configure method
@@ -541,7 +543,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 only that one.
                 Neither option reads a challenge's description.
             trust_env: Whether the default ``inner`` transport reads proxy settings from the
-                environment, like httpx's ``trust_env``. Ignored when ``inner`` is given.
+                environment, like httpx's ``trust_env``. Off by default, so an enclosing
+                client's ``trust_env=False`` keeps requests direct. Ignored when ``inner``
+                is given.
         """
         if (methods is None) == (runtime is None):
             raise TypeError("Provide exactly one of methods or runtime")

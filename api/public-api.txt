@@ -37,7 +37,7 @@ module mpp
         field header: str | None = None
         field description: str | None = None
     class Client(httpx.AsyncClient)
-        def __init__(self, methods: mpp.runtime.ClientMethod | collections.abc.Sequence[mpp.runtime.ClientMethod | collections.abc.Sequence[mpp.runtime.ClientMethod]], *, allowed_origins: collections.abc.Sequence[str] | None = None, max_payment: collections.abc.Sequence[mpp.client.spend.AssetLimit] | None = None, authorize: collections.abc.Callable[[mpp.client.spend.Plan, mpp.client.spend.Context], collections.abc.Awaitable[None] | None] | None = None, base_url: str | httpx.URL = '', headers: dict[str, str] | None = None, timeout: float | httpx.Timeout | None = 5.0, transport: httpx.AsyncBaseTransport | None = None) -> None
+        def __init__(self, methods: mpp.runtime.ClientMethod | collections.abc.Sequence[mpp.runtime.ClientMethod | collections.abc.Sequence[mpp.runtime.ClientMethod]], *, allowed_origins: collections.abc.Sequence[str] | None = None, max_payment: collections.abc.Sequence[mpp.client.spend.AssetLimit] | None = None, authorize: collections.abc.Callable[[mpp.client.spend.Plan, mpp.client.spend.Context], collections.abc.Awaitable[None] | None] | None = None, base_url: str | httpx.URL = '', headers: dict[str, str] | None = None, timeout: float | httpx.Timeout | None = 5.0, transport: httpx.AsyncBaseTransport | None = None, trust_env: bool = True) -> None
     ClientMethod -> mpp.runtime.ClientMethod
     class Credential
         @dataclass(frozen=True, slots=True)
@@ -153,7 +153,7 @@ module mpp.client.spend
 
 module mpp.client.transport
     class PaymentTransport(httpx.AsyncBaseTransport)
-        def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, inner: httpx.AsyncBaseTransport | None = None, events: EventDispatcher | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None, require_https: bool | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None, trust_env: bool = True) -> None
+        def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, inner: httpx.AsyncBaseTransport | None = None, events: EventDispatcher | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None, require_https: bool | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None, trust_env: bool = False) -> None
         async def aclose(self) -> None
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response
         def on(self, name: str, handler: EventHandler) -> Unsubscribe
@@ -1993,7 +1993,7 @@ module mpp.x402.siwx
         field kw_only verifier: SignatureVerifier | None = None
         field kw_only body: bool = False
     class SiwxTransport(httpx.AsyncBaseTransport)
-        def __init__(self, *, account: Any, inner: httpx.AsyncBaseTransport | None = None, trust_env: bool = True) -> None
+        def __init__(self, *, account: Any, inner: httpx.AsyncBaseTransport | None = None, trust_env: bool = False) -> None
         async def aclose(self) -> None
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response
     class VerifiedProof

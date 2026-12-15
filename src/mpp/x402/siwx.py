@@ -768,10 +768,12 @@ class SiwxTransport(httpx.AsyncBaseTransport):
     Args:
         account: An eth-account ``LocalAccount`` (anything with ``address`` and
             ``sign_message``) that signs SIWX challenges.
-        inner: The transport that sends requests (by default a new one that honors the
-            environment's proxy settings, as ``httpx.AsyncClient`` does).
+        inner: The transport that sends requests (by default a new
+            ``httpx.AsyncHTTPTransport``, or one that honors the environment's proxy settings
+            when ``trust_env`` is true).
         trust_env: Whether the default ``inner`` transport reads proxy settings from the
-            environment, like httpx's ``trust_env``. Ignored when ``inner`` is given.
+            environment, like httpx's ``trust_env``. Off by default, so an enclosing client's
+            ``trust_env=False`` keeps requests direct. Ignored when ``inner`` is given.
     """
 
     def __init__(
@@ -779,7 +781,7 @@ class SiwxTransport(httpx.AsyncBaseTransport):
         *,
         account: Any,
         inner: httpx.AsyncBaseTransport | None = None,
-        trust_env: bool = True,
+        trust_env: bool = False,
     ) -> None:
         self._account = account
         if inner is None:

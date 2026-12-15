@@ -241,9 +241,9 @@ class TestAsyncTransport:
             assert (await client.get("https://mpp.dev/api/ping")).text == "pong"
             assert (await client.get("http://localhost:8000/health")).text == "ok"
 
-    def test_payment_transport_honors_proxy_settings_by_default(self, proxy_env) -> None:
+    def test_payment_transport_honors_proxy_settings_with_trust_env(self, proxy_env) -> None:
         proxy_env(HTTPS_PROXY=PROXY, NO_PROXY=NO_PROXY)
-        inner = PaymentTransport(methods=[])._inner  # pyright: ignore[reportPrivateUsage]
+        inner = PaymentTransport(methods=[], trust_env=True)._inner  # pyright: ignore[reportPrivateUsage]
         assert isinstance(inner, EnvironmentProxyTransport)
         assert inner.transport_for(httpx.URL("https://mpp.dev/")) is not inner.transport_for(
             httpx.URL("http://127.0.0.1:4003/")
@@ -254,7 +254,8 @@ class TestAsyncTransport:
     ) -> None:
         proxy_env(HTTPS_PROXY=PROXY, NO_PROXY=NO_PROXY)
         httpx_mock.add_response(url="https://mpp.dev/api/ping", text="pong")
-        async with httpx.AsyncClient(transport=PaymentTransport(methods=[])) as client:
+        payments = PaymentTransport(methods=[], trust_env=True)
+        async with httpx.AsyncClient(transport=payments) as client:
             assert (await client.get("https://mpp.dev/api/ping")).text == "pong"
 
 
@@ -314,7 +315,7 @@ class TestLoopback:
         # HTTPS-only mode lets Credentials go to loopback over plain HTTP, so those
         # requests must never leave the host through the proxy.
         proxy_env(HTTP_PROXY=PROXY, HTTPS_PROXY=PROXY)
-        payments = PaymentTransport(methods=[], require_https=True)
+        payments = PaymentTransport(methods=[], require_https=True, trust_env=True)
         inner = payments._inner  # pyright: ignore[reportPrivateUsage]
         assert isinstance(inner, EnvironmentProxyTransport)
         direct, proxied = _record_routes(inner)
@@ -333,6 +334,31 @@ class TestTrustEnv:
         proxy_env(HTTPS_PROXY=PROXY)
         transport = PaymentTransport(methods=[], trust_env=False)
         assert type(transport._inner) is httpx.AsyncHTTPTransport  # pyright: ignore[reportPrivateUsage]
+
+    async def test_payment_transport_is_direct_by_default(
+        self, proxy_env, httpx_mock: HTTPXMock
+    ) -> None:
+        # An enclosing client's trust_env can't reach the transport, so the transport
+        # stays direct unless asked, and httpx.AsyncClient(trust_env=False) never proxies.
+        proxy_env(HTTP_PROXY=PROXY, HTTPS_PROXY=PROXY, ALL_PROXY=PROXY)
+        httpx_mock.add_response(url="http://mpp.dev/api/ping", text="pong")
+        payments = PaymentTransport(methods=[])
+        assert type(payments._inner) is httpx.AsyncHTTPTransport  # pyright: ignore[reportPrivateUsage]
+        async with httpx.AsyncClient(transport=payments, trust_env=False) as client:
+            assert (await client.get("http://mpp.dev/api/ping")).text == "pong"
+
+    async def test_client_honors_proxy_settings_and_opt_out(self, proxy_env) -> None:
+        from mpp.client._httpx import Client
+
+        proxy_env(HTTPS_PROXY=PROXY)
+        async with Client([]) as proxied:
+            payments = proxied._transport  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(payments, PaymentTransport)
+            assert isinstance(payments._inner, EnvironmentProxyTransport)  # pyright: ignore[reportPrivateUsage]
+        async with Client([], trust_env=False) as direct:
+            payments = direct._transport  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(payments, PaymentTransport)
+            assert type(payments._inner) is httpx.AsyncHTTPTransport  # pyright: ignore[reportPrivateUsage]
 
     def test_mpp_opt_out_is_direct(self, proxy_env) -> None:
         proxy_env(HTTPS_PROXY=PROXY)
@@ -372,13 +398,13 @@ class TestTrustEnv:
         async with SessionManager(account=ACCOUNT, trust_env=False) as direct:
             assert type(direct._inner) is httpx.AsyncHTTPTransport  # pyright: ignore[reportPrivateUsage]
 
-    def test_siwx_transport_opt_out_is_direct(self, proxy_env) -> None:
+    def test_siwx_transport_is_direct_unless_trust_env(self, proxy_env) -> None:
         from mpp.x402.siwx import SiwxTransport
 
         proxy_env(HTTPS_PROXY=PROXY)
-        proxied = SiwxTransport(account=object())
+        proxied = SiwxTransport(account=object(), trust_env=True)
         assert isinstance(proxied._inner, EnvironmentProxyTransport)  # pyright: ignore[reportPrivateUsage]
-        direct = SiwxTransport(account=object(), trust_env=False)
+        direct = SiwxTransport(account=object())
         assert type(direct._inner) is httpx.AsyncHTTPTransport  # pyright: ignore[reportPrivateUsage]
 
 
@@ -427,13 +453,13 @@ class TestUnusableProxies:
         from tests.test_session_client import ACCOUNT
 
         proxy_env(ALL_PROXY="socks://proxy.test:1080", HTTPS_PROXY=PROXY)
-        payments = PaymentTransport(methods=[])
+        payments = PaymentTransport(methods=[], trust_env=True)
         inner = payments._inner  # pyright: ignore[reportPrivateUsage]
         assert isinstance(inner, EnvironmentProxyTransport)
         direct = inner.transport_for(httpx.URL("http://mpp.dev/"))
         assert inner.transport_for(httpx.URL("https://mpp.dev/")) is not direct
         await payments.aclose()
-        await SiwxTransport(account=object()).aclose()
+        await SiwxTransport(account=object(), trust_env=True).aclose()
         async with SessionManager(account=ACCOUNT):
             pass
         async with async_client() as client:
