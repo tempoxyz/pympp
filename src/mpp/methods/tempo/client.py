@@ -43,6 +43,7 @@ from mpp.methods.tempo._defaults import (
     default_currency_for_chain,
     fee_tokens_for_chain,
     rpc_url_for_chain,
+    token_label,
 )
 from mpp.methods.tempo._fee_token import (
     DEFAULT_FEE_BUDGET,
@@ -929,6 +930,12 @@ class TempoMethod:
         return self._can_handle(challenge, origin=origin, any_origin=False)
 
     def _can_handle(self, challenge: Challenge, *, origin: str | None, any_origin: bool) -> bool:
+        return self._rejection_reason(challenge, origin=origin, any_origin=any_origin) is None
+
+    def _rejection_reason(
+        self, challenge: Challenge, *, origin: str | None, any_origin: bool
+    ) -> str | None:
+        """Why the client's policy rejects a challenge, or ``None`` when it accepts it."""
         try:
             self._check_charge_policy(challenge.request, self._known_expected_chain_id())
             self._rpc_url_for(challenge.request)
@@ -938,9 +945,9 @@ class TempoMethod:
                 details = challenge.request.get("methodDetails")
                 zone_may_pay = self._zone_may_pay(challenge, origin=origin, any_origin=any_origin)
                 self._resolve_mode(details, zone_may_pay=zone_may_pay)
-        except ValueError:
-            return False
-        return True
+        except ValueError as error:
+            return str(error)
+        return None
 
     def _pinned(self) -> bool:
         return not self._follow_challenge_chain
@@ -1501,7 +1508,9 @@ class TempoMethod:
                 # The estimate simulates the calls as the signing key. A spending-limit or
                 # balance revert there would also revert on chain, at the fee payer's cost when
                 # sponsored, so stop before signing (mppx#1293). Other failures keep the default.
-                mapped = simulation_error(error, account=sender, access_key=key_id)
+                mapped = simulation_error(
+                    error, account=sender, access_key=key_id, chain_id=chain_id
+                )
                 if mapped is not None:
                     raise mapped from error
             return gas_limit
@@ -3827,6 +3836,14 @@ def _client_method(method: TempoMethod) -> ClientMethod:
             challenge, origin=_request_origin(request)
         )
 
+    def rejection_reason(challenge: Challenge) -> str | None:
+        if not in_pinned_currency(challenge):
+            currency = challenge.request.get("currency")
+            offered = token_label(currency) if isinstance(currency, str) else repr(currency)
+            accepted = ", ".join(token_label(pin) for pin in method._pinned_currencies())
+            return f"currency {offered} is not one of the client's currencies: {accepted}"
+        return method._rejection_reason(challenge, origin=None, any_origin=True)
+
     async def spending_fee(challenge: Challenge, request: Any) -> int:
         return await method.spending_fee(challenge, origin=_request_origin(request))
 
@@ -3837,6 +3854,7 @@ def _client_method(method: TempoMethod) -> ClientMethod:
         can_handle_request=can_handle_request,
         transaction_hash=method.transaction_hash,
         spending_fee=spending_fee,
+        rejection_reason=rejection_reason,
     )
 
 

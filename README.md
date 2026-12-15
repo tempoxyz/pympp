@@ -12,7 +12,7 @@ Full documentation, API reference, and guides are available at **[mpp.dev/sdk/py
 ## Install
 
 ```bash
-pip install "pympp[tempo,fastapi]"
+pip install "pympp[tempo,fastapi]" uvicorn
 ```
 
 For a Tempo client alone, install `pympp[tempo]`. The base `pympp` package includes
@@ -25,8 +25,12 @@ The `dev` extra is deprecated; contributors use `uv sync --all-extras --dev`.
 ### Server
 
 Set `MPP_SECRET_KEY` to a persistent random secret shared by your server instances.
-Generate it once with `python -c "import secrets; print(secrets.token_hex(32))"`.
-Keep it out of source control.
+Without it, creating `Mpp` raises `ValueError: Missing secret key`. Generate it once
+and keep it out of source control:
+
+```bash
+export MPP_SECRET_KEY="$(openssl rand -hex 32)"
+```
 
 ```python
 from fastapi import FastAPI, Request
@@ -45,6 +49,9 @@ server = Mpp(methods=tempo.charge(recipient="0x742d35Cc6634c0532925a3b844bC9e759
 async def handler(request: Request, credential: Credential, receipt: Receipt):
     return JSONResponse({"data": "...", "payer": receipt.payer})
 ```
+
+Save it as `server.py` and start it with `uvicorn server:app --port 8000`. The server
+offers OUSD first by default; pass `currencies=[...]` to `tempo.charge` to choose others.
 
 For FastAPI, apply the FastAPI decorator below the route decorator. It runs after
 FastAPI validates inputs. Return ordinary data or a response object. Declare only
@@ -158,14 +165,29 @@ response object rather than plain data.
 
 ### Client
 
+Save this as `client.py` and run `python client.py` with `TEMPO_PRIVATE_KEY` set to a funded
+key (see [Testnet](#testnet)):
+
 ```python
-from mpp import Client, tempo
+import asyncio
 
-account = tempo.TempoAccount.from_env()  # reads TEMPO_PRIVATE_KEY explicitly
+from mpp import Client, Receipt, tempo
 
-async with Client(tempo.charge(account=account)) as client:
-    response = await client.get("https://mpp.dev/api/ping/paid")
+
+async def main() -> None:
+    account = tempo.TempoAccount.from_env()  # reads TEMPO_PRIVATE_KEY explicitly
+    async with Client(tempo.charge(account=account)) as client:
+        response = await client.get("https://mpp.dev/api/ping/paid")
+    receipt = Receipt.from_payment_receipt(response.headers["Payment-Receipt"])
+    print(response.status_code, receipt.reference)
+
+
+asyncio.run(main())
 ```
+
+For a Tempo charge, `receipt.reference` is the transaction hash: look it up with
+`eth_getTransactionReceipt` on the chain's RPC. The `Payment-Receipt` header doesn't name
+the payer, so `receipt.payer` is set only on the server.
 
 `Client` is an async HTTPX client. Pass one method or a list. Use `allowed_origins`
 to restrict where the client pays and `max_payment` to limit spending.
@@ -185,10 +207,31 @@ from mpp.client import Mpp
 mpp = Mpp(
     methods=[tempo.charge(account=account)],
     order_challenges=lambda candidates: [
-        c for c in candidates if c.challenge.request.get("currency") == USDC
+        c for c in candidates if c.challenge.request.get("currency") == OUSD
     ],
 )
 ```
+
+`Mpp` and `Client` use the `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` environment variables as
+HTTPX does, and addresses in a `NO_PROXY` range such as `100.64.0.0/10` go direct. A
+`PaymentTransport` you pass to your own `httpx` client goes direct unless you set
+`trust_env=True`.
+
+### Testnet
+
+Moderato, Tempo's testnet (chain ID `42431`), pays with free test stablecoins. Create a key and
+fund it from the faucet:
+
+```bash
+export TEMPO_PRIVATE_KEY="0x$(openssl rand -hex 32)"
+ADDRESS=$(python -c "from mpp import tempo; print(tempo.TempoAccount.from_env().address)")
+curl -s https://rpc.moderato.tempo.xyz -H "Content-Type: application/json" \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tempo_fundAddress\",\"params\":[\"$ADDRESS\"]}"
+```
+
+The [faucet page](https://tempo.com/developers/docs/quickstart/faucet) funds an address too. To
+charge on testnet, pass `chain_id=42431` to the server's `tempo.charge(...)`; it then offers
+OUSD, then pathUSD. A client follows the Challenge's chain unless you pin `chain_id`.
 
 ### Identity
 
