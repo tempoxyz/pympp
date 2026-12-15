@@ -596,9 +596,9 @@ async def test_access_key_charge_pays_the_fee_in_the_charge_currency() -> None:
 
 
 @pytest.mark.asyncio
-async def test_access_key_charge_pays_the_fee_in_path_usd_when_ousd_covers_only_the_amount() -> (
-    None
-):
+async def test_access_key_charge_pays_the_fee_in_the_currency_its_limits_cover() -> None:
+    # A key's spending limits may cover only the charge currency, even when it
+    # cannot also cover gas.
     calls, fee_token = await sign(
         False,
         {OUSD: AMOUNT, PATH_USD: 2_000_000},
@@ -609,7 +609,7 @@ async def test_access_key_charge_pays_the_fee_in_path_usd_when_ousd_covers_only_
     )
 
     assert [to for to, _, _ in calls] == [OUSD.lower()]
-    assert fee_token == PATH_USD.lower()
+    assert fee_token == OUSD.lower()
 
 
 @pytest.mark.asyncio
