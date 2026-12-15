@@ -689,3 +689,67 @@ def test_identity_requirements_follow_a_retained_challenge_with_an_older_request
     )
     assert _issuers(call, [retained]) == []
     assert _issuers(call, [retained], same_request=False) == [offer]
+
+
+# --- Payment check 402 headers --------------------------------------------------------------------
+
+
+def proof_check(
+    requires: tuple[Requirement, ...] = (), header: str = "Proof-Request"
+) -> PaymentCheck[Any]:
+    """Binds a Proof-Request header to every Challenge of the 402."""
+
+    async def verify(input: PaymentCheckInput) -> Verification[Any]:
+        return Valid("ok")
+
+    async def challenge(challenges: tuple[Challenge, ...]) -> dict[str, str]:
+        return {header: ",".join(c.id for c in challenges)}
+
+    return PaymentCheck(
+        requires=requires, verify=verify, response_headers=("proof-request",), challenge=challenge
+    )
+
+
+async def test_a_payment_check_adds_its_headers_to_every_402() -> None:
+    recorder = Recorder()
+    check = proof_check((Requirement("kyc"),))
+    handler = server(recorder).charge(identity=Route(payment=check))
+    result = await handler(http_request())
+    assert isinstance(result, PaymentRequired)
+    [challenge] = challenges(result)
+    assert result.challenge.headers["proof-request"] == challenge.id
+    assert result.challenge.headers[IDENTITY_REQUIRED_HEADER] == "kyc"
+
+
+async def test_a_payment_check_adds_its_headers_without_requirements() -> None:
+    recorder = Recorder()
+    handler = server(recorder).charge(identity=Route(payment=proof_check()))
+    result = await handler(http_request())
+    assert isinstance(result, PaymentRequired)
+    [challenge] = challenges(result)
+    assert result.challenge.headers["proof-request"] == challenge.id
+    assert IDENTITY_REQUIRED_HEADER not in result.challenge.headers
+
+
+async def test_a_payment_check_header_covers_every_composed_challenge() -> None:
+    recorder = Recorder()
+    check = proof_check()
+    mpp = server(recorder, recorder.method("a"), recorder.method("b"))
+    handler = mpp.compose(
+        ("a/charge", {"identity": Route(payment=check)}),
+        ("b/charge", {"identity": Route(payment=check), "amount": "2"}),
+    )
+    result = await handler(http_request())
+    assert isinstance(result, PaymentRequired)
+    ids = [c.id for c in challenges(result)]
+    assert len(ids) == 2
+    assert result.challenge.headers.get_list("proof-request") == [",".join(ids)]
+
+
+async def test_a_payment_check_header_it_does_not_list_is_refused() -> None:
+    recorder = Recorder()
+    handler = server(recorder).charge(
+        identity=Route(payment=proof_check(header="WWW-Authenticate"))
+    )
+    with pytest.raises(TypeError, match="must be listed"):
+        await handler(http_request())

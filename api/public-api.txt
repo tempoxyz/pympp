@@ -576,6 +576,8 @@ module mpp.identity
         field authorization: bool = False
         field payer: Callable[[T], str | None] | None = None
         field body: bool = False
+        field response_headers: tuple[str, ...] = ()
+        field challenge: Callable[[tuple[Challenge, ...]], Awaitable[Mapping[str, str] | None]] | None = None
     class PaymentCheckInput
         @dataclass(frozen=True, slots=True)
         field request: Request

@@ -291,6 +291,12 @@ class PaymentCheck(Generic[T]):
       broadcasts is compared on its ``Validation.payer``, before any funds move; one that only
       verifies, on its ``Receipt.payer`` after settlement, so a check that names a payer should
       refuse, in ``verify``, intents that cannot report one.
+    - ``response_headers``: response headers the check sends, as mppx's ``headers.response``.
+      Every header ``challenge`` returns must be listed here.
+    - ``challenge``: returns headers to add to every 402 of the route, such as a proof request
+      bound to its Challenges. Receives every Payment Challenge of the 402, including those of
+      composed offers. A header not listed in ``response_headers`` raises ``TypeError``, so
+      a check cannot overwrite ``WWW-Authenticate`` or other payment headers.
 
     Raises:
         ValueError: If a requirement cannot be serialized.
@@ -301,9 +307,12 @@ class PaymentCheck(Generic[T]):
     authorization: bool = False
     payer: Callable[[T], str | None] | None = None
     body: bool = False
+    response_headers: tuple[str, ...] = ()
+    challenge: Callable[[tuple[Challenge, ...]], Awaitable[Mapping[str, str] | None]] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "requires", tuple(self.requires))
+        object.__setattr__(self, "response_headers", tuple(self.response_headers))
         _requirements.serialize(self.requires)
 
 
