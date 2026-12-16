@@ -443,11 +443,13 @@ class TestExpiringRecords:
         assert json.loads(stored)["value"] == shaped
         assert mpp.store._decode_stored(stored) == shaped
 
-    def test_deeply_nested_record_reads_as_stored(self) -> None:
-        nested = '{"expires":9e15,"type":"mppx:expiring","value":' + "[" * 100_000
-        nested += "]" * 100_000 + "}"
-        assert mpp.store._decode_stored(nested) == nested
-        assert mpp.store._encode_stored(nested) == nested
+    def test_deeply_nested_record_never_raises(self) -> None:
+        # Python versions differ in whether they parse JSON this deep: either way, reading it
+        # must not raise, and writing it reads back as written.
+        inner = "[" * 100_000 + "]" * 100_000
+        nested = '{"expires":9e15,"type":"mppx:expiring","value":' + inner + "}"
+        assert mpp.store._decode_stored(nested) in (nested, inner)
+        assert mpp.store._decode_stored(mpp.store._encode_stored(nested)) == nested
 
     def test_value_without_json_text_reads_as_stored(self) -> None:
         raw = '{"expires":9e15,"type":"mppx:expiring","value":1e999}'
