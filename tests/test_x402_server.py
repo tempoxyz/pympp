@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import gc
 import threading
+import time
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -793,17 +794,89 @@ class TestFacilitatorNetworkCheck:
         server = Mpp(methods=facilitator_method(Plain()), realm=REALM, secret_key="k")
         assert payment_required(await unpaid(server)) is not None
 
-    async def test_a_synchronous_supported_does_not_withhold(self) -> None:
-        class Blocking(SupportedFacilitator):
+    async def test_a_synchronous_supported_is_answered_from_a_thread(self) -> None:
+        class Synchronous(SupportedFacilitator):
             def supported(self) -> Any:  # type: ignore[override]
                 self.calls += 1
                 return kinds("eip155:8453")
 
+        facilitator = Synchronous()
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+
+        assert payment_required(await unpaid(server)) is None
+        assert facilitator.calls == 1
+
+    async def test_a_blocking_supported_neither_holds_the_loop_nor_withholds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(evm_intents, "_SUPPORTED_TIMEOUT_SECONDS", 0.05)
+        released = threading.Event()
+
+        class Blocking(SupportedFacilitator):
+            def supported(self) -> Any:  # type: ignore[override]
+                self.calls += 1
+                released.wait(5)
+                return kinds("eip155:8453")
+
         facilitator = Blocking()
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+        try:
+            with anyio.fail_after(1):
+                assert payment_required(await unpaid(server)) is not None
+        finally:
+            released.set()
+        # The late answer is dropped: the failed check is remembered and x402 stays offered.
+        await anyio.sleep(0.05)
+        assert payment_required(await unpaid(server)) is not None
+        assert facilitator.calls == 1
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            {"kinds": [None]},
+            {"kinds": [{"x402Version": 2, "scheme": "exact"}]},
+            {"kinds": [{"x402Version": "2", "scheme": "exact", "network": "eip155:8453"}]},
+        ],
+    )
+    async def test_offers_when_supported_kinds_are_malformed(self, answer: Any) -> None:
+        facilitator = SupportedFacilitator(answer)
         server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
 
         assert payment_required(await unpaid(server)) is not None
+        assert payment_required(await unpaid(server)) is not None
         assert facilitator.calls == 1
+
+    async def test_composed_offers_check_their_facilitators_together(self) -> None:
+        first = SupportedFacilitator(kinds("eip155:84532"), delay=0.3)
+        second = SupportedFacilitator(kinds("eip155:84532"), delay=0.3)
+        one = facilitator_method(first)
+        two = facilitator_method(second)
+        server = Mpp(methods=[one, two], realm=REALM, secret_key="k")
+        handler = server.compose((one, {"amount": "0.01"}), (two, {"amount": "0.02"}))
+
+        # The checks are shielded from cancellation, so time them rather than use a deadline.
+        start = time.monotonic()
+        header = payment_required(await handler(x402_request()))
+        assert time.monotonic() - start < 0.5
+
+        assert header is not None
+        assert len(decode_payment_required(header)["accepts"]) == 2
+        assert (first.calls, second.calls) == (1, 1)
+
+    async def test_the_check_does_not_shorten_an_expires_in_challenge(self) -> None:
+        facilitator = SupportedFacilitator(kinds("eip155:84532"), delay=0.3)
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+        start = datetime.now(UTC)
+
+        result = await server.charge(amount="0.01", expires_in=timedelta(seconds=60))(
+            x402_request()
+        )
+
+        expires = challenge(result).expires
+        assert expires is not None
+        assert datetime.fromisoformat(expires.replace("Z", "+00:00")) - start >= timedelta(
+            seconds=60.25
+        )
 
     async def test_logs_only_network_ids(self, caplog: pytest.LogCaptureFixture) -> None:
         answer = kinds("eip155:8453", "bad\nline", "x" * 200)
@@ -894,6 +967,48 @@ class TestFacilitatorNetworkCheck:
             "eip155:84532"
         ]
         assert (unavailable.calls, available.calls) == (0, 1)
+
+    async def test_a_paid_retry_settles_through_the_offer_the_402_advertised(self) -> None:
+        class Counting(SupportedFacilitator):
+            settles = 0
+
+            async def settle(self, payment_payload: Any, payment_requirements: Any) -> Any:
+                self.settles += 1
+                return await super().settle(payment_payload, payment_requirements)
+
+        withheld = Counting(kinds("eip155:8453"))
+        offered = Counting(kinds("eip155:84532"))
+        first = facilitator_method(withheld)
+        second = facilitator_method(offered)
+        server = Mpp(methods=[first, second], realm=REALM, secret_key="k")
+        handler = server.compose((first, {"amount": "0.01"}), (second, {"amount": "0.01"}))
+
+        header = payment_required(await handler(x402_request()))
+        assert header is not None
+        required = decode_payment_required(header)
+        assert len(required["accepts"]) == 1
+        signature = sign_x402_payment(
+            PAYER,
+            dict(required["accepts"][0]),
+            URL,
+            extensions=dict(required.get("extensions", {})),
+        )
+
+        result = await handler(x402_request(signature))
+
+        assert isinstance(result, PaymentVerified), result
+        assert (withheld.settles, offered.settles) == (0, 1)
+
+    async def test_a_cancelled_request_starts_no_check(self) -> None:
+        facilitator = SupportedFacilitator(kinds("eip155:84532"))
+        check = evm_intents._SupportCheck()  # pyright: ignore[reportPrivateUsage]
+
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await check.supports(facilitator, "eip155:84532")
+
+        assert scope.cancelled_caught
+        assert facilitator.calls == 0
 
 
 class TestComposedDigestSettings:

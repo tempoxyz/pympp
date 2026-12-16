@@ -437,12 +437,14 @@ class _Call:
 
     ``identity`` runs each identity verifier once for the whole call; ``settled`` is the offer
     that settled a payment, and ``checked`` the payment check values its gate recorded.
-    ``advertised`` holds the ids of the prepared offers advertised to the caller.
+    ``issuers`` holds the ids of the prepared offers whose Challenges this call issued, and
+    ``x402_networks`` whether each one's facilitator settles x402 on its network.
     """
 
     bodies: dict[int, BodyType | None] = field(default_factory=dict[int, BodyType | None])
     prepared: list[_PreparedOffer] = field(default_factory=list[_PreparedOffer])
-    advertised: set[int] = field(default_factory=set[int])
+    issuers: set[int] = field(default_factory=set[int])
+    x402_networks: dict[int, bool] = field(default_factory=dict[int, bool])
     identity: IdentityContext | None = None
     settled: _PreparedOffer | None = None
     checked: dict[PaymentCheck[Any], Any] = field(default_factory=dict[PaymentCheck[Any], Any])
@@ -577,7 +579,7 @@ async def _rebuild_retry_challenge(
 
     async def rebuild() -> Challenge | None:
         prepared = await _prepare_offer(offer, request, None, call)
-        result = await prepared.verify(None)
+        result = await _issue(call, prepared, None)
         return result if isinstance(result, Challenge) else None
 
     try:
@@ -965,8 +967,10 @@ class ComposedHandler:
                 selected_offer = self._select_offer(credential, prepared_offers)
             except _AmbiguousOffersError as error:
                 challenges: list[Challenge] = []
+                if request.url.startswith(("http://", "https://")):
+                    await _check_x402_networks(call, error.offers)
                 for prepared_offer in error.offers:
-                    result = await prepared_offer.verify(None)
+                    result = await _issue(call, prepared_offer, None)
                     if not isinstance(result, Challenge):
                         raise RuntimeError(
                             "offer without a credential returned a receipt"
@@ -975,7 +979,7 @@ class ComposedHandler:
                 return ComposedChallenges(tuple(challenges))
             if selected_offer is not None:
                 try:
-                    result = await selected_offer.verify(authorization)
+                    result = await _issue(call, selected_offer, authorization)
                 except PaymentError as error:
                     await _rebuild_failed_retry_challenge(selected_offer, error, request, call)
                     raise
@@ -999,8 +1003,10 @@ class ComposedHandler:
             elif signed_in is not None:
                 return signed_in
         challenges: list[Challenge] = []
+        if request.url.startswith(("http://", "https://")):
+            await _check_x402_networks(call, advertised)
         for prepared_offer in advertised:
-            result = await prepared_offer.verify(authorization)
+            result = await _issue(call, prepared_offer, authorization)
             if not isinstance(result, Challenge):
                 call.settled = prepared_offer
                 return result
@@ -1156,7 +1162,6 @@ class ComposedHandler:
         selected = {id(offer.offer) for offer in advertised}
         unselected = {id(offer.offer) for offer in eligible if id(offer) in dropped} - selected
         call.prepared = [offer for offer in call.prepared if id(offer.offer) not in unselected]
-        call.advertised.update(id(offer) for offer in advertised)
         return advertised
 
     async def _verify_x402(
@@ -1182,34 +1187,44 @@ class ComposedHandler:
                 f"invalid {PAYMENT_SIGNATURE_HEADER} header: {decode_error}"
             )
         else:
-            for offer in x402_offers:
-                intent = offer.intent
-                assert isinstance(intent, _X402MethodIntent)
-                if not requirements_match(
-                    payment["accepted"], intent.x402_requirements(offer.request)
-                ):
-                    continue
-                # Like a native credential, an x402 payment can only pay an offer
-                # this request would have advertised.
-                if any(offer is candidate for candidate in advertised):
-                    if offer.offer.identity.payment is not None:
-                        # An x402 payment names no Challenge a proof could bind to.
-                        raise IdentityRejectedError("payment", X402_REJECTED)
-                    try:
-                        result = await offer.verify(None, x402)
-                    except PaymentError as error:
-                        await _rebuild_failed_retry_challenge(offer, error, request, call)
-                        raise
-                    if isinstance(result, Challenge):
-                        return ComposedChallenges((result,))
-                    call.settled = offer
-                    return result
+            # Like a native credential, an x402 payment can only pay an offer this request
+            # would have advertised.
+            candidates = [
+                offer
+                for offer in x402_offers
+                if any(offer is candidate for candidate in advertised)
+                and requirements_match(
+                    payment["accepted"],
+                    cast(_X402MethodIntent, offer.intent).x402_requirements(offer.request),
+                )
+            ]
+            if len(candidates) > 1:
+                # Offers with the same terms: pay through one whose facilitator settles x402
+                # on the network, the one the 402 advertised, before one whose facilitator
+                # does not.
+                await _check_x402_networks(call, candidates)
+                candidates.sort(key=lambda offer: call.x402_networks.get(id(offer)) is False)
+            if candidates:
+                offer = candidates[0]
+                if offer.offer.identity.payment is not None:
+                    # An x402 payment names no Challenge a proof could bind to.
+                    raise IdentityRejectedError("payment", X402_REJECTED)
+                try:
+                    result = await _issue(call, offer, None, x402)
+                except PaymentError as error:
+                    await _rebuild_failed_retry_challenge(offer, error, request, call)
+                    raise
+                if isinstance(result, Challenge):
+                    return ComposedChallenges((result,))
+                call.settled = offer
+                return result
             error = VerificationFailedError(
                 "x402 payment payload does not match route requirements"
             )
         challenges: list[Challenge] = []
+        await _check_x402_networks(call, advertised)
         for offer in advertised:
-            result = await offer.verify(None)
+            result = await _issue(call, offer, None)
             if not isinstance(result, Challenge):
                 raise RuntimeError("offer without a credential returned a receipt")
             challenges.append(result)
@@ -1371,34 +1386,86 @@ def _x402_accepts(call: _Call, challenge: Challenge) -> PaymentRequirements | No
     Composed servers may share a realm with different tokens: the issuing offer's
     method decides the EIP-712 domain.
     """
-    for prepared in _issuers(call, (challenge,)):
+    for prepared in _issued_by(call, challenge):
         # A route with a payment check does not accept x402, so it does not offer it.
-        if (
-            isinstance(prepared.intent, _X402MethodIntent)
-            and prepared.offer.identity.payment is None
-        ):
+        if _offers_x402(prepared):
+            assert isinstance(prepared.intent, _X402MethodIntent)
             return prepared.intent.x402_requirements(challenge.request)
     return None
 
 
-async def _x402_offers_network(call: _Call, challenge: Challenge) -> bool:
-    """Whether the offer that issued a challenge still offers x402 on its network.
+async def _issue(
+    call: _Call, prepared: _PreparedOffer, authorization: str | None, x402: X402Input | None = None
+) -> Challenge | tuple[Credential, Receipt]:
+    """Verify a prepared offer, recording it as the issuer of any Challenge it answers with."""
+    call.issuers.add(id(prepared))
+    return await prepared.verify(authorization, x402)
 
-    Only offers that advertise x402 at all (see :func:`_x402_accepts`) ask their facilitator.
-    An offer with the same terms that was not advertised (its identity verifier or
-    ``can_offer`` refused) did not issue the challenge, so its facilitator is not asked.
+
+def _offers_x402(prepared: _PreparedOffer) -> bool:
+    """Whether a prepared offer offers x402: a route with a payment check does not."""
+    return (
+        isinstance(prepared.intent, _X402MethodIntent) and prepared.offer.identity.payment is None
+    )
+
+
+async def _check_x402_networks(call: _Call, offers: Sequence[_PreparedOffer]) -> None:
+    """Run the facilitator network checks of the offers about to issue Challenges.
+
+    The checks run together, and before the Challenges are issued, so waiting on a
+    facilitator neither adds up across offers nor shortens a Challenge's validity.
     """
-    intents: list[tuple[bool, _X402MethodIntent]] = []
-    for prepared in _issuers(call, (challenge,)):
-        if (
-            isinstance(prepared.intent, _X402MethodIntent)
-            and prepared.offer.identity.payment is None
-        ):
-            intents.append((id(prepared) in call.advertised, prepared.intent))
-    advertised = [intent for was_advertised, intent in intents if was_advertised]
-    for intent in advertised or [intent for _, intent in intents]:
-        return await intent.x402_offers_network(challenge.request)
-    return True
+
+    async def check(prepared: _PreparedOffer) -> None:
+        assert isinstance(prepared.intent, _X402MethodIntent)
+        call.x402_networks[id(prepared)] = await prepared.intent.x402_offers_network(
+            prepared.request
+        )
+
+    pending = [
+        prepared
+        for prepared in offers
+        if _offers_x402(prepared) and id(prepared) not in call.x402_networks
+    ]
+    if not pending:
+        return
+    if len(pending) == 1:
+        await check(pending[0])
+    else:
+        async with anyio.create_task_group() as group:
+            for prepared in pending:
+                group.start_soon(check, prepared)
+    # An ``expires_in`` Challenge counts its validity from when it is issued, after the wait.
+    for prepared in offers:
+        if prepared.offer.options.get("expires_in") is not None:
+            prepared.expires = _offer_expires(prepared.offer)
+
+
+async def _x402_offers_network(call: _Call, challenge: Challenge) -> bool:
+    """Whether an offer that issued a challenge still offers x402 on its network.
+
+    Only the offers that issued the challenge ask their facilitators: an offer with the same
+    terms that issued nothing (its identity verifier or ``can_offer`` refused) is not asked.
+    Offers with the same terms issue the same challenge, which x402 offers when any of their
+    facilitators settles it.
+    """
+    issued = [
+        prepared
+        for prepared in _issuers(call, (challenge,))
+        if id(prepared) in call.issuers and _offers_x402(prepared)
+    ]
+    if not issued:
+        return True
+    for prepared in issued:
+        offered = call.x402_networks.get(id(prepared))
+        if offered is None:
+            assert isinstance(prepared.intent, _X402MethodIntent)
+            offered = call.x402_networks[id(prepared)] = await prepared.intent.x402_offers_network(
+                challenge.request
+            )
+        if offered:
+            return True
+    return False
 
 
 def _siwx_reads_body(method: Any) -> bool:
@@ -1425,12 +1492,28 @@ def _siwx_offer(offer: _PreparedOffer) -> tuple[SiwxOptions, int] | None:
 
 def _x402_siwx(call: _Call, challenge: Challenge, url: str) -> siwx.Extension | None:
     """Return the x402 ``sign-in-with-x`` extension of the offer that issued a challenge."""
-    for prepared in _issuers(call, (challenge,)):
+    for prepared in _issued_by(call, challenge):
         accepted = _siwx_offer(prepared)
         if accepted is not None:
             options, chain_id = accepted
             return siwx.create_extension(chain_id=chain_id, origin=options.origin, url=url)
     return None
+
+
+def _issued_by(call: _Call, challenge: Challenge) -> list[_PreparedOffer]:
+    """The prepared offers that may have issued a challenge, best match first.
+
+    Offers this call issued come first, those whose facilitator settles x402 on the network
+    before those whose facilitator does not. An offer with the same terms that issued nothing
+    (its identity verifier, ``can_offer`` or offer selection refused it) comes last.
+    """
+
+    def rank(offer: _PreparedOffer) -> int:
+        if id(offer) not in call.issuers:
+            return 2
+        return 1 if call.x402_networks.get(id(offer)) is False else 0
+
+    return sorted(_issuers(call, (challenge,)), key=rank)
 
 
 def _issuers(

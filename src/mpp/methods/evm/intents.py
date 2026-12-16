@@ -13,6 +13,7 @@ import inspect
 import json
 import logging
 import re
+import threading
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
@@ -22,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import anyio
 import anyio.lowlevel
+import anyio.to_thread
 import rfc8785
 from eth_utils.address import to_checksum_address
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
@@ -55,6 +57,7 @@ from mpp.x402._types import (
     PaymentRequirements,
     X402FormatError,
     parse_eip3009_payload,
+    parse_supported_response,
 )
 from mpp.x402.facilitator import Facilitator, FacilitatorError
 from mpp.x402.siwx import SiwxOptions
@@ -796,6 +799,8 @@ class _SupportCheck:
                 break
             # Read the in-flight request's answer once it lands.
             await pending.wait()
+        # A request already cancelled starts no new check: only one under way finishes.
+        await anyio.lowlevel.checkpoint_if_cancelled()
         event = self._pending[key] = anyio.Event()
         answer = True
         try:
@@ -816,19 +821,17 @@ class _SupportCheck:
         response: Any = None
         try:
             with anyio.move_on_after(_SUPPORTED_TIMEOUT_SECONDS):
-                response = await cast("Callable[[], Awaitable[Any]]", supported)()
+                response = parse_supported_response(await _call_supported(supported))
         except Exception:
             response = None
-        kinds = response.get("kinds") if is_mapping(response) else None
-        if not is_list(kinds):
+        if response is None:
+            # A failed, late or unreadable answer offers x402 rather than withholding it.
             self._unchecked_until[network] = time.monotonic() + _SUPPORT_CHECK_TTL_SECONDS
             return True
         networks = [
-            kind.get("network")
-            for kind in kinds
-            if is_mapping(kind)
-            and kind.get("scheme") == EXACT_SCHEME
-            and kind.get("x402Version") == X402_VERSION
+            kind["network"]
+            for kind in response["kinds"]
+            if kind["scheme"] == EXACT_SCHEME and kind["x402Version"] == X402_VERSION
         ]
         if network in networks:
             self._supported.add(network)
@@ -852,6 +855,22 @@ _LOGGED_NETWORKS = 20
 """How many supported networks the unsupported-network warning lists at most."""
 
 _support_checks: dict[int, _SupportCheck] = {}
+_support_checks_lock = threading.Lock()
+
+
+async def _call_supported(supported: Callable[[], Any]) -> Any:
+    """Call a facilitator's ``supported()`` so the check's timeout can bound it.
+
+    A coroutine function is awaited. Any other callable runs in a worker thread, so a
+    blocking client can't hold up the event loop, and its answer is dropped once the
+    timeout passes.
+    """
+    if inspect.iscoroutinefunction(supported):
+        return await supported()
+    result = await anyio.to_thread.run_sync(supported, abandon_on_cancel=True)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
 
 
 def _support_check(facilitator: Facilitator) -> _SupportCheck:
@@ -862,15 +881,17 @@ def _support_check(facilitator: Facilitator) -> _SupportCheck:
     gets a check of its own.
     """
     key = id(facilitator)
-    check = _support_checks.get(key)
-    if check is None:
-        check = _SupportCheck()
-        try:
-            weakref.finalize(facilitator, _support_checks.pop, key, None)
-        except TypeError:
-            return check
-        _support_checks[key] = check
-    return check
+    # Servers on several threads share the registry: one check per client, never two.
+    with _support_checks_lock:
+        check = _support_checks.get(key)
+        if check is None:
+            check = _SupportCheck()
+            try:
+                weakref.finalize(facilitator, _support_checks.pop, key, None)
+            except TypeError:
+                return check
+            _support_checks[key] = check
+        return check
 
 
 class _X402ExtraError(ValueError):
