@@ -156,12 +156,23 @@ async def record_crypto_payment(
                 idempotency_key=attempt_key,
                 payment_intent_options=attempt_options,
             )
-            _notify(on_record_error, error, payment)
+            await _notify(on_record_error, error, payment)
 
 
-def _notify(on_record_error: OnRecordError, error: Exception, payment: RecordErrorPayment) -> None:
-    """Start ``on_record_error`` in a background task tracked until it finishes."""
-    task = asyncio.get_running_loop().create_task(_run_hook(on_record_error, error, payment))
+async def _notify(
+    on_record_error: OnRecordError, error: Exception, payment: RecordErrorPayment
+) -> None:
+    """Start ``on_record_error`` in a background task tracked until it finishes.
+
+    Without a running asyncio loop, such as under trio, there is no task to hand it to, so it
+    runs inline and an error it raises is still only logged.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        await _run_hook(on_record_error, error, payment)
+        return
+    task = loop.create_task(_run_hook(on_record_error, error, payment))
     _hook_tasks.add(task)
     task.add_done_callback(_hook_done)
 

@@ -264,3 +264,30 @@ async def test_logs_a_skipped_sub_cent_recording(caplog: pytest.LogCaptureFixtur
 
     assert client.payment_intents.calls == []
     assert "floors to 0 cents" in caplog.text
+
+
+def test_runs_on_record_error_inline_under_trio(caplog: pytest.LogCaptureFixture) -> None:
+    trio = pytest.importorskip("trio")
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+    calls: list[RecordErrorPayment] = []
+
+    def on_record_error(_error: Exception, payment: RecordErrorPayment) -> None:
+        calls.append(payment)
+        raise ValueError("queue down")
+
+    async def main() -> None:
+        await record_crypto_payment(
+            client=client,
+            network="tempo",
+            metadata=None,
+            credential=None,
+            request={"amount": "500000"},
+            receipt=Receipt.success("0xtx123", method="tempo"),
+            on_record_error=on_record_error,
+        )
+
+    trio.run(main)
+
+    assert [payment.reference for payment in calls] == ["0xtx123"]
+    assert "on_record_error raised: ValueError" in caplog.text
