@@ -15,6 +15,7 @@ from mpp.methods import CanOfferFn, Method, PaymentSuccessHandler
 
 if TYPE_CHECKING:
     from mpp import Challenge, Credential, Receipt
+    from mpp.server._method_events import MethodEvents
     from mpp.server._payment_replay import RecoverFn
     from mpp.server.http import Request, Response
     from mpp.store import Store
@@ -184,6 +185,9 @@ class ServerMethod:
     # Internal: sees the final Receipt of a payment `settle` broadcast (the validation's payer
     # merged), such as to keep it for `_recover`.
     _on_settled: Callable[[VerifyContext, Receipt], Awaitable[None]] | None = None
+    # Internal: forwards events the method emits outside a payment request, such as a session's
+    # `settlement.success` and `settlement.failed`, to every `Mpp` it is configured on.
+    _events: MethodEvents | None = None
     credential_options: tuple[str, ...] = ()
     needs_request_body: bool = False
     respond: RespondFn | None = None

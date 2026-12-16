@@ -2865,3 +2865,79 @@ async def test_session_requires_a_compare_and_set_store() -> None:
     method = tempo_server.session(**options)
     with pytest.raises(TypeError, match="requires a compare-and-set store"):
         Mpp(methods=[method], store=PlainStore(), realm="api.test", secret_key="secret")
+
+
+class TestSettlementEvents:
+    async def test_scheduled_settlement_reaches_mpp_events_after_the_callback(
+        self, life: Lifecycle, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await opened(life, 100, spent=100, units=1)
+
+        async def settled(*args: Any, **kwargs: Any) -> str:
+            await kwargs["on_session_settlement"](
+                settlement.SessionSettlementContext(
+                    tx_hash="0xdef",
+                    channel_id=life.channel_id,
+                    trigger="settle",
+                    amount=200,
+                    delta=200,
+                )
+            )
+            return "0xdef"
+
+        monkeypatch.setattr(settlement, "settle", settled)
+        order: list[str] = []
+
+        def callback(_context: settlement.SessionSettlementContext) -> None:
+            order.append("callback")
+            raise RuntimeError("observer failed")
+
+        server = make_server(
+            life, settlement_schedule=SettlementSchedule(units=2), on_session_settlement=callback
+        )
+        events: list[dict[str, Any]] = []
+        wildcard: list[str] = []
+        server.on(
+            "settlement.success", lambda payload: (order.append("event"), events.append(payload))
+        )
+        server.on("*", lambda event: wildcard.append(event.name))
+        handler = server.session(amount="0.0001", unit_type="request")
+
+        result = await pay(handler, life.voucher_payload(200))
+
+        assert isinstance(result, PaymentVerified)
+        assert order == ["callback", "event"]
+        assert events == [
+            {
+                "amount": 200,
+                "channel_id": life.channel_id,
+                "delta": 200,
+                "trigger": "scheduled",
+                "tx_hash": "0xdef",
+                "method": {"name": "tempo", "intent": "session"},
+            }
+        ]
+        assert "settlement.success" in wildcard
+
+    async def test_scheduled_settlement_failure_reaches_mpp_events(
+        self, life: Lifecycle, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await life.open(100)
+
+        async def down(*args: Any, **kwargs: Any) -> str:
+            raise httpx.ConnectError("node down")
+
+        monkeypatch.setattr(chain, "settle_on_chain", down)
+        server = make_server(life, settlement_schedule=SettlementSchedule(units=1))
+        failures: list[dict[str, Any]] = []
+        server.on("settlement.failed", failures.append)
+        handler = server.session(amount="0.0001", unit_type="request")
+
+        result = await pay(handler, life.voucher_payload(200))
+
+        assert isinstance(result, PaymentVerified), result
+        [failure] = failures
+        assert failure["trigger"] == "scheduled"
+        assert failure["channel_id"] == life.channel_id
+        assert failure["method"] == {"name": "tempo", "intent": "session"}
+        assert isinstance(failure["error"], Exception)
