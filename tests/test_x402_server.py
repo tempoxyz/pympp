@@ -716,3 +716,12 @@ class TestComposedDigestSettings:
         amounts = {c.request["amount"] for c in challenges(result)}
         assert amounts == {"1000000", "2000000"}
         assert payment_required(result) is None
+
+
+@pytest.mark.parametrize("payout", [None, "0x1234", 5])
+def test_rejects_a_tempo_binding_without_a_payout_address(payout: Any) -> None:
+    extra: dict[str, Any] = {"tempoSettlementBinding": "nonce-v1"}
+    if payout is not None:
+        extra["tempoSettlement"] = payout
+    with pytest.raises(ValueError, match="x402_extra: x402 nonce-v1 binding requires"):
+        evm_method(x402_extra=extra)
