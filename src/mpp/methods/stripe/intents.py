@@ -389,7 +389,8 @@ class ChargeIntent:
             # different key, so this credential is spent, as in mppx.
             if response.status_code == 409:
                 raise CredentialReplayedError("Payment is already being processed")
-            if _is_idempotent_replay(response.headers):
+            # A replayed 5xx keeps the first request's unknown outcome, as in mppx.
+            if response.status_code < 500 and _is_idempotent_replay(response.headers):
                 raise CredentialReplayedError("Payment has already been processed")
             try:
                 error_detail = response.json().get("error")

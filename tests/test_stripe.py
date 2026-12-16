@@ -1027,6 +1027,7 @@ async def test_cached_stripe_success_never_issues_replacement_challenge(backend,
         "405",
         "408",
         "425",
+        "replayed-500",
         "processing",
         "requires_capture",
         "malformed",
@@ -1044,10 +1045,11 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
             import asyncio
 
             client.payment_intents.create_async.side_effect = asyncio.CancelledError()
-        elif outcome in {"500", "302", "405", "408", "425"}:
+        elif outcome in {"500", "replayed-500", "302", "405", "408", "425"}:
 
             class ServerError(RuntimeError):
-                http_status = int(outcome)
+                http_status = 500 if outcome == "replayed-500" else int(outcome)
+                headers = {"idempotent-replayed": "true"}
 
             client.payment_intents.create_async.side_effect = ServerError("internal error")
         intent = ChargeIntent(client=client)
@@ -1059,6 +1061,11 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
             import asyncio
 
             client.post.side_effect = asyncio.CancelledError()
+        elif outcome == "replayed-500":
+            # Stripe replays a stored 5xx: the first request's outcome stays unknown.
+            client.post.return_value = httpx.Response(
+                500, json={"error": {}}, headers={"idempotent-replayed": "true"}
+            )
         else:
             client.post.return_value = httpx.Response(
                 int(outcome) if outcome.isdigit() else 200,
@@ -1088,7 +1095,7 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
         ("sdk", 400, {"type": "idempotency_error"}, False, "already being processed"),
         ("sdk", 400, None, False, "already being processed"),
         ("http", 409, {"code": "idempotency_key_in_use"}, False, "already being processed"),
-        ("http", 500, {}, True, "already been processed"),
+        ("http", 402, {"code": "card_declined"}, True, "already been processed"),
         ("http", 400, {"type": "idempotency_error"}, False, "already being processed"),
         ("http", 400, {"code": "idempotency_key_in_use"}, False, "already being processed"),
     ],
