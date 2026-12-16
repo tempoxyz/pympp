@@ -1895,7 +1895,8 @@ class ChargeIntent:
     async def _read_contract(self, to: str, data: str) -> bytes | None:
         """``eth_call`` at the latest block: the return data, or ``None`` if it reverts.
 
-        A failed request raises :class:`~mpp.errors.InternalPaymentError`.
+        A failed request, or a JSON-RPC error other than a revert (such as a rate limit),
+        raises :class:`~mpp.errors.InternalPaymentError`.
         """
         try:
             result = await _rpc_call(
@@ -1904,8 +1905,15 @@ class ChargeIntent:
                 [{"to": to, "data": data}, "latest"],
                 client=await self._get_client(),
             )
-        except RpcError:
-            return None
+        except RpcError as error:
+            detail = error.response.get("error")
+            code = detail.get("code") if is_dict(detail) else None
+            message = detail.get("message") if is_dict(detail) else None
+            if code in _EXECUTION_ERROR_CODES or (
+                isinstance(message, str) and "revert" in message.lower()
+            ):
+                return None
+            raise InternalPaymentError() from error
         except Exception as error:
             raise InternalPaymentError() from error
         try:

@@ -99,7 +99,8 @@ def unwrap(signature: str) -> PreAuthorized | None:
         return None
     try:
         return _unwrap(raw[: -len(MAGIC)])
-    except (ValueError, TypeError, _rlp.RLPException):
+    except Exception:
+        # Any decode failure, including RecursionError from deeply nested RLP, declines.
         return None
 
 

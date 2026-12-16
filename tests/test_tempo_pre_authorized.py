@@ -99,13 +99,14 @@ def _chain(
     revert: str | None = None,
     fail: str | None = None,
     raw: dict[str, str] | None = None,
+    rpc_error: str | None = None,
 ) -> list[dict]:
     """Answer the pre-authorized reads as a chain would; returns the eth_calls made.
 
     ``key`` is ``getKey``'s ``(keyId, expiry, isRevoked)``. ``SignatureVerifier.verify``
     recovers the secp256k1 signer. ``revert`` names a selector whose read reverts,
-    ``fail`` one whose request fails (or ``"block"``), and ``raw`` maps selectors to
-    raw return data.
+    ``fail`` one whose request fails (or ``"block"``), ``rpc_error`` one whose read gets a
+    JSON-RPC error other than a revert, and ``raw`` maps selectors to raw return data.
     """
     admin = {ROOT.address.lower(): True, ACCESS.address.lower(): True} | (admin or {})
     calls: list[dict] = []
@@ -127,6 +128,11 @@ def _chain(
             selector, args = data[:4].hex(), data[4:]
             if selector == fail:
                 raise httpx.ConnectError("down")
+            if selector == rpc_error:
+                error = {"code": -32005, "message": "rate limited"}
+                return httpx.Response(
+                    200, json={"jsonrpc": "2.0", "id": 1, "error": error}, request=request
+                )
             if selector == revert:
                 error = {"code": 3, "message": "execution reverted"}
                 return httpx.Response(
@@ -328,6 +334,12 @@ class TestPreAuthorizedProofs:
         with pytest.raises(InternalPaymentError):
             await _validate(intent, VIEM_PRE_AUTHORIZED_SIGNATURE)
 
+    async def test_rpc_error_on_a_read_is_an_internal_error(self) -> None:
+        intent = _intent()
+        _chain(intent, rpc_error=pre_authorized.IS_ADMIN_KEY_SELECTOR)
+        with pytest.raises(InternalPaymentError):
+            await _validate(intent, VIEM_PRE_AUTHORIZED_SIGNATURE)
+
     def test_inner_signature_must_be_the_authorized_key(self) -> None:
         unwrapped = pre_authorized.unwrap(_wrap(_authorization(key=OTHER.address)))
         assert unwrapped is not None
@@ -465,3 +477,16 @@ class TestIsRegistrable:
         token = bytes.fromhex(TIP20[2:])
         signature = _wrap(_authorization(scopes=[[token, []], [token, []]]))
         assert pre_authorized.unwrap(signature) is None
+
+
+def test_unwrap_declines_deeply_nested_rlp() -> None:
+    body = b"\xc0"
+    for _ in range(5000):
+        size = len(body)
+        if size < 56:
+            body = bytes([0xC0 + size]) + body
+        else:
+            length = size.to_bytes((size.bit_length() + 7) // 8, "big")
+            body = bytes([0xF7 + len(length)]) + length + body
+    signature = "0x" + (body + pre_authorized.MAGIC).hex()
+    assert pre_authorized.unwrap(signature) is None
