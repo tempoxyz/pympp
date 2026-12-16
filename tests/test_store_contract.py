@@ -11,12 +11,13 @@ SQLStore on Postgres only when POSTGRES_URL is set (see tests/test_stores_sql.py
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
 
@@ -28,11 +29,14 @@ from mpp.store import (
     MemoryStore,
     Store,
     UpdateConflictError,
+    _encode_marker,
     release_claim,
     try_claim,
 )
 from mpp.stores.sql import SQLStore
 from mpp.stores.sqlite import SQLiteStore
+
+_T = TypeVar("_T")
 
 REDIS_URL = os.environ.get("REDIS_URL")
 POSTGRES_URL = os.environ.get("POSTGRES_URL")
@@ -286,6 +290,13 @@ class TestUpdate:
         assert (swaps, calls) == (32, 32)
         assert await store.get("k") is None
 
+    async def test_set_none_reads_as_missing(self, store: Any) -> None:
+        await store.put("k", "v")
+        assert await store.update("k", lambda _: Change.set(None, "cleared")) == "cleared"
+        assert await store.get("k") is None
+        assert await store.update("missing", lambda _: Change.set(None, 1)) == 1
+        assert await store.get("missing") is None
+
 
 class TestPutTtl:
     async def test_value_expires_after_ttl(self, backend: Backend, store: Any) -> None:
@@ -315,9 +326,20 @@ class TestPutTtl:
         assert await store.update("k", _increment) == 1
         assert await store.get("k") == "1"
 
+    async def test_put_marker_expires_at_its_own_deadline(
+        self, backend: Backend, store: Any
+    ) -> None:
+        marker = _encode_marker(int((backend.now() + LIVE_SECONDS) * 1000), "a")
+        await store.put("k", marker)
+        await store.put("t", marker, ttl_ms=600_000)
+        assert await store.get("k") == marker
+        await backend.advance(EXPIRE_AFTER)
+        assert await store.get("k") is None
+        assert await store.get("t") is None
+
     @pytest.mark.parametrize("ttl_ms", [0, -1, float("nan"), float("inf")])
     async def test_rejects_invalid_ttl(self, store: Any, ttl_ms: float) -> None:
-        with pytest.raises(ValueError, match="positive finite"):
+        with pytest.raises(ValueError, match=r"Store\.put: `ttl_ms` must be a positive finite"):
             await store.put("k", "v", ttl_ms=ttl_ms)
         assert await store.get("k") is None
 
@@ -377,6 +399,54 @@ class TestReplayClaims:
         await store.put("value", "receipt")
         await release_claim(store, "value", "a")
         assert await store.get("value") == "receipt"
+
+    async def test_owner_is_absent_or_any_string(self, backend: Backend, store: Any) -> None:
+        expires = int((backend.now() + 60) * 1000)
+        assert await try_claim(store, "unowned", expires)
+        assert json.loads(await store.get("unowned")) == {"expires": expires, "type": "mppx:replay"}
+
+        assert await try_claim(store, "empty", expires, "")
+        assert json.loads(await store.get("empty")) == {
+            "expires": expires,
+            "owner": "",
+            "type": "mppx:replay",
+        }
+        await release_claim(store, "empty", "other")
+        assert await store.get("empty") is not None
+        await release_claim(store, "empty", "")
+        assert await store.get("empty") is None
+
+    async def test_fast_path_writes_what_update_writes(self, backend: Backend, store: Any) -> None:
+        expires = int((backend.now() + 60) * 1000)
+        assert await try_claim(store, "store", expires, "o")
+        assert await try_claim(_UpdateOnly(store), "update", expires, "o")
+        assert await store.get("store") == await store.get("update")
+        await release_claim(_UpdateOnly(store), "store", "o")
+        await release_claim(store, "update", "o")
+        assert await store.get("store") is None
+        assert await store.get("update") is None
+
+
+class _UpdateOnly:
+    """A view of a store without its claim fast paths, so claims go through ``update``."""
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    async def get(self, key: str) -> Any | None:
+        return await self._store.get(key)
+
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
+        await self._store.put(key, value, ttl_ms=ttl_ms)
+
+    async def delete(self, key: str) -> None:
+        await self._store.delete(key)
+
+    async def put_if_absent(self, key: str, value: Any) -> bool:
+        return await self._store.put_if_absent(key, value)
+
+    async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
+        return await self._store.update(key, fn)
 
 
 class TestKeyValue:

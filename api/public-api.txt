@@ -1738,7 +1738,7 @@ module mpp.store
         def __init__(self, *args, **kwargs)
         async def delete(self, key: str) -> None
         async def get(self, key: str) -> Any | None
-        async def put(self, key: str, value: Any) -> None
+        async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None
         async def put_if_absent(self, key: str, value: Any) -> bool
     class Change(typing.Generic[~_R])
         @dataclass(frozen=True, slots=True)
@@ -1750,7 +1750,6 @@ module mpp.store
         @staticmethod def set(value: Any, result: Any = None) -> Change[Any]
     class UpdateConflictError(RuntimeError)
     class AtomicStore(mpp.store.Store, typing.Protocol)
-        async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None
         async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T
     class ExpiringStore(mpp.store.Store, typing.Protocol)
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
@@ -1769,6 +1768,8 @@ module mpp.store
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
         async def put_until(self, key: str, value: Any, expires_at: float) -> None
+        async def release_claim(self, key: str, owner: str) -> None
+        def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool
         async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T
 
 module mpp.stores
@@ -1776,7 +1777,7 @@ module mpp.stores
 
 module mpp.stores.redis
     class RedisStore
-        def __init__(self, client: Any, *, key_prefix: str = 'mpp:', ttl_seconds: int | None = None) -> None
+        def __init__(self, client: Any, *, key_prefix: str = 'mpp:', ttl_seconds: int | None = None, max_attempts: int = 32) -> None
         async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool
         async def delete(self, key: str) -> None
         async def get(self, key: str) -> Any | None
@@ -1793,32 +1794,36 @@ module mpp.stores.sql
         property dialect: SQLDialect
         async def query(self, sql: str, params: Sequence[Any]) -> Sequence[Sequence[Any]]
     class SQLStore
-        def __init__(self, driver: SQLDriver, *, table: str = 'mppx_store', create_table: bool = True) -> None
+        def __init__(self, driver: SQLDriver, *, table: str = 'mppx_store', create_table: bool = True, max_attempts: int = 32) -> None
         async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool
         async def delete(self, key: str) -> None
         async def get(self, key: str) -> Any | None
-        @classmethod def postgres(cls, client: Any, *, table: str = 'mppx_store', create_table: bool = True) -> SQLStore
+        @classmethod def postgres(cls, client: Any, *, table: str = 'mppx_store', create_table: bool = True, max_attempts: int = 32) -> SQLStore
         async def purge_expired(self) -> int
         async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
         async def put_until(self, key: str, value: Any, expires_at: float) -> None
-        @classmethod def sqlite(cls, db: Any, *, table: str = 'mppx_store', create_table: bool = True) -> SQLStore
+        async def release_claim(self, key: str, owner: str) -> None
+        @classmethod def sqlite(cls, db: Any, *, table: str = 'mppx_store', create_table: bool = True, max_attempts: int = 32) -> SQLStore
+        async def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool
         async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T
 
 module mpp.stores.sqlite
     NO_TTL_EXPIRES_AT = 253402300799.0
     class SQLiteStore
-        def __init__(self, db: Any, *, ttl_seconds: int | None = None) -> None
+        def __init__(self, db: Any, *, ttl_seconds: int | None = None, max_attempts: int = 32) -> None
         async def close(self) -> None
         async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool
-        @classmethod async def create(cls, path: str = 'mpp.db', *, ttl_seconds: int | None = None) -> SQLiteStore
+        @classmethod async def create(cls, path: str = 'mpp.db', *, ttl_seconds: int | None = None, max_attempts: int = 32) -> SQLiteStore
         async def delete(self, key: str) -> None
         async def get(self, key: str) -> Any | None
         async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None
         async def put_if_absent(self, key: str, value: Any) -> bool
         async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
         async def put_until(self, key: str, value: Any, expires_at: float) -> None
+        async def release_claim(self, key: str, owner: str) -> None
+        async def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool
         async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T
 
 module mpp.tempo

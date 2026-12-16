@@ -2,11 +2,12 @@
 
 Modeled after Cloudflare KV's API (get/put/delete) and mppx's ``Store`` module:
 
-- :class:`Store`: ``get``, ``put`` (with an optional ``ttl_ms``) and ``delete``.
+- :class:`Store`: ``get``, ``put`` (with an optional ``ttl_ms``, mppx's ``ttlMs``) and
+  ``delete``.
 - :class:`AtomicStore`: adds :meth:`AtomicStore.update`, an atomic read-modify-write whose
-  callback returns a :class:`Change`.
-- :func:`try_claim` and :func:`release_claim`: replay claims built on ``update``, as mppx's
-  ``tryClaim`` and ``releaseClaim``.
+  callback returns a :class:`Change`, and optional ``try_claim``/``release_claim`` fast paths.
+- :func:`try_claim` and :func:`release_claim`: replay claims, as mppx's ``tryClaim`` and
+  ``releaseClaim``: the store's fast path when it has one, otherwise ``update``.
 
 Every built-in store (``MemoryStore``, ``RedisStore``, ``SQLiteStore`` and ``SQLStore``)
 implements both protocols.
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import inspect
 import json
 import math
 import random
@@ -32,6 +34,12 @@ _MAX_UPDATE_ATTEMPTS = 32
 
 _REPLAY_MARKER_TYPE = "mppx:replay"
 
+_OWNED_CLAIMS_UNSUPPORTED = (
+    "Owned replay claims require a custom store with atomic release_claim support. "
+    "Migrate the store before use."
+)
+"""mppx's error for an owned claim on a store whose ``try_claim`` has no ``release_claim``."""
+
 
 class Store(Protocol):
     """Async key-value store interface, as mppx's ``Store``."""
@@ -40,13 +48,18 @@ class Store(Protocol):
         """Return the value at *key*, or ``None`` when it is missing or expired."""
         ...
 
-    async def put(self, key: str, value: Any) -> None:
-        """Write *value* at *key*, replacing any value and its expiry.
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
+        """Write *value* at *key*, replacing any value and its expiry, as mppx's ``put``.
 
-        The value gets the store's default expiry: none, unless the store was built with a
-        store-wide TTL. Every built-in store also takes ``ttl_ms``, as
-        :meth:`AtomicStore.put` describes; the protocol leaves it out so existing custom
-        stores still satisfy it.
+        With *ttl_ms* (milliseconds, positive and finite, as mppx's ``PutOptions.ttlMs``),
+        reads return ``None`` once the value expires, and :meth:`AtomicStore.update` and
+        :func:`try_claim` see the key as absent. A later ``put`` or ``update`` replaces the
+        value and its expiry. Without it, the value gets the store's default expiry: none,
+        unless the store was built with a store-wide TTL. A replay marker (see
+        :func:`try_claim`) also expires at its own deadline, whichever comes first.
+
+        Raises:
+            ValueError: If *ttl_ms* is not a positive finite number.
         """
         ...
 
@@ -109,12 +122,9 @@ class Change(Generic[_R]):
     def set(value: Any, result: Any = None) -> Change[Any]:
         """Write *value*, replacing any expiry, and return *result*.
 
-        Raises:
-            ValueError: If *value* is ``None``, which stores read as missing; use
-                :meth:`delete` instead.
+        Stores read ``None`` as missing, as mppx reads ``null``, so ``Change.set(None)``
+        leaves the key reading as missing: the built-in stores remove it.
         """
-        if value is None:
-            raise ValueError("Change.set needs a value; use Change.delete to remove the key")
         return Change("set", result, value)
 
     @overload
@@ -132,8 +142,9 @@ class Change(Generic[_R]):
 class UpdateConflictError(RuntimeError):
     """Raised when :meth:`AtomicStore.update` loses every compare-and-swap attempt.
 
-    Other writers changed the key between the update's read and its write 32 times in a
-    row, mppx's default limit.
+    Other writers changed the key between the update's read and its write ``max_attempts``
+    times in a row (32 by default, as in mppx). The message is mppx's:
+    ``<store> update of "<key>" conflicted <n> times.``
     """
 
 
@@ -141,23 +152,17 @@ class UpdateConflictError(RuntimeError):
 class AtomicStore(Store, Protocol):
     """A :class:`Store` with atomic read-modify-write, as mppx's ``AtomicStore``.
 
-    A separate protocol, so custom stores without ``update`` still satisfy :class:`Store`.
     Require it where atomicity matters, such as replay claims and shared counters.
+
+    Like mppx's ``AtomicActions``, a store may also define two optional methods, which
+    :func:`try_claim` and :func:`release_claim` use instead of ``update``:
+
+    - ``try_claim(key, expires, owner=None) -> bool`` (sync or async): a single-operation
+      claim with :func:`try_claim`'s semantics; it must reject a passed *expires* inside the
+      atomic operation. It is called without *owner* for an unowned claim.
+    - ``async release_claim(key, owner) -> None``: atomically deletes only a claim held by
+      *owner*. Defining it opts ``try_claim`` into owned claims.
     """
-
-    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
-        """Write *value* at *key*, replacing any value and its expiry.
-
-        With *ttl_ms* (milliseconds, positive and finite, as mppx's ``PutOptions.ttlMs``),
-        reads return ``None`` once the value expires, and :meth:`update` and
-        :func:`try_claim` see the key as absent. A later ``put`` or ``update`` replaces the
-        value and its expiry. Without it, the value gets the store's default expiry: none,
-        unless the store was built with a store-wide TTL.
-
-        Raises:
-            ValueError: If *ttl_ms* is not a positive finite number.
-        """
-        ...
 
     async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
         """Atomically apply *fn* to the value at *key* and return its result.
@@ -240,24 +245,40 @@ class CompareAndSetStore(Store, Protocol):
 async def try_claim(store: AtomicStore, key: str, expires: float, owner: str | None = None) -> bool:
     """Atomically record first use of a replay *key* until *expires*, as mppx's ``tryClaim``.
 
-    Writes a replay marker (``{"expires":…,"owner":…,"type":"mppx:replay"}`` as JSON text,
-    the shape mppx stores) through :meth:`AtomicStore.update`. An expired marker counts as
-    absent; any other value at *key* blocks the claim. The claim lasts only as long as the
-    store keeps the marker, so a custom store must not expire it before *expires* (see
-    :meth:`AtomicStore.update`).
+    Uses the store's own ``try_claim`` when it has one (see :class:`AtomicStore`);
+    otherwise writes a replay marker (``{"expires":…,"owner":…,"type":"mppx:replay"}`` as
+    JSON text, the shape mppx stores) through :meth:`AtomicStore.update`. An expired marker
+    counts as absent; any other value at *key* blocks the claim. The claim lasts only as long
+    as the store keeps the marker, so a custom store must not expire it before *expires*
+    (see :meth:`AtomicStore.update`).
 
     Args:
         store: The store holding the claim.
         key: The replay key.
         expires: When the claim lapses, in Unix milliseconds.
         owner: Identifies the attempt that may release the claim with :func:`release_claim`.
+            Omitted (``None``), the marker has no ``owner``; any string, including the
+            empty string, is recorded as given.
 
     Returns:
         ``True`` when this call recorded the claim, ``False`` when the key was already
         claimed and unexpired, or *expires* has passed.
+
+    Raises:
+        RuntimeError: For an owned claim on a store with ``try_claim`` but no
+            ``release_claim``, as mppx.
     """
+    fast: Any = getattr(store, "try_claim", None)
+    if owner is not None and callable(fast) and not callable(getattr(store, "release_claim", None)):
+        raise RuntimeError(_OWNED_CLAIMS_UNSUPPORTED)
     if not _future_ms(expires):
         return False
+    if callable(fast):
+        result: Any = fast(key, expires) if owner is None else fast(key, expires, owner)
+        if inspect.isawaitable(result):
+            result = await result
+        # The claim's own expiry may have passed while the write ran.
+        return bool(result) and _future_ms(expires)
     marker = _encode_marker(expires, owner)
 
     def claim(current: Any | None) -> Change[bool]:
@@ -277,8 +298,19 @@ async def try_claim(store: AtomicStore, key: str, expires: float, owner: str | N
 async def release_claim(store: AtomicStore, key: str, owner: str) -> None:
     """Release *key*'s replay claim only while it belongs to *owner*, as mppx's ``releaseClaim``.
 
-    Leaves any other value, an unowned claim and another owner's claim in place.
+    Leaves any other value, an unowned claim and another owner's claim in place. Uses the
+    store's own ``release_claim`` when it has one (see :class:`AtomicStore`).
+
+    Raises:
+        RuntimeError: When the store has ``try_claim`` but no ``release_claim``, as mppx.
     """
+    fast: Any = getattr(store, "release_claim", None)
+    if callable(fast):
+        released: Any = fast(key, owner)
+        await released
+        return
+    if callable(getattr(store, "try_claim", None)):
+        raise RuntimeError(_OWNED_CLAIMS_UNSUPPORTED)
 
     def release(current: Any | None) -> Change[None]:
         if current is not None and _replay_marker_owner(current) == owner:
@@ -309,12 +341,14 @@ def _encode_marker(expires: float, owner: str | None) -> str:
 def _decode_marker(value: Any) -> dict[str, Any] | None:
     """The replay marker *value* holds (JSON text, bytes or a dict), or ``None``."""
     if isinstance(value, bytes | bytearray):
+        if b"mppx:replay" not in value:
+            return None
         try:
             value = bytes(value).decode()
         except UnicodeDecodeError:
             return None
     if isinstance(value, str):
-        if not value.startswith("{"):
+        if not value.startswith("{") or _REPLAY_MARKER_TYPE not in value:
             return None
         try:
             value = json.loads(value)
@@ -344,10 +378,26 @@ def _replay_marker_owner(value: Any) -> str | None:
 
 
 def _validate_ttl_ms(ttl_ms: float) -> None:
-    if isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int | float):
-        raise ValueError(f"ttl_ms must be a positive finite number, got {ttl_ms!r}")
-    if not math.isfinite(ttl_ms) or ttl_ms <= 0:
-        raise ValueError(f"ttl_ms must be a positive finite number, got {ttl_ms!r}")
+    valid = not isinstance(ttl_ms, bool) and isinstance(ttl_ms, int | float)
+    if not valid or not math.isfinite(ttl_ms) or ttl_ms <= 0:
+        # mppx's message, with Python's name.
+        raise ValueError(f"Store.put: `ttl_ms` must be a positive finite number, got {ttl_ms!r}.")
+
+
+def _put_expires_ms(value: Any, ttl_ms: float | None) -> float | None:
+    """When a write of *value* expires, in Unix milliseconds, or ``None`` for the default.
+
+    *ttl_ms* from now, or a replay marker's own deadline, whichever comes first, as mppx's
+    memory store does. Validates *ttl_ms*.
+    """
+    deadline: float | None = None
+    if ttl_ms is not None:
+        _validate_ttl_ms(ttl_ms)
+        deadline = _now_ms() + ttl_ms
+    marker = _replay_marker_expires(value)
+    if marker is not None and math.isfinite(marker):
+        deadline = marker if deadline is None else min(deadline, marker)
+    return deadline
 
 
 async def _backoff(attempt: int) -> None:
@@ -389,11 +439,19 @@ def _validate_expiry(expires_at: float) -> None:
         raise ValueError("expires_at must be a finite future Unix timestamp")
 
 
+def _ttl_ms_until(expires_at: float) -> float:
+    """The ``ttl_ms`` that ends at the Unix timestamp *expires_at*, for the deprecated
+    ``put_until`` wrappers; at least 1 ms, since *expires_at* was validated in the future."""
+    return max(1.0, (expires_at - time.time()) * 1000)
+
+
 class MemoryStore:
     """In-memory store for development/testing.
 
-    Implements :class:`AtomicStore`: ``update`` runs its callback and write without
-    yielding to the event loop, so it never conflicts.
+    Implements :class:`AtomicStore` with mppx's memory store's ``try_claim`` and
+    ``release_claim`` fast paths: ``update`` runs its callback and write without yielding
+    to the event loop, so it never conflicts. Values put with ``ttl_ms`` and replay markers
+    are dropped at their expiry.
 
     ``max_entries`` caps retained keys without evicting replay protection.
     New writes fail at capacity; existing keys can still be read or updated.
@@ -433,20 +491,25 @@ class MemoryStore:
         return self._data.get(key)
 
     async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
-        """Write *value* at *key*; with *ttl_ms*, until it expires (see :meth:`AtomicStore.put`)."""
-        expires_at: float | None = None
-        if ttl_ms is not None:
-            _validate_ttl_ms(ttl_ms)
-            expires_at = time.time() + ttl_ms / 1000
+        """Write *value* at *key*; with *ttl_ms*, until it expires (see :meth:`Store.put`)."""
+        self._write(key, value, _put_expires_ms(value, ttl_ms))
+
+    def _write(self, key: str, value: Any, expires_ms: float | None) -> None:
+        if value is None:
+            self._remove(key)
+            return
         self._check_capacity(key)
         self._data[key] = value
         self._expiry_deadlines.pop(key, None)
-        if expires_at is not None:
-            self._set_deadline(key, expires_at)
+        if expires_ms is not None:
+            self._set_deadline(key, expires_ms / 1000)
 
-    async def delete(self, key: str) -> None:
+    def _remove(self, key: str) -> None:
         self._data.pop(key, None)
         self._expiry_deadlines.pop(key, None)
+
+    async def delete(self, key: str) -> None:
+        self._remove(key)
 
     async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
         """Apply *fn* to the value at *key* atomically (see :meth:`AtomicStore.update`).
@@ -456,15 +519,36 @@ class MemoryStore:
         self._prune_expired()
         change = fn(self._data.get(key))
         if change.op == "set":
-            self._check_capacity(key)
-            self._data[key] = change.value
-            self._expiry_deadlines.pop(key, None)
-            marker_expires = _replay_marker_expires(change.value)
-            if marker_expires is not None and math.isfinite(marker_expires):
-                self._set_deadline(key, marker_expires / 1000)
+            self._write(key, change.value, _put_expires_ms(change.value, None))
         elif change.op == "delete":
-            await self.delete(key)
+            self._remove(key)
         return change.result
+
+    def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool:
+        """Claim *key* until *expires* in one step, as mppx's memory ``tryClaim``.
+
+        Prefer :func:`~mpp.store.try_claim`, which calls this.
+        """
+        if not _future_ms(expires):
+            return False
+        self._prune_expired()
+        current = self._data.get(key)
+        if current is not None:
+            existing = _replay_marker_expires(current)
+            if existing is None or existing > _now_ms():
+                return False
+        self._write(key, _encode_marker(expires, owner), expires)
+        return True
+
+    async def release_claim(self, key: str, owner: str) -> None:
+        """Delete *key*'s claim only while *owner* holds it, as mppx's memory ``releaseClaim``.
+
+        Prefer :func:`~mpp.store.release_claim`, which calls this.
+        """
+        self._prune_expired()
+        current = self._data.get(key)
+        if current is not None and _replay_marker_owner(current) == owner:
+            self._remove(key)
 
     async def put_if_absent(self, key: str, value: Any) -> bool:
         """Insert *value* unless *key* holds a live value.
@@ -495,11 +579,10 @@ class MemoryStore:
         """Write *value* under *key* until *expires_at*, replacing any value and expiry.
 
         .. deprecated::
-            Use ``put(key, value, ttl_ms=...)``.
+            Use ``put(key, value, ttl_ms=...)``; this is a thin wrapper around it.
         """
         _validate_expiry(expires_at)
-        await self.put(key, value)
-        self._set_deadline(key, expires_at)
+        await self.put(key, value, ttl_ms=_ttl_ms_until(expires_at))
 
     def _set_deadline(self, key: str, expires_at: float) -> None:
         self._expiry_deadlines[key] = expires_at

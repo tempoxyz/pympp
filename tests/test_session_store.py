@@ -107,7 +107,7 @@ class PlainStore:
         await asyncio.sleep(self._delay)
         return self._data.get(key)
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         await asyncio.sleep(self._delay)
         self._data[key] = value
 
@@ -468,7 +468,7 @@ class CountingPlainStore(PlainStore):
         super().__init__()
         self.writes = 0
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         self.writes += 1
         await super().put(key, value)
 

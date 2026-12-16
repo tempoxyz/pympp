@@ -14,17 +14,20 @@ Example::
 
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Callable
 from typing import Any, TypeVar
 
 from mpp.store import (
+    _MAX_UPDATE_ATTEMPTS,
     Change,
     _compare_and_swap,
-    _replay_marker_expires,
+    _encode_marker,
+    _future_ms,
+    _put_expires_ms,
+    _replay_marker_owner,
+    _ttl_ms_until,
     _validate_expiry,
-    _validate_ttl_ms,
 )
 
 _T = TypeVar("_T")
@@ -35,10 +38,12 @@ NO_TTL_EXPIRES_AT = 253402300799.0
 class SQLiteStore:
     """Async key-value store backed by a local SQLite file.
 
-    Implements :class:`~mpp.store.AtomicStore`. Keys are stored in a ``kv`` table with
-    ``expires_at`` in Unix seconds. Optional TTL applies to ``put`` and ``update``;
-    expired rows are pruned globally on writes. New ``put_if_absent``
-    claims do not expire, preserving replay protection independently of TTL.
+    Implements :class:`~mpp.store.AtomicStore`, with ``try_claim`` and ``release_claim`` fast
+    paths as mppx's SQL store; ``update`` gives up after ``max_attempts`` conflicting
+    compare-and-swaps (32, as mppx). Keys are stored in a ``kv`` table with
+    ``expires_at`` in Unix seconds. Optional TTL applies to ``put`` and ``update``, and
+    replay markers expire at their own deadline; expired rows are pruned globally on writes.
+    New ``put_if_absent`` claims do not expire, preserving replay protection independently of TTL.
     Existing rows retain their stored expiry when upgrading.
 
     ``put_if_absent`` uses ``INSERT OR IGNORE``, a single atomic SQL
@@ -50,9 +55,11 @@ class SQLiteStore:
         db: Any,
         *,
         ttl_seconds: int | None = None,
+        max_attempts: int = _MAX_UPDATE_ATTEMPTS,
     ) -> None:
         self._db = db
         self._ttl = ttl_seconds
+        self._max_attempts = max_attempts
 
     @classmethod
     async def create(
@@ -60,6 +67,7 @@ class SQLiteStore:
         path: str = "mpp.db",
         *,
         ttl_seconds: int | None = None,
+        max_attempts: int = _MAX_UPDATE_ATTEMPTS,
     ) -> SQLiteStore:
         """Open (or create) a SQLite database and initialize the schema.
 
@@ -68,6 +76,8 @@ class SQLiteStore:
                 Use ``":memory:"`` for an ephemeral in-memory database.
             ttl_seconds: Optional TTL in seconds for ``put`` writes.
                 Defaults to no expiry; ``put_if_absent`` claims never expire.
+            max_attempts: Compare-and-swap attempts before ``update`` raises
+                :class:`~mpp.store.UpdateConflictError`.
         """
         import aiosqlite
 
@@ -81,7 +91,7 @@ class SQLiteStore:
         )
         await db.execute("CREATE INDEX IF NOT EXISTS idx_kv_expires_at ON kv(expires_at)")
         await db.commit()
-        return cls(db, ttl_seconds=ttl_seconds)
+        return cls(db, ttl_seconds=ttl_seconds, max_attempts=max_attempts)
 
     async def close(self) -> None:
         """Close the underlying database connection."""
@@ -112,11 +122,10 @@ class SQLiteStore:
 
     async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         """Write *value*; *ttl_ms* overrides the default TTL for this write."""
-        if ttl_ms is None:
-            expires_at = self._expires_at()
-        else:
-            _validate_ttl_ms(ttl_ms)
-            expires_at = time.time() + ttl_ms / 1000
+        expires_at = self._update_expires_at(value, ttl_ms)
+        if value is None:
+            await self.delete(key)
+            return
         await self._prune_expired(time.time())
         await self._db.execute(
             "INSERT INTO kv (key, value, expires_at) VALUES (?, ?, ?)"
@@ -141,7 +150,29 @@ class SQLiteStore:
             read=lambda: self.get(key),
             swap=lambda expected, value: self._swap(key, expected, value),
             label="SQLite store",
+            max_attempts=self._max_attempts,
         )
+
+    async def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool:
+        """Claim *key* until *expires* in one statement, as mppx's SQL ``tryClaim``.
+
+        Prefer :func:`~mpp.store.try_claim`, which calls this.
+        """
+        if not _future_ms(expires):
+            return False
+        claimed = await self._put_if_absent(key, _encode_marker(expires, owner), expires / 1000)
+        # The claim's own expiry may have passed while the statement ran.
+        return claimed and _future_ms(expires)
+
+    async def release_claim(self, key: str, owner: str) -> None:
+        """Delete *key*'s claim only while *owner* holds it, as mppx's SQL ``releaseClaim``.
+
+        Prefer :func:`~mpp.store.release_claim`, which calls this.
+        """
+        current = await self.get(key)
+        if current is not None and _replay_marker_owner(current) == owner:
+            await self._db.execute("DELETE FROM kv WHERE key = ? AND value = ?", (key, current))
+            await self._db.commit()
 
     async def _swap(self, key: str, expected: Any | None, value: Any | None) -> bool:
         if expected is None:
@@ -163,27 +194,18 @@ class SQLiteStore:
         await self._db.commit()
         return cursor.rowcount > 0
 
-    def _update_expires_at(self, value: Any) -> float:
-        marker_expires = _replay_marker_expires(value)
-        if marker_expires is not None and math.isfinite(marker_expires):
-            return marker_expires / 1000
-        return self._expires_at()
+    def _update_expires_at(self, value: Any, ttl_ms: float | None = None) -> float:
+        expires_ms = _put_expires_ms(value, ttl_ms)
+        return self._expires_at() if expires_ms is None else expires_ms / 1000
 
     async def put_until(self, key: str, value: Any, expires_at: float) -> None:
         """Write with an absolute expiry, overriding the default TTL.
 
         .. deprecated::
-            Use ``put(key, value, ttl_ms=...)``.
+            Use ``put(key, value, ttl_ms=...)``; this is a thin wrapper around it.
         """
         _validate_expiry(expires_at)
-        await self._prune_expired(time.time())
-        await self._db.execute(
-            "INSERT INTO kv (key, value, expires_at) VALUES (?, ?, ?)"
-            " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
-            " expires_at = excluded.expires_at",
-            (key, value, expires_at),
-        )
-        await self._db.commit()
+        await self.put(key, value, ttl_ms=_ttl_ms_until(expires_at))
 
     async def delete(self, key: str) -> None:
         await self._db.execute("DELETE FROM kv WHERE key = ?", (key,))

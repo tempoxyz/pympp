@@ -19,11 +19,13 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 from mpp.store import (
+    _MAX_UPDATE_ATTEMPTS,
     Change,
     _compare_and_swap,
+    _put_expires_ms,
     _replay_marker_expires,
+    _ttl_ms_until,
     _validate_expiry,
-    _validate_ttl_ms,
 )
 
 _T = TypeVar("_T")
@@ -44,7 +46,7 @@ end
 return 1
 """
 
-# KEYS[1]; ARGV: has_expected, expected, has_value, value, pxat ('0' for none), ex ('0' for none).
+# KEYS[1]; ARGV: has_expected, expected, has_value, value, pxat ('' for none), ex ('' for none).
 # Unlike _COMPARE_AND_SET, a write replaces the key's expiry, as put does.
 _SWAP = """
 local current = redis.call('GET', KEYS[1])
@@ -55,9 +57,9 @@ elseif current ~= ARGV[2] then
 end
 if ARGV[3] == '0' then
   redis.call('DEL', KEYS[1])
-elseif ARGV[5] ~= '0' then
+elseif ARGV[5] ~= '' then
   redis.call('SET', KEYS[1], ARGV[4], 'PXAT', ARGV[5])
-elseif ARGV[6] ~= '0' then
+elseif ARGV[6] ~= '' then
   redis.call('SET', KEYS[1], ARGV[4], 'EX', ARGV[6])
 else
   redis.call('SET', KEYS[1], ARGV[4])
@@ -88,7 +90,9 @@ class RedisStore:
     Each key is prefixed with ``key_prefix`` (default ``"mpp:"``).
     Implements :class:`~mpp.store.AtomicStore`. Keys written by ``put`` and ``update`` do
     not expire by default; set ``ttl_seconds`` to opt into expiry for those writes, or pass
-    ``put(..., ttl_ms=...)`` for one write (``SET PX``).
+    ``put(..., ttl_ms=...)`` for one write. A replay marker expires at its own deadline
+    (``SET PXAT``). ``update`` gives up after ``max_attempts`` conflicting
+    compare-and-swaps (32, as mppx).
 
     ``put_if_absent`` always creates persistent replay claims using
     ``SET key value NX``, regardless of ``ttl_seconds``. Existing keys
@@ -101,10 +105,12 @@ class RedisStore:
         *,
         key_prefix: str = "mpp:",
         ttl_seconds: int | None = None,
+        max_attempts: int = _MAX_UPDATE_ATTEMPTS,
     ) -> None:
         self._redis = client
         self._prefix = key_prefix
         self._ttl = ttl_seconds
+        self._max_attempts = max_attempts
 
     def _key(self, key: str) -> str:
         return f"{self._prefix}{key}"
@@ -113,10 +119,13 @@ class RedisStore:
         return await self._redis.get(self._key(key))
 
     async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
-        """Write *value*; *ttl_ms* overrides the default TTL with ``SET PX``."""
-        if ttl_ms is not None:
-            _validate_ttl_ms(ttl_ms)
+        """Write *value*; *ttl_ms* overrides the default TTL (``SET PX``)."""
+        expires_ms = _put_expires_ms(value, ttl_ms)
+        if ttl_ms is not None and _replay_marker_expires(value) is None:
             await self._redis.set(self._key(key), value, px=math.ceil(ttl_ms))
+            return
+        if expires_ms is not None:
+            await self._redis.set(self._key(key), value, pxat=max(1, math.ceil(expires_ms)))
             return
         if self._ttl is None:
             await self._redis.set(self._key(key), value)
@@ -140,17 +149,18 @@ class RedisStore:
             read=lambda: self.get(key),
             swap=lambda expected, value: self._swap(key, expected, value),
             label="Redis store",
+            max_attempts=self._max_attempts,
         )
 
     async def _swap(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        pxat = 0
-        ex = 0
+        pxat = ""
+        ex = ""
         if value is not None:
-            marker_expires = _replay_marker_expires(value)
-            if marker_expires is not None and math.isfinite(marker_expires):
-                pxat = max(1, math.ceil(marker_expires))
+            expires_ms = _put_expires_ms(value, None)
+            if expires_ms is not None:
+                pxat = str(max(1, math.ceil(expires_ms)))
             elif self._ttl is not None:
-                ex = self._ttl
+                ex = str(self._ttl)
         return await self._eval(
             _SWAP,
             key,
@@ -158,8 +168,8 @@ class RedisStore:
             "" if expected is None else expected,
             "0" if value is None else "1",
             "" if value is None else value,
-            str(pxat),
-            str(ex),
+            pxat,
+            ex,
         )
 
     async def _eval(self, script: str, key: str, *args: Any) -> bool:
@@ -177,10 +187,10 @@ class RedisStore:
         Requires Redis server >= 6.2.
 
         .. deprecated::
-            Use ``put(key, value, ttl_ms=...)``.
+            Use ``put(key, value, ttl_ms=...)``; this is a thin wrapper around it.
         """
         _validate_expiry(expires_at)
-        await self._redis.set(self._key(key), value, pxat=math.ceil(expires_at * 1000))
+        await self.put(key, value, ttl_ms=_ttl_ms_until(expires_at))
 
     async def delete(self, key: str) -> None:
         await self._redis.delete(self._key(key))

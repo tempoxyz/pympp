@@ -25,7 +25,7 @@ _T = TypeVar("_T")
 
 
 class DictStore:
-    """A minimal custom store: the old four-method Store, with no update."""
+    """A minimal custom store: Store's methods, with no update."""
 
     def __init__(self) -> None:
         self.data: dict[str, Any] = {}
@@ -33,7 +33,7 @@ class DictStore:
     async def get(self, key: str) -> Any | None:
         return self.data.get(key)
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         self.data[key] = value
 
     async def delete(self, key: str) -> None:
@@ -65,9 +65,14 @@ class AtomicDictStore(DictStore):
 
 
 class TestInterfaces:
-    def test_old_custom_store_still_satisfies_store(self) -> None:
+    def test_store_without_update_is_not_atomic(self) -> None:
         store: Store = DictStore()
         assert not isinstance(store, AtomicStore)
+
+    async def test_put_takes_ttl_ms(self) -> None:
+        store: Store = MemoryStore()
+        await store.put("k", "v", ttl_ms=60_000)
+        assert await store.get("k") == "v"
 
     async def test_custom_atomic_store_supports_claims(self) -> None:
         store: AtomicStore = AtomicDictStore()
@@ -93,9 +98,125 @@ class TestChange:
         assert Change.set("v", True) == Change("set", True, "v")
         assert Change.delete("r") == Change("delete", "r")
 
-    def test_set_rejects_none(self) -> None:
-        with pytest.raises(ValueError, match=r"use Change\.delete"):
-            Change.set(None)
+    def test_set_accepts_none_as_mppx_accepts_null(self) -> None:
+        assert Change.set(None, 1) == Change("set", 1, None)
+
+    async def test_memory_put_none_removes_the_key(self) -> None:
+        store = MemoryStore(max_entries=1)
+        await store.put("k", "v")
+        await store.put("k", None)
+        assert await store.get("k") is None
+        await store.put("other", "v")
+
+
+class ClaimingStore(AtomicDictStore):
+    """A custom store with a sync try_claim fast path and no release_claim."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.claims: list[tuple[Any, ...]] = []
+
+    def try_claim(self, key: str, expires: float) -> bool:
+        self.claims.append((key, expires))
+        return self.data.setdefault(key, "claimed") == "claimed" and len(self.claims) == 1
+
+
+class OwnedClaimingStore(AtomicDictStore):
+    """A custom store with async try_claim and release_claim fast paths."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[tuple[Any, ...]] = []
+
+    async def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool:
+        self.calls.append(("try_claim", key, owner))
+        return True
+
+    async def release_claim(self, key: str, owner: str) -> None:
+        self.calls.append(("release_claim", key, owner))
+
+
+class TestClaimFastPaths:
+    async def test_unowned_claim_calls_try_claim_without_owner(self) -> None:
+        store = ClaimingStore()
+        expires = time_ms() + 60_000
+        assert await try_claim(store, "k", expires) is True
+        assert await try_claim(store, "k", expires) is False
+        assert store.claims == [("k", expires), ("k", expires)]
+
+    async def test_owned_claim_needs_release_claim(self) -> None:
+        store = ClaimingStore()
+        with pytest.raises(RuntimeError, match="atomic release_claim support"):
+            await try_claim(store, "k", time_ms() + 60_000, "a")
+        with pytest.raises(RuntimeError, match="atomic release_claim support"):
+            await release_claim(store, "k", "a")
+        assert store.claims == []
+
+    async def test_passed_expiry_skips_the_fast_path(self) -> None:
+        store = ClaimingStore()
+        assert await try_claim(store, "k", time_ms() - 1) is False
+        assert store.claims == []
+
+    async def test_owned_claims_use_both_fast_paths(self) -> None:
+        store = OwnedClaimingStore()
+        assert await try_claim(store, "k", time_ms() + 60_000, "") is True
+        await release_claim(store, "k", "")
+        assert store.calls == [("try_claim", "k", ""), ("release_claim", "k", "")]
+        assert store.data == {}
+
+    async def test_claim_lapsing_during_the_fast_path_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = OwnedClaimingStore()
+        expires = time_ms() + 60_000
+        real = mpp.store._now_ms
+
+        async def slow_claim(key: str, expires: float, owner: str | None = None) -> bool:
+            monkeypatch.setattr(mpp.store, "_now_ms", lambda: real() + 120_000)
+            return True
+
+        monkeypatch.setattr(store, "try_claim", slow_claim)
+        assert await try_claim(store, "k", expires, "a") is False
+
+
+class TestMaxAttempts:
+    @pytest.mark.parametrize("kind", ["sqlite", "sql", "redis"])
+    async def test_store_option_sets_the_attempts(
+        self, kind: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        import aiosqlite
+
+        from mpp.stores.redis import RedisStore
+        from mpp.stores.sql import SQLStore
+        from mpp.stores.sqlite import SQLiteStore
+
+        class NullRedis:
+            async def get(self, key: str) -> None:
+                return None
+
+        db = await aiosqlite.connect(str(tmp_path / "attempts.db"))
+        try:
+            if kind == "sqlite":
+                store: Any = await SQLiteStore.create(str(tmp_path / "kv.db"), max_attempts=2)
+            elif kind == "sql":
+                store = SQLStore.sqlite(db, max_attempts=2)
+            else:
+                store = RedisStore(NullRedis(), max_attempts=2)
+
+            async def lose(key: str, expected: Any, value: Any) -> bool:
+                return False
+
+            async def no_backoff(attempt: int) -> None:
+                pass
+
+            monkeypatch.setattr(store, "_swap", lose)
+            monkeypatch.setattr(mpp.store, "_backoff", no_backoff)
+            with pytest.raises(UpdateConflictError, match='update of "k" conflicted 2 times.'):
+                await store.update("k", lambda _: Change.set("v"))
+            if kind == "sqlite":
+                await store.close()
+        finally:
+            await db.close()
 
 
 class TestReplayMarker:

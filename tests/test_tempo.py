@@ -4990,7 +4990,7 @@ class TestCosignAsFeePayer:
             async def get(self, key):
                 return None
 
-            async def put(self, key, value):
+            async def put(self, key, value, *, ttl_ms=None):
                 pass
 
             async def delete(self, key):

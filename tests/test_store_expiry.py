@@ -156,4 +156,5 @@ async def test_redis_put_until_sets_an_absolute_deadline_over_default_ttl():
     assert isinstance(store, ExpiringPutStore)
     with patch("time.time", return_value=1000):
         await store.put_until("recovery", "raw", 1100.0001)
-    client.set.assert_awaited_once_with("mpp:recovery", "raw", pxat=1100001)
+    # A thin wrapper around put(ttl_ms=...): the deadline, as milliseconds from now.
+    client.set.assert_awaited_once_with("mpp:recovery", "raw", px=100001)

@@ -1832,7 +1832,7 @@ class DictStore:
     async def get(self, key: str) -> Any | None:
         return self.data.get(key)
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         self.data[key] = value
 
     async def delete(self, key: str) -> None:
@@ -2839,7 +2839,7 @@ async def test_session_requires_a_compare_and_set_store() -> None:
         async def get(self, key: str) -> Any | None:
             return self.values.get(key)
 
-        async def put(self, key: str, value: Any) -> None:
+        async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
             self.values[key] = value
 
         async def delete(self, key: str) -> None:

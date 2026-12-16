@@ -306,7 +306,7 @@ class _PlainStore:
     async def get(self, key: str) -> Any:
         return self.data.get(key)
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         self.data[key] = value
 
     async def delete(self, key: str) -> None:

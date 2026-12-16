@@ -22,7 +22,6 @@ Example::
 from __future__ import annotations
 
 import asyncio
-import math
 import re
 import time
 import weakref
@@ -30,11 +29,15 @@ from collections.abc import Callable, Sequence
 from typing import Any, Literal, Protocol, TypeVar
 
 from mpp.store import (
+    _MAX_UPDATE_ATTEMPTS,
     Change,
     _compare_and_swap,
-    _replay_marker_expires,
+    _encode_marker,
+    _future_ms,
+    _put_expires_ms,
+    _replay_marker_owner,
+    _ttl_ms_until,
     _validate_expiry,
-    _validate_ttl_ms,
 )
 
 _T = TypeVar("_T")
@@ -114,12 +117,13 @@ class _SQLiteDriver:
 class SQLStore:
     """Atomic key-value store on a SQL database, shared by every process using the table.
 
-    Implements :class:`~mpp.store.AtomicStore`, and the older
+    Implements :class:`~mpp.store.AtomicStore` with mppx's SQL store's ``try_claim`` and
+    ``release_claim`` fast paths, and the older
     :class:`~mpp.store.ExpiringStore`, :class:`~mpp.store.ExpiringPutStore` and
     :class:`~mpp.store.CompareAndSetStore`.
     Keys written by ``put``, ``update``, ``put_if_absent`` and ``compare_and_set`` never
-    expire; ``put(..., ttl_ms=...)`` and ``put_until`` values, replay markers from
-    :func:`~mpp.store.try_claim` and ``put_if_absent_until`` claims expire at their deadline, after
+    expire; ``put(..., ttl_ms=...)`` values, replay markers (from :func:`~mpp.store.try_claim`
+    or written directly) and ``put_if_absent_until`` claims expire at their deadline, after
     which ``get`` reports them missing and the next claim replaces them in the same statement.
     Expiring writes also purge expired rows, at most once a minute per store, so the table
     stays bounded although replay keys are rarely written twice; :meth:`purge_expired` purges
@@ -130,6 +134,8 @@ class SQLStore:
         table: Table holding the values, optionally schema-qualified.
         create_table: Create the table on first use (``CREATE TABLE IF NOT EXISTS``).
             Set ``False`` when migrations create it.
+        max_attempts: Compare-and-swap attempts before ``update`` raises
+            :class:`~mpp.store.UpdateConflictError`, as mppx's ``maxAttempts``.
 
     Raises:
         ValueError: If *table* is not a plain or schema-qualified SQL identifier.
@@ -141,6 +147,7 @@ class SQLStore:
         *,
         table: str = "mppx_store",
         create_table: bool = True,
+        max_attempts: int = _MAX_UPDATE_ATTEMPTS,
     ) -> None:
         if not _TABLE_NAME.fullmatch(table):
             raise ValueError(f'Invalid SQL store table name: "{table}".')
@@ -150,25 +157,45 @@ class SQLStore:
         self._ready = not create_table
         self._lock = asyncio.Lock()
         self._purged_at: float | None = None
+        self._max_attempts = max_attempts
 
     @classmethod
     def postgres(
-        cls, client: Any, *, table: str = "mppx_store", create_table: bool = True
+        cls,
+        client: Any,
+        *,
+        table: str = "mppx_store",
+        create_table: bool = True,
+        max_attempts: int = _MAX_UPDATE_ATTEMPTS,
     ) -> SQLStore:
         """Store on an ``asyncpg`` pool or connection (anything with ``fetch(sql, *args)``).
 
         Use a pool when requests run concurrently: one connection runs one query at a time.
         """
-        return cls(_PostgresDriver(client), table=table, create_table=create_table)
+        return cls(
+            _PostgresDriver(client),
+            table=table,
+            create_table=create_table,
+            max_attempts=max_attempts,
+        )
 
     @classmethod
-    def sqlite(cls, db: Any, *, table: str = "mppx_store", create_table: bool = True) -> SQLStore:
+    def sqlite(
+        cls,
+        db: Any,
+        *,
+        table: str = "mppx_store",
+        create_table: bool = True,
+        max_attempts: int = _MAX_UPDATE_ATTEMPTS,
+    ) -> SQLStore:
         """Store on a dedicated ``aiosqlite`` connection; each statement commits on its own.
 
         Don't share the connection with other application work: the store commits and
         rolls back the connection's transaction, and refuses to run while one is open.
         """
-        return cls(_SQLiteDriver(db), table=table, create_table=create_table)
+        return cls(
+            _SQLiteDriver(db), table=table, create_table=create_table, max_attempts=max_attempts
+        )
 
     async def _ensure_table(self) -> None:
         if self._ready:
@@ -223,13 +250,17 @@ class SQLStore:
         return rows[0][0] if rows else None
 
     async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
-        """Write *value*, replacing any value and expiry; with *ttl_ms*, until it expires."""
-        if ttl_ms is None:
-            await self._upsert(key, value, None)
+        """Write *value*, replacing any value and expiry; with *ttl_ms*, until it expires.
+
+        A replay marker expires at its own deadline, as mppx's SQL store writes it.
+        """
+        if value is None:
+            await self.delete(key)
             return
-        _validate_ttl_ms(ttl_ms)
-        await self._upsert(key, value, _now_ms() + ttl_ms)
-        await self._purge_periodically()
+        expires = _put_expires_ms(value, ttl_ms)
+        await self._upsert(key, value, expires)
+        if expires is not None:
+            await self._purge_periodically()
 
     async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
         """Atomic read-modify-write: one conditional statement per attempt, retried on conflict.
@@ -245,14 +276,35 @@ class SQLStore:
             read=lambda: self.get(key),
             swap=lambda expected, value: self._swap(key, expected, value),
             label="SQL store",
+            max_attempts=self._max_attempts,
         )
 
+    async def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool:
+        """Claim *key* until *expires* in one statement, as mppx's SQL ``tryClaim``.
+
+        Inserts the replay marker, or replaces a row whose expiry has passed. Prefer
+        :func:`~mpp.store.try_claim`, which calls this.
+        """
+        if not _future_ms(expires):
+            return False
+        claimed = await self._claim(key, _encode_marker(expires, owner), expires)
+        await self._purge_periodically()
+        # The claim's own expiry may have passed while the statement ran.
+        return claimed and _future_ms(expires)
+
+    async def release_claim(self, key: str, owner: str) -> None:
+        """Delete *key*'s claim only while *owner* holds it, as mppx's SQL ``releaseClaim``.
+
+        Prefer :func:`~mpp.store.release_claim`, which calls this.
+        """
+        current = await self.get(key)
+        if current is not None and _replay_marker_owner(current) == owner:
+            await self._query(
+                f"DELETE FROM {self._quoted} WHERE key = ? AND value = ?", [key, current]
+            )
+
     async def _swap(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        expires: float | None = None
-        if value is not None:
-            marker_expires = _replay_marker_expires(value)
-            if marker_expires is not None and math.isfinite(marker_expires):
-                expires = marker_expires
+        expires = None if value is None else _put_expires_ms(value, None)
         if expected is None:
             if value is None:
                 return await self.get(key) is None
@@ -279,11 +331,10 @@ class SQLStore:
         """Write expiring at *expires_at*, replacing any value and expiry, in one statement.
 
         .. deprecated::
-            Use ``put(key, value, ttl_ms=...)``.
+            Use ``put(key, value, ttl_ms=...)``; this is a thin wrapper around it.
         """
         _validate_expiry(expires_at)
-        await self._upsert(key, value, expires_at * 1000)
-        await self._purge_periodically()
+        await self.put(key, value, ttl_ms=_ttl_ms_until(expires_at))
 
     async def _upsert(self, key: str, value: Any, expires: float | None) -> None:
         await self._query(

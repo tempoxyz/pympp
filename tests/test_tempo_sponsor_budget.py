@@ -84,7 +84,7 @@ def test_rejects_a_store_without_compare_and_set() -> None:
         async def get(self, key):
             return None
 
-        async def put(self, key, value):
+        async def put(self, key, value, *, ttl_ms=None):
             pass
 
         async def delete(self, key):
@@ -252,7 +252,7 @@ class BytesStore:
         await asyncio.sleep(0)
         return self.data.get(key)
 
-    async def put(self, key: str, value: str | bytes) -> None:
+    async def put(self, key: str, value: str | bytes, *, ttl_ms: float | None = None) -> None:
         self.data[key] = value.encode() if isinstance(value, str) else value
 
     async def delete(self, key: str) -> None:
