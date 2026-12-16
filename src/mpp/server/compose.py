@@ -898,20 +898,18 @@ class ComposedHandler:
                 (identity_requirements.HEADER, identity_requirements.serialize(requirements))
             )
         # The payment check's own 402 headers cover every Challenge of the 402, not one offer's,
-        # even when it lists no identity requirements (composed offers share one check).
+        # even when it lists no identity requirements (composed offers share one check). Offers
+        # that issued a Challenge with its request decide, so one filtered out of this 402 (by
+        # its identity verifiers or can_offer) with the same method and realm does not.
         check = next(
             (
                 offer.offer.identity.payment
-                for offer in issuers
+                for offer in (_issuers(call, challenges) or issuers)
                 if offer.offer.identity.payment is not None
                 and offer.offer.identity.payment.challenge is not None
             ),
             None,
         )
-        if check is not None and check.challenge is not None and challenges:
-            headers = _with_payment_check_headers(
-                headers, check, await check.challenge(tuple(challenges))
-            )
         if request.url.startswith(("http://", "https://")):
             x402 = challenges_payment_required_header(
                 challenges if x402_challenges is None else x402_challenges,
@@ -923,6 +921,11 @@ class ComposedHandler:
             )
             if x402 is not None:
                 headers.append((PAYMENT_REQUIRED_HEADER, x402))
+        if check is not None and check.challenge is not None and challenges:
+            # Copies, once the 402's own headers are built: the hook can't change their terms.
+            headers = _with_payment_check_headers(
+                headers, check, await check.challenge(tuple(deepcopy(c) for c in challenges))
+            )
         # A channel that is gone (session channel-not-found or channel-finalized) answers 410
         # as mppx's HTTP transport does; every other rejection stays a retryable 402.
         return Response(

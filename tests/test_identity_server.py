@@ -765,3 +765,71 @@ def test_a_payment_check_refuses_one_header_name_as_a_string() -> None:
             verify=verify,
             response_headers=cast("Any", "proof-request"),
         )
+
+
+@pytest.mark.parametrize("name", ["WWW-Authenticate", "payment-required", "Identity-Required"])
+def test_a_payment_check_cannot_list_a_header_the_402_carries(name: str) -> None:
+    async def verify(input: PaymentCheckInput) -> Verification[Any]:
+        return Valid("ok")
+
+    with pytest.raises(TypeError, match="which the 402 carries"):
+        PaymentCheck(requires=(), verify=verify, response_headers=(name,))
+
+
+def x402_check(seen: list[tuple[Challenge, ...]] | None = None) -> PaymentCheck[Any]:
+    """A check whose hook edits the Challenges it gets."""
+
+    async def verify(input: PaymentCheckInput) -> Verification[Any]:
+        return Valid("ok")
+
+    async def challenge(challenges: tuple[Challenge, ...]) -> dict[str, str]:
+        if seen is not None:
+            seen.append(challenges)
+        for item in challenges:
+            item.request["amount"] = "1"
+        return {"proof-request": "bound"}
+
+    return PaymentCheck(
+        requires=(), verify=verify, response_headers=("proof-request",), challenge=challenge
+    )
+
+
+async def test_a_payment_check_hook_cannot_change_the_402_terms() -> None:
+    from mpp.x402 import decode_payment_required
+    from tests.test_x402_server import REALM, URL, evm_method
+
+    method = evm_method()
+    mpp = Mpp(methods=method, realm=REALM, secret_key="k")
+    handler = mpp.compose(
+        (method, {"amount": "0.01"}),
+        (method, {"amount": "0.02", "identity": Route(payment=x402_check())}),
+    )
+
+    result = await handler(http_request(url=URL))
+
+    assert isinstance(result, PaymentRequired)
+    assert result.challenge.headers["proof-request"] == "bound"
+    header = result.challenge.headers.get("PAYMENT-REQUIRED")
+    assert header is not None
+    assert [a["amount"] for a in decode_payment_required(header)["accepts"]] == ["10000"]
+    assert [c.request["amount"] for c in challenges(result)] == ["10000", "20000"]
+
+
+async def test_a_payment_check_of_an_offer_left_out_of_the_402_adds_nothing() -> None:
+    from tests.test_x402_server import REALM, URL, evm_method
+
+    seen: list[tuple[Challenge, ...]] = []
+    hidden = evm_method(can_offer=lambda request: False)
+    shown = evm_method()
+    mpp = Mpp(methods=[hidden, shown], realm=REALM, secret_key="k")
+    handler = mpp.compose(
+        (hidden, {"amount": "0.02", "identity": Route(payment=x402_check(seen))}),
+        (shown, {"amount": "0.01"}),
+    )
+
+    result = await handler(http_request(url=URL))
+
+    assert isinstance(result, PaymentRequired)
+    assert [c.request["amount"] for c in challenges(result)] == ["10000"]
+    assert "proof-request" not in result.challenge.headers
+    assert seen == []
