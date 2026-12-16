@@ -248,7 +248,8 @@ class _MethodIntent:
         # settle="after-handler": verify checks the Credential and leaves settlement to
         # ``deferred``, run by the result's with_receipt().
         self._after_handler = after_handler
-        self.deferred: _Deferred | None = None
+        # Named so no other intent passed to verify_or_challenge has it by chance.
+        self._after_handler_deferred: _Deferred | None = None
         self._method = method
         self._credential_grace = method._credential_grace
         self._issue_expiry_grace = method._issue_expiry_grace
@@ -429,7 +430,7 @@ class _MethodIntent:
         except BaseException:
             _after_handler_claims.release(claim)
             raise
-        self.deferred = _Deferred(context, credential, request, claim, match)
+        self._after_handler_deferred = _Deferred(context, credential, request, claim, match)
         return Receipt(
             status="success",
             timestamp=datetime.now(UTC),
@@ -461,6 +462,7 @@ class _AfterHandlerSettlement:
         self._deferred = deferred
         self._lock = anyio.Lock()
         self._outcome: Any = None
+        self._error: Exception | None = None
         self._started = False
 
     def __call__(self, response: Any) -> Awaitable[Any]:
@@ -479,8 +481,15 @@ class _AfterHandlerSettlement:
 
     async def _settle_once(self, response: Any) -> Any:
         async with self._lock:
-            if self._outcome is None:
-                self._outcome = await self._settle(response)
+            # A raised outcome (one that may have landed) is kept too: settling again would
+            # answer a payment that may have gone through with a fresh 402.
+            if self._outcome is None and self._error is None:
+                try:
+                    self._outcome = await self._settle(response)
+                except Exception as error:
+                    self._error = error
+            if self._error is not None:
+                raise self._error
             return self._outcome
 
     async def _settle(self, response: Any) -> Any:
@@ -511,7 +520,7 @@ class _AfterHandlerSettlement:
                 if isinstance(error, PaymentError):
                     failed = await self._failure(error)
                     if failed is not None:
-                        return failed
+                        return _like(response, failed)
                 raise
             _after_handler_claims.settle(deferred.claim)
             await events.emit(
@@ -554,6 +563,15 @@ class _AfterHandlerSettlement:
 
 async def _resolved(value: Any) -> Any:
     return value
+
+
+def _like(handler_response: Any, response: Response) -> Any:
+    """``response`` in the handler response's kind, so a framework endpoint can return it."""
+    if isinstance(handler_response, Response):
+        return response
+    from mpp.server.decorator import to_framework_response
+
+    return to_framework_response(response)
 
 
 def _private_response(response: Any) -> Any:
@@ -1137,7 +1155,7 @@ class ComposedHandler:
             requested = await call.request_identity(call.settled.offer)
             assert isinstance(requested, Results)
             identity = Results({**requested.values, **call.checked})
-            deferred = call.settled.intent.deferred
+            deferred = call.settled.intent._after_handler_deferred
             if deferred is not None:
                 # Nothing has settled: the result's with_receipt() settles after the handler.
                 return _DeferredPaymentVerified(
@@ -1145,6 +1163,16 @@ class ComposedHandler:
                     receipt=None,  # pyright: ignore[reportArgumentType]
                     identity=identity,
                     settle=_AfterHandlerSettlement(self, request, call, call.settled, deferred),
+                )
+            if call.settled.offer.after_handler:
+                # A grant that charges nothing (SIGN-IN-WITH-X) keeps the route's awaitable
+                # with_receipt(), which only attaches the receipt.
+                granted = PaymentVerified(credential=credential, receipt=receipt, identity=identity)
+                return _DeferredPaymentVerified(
+                    credential=credential,
+                    receipt=receipt,
+                    identity=identity,
+                    settle=lambda response: _resolved(granted.with_receipt(response)),
                 )
         verified = PaymentVerified(credential=credential, receipt=receipt, identity=identity)
         response = next(

@@ -9,7 +9,7 @@ import pytest
 from eth_account import Account
 
 from mpp.events import PAYMENT_SUCCESS
-from mpp.methods.evm import BASE_SEPOLIA_USDC
+from mpp.methods.evm import BASE_SEPOLIA_USDC, BASE_USDC
 from mpp.methods.evm import client as evm_client
 from mpp.methods.evm import server as evm_server
 from mpp.methods.tempo import server as tempo_server
@@ -146,12 +146,63 @@ class TestSettleAfterHandler:
         assert len(facilitator.verified) == 2
 
     async def test_an_outcome_unknown_settlement_raises(self) -> None:
-        server, _ = make_server(FakeFacilitator(settle=FacilitatorError("timeout")))
+        server, facilitator = make_server(FakeFacilitator(settle=FacilitatorError("timeout")))
         result = await route(server)(await paid_request(server))
         assert isinstance(result, PaymentVerified)
 
         with pytest.raises(Exception, match="internal payment error"):
             await result.with_receipt(Response(200))
+        # The outcome is kept: a second call raises again instead of settling again.
+        with pytest.raises(Exception, match="internal payment error"):
+            await result.with_receipt(Response(200))
+        assert len(facilitator.settled) == 1
+
+    async def test_a_failed_settlement_answers_in_the_handler_response_kind(self) -> None:
+        from starlette.responses import JSONResponse
+        from starlette.responses import Response as StarletteResponse
+
+        server, _ = make_server(
+            FakeFacilitator(settle={"success": False, "errorReason": "insufficient_funds"})
+        )
+        result = await route(server)(await paid_request(server))
+        assert isinstance(result, PaymentVerified)
+
+        response = await result.with_receipt(JSONResponse({"data": "paid"}))
+
+        assert isinstance(response, StarletteResponse)
+        assert response.status_code == 402
+        assert "www-authenticate" in response.headers
+
+    async def test_a_sign_in_grant_keeps_an_awaitable_with_receipt(self) -> None:
+        from mpp.server.http import Request
+        from mpp.x402 import PAYMENT_REQUIRED_HEADER, decode_payment_required, siwx
+        from tests.test_x402_siwx import ACCOUNT, ORIGIN, sign
+
+        facilitator = FakeFacilitator()
+        method = evm_server.charge(
+            currency=BASE_SEPOLIA_USDC,
+            recipient=RECIPIENT,
+            facilitator=facilitator,
+            siwx=siwx.SiwxOptions(origin=ORIGIN, store=MemoryStore(), grant=lambda *_: True),
+        )
+        server = Mpp(methods=method, realm=REALM, secret_key="k", store=MemoryStore())
+        url = f"{ORIGIN}/credits"
+        issued = await route(server)(Request("GET", url))
+        assert isinstance(issued, PaymentRequired)
+        header = issued.challenge.headers.get(PAYMENT_REQUIRED_HEADER)
+        assert header is not None
+        extension = siwx.from_payment_required(dict(decode_payment_required(header)))
+        assert extension is not None
+
+        result = await route(server)(
+            Request("GET", url, headers={siwx.HEADER: sign(extension, ACCOUNT)})
+        )
+
+        assert isinstance(result, PaymentVerified)
+        response = await result.with_receipt(Response(200))
+        assert response.status == 200
+        assert "Payment-Receipt" in response.headers
+        assert facilitator.settled == []
 
     async def test_refuses_an_authorization_about_to_expire(self) -> None:
         server, facilitator = make_server()
@@ -248,6 +299,60 @@ class TestRefusals:
         server, _ = make_server()
         with pytest.raises(TypeError, match="compose"):
             compose(route(server))
+
+    def test_refuses_compose_with_select_offers(self) -> None:
+        evm = evm_server.charge(
+            currency=BASE_SEPOLIA_USDC, recipient=RECIPIENT, facilitator=FakeFacilitator()
+        )
+        tempo = tempo_server.charge(recipient=RECIPIENT, chain_id=42431)
+        server = Mpp(
+            methods=[tempo, evm],
+            realm=REALM,
+            secret_key="k",
+            store=MemoryStore(),
+            select_offers=lambda offers, _context: offers,
+        )
+        with pytest.raises(TypeError, match="compose"):
+            server.compose(
+                ("evm/charge", {"amount": "0.01", "settle": "after-handler"}),
+                ("tempo/charge", {"amount": "0.01"}),
+            )
+
+    def test_a_route_naming_one_of_several_currencies_offers_one_method(self) -> None:
+        methods = [
+            evm_server.charge(
+                currency=BASE_SEPOLIA_USDC, recipient=RECIPIENT, facilitator=FakeFacilitator()
+            ),
+            evm_server.charge(
+                currency=BASE_USDC, recipient=RECIPIENT, facilitator=FakeFacilitator()
+            ),
+        ]
+        server = Mpp(methods=methods, realm=REALM, secret_key="k", store=MemoryStore())
+        handler = server["evm/charge"](
+            amount="0.01", currency=BASE_SEPOLIA_USDC.address, settle="after-handler"
+        )
+        assert [offer.after_handler for offer in handler._offers] == [True]
+        with pytest.raises(TypeError, match="needs a route with one method"):
+            server["evm/charge"](amount="0.01", settle="after-handler")
+
+    def test_refuses_payment_middleware(self) -> None:
+        from mpp.server.asgi import PaymentMiddleware
+
+        async def app(scope: Any, receive: Any, send: Any) -> None:
+            pass
+
+        server, _ = make_server()
+        with pytest.raises(TypeError, match="PaymentMiddleware"):
+            PaymentMiddleware(app, route(server))
+
+    def test_only_the_engine_marker_delays_payment_success(self) -> None:
+        from mpp.server.verify import _settles_later
+
+        class Intent:
+            name = "charge"
+            deferred = True
+
+        assert not _settles_later(Intent())
 
     async def test_refuses_mcp(self) -> None:
         server, _ = make_server()

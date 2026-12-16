@@ -131,9 +131,10 @@ class HandlerFactory:
         integration and ``PaymentMiddleware`` refuse it.
         """
         options = _validate_options(options)
-        after_handler = _settle_option(options, self.methods)
         identity = Route.of(options.pop("identity", None))
         methods = _select(self.methods, options)
+        # Decided on the offered methods: a route naming one of several currencies offers one.
+        after_handler = _settle_option(options, methods)
         # Decided per offered method: one _select dropped never changes what digest means.
         offer_options = [_digest_option(options, [method]) for method in methods]
         for method, input in zip(methods, offer_options, strict=True):
@@ -584,6 +585,8 @@ class Mpp:
             if not isinstance(factory, HandlerFactory):
                 raise ValueError(f"payment method is not registered: {target!r}")
             handlers.append(factory(**options))
+        if any(offer.after_handler for handler in handlers for offer in handler._offers):
+            raise TypeError("compose() doesn't support routes with settle='after-handler' yet.")
         if self.select_offers is None:
             return ComposedHandler(*handlers)
         selection = object()

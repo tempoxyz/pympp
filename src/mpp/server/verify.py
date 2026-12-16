@@ -84,7 +84,7 @@ async def _settle(intent: Any, credential: Credential, request: dict[str, Any]) 
 def _settles_later(intent: Any) -> bool:
     """Whether the intent only checked the Credential and settles after the route's handler
     (``settle="after-handler"``), so ``payment.success`` waits for that settlement."""
-    return getattr(intent, "deferred", None) is not None
+    return getattr(intent, "_after_handler_deferred", None) is not None
 
 
 async def _recover_settled(intent: Any, credential: Credential, *, take: bool) -> Receipt | None:

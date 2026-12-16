@@ -22,7 +22,6 @@ from mpp.server.http import (
     PaymentVerified,
     Request,
     Response,
-    _DeferredPaymentVerified,
     make_headers,
 )
 
@@ -130,6 +129,13 @@ class PaymentMiddleware:
         route: str | None = None,
         max_body_size: int = DEFAULT_MAX_BODY_SIZE,
     ) -> None:
+        if any(offer.after_handler for offer in getattr(handler, "_offers", ())):
+            # The app streams its response after the receipt headers are sent. Refused here,
+            # before any request claims a Credential or reaches the facilitator.
+            raise TypeError(
+                "PaymentMiddleware doesn't support settle='after-handler'. Call the route "
+                "handler and await result.with_receipt() with the app's response instead."
+            )
         self.app = app
         self.handler = handler
         self.route = route
@@ -172,12 +178,6 @@ class PaymentMiddleware:
             route=self.route,
         )
         result = await self.handler(request)
-        if isinstance(result, _DeferredPaymentVerified):
-            # The app streams its response after the receipt headers are sent.
-            raise TypeError(
-                "PaymentMiddleware doesn't support settle='after-handler'. Call the route "
-                "handler and await result.with_receipt() with the app's response instead."
-            )
         if isinstance(result, PaymentVerified):
             # Starlette and FastAPI expose it as ``request.state.mpp_identity``.
             scope.setdefault("state", {})["mpp_identity"] = result.identity

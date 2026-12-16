@@ -167,6 +167,10 @@ class PaymentVerified:
     receipt attached, or to a 402 when settlement fails::
 
         return await result.with_receipt(Response.json(content()))
+
+    Pass a failing handler's error response to ``with_receipt`` too: that releases the
+    Credential's claim, while a result dropped without it holds the claim until its Challenge
+    expires.
     """
 
     credential: Credential
