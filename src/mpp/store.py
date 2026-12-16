@@ -324,8 +324,17 @@ def _now_ms() -> float:
     return time.time() * 1000
 
 
+def _finite(value: float) -> bool:
+    """Whether *value* is finite as a JavaScript number: an ``int`` too large for a float is
+    not, as it would be ``Infinity`` in mppx."""
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _future_ms(expires: float) -> bool:
-    return isinstance(expires, int | float) and math.isfinite(expires) and expires > _now_ms()
+    return isinstance(expires, int | float) and _finite(expires) and expires > _now_ms()
 
 
 def _encode_marker(expires: float, owner: str | None) -> str:
@@ -379,7 +388,7 @@ def _replay_marker_owner(value: Any) -> str | None:
 
 def _validate_ttl_ms(ttl_ms: float) -> None:
     valid = not isinstance(ttl_ms, bool) and isinstance(ttl_ms, int | float)
-    if not valid or not math.isfinite(ttl_ms) or ttl_ms <= 0:
+    if not valid or not _finite(ttl_ms) or ttl_ms <= 0:
         # mppx's message, with Python's name.
         raise ValueError(f"Store.put: `ttl_ms` must be a positive finite number, got {ttl_ms!r}.")
 
@@ -400,6 +409,154 @@ def _put_expires_ms(value: Any, ttl_ms: float | None) -> float | None:
     return deadline
 
 
+_EXPIRING_TYPE = "mppx:expiring"
+
+_NEVER_EXPIRES_MS = 8_640_000_000_000_000
+"""``expires`` of a record that only escapes a value put without an expiry: mppx's ``never``,
+the largest valid JavaScript ``Date``."""
+
+
+def _dumps(value: Any) -> str:
+    """JSON text as JavaScript's ``JSON.stringify`` writes it: compact, non-ASCII as is."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _loads(text: str) -> Any:
+    """Parse JSON text as JavaScript's ``JSON.parse`` does: ``NaN`` and ``Infinity`` are errors."""
+    return json.loads(text, parse_constant=_reject_constant)
+
+
+def _json_number(value: float) -> float:
+    """*value* as an ``int`` when it is whole, so it serializes as JavaScript writes it."""
+    return int(value) if float(value).is_integer() else value
+
+
+def _stored_text(value: Any) -> str | None:
+    """*value* as text (a ``str``, or UTF-8 ``bytes``), or ``None`` for anything else."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes | bytearray):
+        try:
+            return bytes(value).decode()
+        except UnicodeDecodeError:
+            return None
+    return None
+
+
+def _is_expiring(value: Any) -> bool:
+    """Whether *value* is an mppx expiring record (mppx's ``isExpiring``)."""
+    if not isinstance(value, dict):
+        return False
+    record: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
+    expires = record.get("expires")
+    return (
+        record.get("type") == _EXPIRING_TYPE
+        and isinstance(expires, int | float)
+        and not isinstance(expires, bool)
+        and "value" in record
+    )
+
+
+def _to_json_value(text: str) -> Any:
+    """The JSON value an expiring record holds for the stored text *text*.
+
+    pympp stores text, and mppx reads stored text as JSON: text that is JSON for an object,
+    array, number or boolean, written as mppx writes it, is held as that value, so mppx reads
+    the same value with or without an expiry. Any other text is held as a string, so pympp
+    reads it back exactly.
+    """
+    if text[:1] in ("{", "[", "-", "t", "f") or text[:1].isdigit():
+        try:
+            parsed = _loads(text)
+            if parsed is not None and not isinstance(parsed, str) and _dumps(parsed) == text:
+                return parsed
+        except ValueError:
+            pass
+    return text
+
+
+def _expiring_record(value: Any, expires_ms: float) -> str:
+    # Keys in mppx's order (expires, type, value), as its toStored writes them.
+    return _dumps({"expires": _json_number(expires_ms), "type": _EXPIRING_TYPE, "value": value})
+
+
+def _encode_stored(value: Any, expires_ms: float | None = None) -> Any:
+    """What a store keeps for *value*, as mppx's ``toStored`` and ``escape``.
+
+    With *expires_ms* (Unix milliseconds), mppx's expiring record:
+    ``{"expires":…,"type":"mppx:expiring","value":…}`` JSON text. Without it, *value* as
+    given, or, when it is JSON text for an expiring record, a record around it that never
+    expires, so it reads back as written. A value that is not text is kept as given.
+    """
+    text = _stored_text(value)
+    if text is None:
+        return value
+    if expires_ms is not None:
+        return _expiring_record(_to_json_value(text), expires_ms)
+    if not text.startswith("{") or _EXPIRING_TYPE not in text:
+        return value
+    try:
+        parsed = _loads(text)
+    except ValueError:
+        return value
+    if not _is_expiring(parsed):
+        return value
+    return _expiring_record(parsed, _NEVER_EXPIRES_MS)
+
+
+def _decode_stored(raw: Any) -> Any | None:  # pyright: ignore[reportUnusedFunction]  # stores/
+    """The value callers see for the stored *raw*, as mppx's ``unwrap``.
+
+    An expiring record's value as text (``bytes`` when *raw* is), or ``None`` once it
+    expired; anything else, including values written before expiring records, as stored.
+    """
+    if isinstance(raw, bytes | bytearray):
+        if _EXPIRING_TYPE.encode() not in raw:
+            return raw
+    elif not isinstance(raw, str) or _EXPIRING_TYPE not in raw:
+        return raw
+    text = _stored_text(raw)
+    if text is None or not text.startswith("{"):
+        return raw
+    try:
+        record = _loads(text)
+    except ValueError:
+        return raw
+    if not _is_expiring(record):
+        return raw
+    if record["expires"] <= _now_ms():
+        return None
+    inner = record["value"]
+    if inner is None:
+        return None
+    # Parsed by _loads, so it serializes back.
+    out = inner if isinstance(inner, str) else _dumps(inner)
+    return out.encode() if isinstance(raw, bytes | bytearray) else out
+
+
+def _put_stored(  # pyright: ignore[reportUnusedFunction]  # used by stores/
+    value: Any, ttl_ms: float | None
+) -> tuple[Any, float | None]:
+    """What ``put`` writes for *value* and when the backend expires it (Unix ms, or ``None``).
+
+    With *ttl_ms*, mppx's expiring record until *ttl_ms* from now, which is also when the
+    backend expires it, as in mppx, or at a replay marker's own deadline if sooner (see
+    :func:`_put_expires_ms`). Validates *ttl_ms*.
+    """
+    if ttl_ms is None:
+        return _encode_stored(value), _put_expires_ms(value, None)
+    _validate_ttl_ms(ttl_ms)
+    # Whole milliseconds now, as JavaScript's Date.now() that mppx adds ttlMs to.
+    expires = math.floor(_now_ms()) + ttl_ms
+    marker = _replay_marker_expires(value)
+    backend = expires if marker is None or not math.isfinite(marker) else min(expires, marker)
+    return _encode_stored(value, expires), backend
+
+
 async def _backoff(attempt: int) -> None:
     """Jittered backoff before compare-and-swap attempt *attempt* + 1, as mppx's."""
     await asyncio.sleep(random.random() * min(2 ** (attempt + 1), 200) / 1000)
@@ -413,24 +570,31 @@ async def _compare_and_swap(  # pyright: ignore[reportUnusedFunction]  # used by
     swap: Callable[[Any | None, Any | None], Awaitable[bool]],
     label: str,
     max_attempts: int = _MAX_UPDATE_ATTEMPTS,
+    decode: Callable[[Any], Any | None] | None = None,
+    encode: Callable[[Any], Any] | None = None,
 ) -> _T:
     """Run *fn* on the stored value and commit its change with *swap*, a compare-and-swap.
 
     *swap(expected, value)* writes *value* (or deletes, for ``None``) only while the key
     holds *expected* (``None`` for absent) and returns whether it did. When another writer
-    won, retries from a fresh read after a jittered backoff.
+    won, retries from a fresh read after a jittered backoff. Stored values cross *read* and
+    *swap* as stored; *fn* sees them through *decode* and its writes go through *encode*, as
+    in mppx.
     """
-    current = await read()
+    raw = await read()
     for attempt in range(max_attempts):
-        change = fn(current)
+        change = fn(raw if decode is None or raw is None else decode(raw))
         if change.op == "noop":
             return change.result
-        if await swap(current, change.value if change.op == "set" else None):
+        value = change.value if change.op == "set" else None
+        if value is not None and encode is not None:
+            value = encode(value)
+        if await swap(raw, value):
             return change.result
         if attempt + 1 == max_attempts:
             break
         await _backoff(attempt)
-        current = await read()
+        raw = await read()
     raise UpdateConflictError(f'{label} update of "{key}" conflicted {max_attempts} times.')
 
 

@@ -22,9 +22,12 @@ from mpp.store import (
     _MAX_UPDATE_ATTEMPTS,
     Change,
     _compare_and_swap,
+    _decode_stored,
     _encode_marker,
+    _encode_stored,
     _future_ms,
     _put_expires_ms,
+    _put_stored,
     _replay_marker_owner,
     _ttl_ms_until,
     _validate_expiry,
@@ -45,6 +48,12 @@ class SQLiteStore:
     replay markers expire at their own deadline; expired rows are pruned globally on writes.
     New ``put_if_absent`` claims do not expire, preserving replay protection independently of TTL.
     Existing rows retain their stored expiry when upgrading.
+
+    A value put with ``ttl_ms`` is stored as mppx stores it, in its expiring record
+    (``{"expires":…,"type":"mppx:expiring","value":…}`` JSON text), as well as with
+    ``expires_at``; a value put without one that has that record's shape is stored inside
+    a record that never expires, so it reads back as written. Expiring values written as is
+    by earlier versions still read back.
 
     ``put_if_absent`` uses ``INSERT OR IGNORE``, a single atomic SQL
     statement with no TOCTOU race.
@@ -112,6 +121,9 @@ class SQLiteStore:
         await self._db.execute("DELETE FROM kv WHERE expires_at <= ?", (now,))
 
     async def get(self, key: str) -> Any | None:
+        return _decode_stored(await self._read(key))
+
+    async def _read(self, key: str) -> Any | None:
         now = time.time()
         cursor = await self._db.execute(
             "SELECT value FROM kv WHERE key = ? AND expires_at > ?",
@@ -121,17 +133,21 @@ class SQLiteStore:
         return row[0] if row else None
 
     async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
-        """Write *value*; *ttl_ms* overrides the default TTL for this write."""
-        expires_at = self._update_expires_at(value, ttl_ms)
+        """Write *value*; *ttl_ms* overrides the default TTL for this write.
+
+        With *ttl_ms*, the value is stored as mppx's expiring record (see :class:`SQLiteStore`).
+        """
+        stored, expires_ms = _put_stored(value, ttl_ms)
         if value is None:
             await self.delete(key)
             return
+        expires_at = self._expires_at() if expires_ms is None else expires_ms / 1000
         await self._prune_expired(time.time())
         await self._db.execute(
             "INSERT INTO kv (key, value, expires_at) VALUES (?, ?, ?)"
             " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
             " expires_at = excluded.expires_at",
-            (key, value, expires_at),
+            (key, stored, expires_at),
         )
         await self._db.commit()
 
@@ -147,10 +163,12 @@ class SQLiteStore:
         return await _compare_and_swap(
             key=key,
             fn=fn,
-            read=lambda: self.get(key),
+            read=lambda: self._read(key),
             swap=lambda expected, value: self._swap(key, expected, value),
             label="SQLite store",
             max_attempts=self._max_attempts,
+            decode=_decode_stored,
+            encode=_encode_stored,
         )
 
     async def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool:
@@ -169,8 +187,8 @@ class SQLiteStore:
 
         Prefer :func:`~mpp.store.release_claim`, which calls this.
         """
-        current = await self.get(key)
-        if current is not None and _replay_marker_owner(current) == owner:
+        current = await self._read(key)
+        if current is not None and _replay_marker_owner(_decode_stored(current)) == owner:
             await self._db.execute("DELETE FROM kv WHERE key = ? AND value = ?", (key, current))
             await self._db.commit()
 

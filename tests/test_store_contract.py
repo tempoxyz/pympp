@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import time
 import uuid
@@ -34,7 +35,7 @@ from mpp.store import (
     try_claim,
 )
 from mpp.stores.sql import SQLStore
-from mpp.stores.sqlite import SQLiteStore
+from mpp.stores.sqlite import NO_TTL_EXPIRES_AT, SQLiteStore
 
 _T = TypeVar("_T")
 
@@ -337,7 +338,7 @@ class TestPutTtl:
         assert await store.get("k") is None
         assert await store.get("t") is None
 
-    @pytest.mark.parametrize("ttl_ms", [0, -1, float("nan"), float("inf")])
+    @pytest.mark.parametrize("ttl_ms", [0, -1, float("nan"), float("inf"), 10**400])
     async def test_rejects_invalid_ttl(self, store: Any, ttl_ms: float) -> None:
         with pytest.raises(ValueError, match=r"Store\.put: `ttl_ms` must be a positive finite"):
             await store.put("k", "v", ttl_ms=ttl_ms)
@@ -368,8 +369,9 @@ class TestReplayClaims:
 
     async def test_rejects_passed_or_invalid_expiry(self, backend: Backend, store: Any) -> None:
         now_ms = backend.now() * 1000
-        for expires in (now_ms - 1, now_ms - 60_000, float("nan"), float("inf")):
+        for expires in (now_ms - 1, now_ms - 60_000, float("nan"), float("inf"), 10**400):
             assert await try_claim(store, "k", expires) is False
+            assert await try_claim(_UpdateOnly(store), "k", expires) is False
         assert await store.get("k") is None
 
     async def test_other_values_block_the_claim(self, backend: Backend, store: Any) -> None:
@@ -447,6 +449,209 @@ class _UpdateOnly:
 
     async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
         return await self._store.update(key, fn)
+
+
+# What mppx's Redis and SQL stores keep for a value put with `ttlMs`, written here as mppx's
+# toStored and escape write it (src/Store.ts, src/internal/expiring.ts): JSON.stringify of
+# {expires, type, value}, in that key order.
+def _mppx_record(value: Any, expires_ms: float) -> str:
+    return json.dumps(
+        {"expires": expires_ms, "type": "mppx:expiring", "value": value},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+_MPPX_NEVER = 8_640_000_000_000_000
+
+
+class _Raw:
+    """Reads and writes a backend's stored text and expiry directly, as mppx would."""
+
+    def __init__(self, backend: Backend, store: Any) -> None:
+        self.backend = backend
+        self.store = store
+
+    async def read(self, key: str) -> tuple[Any, float | None]:
+        """The stored text and the backend's expiry in Unix ms (`None` for none)."""
+        store = self.store
+        if self.backend.name == "redis":
+            name = store._key(key)
+            raw = await store._redis.get(name)
+            ttl = await store._redis.pttl(name)
+            return raw, None if ttl < 0 else time.time() * 1000 + ttl
+        if self.backend.name == "sqlite":
+            cursor = await store._db.execute(
+                "SELECT value, expires_at FROM kv WHERE key = ?", (key,)
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return None, None
+            return row[0], None if row[1] >= NO_TTL_EXPIRES_AT else row[1] * 1000
+        rows = await store._query(
+            f"SELECT value, expires FROM {store._quoted} WHERE key = ?", [key]
+        )
+        return (rows[0][0], rows[0][1]) if rows else (None, None)
+
+    async def write(self, key: str, raw: str, expires_ms: float | None = None) -> None:
+        """Store *raw* as mppx's stores do: Redis `PSETEX` or `SET`, SQL's `expires` column."""
+        store = self.store
+        if self.backend.name == "redis":
+            name = store._key(key)
+            if expires_ms is None:
+                await store._redis.set(name, raw)
+            else:
+                await store._redis.set(name, raw, pxat=math.ceil(expires_ms))
+        elif self.backend.name == "sqlite":
+            await store._db.execute(
+                "INSERT OR REPLACE INTO kv (key, value, expires_at) VALUES (?, ?, ?)",
+                (key, raw, NO_TTL_EXPIRES_AT if expires_ms is None else expires_ms / 1000),
+            )
+            await store._db.commit()
+        else:
+            await store._upsert(key, raw, expires_ms)
+
+
+@pytest.fixture
+def raw(backend: Backend, store: Any) -> _Raw:
+    if backend.name == "memory":
+        pytest.skip("MemoryStore keeps no stored form to share with mppx")
+    return _Raw(backend, store)
+
+
+class TestMppxExpiringRecords:
+    """Values put with ``ttl_ms`` interoperate with mppx's stores on one backend."""
+
+    @pytest.mark.parametrize(
+        ("value", "held"),
+        [
+            ("v", "v"),
+            ("", ""),
+            ("ünïcødé ✓", "ünïcødé ✓"),
+            ("1", 1),
+            ("-2.5", -2.5),
+            ("true", True),
+            ('{"a":[1,2]}', {"a": [1, 2]}),
+            # Not JSON as mppx writes it: held as text, so it reads back exactly.
+            ('{"json": [1, 2]}', '{"json": [1, 2]}'),
+            ('"quoted"', '"quoted"'),
+            ("null", "null"),
+        ],
+    )
+    async def test_put_with_ttl_writes_mppx_record(
+        self, backend: Backend, store: Any, raw: _Raw, value: str, held: Any
+    ) -> None:
+        before = math.floor(backend.now() * 1000)
+        await store.put("k", value, ttl_ms=60_000)
+        after = math.floor(backend.now() * 1000)
+        text, expires = await raw.read("k")
+        record = json.loads(text)
+        assert list(record) == ["expires", "type", "value"]
+        assert record["type"] == "mppx:expiring"
+        assert record["value"] == held
+        assert type(record["value"]) is type(held)
+        assert isinstance(record["expires"], int)
+        assert before + 60_000 <= record["expires"] <= after + 60_000
+        assert text == _mppx_record(held, record["expires"])
+        # The backend's own expiry too, as mppx's PSETEX and expires column.
+        assert expires is not None
+        assert abs(expires - record["expires"]) < 1_000
+        assert await store.get("k") == value
+
+    async def test_reads_records_as_mppx_writes_them(
+        self, backend: Backend, store: Any, raw: _Raw
+    ) -> None:
+        expires = math.floor(backend.now() * 1000) + 60_000
+        await raw.write("obj", _mppx_record({"a": [1, "x"]}, expires), expires)
+        await raw.write("num", _mppx_record(42, expires), expires)
+        await raw.write("str", _mppx_record("abc", expires), expires)
+        await raw.write("frac", _mppx_record(7, expires + 0.5), expires + 0.5)
+        await raw.write("nul", _mppx_record(None, expires), expires)
+        assert await store.get("obj") == '{"a":[1,"x"]}'
+        assert await store.get("num") == "42"
+        assert await store.get("str") == "abc"
+        assert await store.get("frac") == "7"
+        # mppx reads a stored null as missing.
+        assert await store.get("nul") is None
+
+    async def test_mppx_record_expires_at_its_deadline(
+        self, backend: Backend, store: Any, raw: _Raw
+    ) -> None:
+        expires = math.floor(backend.now() * 1000) + int(LIVE_SECONDS * 1000)
+        await raw.write("k", _mppx_record("1", expires), expires)
+        # Without the backend's expiry (mppx's Redis store without psetex): the record's own.
+        await raw.write("own", _mppx_record("1", expires))
+        assert await store.get("k") == "1"
+        assert await store.get("own") == "1"
+        await backend.advance(EXPIRE_AFTER)
+        assert await store.get("k") is None
+        assert await store.get("own") is None
+        assert await store.update("own", _increment) == 1
+        assert await store.get("own") == "1"
+        assert await try_claim(store, "k", int((backend.now() + 60) * 1000))
+
+    async def test_update_replaces_a_live_mppx_record(
+        self, backend: Backend, store: Any, raw: _Raw
+    ) -> None:
+        expires = math.floor(backend.now() * 1000) + int(LIVE_SECONDS * 1000)
+        await raw.write("k", _mppx_record(1, expires), expires)
+        assert await store.update("k", _increment) == 2
+        # Written as mppx's update writes it: the plain value, without an expiry.
+        assert await raw.read("k") == ("2", None)
+        await backend.advance(EXPIRE_AFTER)
+        assert await store.get("k") == "2"
+
+    async def test_mppx_record_blocks_a_claim_until_it_expires(
+        self, backend: Backend, store: Any, raw: _Raw
+    ) -> None:
+        expires = math.floor(backend.now() * 1000) + 60_000
+        await raw.write("k", _mppx_record("v", expires), expires)
+        assert not await try_claim(store, "k", expires)
+        assert not await try_claim(_UpdateOnly(store), "k", expires)
+
+    async def test_marker_put_with_ttl_is_a_claim_both_sdks_read(
+        self, backend: Backend, store: Any, raw: _Raw
+    ) -> None:
+        marker = _encode_marker(int((backend.now() + 600) * 1000), "o")
+        await store.put("k", marker, ttl_ms=60_000)
+        text, _ = await raw.read("k")
+        assert json.loads(text)["value"] == json.loads(marker)
+        assert await store.get("k") == marker
+        await release_claim(store, "k", "other")
+        assert await store.get("k") == marker
+        await release_claim(store, "k", "o")
+        assert await store.get("k") is None
+
+    async def test_escapes_values_shaped_like_a_record(
+        self, backend: Backend, store: Any, raw: _Raw
+    ) -> None:
+        shaped = _mppx_record("inner", 1)
+        await store.put("put", shaped)
+        await store.update("update", lambda _: Change.set(shaped))
+        for key in ("put", "update"):
+            # mppx's escape: a record that never expires around the value.
+            text, expires = await raw.read(key)
+            assert text == _mppx_record(json.loads(shaped), _MPPX_NEVER)
+            assert expires is None
+            assert await store.get(key) == shaped
+        # And reads mppx's own escaped records the same way.
+        await raw.write("mppx", _mppx_record(json.loads(shaped), _MPPX_NEVER))
+        assert await store.get("mppx") == shaped
+        # A value put with ttl_ms that has the record's shape is held as written, too.
+        await store.put("ttl", shaped, ttl_ms=60_000)
+        assert await store.get("ttl") == shaped
+
+    async def test_reads_expiring_values_written_before_records(
+        self, backend: Backend, store: Any, raw: _Raw
+    ) -> None:
+        # Earlier versions stored the value as given with only the backend's expiry.
+        expires = math.floor(backend.now() * 1000) + int(LIVE_SECONDS * 1000)
+        await raw.write("k", "41", expires)
+        assert await store.get("k") == "41"
+        assert await store.update("k", _increment) == 42
+        await raw.write("old", "v", expires)
+        await backend.advance(EXPIRE_AFTER)
+        assert await store.get("old") is None
 
 
 class TestKeyValue:

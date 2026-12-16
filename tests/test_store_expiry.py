@@ -1,5 +1,6 @@
 """Absolute recovery deadlines must not shorten or refresh on duplicate writes."""
 
+import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -156,5 +157,13 @@ async def test_redis_put_until_sets_an_absolute_deadline_over_default_ttl():
     assert isinstance(store, ExpiringPutStore)
     with patch("time.time", return_value=1000):
         await store.put_until("recovery", "raw", 1100.0001)
-    # A thin wrapper around put(ttl_ms=...): the deadline, as milliseconds from now.
-    client.set.assert_awaited_once_with("mpp:recovery", "raw", px=100001)
+    # A thin wrapper around put(ttl_ms=...): the deadline, as milliseconds from now, and the
+    # value in mppx's expiring record.
+    client.set.assert_awaited_once()
+    (key, raw), kwargs = client.set.await_args
+    assert (key, kwargs) == ("mpp:recovery", {"px": 100001})
+    record = json.loads(raw)
+    assert list(record) == ["expires", "type", "value"]
+    assert record["type"] == "mppx:expiring"
+    assert record["value"] == "raw"
+    assert record["expires"] == pytest.approx(1_100_000.1)

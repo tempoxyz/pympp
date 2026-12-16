@@ -4,8 +4,11 @@ Values live as text in one table (``mppx_store`` by default, created on first us
 an ``expires`` column for temporary claims. Every write is a single statement, so it
 needs no interactive transactions, only ``ON CONFLICT`` and ``RETURNING`` (Postgres,
 SQLite 3.35+). The table has the layout of mppx's ``Store.sql()``, with ``expires`` in
-milliseconds since the Unix epoch, but values are stored as given rather than in mppx's
-JSON envelopes, so give a pympp server its own table rather than sharing one with mppx.
+milliseconds since the Unix epoch. Values put with ``ttl_ms`` are stored as mppx stores
+them, in its expiring record (``{"expires":…,"type":"mppx:expiring","value":…}`` JSON text)
+with the ``expires`` column set, so pympp and mppx read each other's expiring values and
+replay markers. Other values are stored as given rather than as mppx's JSON, so give a pympp
+server its own table unless its values are JSON text.
 
 Use :meth:`SQLStore.postgres` with an ``asyncpg`` pool (``pip install pympp[postgres]``),
 :meth:`SQLStore.sqlite` with an ``aiosqlite`` connection (``pip install pympp[sqlite]``),
@@ -32,9 +35,12 @@ from mpp.store import (
     _MAX_UPDATE_ATTEMPTS,
     Change,
     _compare_and_swap,
+    _decode_stored,
     _encode_marker,
+    _encode_stored,
     _future_ms,
     _put_expires_ms,
+    _put_stored,
     _replay_marker_owner,
     _ttl_ms_until,
     _validate_expiry,
@@ -243,6 +249,9 @@ class SQLStore:
         return len(rows)
 
     async def get(self, key: str) -> Any | None:
+        return _decode_stored(await self._read(key))
+
+    async def _read(self, key: str) -> Any | None:
         rows = await self._query(
             f"SELECT value FROM {self._quoted} WHERE key = ? AND (expires IS NULL OR expires > ?)",
             [key, _now_ms()],
@@ -252,13 +261,16 @@ class SQLStore:
     async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         """Write *value*, replacing any value and expiry; with *ttl_ms*, until it expires.
 
-        A replay marker expires at its own deadline, as mppx's SQL store writes it.
+        A replay marker expires at its own deadline, as mppx's SQL store writes it. With
+        *ttl_ms*, the value is stored as mppx's expiring record (see the module docs); a value
+        without one that has that record's shape is stored inside a record that never expires,
+        so it reads back as written.
         """
         if value is None:
             await self.delete(key)
             return
-        expires = _put_expires_ms(value, ttl_ms)
-        await self._upsert(key, value, expires)
+        stored, expires = _put_stored(value, ttl_ms)
+        await self._upsert(key, stored, expires)
         if expires is not None:
             await self._purge_periodically()
 
@@ -273,10 +285,12 @@ class SQLStore:
         return await _compare_and_swap(
             key=key,
             fn=fn,
-            read=lambda: self.get(key),
+            read=lambda: self._read(key),
             swap=lambda expected, value: self._swap(key, expected, value),
             label="SQL store",
             max_attempts=self._max_attempts,
+            decode=_decode_stored,
+            encode=_encode_stored,
         )
 
     async def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool:
@@ -297,8 +311,8 @@ class SQLStore:
 
         Prefer :func:`~mpp.store.release_claim`, which calls this.
         """
-        current = await self.get(key)
-        if current is not None and _replay_marker_owner(current) == owner:
+        current = await self._read(key)
+        if current is not None and _replay_marker_owner(_decode_stored(current)) == owner:
             await self._query(
                 f"DELETE FROM {self._quoted} WHERE key = ? AND value = ?", [key, current]
             )

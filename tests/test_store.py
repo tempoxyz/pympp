@@ -348,3 +348,59 @@ class TestMemoryStore:
         )
         assert results.count(True) == 1
         assert sum(isinstance(result, RuntimeError) for result in results) == 7
+
+
+class TestExpiringRecords:
+    """mppx's expiring record encoding (toStored, escape and unwrap in mppx's Store.ts)."""
+
+    def test_bytes_values_read_back_as_bytes(self) -> None:
+        stored = mpp.store._encode_stored(b'{"a":1}', 9_000_000_000_000)
+        assert stored == '{"expires":9000000000000,"type":"mppx:expiring","value":{"a":1}}'
+        assert mpp.store._decode_stored(stored.encode()) == b'{"a":1}'
+        assert mpp.store._decode_stored(stored) == '{"a":1}'
+
+    def test_values_that_are_not_text_are_kept_as_given(self) -> None:
+        assert mpp.store._encode_stored(5, 9_000_000_000_000) == 5
+        assert mpp.store._encode_stored(b"\xff", 9_000_000_000_000) == b"\xff"
+        assert mpp.store._decode_stored(5) == 5
+        assert mpp.store._decode_stored(b"\xffmppx:expiring") == b"\xffmppx:expiring"
+
+    def test_fractional_expiry_is_kept(self) -> None:
+        stored = mpp.store._encode_stored("v", 1.5)
+        assert stored == '{"expires":1.5,"type":"mppx:expiring","value":"v"}'
+
+    @pytest.mark.parametrize("text", ["NaN", "Infinity", "1e3", "01", "[1, 2]", "nope"])
+    def test_text_mppx_would_not_write_is_held_as_text(self, text: str) -> None:
+        record = json.loads(mpp.store._encode_stored(text, 9_000_000_000_000))
+        assert record["value"] == text
+        assert mpp.store._decode_stored(json.dumps(record)) == text
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "plain",
+            "{not json mppx:expiring",
+            '{"type":"mppx:expiring","value":1}',
+            '{"expires":true,"type":"mppx:expiring","value":1}',
+            '{"expires":9e15,"type":"mppx:expiring"}',
+            '"mppx:expiring"',
+            '{"expires":9e15,"type":"mppx:expiring","value":NaN}',
+        ],
+    )
+    def test_reads_anything_but_a_record_as_stored(self, raw: str) -> None:
+        assert mpp.store._decode_stored(raw) == raw
+        assert mpp.store._encode_stored(raw) == raw
+
+    def test_only_objects_are_records(self) -> None:
+        assert not mpp.store._is_expiring(["mppx:expiring"])
+        assert not mpp.store._is_expiring(None)
+        assert mpp.store._is_expiring({"expires": 1.5, "type": "mppx:expiring", "value": None})
+
+    def test_escape_never_expires(self) -> None:
+        shaped = '{"expires": 1, "type": "mppx:expiring", "value": 2}'
+        stored = mpp.store._encode_stored(shaped)
+        assert stored == (
+            '{"expires":8640000000000000,"type":"mppx:expiring",'
+            '"value":{"expires":1,"type":"mppx:expiring","value":2}}'
+        )
+        assert mpp.store._decode_stored(stored) == '{"expires":1,"type":"mppx:expiring","value":2}'
