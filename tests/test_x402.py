@@ -232,9 +232,9 @@ class TestFailureReason:
 
     @pytest.mark.parametrize(
         "reason",
-        [None, "", "a" * 129, "reverted:\nContract Call", "line\rbreak"],
+        [None, "", "a" * 129, "reverted:\nContract Call", "line\rbreak", 1001, {"code": 1}],
     )
-    def test_missing_long_or_multiline_reason_falls_back(self, reason: str | None) -> None:
+    def test_missing_long_or_multiline_reason_falls_back(self, reason: object) -> None:
         assert failure_reason(reason, "fallback") == "fallback"
 
 
