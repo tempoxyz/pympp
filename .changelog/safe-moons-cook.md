@@ -1,5 +1,5 @@
 ---
-pympp: major
+pympp: minor
 ---
 
-Required an API-specific `audience` for Tempo ID verification in `create()`, refusing `None`, blank strings, or the issuer's own origin/userinfo endpoint. Existing callers that omitted `audience` or relied on it defaulting to the issuer's origin will now receive a `TypeError`.
+Tempo ID's `create()` required an API-specific `audience` and raised `TypeError` when it was missing, blank, or the issuer's origin or userinfo endpoint.

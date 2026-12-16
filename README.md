@@ -278,7 +278,9 @@ from mpp import identity
 from mpp.extensions.identity import tempo
 
 mpp = Mpp(methods=tempo_method, requires_auth=True)  # Authorization is the identity's
-tempo_id = tempo.server.create(client_id="app_...", store=store)
+tempo_id = tempo.server.create(
+    audience="https://api.example.com", client_id="app_...", store=store
+)
 
 handler = mpp.charge(amount="0.01", identity=identity.Route(payment=tempo_id.payment_check))
 result = await handler(request)
