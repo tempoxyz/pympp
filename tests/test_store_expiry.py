@@ -169,10 +169,20 @@ async def test_redis_put_until_sets_an_absolute_deadline_over_default_ttl():
     assert record["expires"] == pytest.approx(1_100_000.1)
 
 
+def _client_with_encoder(encoding: str = "utf-8") -> AsyncMock:
+    from unittest.mock import MagicMock
+
+    from redis._parsers.encoders import Encoder
+
+    client = AsyncMock()
+    client.get_encoder = MagicMock(return_value=Encoder(encoding, "strict", False))
+    return client
+
+
 async def test_redis_compare_and_set_matches_bytes_read_back():
     from mpp.stores.redis import _COMPARE_AND_SET
 
-    client = AsyncMock()
+    client = _client_with_encoder()
     client.get.return_value = b"a"
     client.eval.return_value = 1
     store = RedisStore(client)
@@ -183,6 +193,17 @@ async def test_redis_compare_and_set_matches_bytes_read_back():
     assert await store.compare_and_set("k", 1, "2") is True
     assert await store.compare_and_set("k", True, "2") is False
     assert await store.compare_and_set("k", "2", "3") is False
+
+
+async def test_redis_compare_and_set_uses_the_clients_encoding():
+    client = _client_with_encoder("latin-1")
+    client.get.return_value = b"\xe9"
+    client.eval.return_value = 1
+    store = RedisStore(client)
+    assert await store.compare_and_set("k", "\u00e9", "b") is True
+    assert await store.compare_and_set("k", "\u00e9".encode(), "b") is False
+    client.get.return_value = "\u00e9"
+    assert await store.compare_and_set("k", b"\xe9", "b") is True
 
 
 async def test_redis_compare_and_set_inserts_with_the_keepttl_script():

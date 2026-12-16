@@ -71,21 +71,20 @@ return 1
 """
 
 
-def _matches(current: Any | None, expected: Any | None) -> bool:
-    """Whether the value read back, *current*, is *expected*, as Redis compares them: a client
-    that returns ``bytes`` still matches the ``str`` or number it was written as."""
+def _matches(client: Any, current: Any | None, expected: Any | None) -> bool:
+    """Whether the value read back, *current*, is *expected*, as Redis compares them: both
+    encoded with *client*'s own encoder, so a client that returns ``bytes`` still matches the
+    ``str`` or number it was written as."""
     if current == expected:
         return True
     if current is None or expected is None:
         return False
-    if isinstance(current, bytes | bytearray) and isinstance(expected, str | int | float):
-        if isinstance(expected, bool):
-            return False
-        text = expected if isinstance(expected, str) else repr(expected)
-        return bytes(current) == text.encode()
-    if isinstance(expected, bytes | bytearray) and isinstance(current, str):
-        return current.encode() == bytes(expected)
-    return False
+    try:
+        encoder = client.get_encoder()
+        return bytes(encoder.encode(current)) == bytes(encoder.encode(expected))
+    except Exception:
+        # A value the client can't encode was never written as either.
+        return False
 
 
 def _scripting_unavailable(error: Exception) -> bool:
@@ -274,7 +273,7 @@ class RedisStore:
         """
         raw = await self._read(key)
         current = None if raw is None else _decode_stored(raw)
-        if not _matches(current, expected):
+        if not _matches(self._redis, current, expected):
             return False
         if current is None:
             if value is None:
