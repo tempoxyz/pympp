@@ -65,9 +65,10 @@ def problem_details(error: PaymentError, challenges: Sequence[Challenge]) -> dic
     recovery guidance for its type. Custom hints and other statuses are unchanged.
     """
     problem = error.to_problem_details(challenges[0].id if challenges else None)
-    if problem["status"] != 402 or not challenges:
+    # A custom serializer may leave out the optional status and type members.
+    if problem.get("status") != 402 or not challenges:
         return problem
-    kind = problem["type"]
+    kind = problem.get("type") or ""
     if (kind == _REQUIRED and error.hint == Hints.payment_required) or (
         kind == _MALFORMED and error.hint == Hints.malformed_credential
     ):

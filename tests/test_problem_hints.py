@@ -178,6 +178,23 @@ def test_keeps_custom_hints_and_other_statuses() -> None:
     assert problem_details(unsupported, [challenge]) == unsupported.to_problem_details(challenge.id)
 
 
+def test_passes_through_custom_problems_without_status_or_type() -> None:
+    class NoStatusError(VerificationFailedError):
+        def to_problem_details(self, challenge_id: str | None = None) -> dict[str, Any]:
+            return {"title": "Review required"}
+
+    class NoTypeError(VerificationFailedError):
+        def to_problem_details(self, challenge_id: str | None = None) -> dict[str, Any]:
+            return {"status": 402, "title": "Review required"}
+
+    challenge = offer(amount="1")
+    assert problem_details(NoStatusError("x"), [challenge]) == {"title": "Review required"}
+    assert problem_details(NoTypeError("x"), [challenge]) == {
+        "status": 402,
+        "title": "Review required",
+    }
+
+
 def test_malformed_detail_has_one_period() -> None:
     assert str(MalformedCredentialError("Invalid base64url or JSON.")) == (
         "Credential is malformed: Invalid base64url or JSON."
