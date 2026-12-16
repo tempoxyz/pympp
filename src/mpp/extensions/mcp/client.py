@@ -40,6 +40,7 @@ from mpp._typing import is_dict, is_list
 from mpp.errors import (
     InvalidChallengeError,
     NoMethodFoundError,
+    PaymentExpiredError,
     ZoneSettlementPendingError,
     ZoneWithdrawalBouncedError,
 )
@@ -302,6 +303,9 @@ class McpClient:
         sends = 0
         # The Credential last sent and the server's refusal of it, once a round has ended.
         refused: tuple[MCPChallenge, BaseException] | None = None
+        # Set once payment-expired answers a sent Credential: from then on only it may be
+        # sent again, for the same Challenge (mppx McpClient).
+        resend_only = False
         while True:
             attempt = PaymentAttempt()
             try:
@@ -407,6 +411,22 @@ class McpClient:
                     same = selected[1] is method and same_challenge(
                         selected[0].to_core(), core_challenge
                     )
+                    # payment-expired doesn't say whether the Credential settled: a paid call
+                    # sent again after its Challenge expired gets the same answer. Paying
+                    # another Challenge could pay twice, for the rest of this call.
+                    resend_only = resend_only or (
+                        isinstance(exc, Exception) and _is_payment_expired(exc)
+                    )
+                    if resend_only and not same:
+                        await _settle_attempt(
+                            attempt, AttemptOutcome(status="rejected", challenges=replacements)
+                        )
+                        raise PaymentOutcomeUnknownError(
+                            challenge,
+                            exc,
+                            credential=pushed_credential,
+                            transaction_hash=pushed_hash,
+                        ) from exc
                     settled = await _settle_reporting(
                         attempt,
                         AttemptOutcome(
@@ -417,9 +437,10 @@ class McpClient:
                         # The method failed to settle: its state is unknown, so neither
                         # resend nor pay again.
                         raise PaymentOutcomeUnknownError(challenge, exc) from exc
-                    if same and not settled:
+                    if same and (resend_only or not settled):
                         # The method still holds this credential (a session voucher or open):
-                        # resend it rather than sign another (mppx ``canReusePrevious``).
+                        # resend it rather than sign another (mppx ``canReusePrevious``). After
+                        # payment-expired, the same Credential goes again as it is.
                         continue
                     if pushed:
                         # A payment already on chain: paying again could pay twice.
@@ -551,6 +572,18 @@ def _is_invalid_challenge(error: Exception) -> bool:
     problem, failure = data.get("problem"), data.get("failure")
     return (is_dict(problem) and problem.get("type") == InvalidChallengeError.type) or (
         is_dict(failure) and failure.get("reason") == InvalidChallengeError.type.rsplit("/", 1)[-1]
+    )
+
+
+def _is_payment_expired(error: Exception) -> bool:
+    """Whether a refusal carries a ``payment-expired`` problem, as ``problem.type`` or as the
+    ``failure.reason`` slug."""
+    data = _error_data(error)
+    if not is_dict(data):
+        return False
+    problem, failure = data.get("problem"), data.get("failure")
+    return (is_dict(problem) and problem.get("type") == PaymentExpiredError.type) or (
+        is_dict(failure) and failure.get("reason") == PaymentExpiredError.type.rsplit("/", 1)[-1]
     )
 
 

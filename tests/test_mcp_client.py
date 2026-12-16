@@ -1486,3 +1486,51 @@ async def test_invalid_method_id_challenge_is_skipped_for_a_valid_one() -> None:
     assert result.receipt is not None
     retry_meta = session.call_tool.await_args_list[1].kwargs["meta"]
     assert retry_meta[META_CREDENTIAL]["challenge"]["method"] == "tempo"
+
+
+class TestPaymentExpiredMcpAnswer:
+    """payment-expired answering a sent credential never pays a new Challenge (mppx#1588)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("failure", {"reason": "payment-expired"}),
+            ("problem", {"type": "https://paymentauth.org/problems/payment-expired"}),
+        ],
+    )
+    async def test_does_not_pay_a_fresh_challenge(self, key: str, value: dict[str, str]) -> None:
+        replacement = {**_make_challenge_dict(), "id": "ch_replacement"}
+        error = _payment_required_error(replacement)
+        error.error.data[key] = value  # pyright: ignore[reportAttributeAccessIssue,reportOptionalSubscript,reportIndexIssue]
+        session = AsyncMock()
+        session.call_tool = AsyncMock(side_effect=[_payment_required_error(), error])
+        outcomes: list[AttemptOutcome] = []
+        client = McpClient(session, methods=[settling_method(outcomes)])
+
+        with pytest.raises(PaymentOutcomeUnknownError):
+            await client.call_tool("premium_tool", {})
+
+        assert session.call_tool.await_count == 2
+        assert [outcome.status for outcome in outcomes] == ["rejected"]
+
+    @pytest.mark.asyncio
+    async def test_resends_the_same_credential_for_the_same_challenge(self) -> None:
+        error = _payment_required_error()
+        error.error.data["problem"] = {  # pyright: ignore[reportAttributeAccessIssue,reportOptionalSubscript,reportIndexIssue]
+            "type": "https://paymentauth.org/problems/payment-expired"
+        }
+        from unittest.mock import MagicMock
+
+        result = MagicMock()
+        result.meta = None
+        session = AsyncMock()
+        session.call_tool = AsyncMock(side_effect=[_payment_required_error(), error, result])
+        outcomes: list[AttemptOutcome] = []
+        client = McpClient(session, methods=[settling_method(outcomes)])
+
+        await client.call_tool("premium_tool", {})
+
+        assert session.call_tool.await_count == 3
+        first, second = session.call_tool.await_args_list[1:]
+        assert first.kwargs["meta"] == second.kwargs["meta"]

@@ -367,33 +367,43 @@ def _decode_problem_body(raw: bytes, encoding: str) -> bytes | None:
     return None
 
 
-async def _is_invalid_challenge(
-    response: httpx.Response, method: str, sent_challenge: Challenge
-) -> bool:
-    """Whether a 402 carries an ``invalid-challenge`` problem, such as a replayed
-    credential's. Its body stays readable for the caller.
+async def _sent_problem(
+    response: httpx.Response, method: str, sent: _SentCredential | None
+) -> str | None:
+    """The problem type of a 402 answering a sent credential, or ``None`` when it has none.
+    Its body stays readable for the caller.
 
     A 402 to a HEAD request has no body, and a problem body that can't be read within
-    64 KiB can't rule a replay out: both count as invalid-challenge, so a credential that may
-    have settled is never paid again. A zero-amount Tempo proof settles nothing, so a HEAD
+    64 KiB can't rule a replay out: both count as ``invalid-challenge``, so a credential that
+    may have settled is never paid again. A zero-amount Tempo proof settles nothing, so a HEAD
     402 answering one is paid as the next round.
     """
+    if sent is None:
+        return None
     if method.upper() == "HEAD":
-        return not _is_zero_tempo_charge(sent_challenge)
+        return None if _is_zero_tempo_charge(sent.challenge) else InvalidChallengeError.type
     content_type = response.headers.get("content-type", "").lower()
     if "application/problem+json" not in content_type:
-        return False
+        return None
     try:
         raw = await _peek_problem_body(response)
         if raw is None:
-            return True
+            return InvalidChallengeError.type
         decoded = _decode_problem_body(raw, response.headers.get("content-encoding", ""))
         if decoded is None:
-            return True
+            return InvalidChallengeError.type
         problem = json.loads(decoded)
     except Exception:
-        return True
-    return not is_dict(problem) or problem.get("type") == InvalidChallengeError.type
+        return InvalidChallengeError.type
+    if not is_dict(problem):
+        return InvalidChallengeError.type
+    problem_type = problem.get("type")
+    return problem_type if isinstance(problem_type, str) else None
+
+
+def _may_resend(sent: _SentCredential | None, method: ClientMethod, challenge: Challenge) -> bool:
+    """Whether the selected offer is the one the sent credential pays, so it may go again."""
+    return sent is not None and sent.method is method and same_challenge(challenge, sent.challenge)
 
 
 def _is_pushed(credential: Credential) -> bool:
@@ -661,6 +671,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         response, carried = await self._send(request, replayable=replayable)
         # The last credential sent, until the method settles its outcome (mppx Fetch).
         sent: _SentCredential | None = None
+        # Set once payment-expired answers a sent credential: from then on only it may be sent
+        # again, for the same Challenge (mppx Fetch).
+        resend_only = False
         # Offers of this 402 refused when paid, because the fee their method quoted then took
         # them over max_payment: the 402 is answered again with the next offer.
         fee_refused: list[tuple[ClientMethod, Challenge, PaymentLimitExceededError]] = []
@@ -717,9 +730,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     except X402FormatError as error:
                         parse_error = parse_error or error
 
-                if sent is not None and await _is_invalid_challenge(
-                    response, request.method, sent.challenge
-                ):
+                answer = await _sent_problem(response, request.method, sent)
+                if sent is not None and answer == InvalidChallengeError.type:
                     # invalid-challenge answering a sent credential can mean it was already
                     # settled (a replay): paying a fresh Challenge could pay twice, so the
                     # 402 is final (mppx Fetch).
@@ -731,6 +743,11 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         ),
                     )
                     return response
+                # payment-expired answering a sent credential doesn't say whether it settled:
+                # a paid request sent again after its Challenge expired gets the same answer.
+                # Only that credential may be sent again, for the rest of the request.
+                if answer == PaymentExpiredError.type:
+                    resend_only = True
 
                 order_options = {"request": request} if self._order_request else {}
                 # Selection sees the request even through an override that does not pass it on.
@@ -972,6 +989,17 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         )
                         raise error from None
 
+                if resend_only and not _may_resend(sent, matched_method, challenge):
+                    # Paying another Challenge could pay twice: the 402 is final (mppx Fetch).
+                    if sent is not None:
+                        await _settle_attempt(
+                            sent.attempt,
+                            AttemptOutcome(
+                                status="rejected", response=response, challenges=tuple(challenges)
+                            ),
+                        )
+                    return response
+
                 if not replayable:
                     raise PaymentError(
                         "Streaming request bodies cannot be replayed after a payment challenge. "
@@ -1004,7 +1032,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                             challenges=tuple(challenges),
                         ),
                     )
-                    if same and not settled:
+                    # After payment-expired, the same credential goes again as it is, without
+                    # signing it again or checking spending options a second time.
+                    if same and (not settled or resend_only):
                         # The method still holds this credential's state: resend it.
                         reused, sent = previous.credential, previous
 
