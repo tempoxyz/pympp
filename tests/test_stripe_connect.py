@@ -172,7 +172,7 @@ async def test_secret_key_path_hides_stripe_error_with_settlement() -> None:
     with pytest.raises(VerificationFailedError) as error:
         await intent.verify(_make_credential(), SAMPLE_REQUEST, connect=SETTLEMENT)
     assert "acct_seller" not in str(error.value)
-    assert "HTTP 400" in str(error.value)
+    assert error.value.code == "stripe.request_rejected"
 
 
 def test_create_rejects_a_connect_resolver() -> None:
