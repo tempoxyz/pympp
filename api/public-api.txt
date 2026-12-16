@@ -21,6 +21,7 @@ module mpp
         @classmethod def create(cls, *, secret_key: str, realm: str, method: str, intent: str, request: dict[str, Any], expires: str | None = None, digest: str | None = None, description: str | None = None, meta: dict[str, str] | None = None, header: str | None = None) -> Challenge
         property credential_header: str
         @classmethod def from_www_authenticate(cls, header: str) -> Challenge
+        def is_same_payment(self, other: Challenge) -> bool
         def to_echo(self) -> ChallengeEcho
         def to_www_authenticate(self, realm: str) -> str
         def verify(self, secret_key: str, realm: str) -> bool
@@ -58,7 +59,6 @@ module mpp
     MalformedCredentialError -> mpp.errors.MalformedCredentialError
     MultipleCredentialsError -> mpp.errors.MultipleCredentialsError
     MemoryStore -> mpp.store.MemoryStore
-    MppError -> mpp.errors.MppError
     Method -> mpp.methods.Method
     NoMethodFoundError -> mpp.errors.NoMethodFoundError
     PAYMENT_AUTHORIZATION_HEADER = 'Payment-Authorization'
@@ -211,18 +211,13 @@ module mpp.errors
         malformed_credential = 'Use a supported wallet to construct valid credentials for one of the supported payment methods returned in the WWW-Authenticate header. See https://mpp.dev/tools/wallet.md'
         method_unsupported = 'Use a supported wallet to pay for this resource using one of the supported payment methods returned in the WWW-Authenticate header. See https://mpp.dev/tools/wallet.md'
         payment_required = 'Use a supported wallet to pay for this resource using one of the supported payment methods returned in the WWW-Authenticate header. See https://mpp.dev/tools/wallet.md'
-    class MppError(Exception)
-        property code: str
-    def find(error: object, error_type: type[_E]) -> _E | None
-    def code(error: object) -> str | None
-    class PaymentError(mpp.errors.MppError)
+    class PaymentError(Exception)
         status: int = 402
         title: str = 'Payment Error'
         hint: str | None = None
         details: dict[str, Any] | None = None
         retry_challenge: Any | None = None
         type: str = 'https://paymentauth.org/problems/payment-error'
-        property code: str
         property retry_after: int | None
         def to_problem_details(self, challenge_id: str | None = None) -> dict[str, Any]
     class PaymentOutcomeUnknownError(mpp.errors.PaymentError, RuntimeError)
@@ -316,16 +311,15 @@ module mpp.errors
         status = 402
         title = 'Insufficient Balance'
         type = 'https://paymentauth.org/problems/session/insufficient-balance'
-    class PaymentLimitExceededError(mpp.errors.MppError)
+    class OfferUnavailableError(ValueError)
+    class PaymentLimitExceededError(Exception)
         reason: str
         limit: str
         def __init__(self, reason: str, *, limit: str = 'max_payment') -> None
-        property code: str
-    class SpendingLimitExceededError(mpp.errors.MppError)
+    class SpendingLimitExceededError(Exception)
         account: str
         access_key: str | None
         def __init__(self, account: str, access_key: str | None = None) -> None
-        property code: str
     class CredentialReplayedError(mpp.errors.VerificationError)
         def __init__(self, reason: str = 'Credential has already been used', *, details: dict[str, Any] | None = None) -> None
         status = 402
@@ -393,6 +387,7 @@ module mpp.events
         request: dict[str, Any]
         credential: Credential | None
         error: Exception
+        stage: NotRequired[str]
     class ServerPaymentSuccessPayload(mpp.events.ServerChallengeCreatedPayload)
         challenge: Challenge
         intent: str
@@ -797,14 +792,26 @@ module mpp.methods.stripe.client
         field payment_method_types: list[str]
         field payment_method: str
     CreateTokenFn = collections.abc.Callable[[mpp.methods.stripe.client.OnChallengeParameters], collections.abc.Awaitable[str]]
+    class SptTerms
+        @dataclass(frozen=True, slots=False)
+        field amount: str
+        field challenge: Challenge
+        field currency: str
+        field external_id: str | None
+        field expires_at: int
+        field metadata: dict[str, str] | None
+        field network_id: str
+        field payment_method_types: list[str]
+    SptFn = collections.abc.Callable[[mpp.methods.stripe.client.SptTerms], str | collections.abc.Awaitable[str]]
     class StripeMethod
         @dataclass(frozen=False, slots=False)
         field name: str = 'stripe'
         field create_token: CreateTokenFn | None = None
         field payment_method: str | None = None
         field external_id: str | None = None
+        field spt: str | SptFn | None = None
         async def create_credential(self, challenge: Challenge) -> Credential
-    def charge(*, create_token: CreateTokenFn, payment_method: str, external_id: str | None = None) -> ClientMethod
+    def charge(*, create_token: CreateTokenFn | None = None, payment_method: str | None = None, external_id: str | None = None, spt: str | SptFn | None = None) -> ClientMethod
 
 module mpp.methods.stripe.connect
     class TransferData
@@ -1220,9 +1227,8 @@ module mpp.methods.tempo.session.client
         @dataclass(frozen=True, slots=True)
         field owner: str
         field weight: int
-    class ConfigurableVouchersUnsupportedError(mpp.errors.MppError, ValueError)
+    class ConfigurableVouchersUnsupportedError(ValueError)
         def __init__(self, *, signer: str) -> None
-        property code: str
     class JsonChannelKv(typing.Protocol)
         def __init__(self, *args, **kwargs)
         def delete(self, key: str) -> None | Awaitable[None]
@@ -1297,9 +1303,8 @@ module mpp.methods.tempo.session.client
         field kw_only units: int | None = None
         @classmethod def from_wire(cls, value: Any) -> SessionSnapshot
         def to_wire(self) -> dict[str, Any]
-    class SignerConfigChangedError(mpp.errors.MppError)
+    class SignerConfigChangedError(Exception)
         def __init__(self, *, signer: str, reason: str, channel_id: str | None = None) -> None
-        property code: str
     class UncertainFundingError(Exception)
     def create_channel_store() -> MemoryChannelStore
     def create_json_channel_store(kv: JsonChannelKv) -> JsonChannelStore

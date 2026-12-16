@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
 _BASE_URI = "https://paymentauth.org/problems"
 
@@ -42,85 +42,8 @@ def _to_title(name: str) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)
 
 
-_PROBLEM_PREFIX = f"{_BASE_URI}/"
-
-
-def _code_from_type(type_uri: str) -> str:
-    """Derive a problem's code from its type URI.
-
-    ``.../problems/session/channel-not-found`` becomes ``session.channel_not_found``. A type
-    outside the core problems uses its last path segment
-    (``https://example.com/problems/quota-exceeded`` becomes ``quota_exceeded``).
-    """
-    if type_uri.startswith(_PROBLEM_PREFIX):
-        slug = type_uri[len(_PROBLEM_PREFIX) :]
-    else:
-        slug = type_uri[type_uri.rfind("/") + 1 :]
-    return slug.replace("/", ".").replace("-", "_")
-
-
-class MppError(Exception):
-    """Base class for errors that carry a stable, machine-readable ``code``.
-
-    Match on ``code``, with :func:`find` or :func:`code`, never on the message: messages are
-    for people and may change in any release. Codes are lowercase snake case, namespaced with
-    ``.``: core payment problems take their RFC 9457 problem type (``verification_failed``,
-    ``session.insufficient_balance``), and errors specific to a payment method start with the
-    method's name (``tempo.…``, ``stripe.…``). Matches mppx's ``MppxError``.
-    """
-
-    @property
-    def code(self) -> str:
-        """Stable, machine-readable error code."""
-        raise NotImplementedError
-
-
-_MAX_CAUSE_DEPTH = 16
-
-
-def _next_cause(error: BaseException) -> object:
-    if error.__cause__ is not None:
-        return error.__cause__
-    cause = getattr(error, "cause", None)
-    return cause if isinstance(cause, BaseException) else None
-
-
-_E = TypeVar("_E", bound=BaseException)
-
-
-def find(error: object, error_type: type[_E]) -> _E | None:
-    """Return the first error in ``error``'s cause chain that is an instance of ``error_type``.
-
-    The chain starts with ``error`` itself and follows ``__cause__`` (set by ``raise ... from``),
-    or a ``cause`` attribute when ``__cause__`` is unset. Its depth is bounded, so a cycle stops.
-    Matches mppx's ``Errors.find``.
-    """
-    current = error
-    for _ in range(_MAX_CAUSE_DEPTH):
-        if not isinstance(current, BaseException):
-            return None
-        if isinstance(current, error_type):
-            return current
-        current = _next_cause(current)
-    return None
-
-
-def code(error: object) -> str | None:
-    """Return the ``code`` of the first :class:`MppError` in ``error``'s cause chain.
-
-    Errors that are not MPP errors, such as connection or RPC errors, are skipped. Returns
-    ``None`` when the chain holds none. Matches mppx's ``Errors.code``.
-    """
-    found = find(error, MppError)
-    return found.code if found is not None else None
-
-
-class PaymentError(MppError):
-    """Base class for all payment-related errors.
-
-    Servers answer with its RFC 9457 Problem Details (:meth:`to_problem_details`), which carry
-    its ``code``.
-    """
+class PaymentError(Exception):
+    """Base class for all payment-related errors."""
 
     status: int = 402
     title: str = "Payment Error"
@@ -143,27 +66,6 @@ class PaymentError(MppError):
     type: str = f"{_BASE_URI}/payment-error"
 
     _retry_after: int | None = None
-    _code: str | None = None
-
-    @property
-    def code(self) -> str:
-        """Stable, machine-readable code, derived from the problem type unless a subclass
-        narrows it: ``verification_failed``, ``session.insufficient_balance``. Sent as the
-        Problem Details ``code`` extension member. Assigning it sets this instance's code.
-        """
-        return self._code if self._code is not None else self._default_code()
-
-    @code.setter
-    def code(self, value: str) -> None:
-        self._code = value
-
-    def _default_code(self) -> str:
-        """The code this problem reports unless an instance sets its own: derived from ``type``."""
-        return _code_from_type(self.type)
-
-    def _problem_code(self) -> str:
-        """The code its Problem Details carry: ``code``, unless a subclass keeps its parent's."""
-        return self.code
 
     @property
     def retry_after(self) -> int | None:
@@ -188,7 +90,6 @@ class PaymentError(MppError):
             "type": self.type,
             "title": self.title,
             "status": self.status,
-            "code": self._problem_code(),
             "detail": str(self),
         }
         if challenge_id is not None:
@@ -322,9 +223,6 @@ class ZoneSettlementPendingError(PaymentError, RuntimeError):
             )
         super().__init__(message)
 
-    def _default_code(self) -> str:
-        return "tempo.zone_settlement_pending"
-
 
 class ZoneWithdrawalBouncedError(PaymentError, RuntimeError):
     """A client withdrew from a Zone to pay a challenge, but the withdrawal bounced.
@@ -444,7 +342,12 @@ class MalformedCredentialError(PaymentError):
     hint = Hints.malformed_credential
 
     def __init__(self, reason: str | None = None) -> None:
-        msg = f"Credential is malformed: {reason}." if reason else "Credential is malformed."
+        # A reason that ends a sentence keeps one period, as mppx does.
+        msg = (
+            f"Credential is malformed: {reason.removesuffix('.')}."
+            if reason
+            else "Credential is malformed."
+        )
         super().__init__(msg)
 
 
@@ -473,9 +376,6 @@ class VerificationFailedError(PaymentError):
             f"Payment verification failed: {reason}." if reason else "Payment verification failed."
         )
         super().__init__(msg)
-        self.reason = reason
-        """Why verification failed, as passed in, without the message's "Payment verification
-        failed:" prefix. Server-side diagnostics; clients get it inside ``detail``."""
         self.details = details
         self.retry_after = retry_after
 
@@ -543,10 +443,6 @@ class MultipleCredentialsError(BadRequestError):
     type = BadRequestError.type
     title = BadRequestError.title
 
-    def _default_code(self) -> str:
-        # Narrows the ``bad_request`` problem it answers with.
-        return "multiple_credentials"
-
     def __init__(self) -> None:
         super().__init__("request carries more than one Payment credential")
 
@@ -603,7 +499,6 @@ class VerificationError(VerificationFailedError):
     ) -> None:
         """``retry_after`` is as for :class:`VerificationFailedError`."""
         PaymentError.__init__(self, message)
-        self.reason = message
         self.details = details
         self.retry_after = retry_after
 
@@ -625,13 +520,6 @@ class PaymentSimulationError(VerificationError):
 
     type = VerificationFailedError.type
     title = VerificationFailedError.title
-
-    def _default_code(self) -> str:
-        return "tempo.simulation_failed"
-
-    def _problem_code(self) -> str:
-        # HTTP responses stay a ``verification_failed`` problem.
-        return _code_from_type(self.type)
 
     phase: Literal["sender", "sponsored"]
     """The simulation that failed."""
@@ -713,7 +601,17 @@ class InsufficientBalanceError(PaymentError):
         super().__init__(f"Insufficient balance: {reason}." if reason else "Insufficient balance.")
 
 
-class PaymentLimitExceededError(MppError):
+class OfferUnavailableError(ValueError):
+    """A payment method can't offer a charge for this request.
+
+    Raised, for example, for a Stripe stablecoin charge whose quoted amount is under 0.01,
+    which Stripe can't record. A composed route drops only that offer and serves the
+    others; a route with one method fails the request with this error. Matches mppx's
+    ``OfferUnavailableError``.
+    """
+
+
+class PaymentLimitExceededError(Exception):
     """The client's spending options refused a payment, so no credential was created.
 
     ``reason`` is ``amount`` (over ``max_payment``), ``asset`` (no limit names the payment's
@@ -724,12 +622,6 @@ class PaymentLimitExceededError(MppError):
 
     reason: str
     """Why the payment was refused: ``amount``, ``asset`` or ``intent``."""
-
-    @property
-    def code(self) -> str:
-        """``payment_limit_exceeded``."""
-        return "payment_limit_exceeded"
-
     limit: str
     """The option that refused it: ``max_payment`` or ``authorize``."""
 
@@ -762,7 +654,7 @@ def _payment_limit_exceeded(
     return cls(reason, limit=limit)
 
 
-class SpendingLimitExceededError(MppError):
+class SpendingLimitExceededError(Exception):
     """The access key that signs a Tempo payment has less spending limit left than it needs.
 
     The client simulates a payment (estimates its gas as the signing key) before it signs.
@@ -775,12 +667,6 @@ class SpendingLimitExceededError(MppError):
 
     account: str
     """Account that pays."""
-
-    @property
-    def code(self) -> str:
-        """``tempo.spending_limit_exceeded``."""
-        return "tempo.spending_limit_exceeded"
-
     access_key: str | None
     """Access key that signs the payment, when the account pays through an access key."""
 
@@ -812,10 +698,6 @@ class CredentialReplayedError(VerificationError):
     status = 402
     type = InvalidChallengeError.type
     title = InvalidChallengeError.title
-
-    def _default_code(self) -> str:
-        # Narrows the ``invalid_challenge`` problem it answers with.
-        return "credential_replayed"
 
     def __init__(
         self,
