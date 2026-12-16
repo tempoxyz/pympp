@@ -1,6 +1,7 @@
 """Crypto PaymentIntent amounts must not exceed the settled on-chain amount."""
 
 import asyncio
+import sys
 from types import SimpleNamespace
 from typing import Any
 
@@ -266,15 +267,53 @@ async def test_logs_a_skipped_sub_cent_recording(caplog: pytest.LogCaptureFixtur
     assert "floors to 0 cents" in caplog.text
 
 
-def test_runs_on_record_error_inline_under_trio(caplog: pytest.LogCaptureFixture) -> None:
+def test_runs_on_record_error_in_a_trio_system_task(caplog: pytest.LogCaptureFixture) -> None:
     trio = pytest.importorskip("trio")
+    trio_testing = pytest.importorskip("trio.testing")
+
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+    calls: list[RecordErrorPayment] = []
+
+    async def main() -> None:
+        release = trio.Event()
+
+        async def on_record_error(_error: Exception, payment: RecordErrorPayment) -> None:
+            await release.wait()
+            calls.append(payment)
+            raise ValueError("queue down")
+
+        with trio.fail_after(1):
+            await record_crypto_payment(
+                client=client,
+                network="tempo",
+                metadata=None,
+                credential=None,
+                request={"amount": "500000"},
+                receipt=Receipt.success("0xtx123", method="tempo"),
+                on_record_error=on_record_error,
+            )
+        assert calls == []
+        release.set()
+        await trio_testing.wait_all_tasks_blocked()
+
+    trio.run(main)
+
+    assert [payment.reference for payment in calls] == ["0xtx123"]
+    assert "on_record_error raised: ValueError" in caplog.text
+
+
+def test_runs_on_record_error_inline_without_an_event_loop_to_hand_it_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trio = pytest.importorskip("trio")
+    monkeypatch.setattr(crypto_payment_recorder, "_spawn_trio_task", lambda *_args: False)
     client = FakeStripeClient()
     client.payment_intents.error = RuntimeError("Connection reset")
     calls: list[RecordErrorPayment] = []
 
     def on_record_error(_error: Exception, payment: RecordErrorPayment) -> None:
         calls.append(payment)
-        raise ValueError("queue down")
 
     async def main() -> None:
         await record_crypto_payment(
@@ -286,8 +325,20 @@ def test_runs_on_record_error_inline_under_trio(caplog: pytest.LogCaptureFixture
             receipt=Receipt.success("0xtx123", method="tempo"),
             on_record_error=on_record_error,
         )
+        assert [payment.reference for payment in calls] == ["0xtx123"]
 
     trio.run(main)
 
-    assert [payment.reference for payment in calls] == ["0xtx123"]
-    assert "on_record_error raised: ValueError" in caplog.text
+
+def test_spawns_no_trio_task_when_trio_is_missing_or_not_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mpp.methods.stripe.crypto_payment_recorder import _spawn_trio_task
+
+    def hook(_error: Exception, _payment: RecordErrorPayment) -> None:
+        raise AssertionError("not called")
+
+    payment = RecordErrorPayment(amount="1", network="tempo", reference="0x", metadata={})
+    assert _spawn_trio_task(hook, RuntimeError(), payment) is False
+    monkeypatch.setitem(sys.modules, "trio", None)
+    assert _spawn_trio_task(hook, RuntimeError(), payment) is False

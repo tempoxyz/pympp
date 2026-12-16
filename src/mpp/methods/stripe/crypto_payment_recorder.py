@@ -164,17 +164,36 @@ async def _notify(
 ) -> None:
     """Start ``on_record_error`` in a background task tracked until it finishes.
 
-    Without a running asyncio loop, such as under trio, there is no task to hand it to, so it
-    runs inline and an error it raises is still only logged.
+    Under trio it runs as a trio system task. Only without either event loop does it run inline,
+    and an error it raises is still only logged.
     """
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        await _run_hook(on_record_error, error, payment)
+        if not _spawn_trio_task(on_record_error, error, payment):
+            await _run_hook(on_record_error, error, payment)
         return
     task = loop.create_task(_run_hook(on_record_error, error, payment))
     _hook_tasks.add(task)
     task.add_done_callback(_hook_done)
+
+
+def _spawn_trio_task(
+    on_record_error: OnRecordError, error: Exception, payment: RecordErrorPayment
+) -> bool:
+    """Start ``on_record_error`` as a trio system task; ``False`` when trio is not running."""
+    try:
+        import trio  # pyright: ignore[reportMissingImports]
+    except ImportError:
+        return False
+    lowlevel: Any = trio.lowlevel  # pyright: ignore[reportUnknownMemberType]
+    try:
+        lowlevel.current_trio_token()
+    except RuntimeError:
+        return False
+    # A system task outlives the request; trio cancels it only when the run ends.
+    lowlevel.spawn_system_task(_run_hook, on_record_error, error, payment)
+    return True
 
 
 async def _run_hook(
