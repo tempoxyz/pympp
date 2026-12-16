@@ -2,4 +2,4 @@
 pympp: patch
 ---
 
-Fixed proof credential replay protection to apply even when no explicit store is configured, using the fallback store instead. Previously, proof credentials without an explicitly configured store remained reusable until challenge expiry; now they are claimed once per challenge by default.
+Fixed proof Credential replay protection to use the fallback store when no store is configured. Proof Credentials were reusable until Challenge expiry and became single use per Challenge by default.
