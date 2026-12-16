@@ -71,6 +71,23 @@ return 1
 """
 
 
+def _matches(current: Any | None, expected: Any | None) -> bool:
+    """Whether the value read back, *current*, is *expected*, as Redis compares them: a client
+    that returns ``bytes`` still matches the ``str`` or number it was written as."""
+    if current == expected:
+        return True
+    if current is None or expected is None:
+        return False
+    if isinstance(current, bytes | bytearray) and isinstance(expected, str | int | float):
+        if isinstance(expected, bool):
+            return False
+        text = expected if isinstance(expected, str) else repr(expected)
+        return bytes(current) == text.encode()
+    if isinstance(expected, bytes | bytearray) and isinstance(current, str):
+        return current.encode() == bytes(expected)
+    return False
+
+
 def _scripting_unavailable(error: Exception) -> bool:
     """Whether ``error`` means this server can never run the script.
 
@@ -257,22 +274,15 @@ class RedisStore:
         """
         raw = await self._read(key)
         current = None if raw is None else _decode_stored(raw)
-        if current != expected:
+        if not _matches(current, expected):
             return False
         if current is None:
-            # Absent, or an expiring record that has expired: write without an expiry.
             if value is None:
                 return True
-            return await self._eval(
-                _SWAP,
-                key,
-                "0" if raw is None else "1",
-                "" if raw is None else raw,
-                "1",
-                _encode_stored(value),
-                "",
-                "",
-            )
+            if raw is not None:
+                # An expiring record that has expired: replace it without an expiry.
+                return await self._eval(_SWAP, key, "1", raw, "1", _encode_stored(value), "", "")
+            return await self._eval(_COMPARE_AND_SET, key, "0", "", "1", _encode_stored(value))
         return await self._eval(
             _COMPARE_AND_SET,
             key,

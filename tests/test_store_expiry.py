@@ -167,3 +167,41 @@ async def test_redis_put_until_sets_an_absolute_deadline_over_default_ttl():
     assert record["type"] == "mppx:expiring"
     assert record["value"] == "raw"
     assert record["expires"] == pytest.approx(1_100_000.1)
+
+
+async def test_redis_compare_and_set_matches_bytes_read_back():
+    from mpp.stores.redis import _COMPARE_AND_SET
+
+    client = AsyncMock()
+    client.get.return_value = b"a"
+    client.eval.return_value = 1
+    store = RedisStore(client)
+    assert await store.compare_and_set("k", "a", "b") is True
+    client.eval.assert_awaited_once_with(_COMPARE_AND_SET, 1, "mpp:k", "1", b"a", "1", "b")
+    assert await store.compare_and_set("k", b"a", "b") is True
+    client.get.return_value = b"1"
+    assert await store.compare_and_set("k", 1, "2") is True
+    assert await store.compare_and_set("k", True, "2") is False
+    assert await store.compare_and_set("k", "2", "3") is False
+
+
+async def test_redis_compare_and_set_inserts_with_the_keepttl_script():
+    from mpp.stores.redis import _COMPARE_AND_SET
+
+    client = AsyncMock()
+    client.get.return_value = None
+    client.eval.return_value = 1
+    assert await RedisStore(client).compare_and_set("k", None, "v") is True
+    client.eval.assert_awaited_once_with(_COMPARE_AND_SET, 1, "mpp:k", "0", "", "1", "v")
+
+
+async def test_redis_compare_and_set_replaces_an_expired_record():
+    from mpp.store import _encode_stored
+    from mpp.stores.redis import _SWAP
+
+    expired = _encode_stored("old", 1)
+    client = AsyncMock()
+    client.get.return_value = expired
+    client.eval.return_value = 1
+    assert await RedisStore(client).compare_and_set("k", None, "v") is True
+    client.eval.assert_awaited_once_with(_SWAP, 1, "mpp:k", "1", expired, "1", "v", "", "")

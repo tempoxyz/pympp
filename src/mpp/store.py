@@ -502,6 +502,16 @@ def _expiring_record(value: Any, expires_ms: float) -> str:
     return _dumps({"expires": _json_number(expires_ms), "type": _EXPIRING_TYPE, "value": value})
 
 
+def _text_record(text: str, expires_ms: float) -> str:
+    """The expiring record for the stored text *text*: its JSON value when it has one (see
+    :func:`_to_json_value`), or the text itself when that value is nested too deeply to fit
+    inside a record."""
+    try:
+        return _expiring_record(_to_json_value(text), expires_ms)
+    except RecursionError:
+        return _expiring_record(text, expires_ms)
+
+
 def _encode_stored(value: Any, expires_ms: float | None = None) -> Any:
     """What a store keeps for *value*, as mppx's ``toStored`` and ``escape``.
 
@@ -515,7 +525,7 @@ def _encode_stored(value: Any, expires_ms: float | None = None) -> Any:
     if text is None:
         return value
     if expires_ms is not None:
-        record = _expiring_record(_to_json_value(text), expires_ms)
+        record = _text_record(text, expires_ms)
     else:
         if not text.startswith("{") or _EXPIRING_TYPE not in text:
             return value
@@ -525,7 +535,7 @@ def _encode_stored(value: Any, expires_ms: float | None = None) -> Any:
             return value
         if not _is_expiring(parsed):
             return value
-        record = _expiring_record(_to_json_value(text), _NEVER_EXPIRES_MS)
+        record = _text_record(text, _NEVER_EXPIRES_MS)
     return record.encode() if isinstance(value, bytes | bytearray) else record
 
 

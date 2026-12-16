@@ -451,6 +451,23 @@ class TestExpiringRecords:
         assert mpp.store._decode_stored(nested) in (nested, inner)
         assert mpp.store._decode_stored(mpp.store._encode_stored(nested)) == nested
 
+    def test_value_too_deep_for_a_record_is_held_as_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real = mpp.store._expiring_record
+
+        def shallow(value: Any, expires_ms: float) -> str:
+            if not isinstance(value, str):
+                raise RecursionError("maximum recursion depth exceeded")
+            return real(value, expires_ms)
+
+        monkeypatch.setattr(mpp.store, "_expiring_record", shallow)
+        stored = mpp.store._encode_stored("[[1]]", 9_000_000_000_000)
+        assert json.loads(stored)["value"] == "[[1]]"
+        assert mpp.store._decode_stored(stored) == "[[1]]"
+        shaped = '{"expires":1,"type":"mppx:expiring","value":2}'
+        assert mpp.store._decode_stored(mpp.store._encode_stored(shaped)) == shaped
+
     def test_value_without_json_text_reads_as_stored(self) -> None:
         raw = '{"expires":9e15,"type":"mppx:expiring","value":1e999}'
         assert mpp.store._decode_stored(raw) == raw
