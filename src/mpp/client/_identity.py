@@ -8,6 +8,7 @@ import re
 import time
 import zlib
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from datetime import datetime
 from typing import Any, Literal
 
@@ -253,10 +254,10 @@ class IdentityClient:
         """Ask ``payment_required`` hooks about a 402 to an unpaid attempt and resend it once,
         still unpaid, with the proof they return; the 402 itself when none returns any.
 
-        Up to 64 KiB of the 402's body is read, for at most 2 seconds, before the hooks run. A body
-        that fits releases its connection, so a hook that signs through the same connection pool
-        does not wait on it. Each hook reads its own copy. When nothing is resent, that 402 is
-        returned whole, a larger body with the part already read replayed in front of the rest.
+        Up to 64 KiB of the 402's body is read, for at most 2 seconds, and its connection released
+        before the hooks run, so a hook that signs through the same connection pool does not wait
+        on it. Each hook reads its own copy. When nothing is resent, that 402 is returned, whole
+        unless its body was larger than 64 KiB or still arriving after 2 seconds.
         """
         try:
             copy = await _peeked(response)
@@ -448,30 +449,47 @@ def _resendable_expiry(request: httpx.Request, challenge: Challenge | None) -> d
 
 
 async def _peeked(response: httpx.Response) -> Callable[[], httpx.Response]:
-    """Read up to 64 KiB of an unpaid 402's body, for at most 2 seconds, leaving it readable
-    whole, and return a function that makes a fresh, unread copy of the part read on each call.
+    """Read up to 64 KiB of an unpaid 402's body, for at most 2 seconds, release its connection,
+    and return a function that makes a fresh, unread copy of the body on each call.
 
-    A body that fits is complete in every copy and the 402 no longer holds its connection. A
-    copy of a larger body holds the part read, or nothing if it is encoded, marked with an
-    ``Mppx-Body-Truncated: true`` header; the 402 replays that part in front of the rest.
+    A body that fits stays whole, still encoded, in the 402 itself. One larger than 64 KiB, or
+    still arriving after 2 seconds, is cut to what arrived (or dropped if it is encoded) and
+    marked with the ``mpp.body_truncated`` extension, as the payment transport cuts a slow one.
+    Copies hold the body decoded once within 64 KiB, marked with an ``Mppx-Body-Truncated:
+    true`` header when cut, so a hook reading one never inflates it without a bound.
     """
     # The payment transport imports this module, so its helpers are imported here.
     from mpp.client import transport
 
+    truncated_extension = transport._BODY_TRUNCATED_EXTENSION  # pyright: ignore[reportPrivateUsage]
     await transport._peek_problem_body(response)  # pyright: ignore[reportPrivateUsage]
     stream = response.stream
-    headers = httpx.Headers(response.headers)
-    if isinstance(stream, httpx.ByteStream):
-        # Complete, or cut after 2 seconds, which the 402 itself then says too.
-        body = b"".join([chunk async for chunk in stream])
-    else:
+    if not isinstance(stream, httpx.ByteStream):
+        # Larger than 64 KiB: cut, so the 402 never holds its connection while hooks run.
         prefix = getattr(stream, "prefix", b"")
         body = prefix[:_MAX_FALLBACK_BYTES] if isinstance(prefix, bytes) else b""
-        if headers.pop("content-encoding", "identity").lower() != "identity":
+        if isinstance(stream, httpx.AsyncByteStream):
+            with suppress(Exception):
+                await stream.aclose()
+        if response.headers.pop("content-encoding", "identity").lower() != "identity":
             # A cut-off encoded body cannot be decoded reliably, so it is dropped.
             body = b""
-        headers.pop("content-length", None)
+        response.headers.pop("content-length", None)
+        response.extensions = {**response.extensions, truncated_extension: True}
+        response.stream = httpx.ByteStream(body)
+    else:
+        body = b"".join([chunk async for chunk in stream])
+    headers = httpx.Headers(response.headers)
+    if response.extensions.get(truncated_extension):
         headers["Mppx-Body-Truncated"] = "true"
+    encoding = headers.get("content-encoding", "identity")
+    if encoding.lower() != "identity":
+        # A body in an encoding it cannot decode is dropped, never handed on still encoded.
+        body, cut = _decode_bounded(body, encoding) or (b"", True)
+        headers.pop("content-encoding", None)
+        headers.pop("content-length", None)
+        if cut:
+            headers["Mppx-Body-Truncated"] = "true"
     try:
         request: httpx.Request | None = response.request
     except RuntimeError:  # the transport sets no request

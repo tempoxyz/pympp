@@ -1313,13 +1313,52 @@ async def test_an_unpaid_402_is_released_before_payment_required_hooks_run() -> 
 
 
 async def test_a_declined_payment_required_hook_returns_the_whole_402() -> None:
-    body = b"x" * (200 * 1024)
+    body = b"x" * (60 * 1024)
     client = IdentityClient([unlock_prover([])])
     send = Script(httpx.Response(402, stream=TrackedStream(body)))
     response, _ = await client.send(send, httpx.Request("GET", API))
     assert response.status_code == 402
-    assert "Mppx-Body-Truncated" not in response.headers
+    assert "mpp.body_truncated" not in response.extensions
     assert await response.aread() == body
+
+
+async def test_a_declined_payment_required_hook_returns_a_large_402_cut_and_released() -> None:
+    stream = TrackedStream(b"x" * (200 * 1024))
+    client = IdentityClient([unlock_prover([])])
+    send = Script(httpx.Response(402, stream=stream))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert stream.closed
+    assert response.extensions.get("mpp.body_truncated") is True
+    assert await response.aread() == b"x" * (64 * 1024)
+
+
+async def test_payment_required_hooks_read_an_encoded_402_decoded_within_a_bound() -> None:
+    seen: list[tuple[int, str | None, str | None]] = []
+
+    async def prove(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return request
+
+    async def payment_required(
+        response: httpx.Response, context: RetryContext
+    ) -> Mapping[str, str] | None:
+        body = await response.aread()
+        seen.append(
+            (
+                len(body),
+                response.headers.get("Content-Encoding"),
+                response.headers.get("Mppx-Body-Truncated"),
+            )
+        )
+        return None
+
+    inflated = b"\0" * (1024 * 1024)
+    body = gzip.compress(inflated)
+    client = IdentityClient([Prover(scope="*", prove=prove, payment_required=payment_required)])
+    headers = {"Content-Encoding": "gzip"}
+    send = Script(httpx.Response(402, headers=headers, stream=TrackedStream(body)))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert seen == [(64 * 1024, None, "true")]
+    assert await response.aread() == inflated
 
 
 class DripStream(httpx.AsyncByteStream):
@@ -1448,7 +1487,8 @@ async def test_payment_required_hooks_get_no_part_of_a_large_encoded_402() -> No
     send = Script(httpx.Response(402, headers=headers, stream=TrackedStream(body)))
     response, _ = await client.send(send, httpx.Request("GET", API))
     assert seen == [(b"", "true")]
-    assert await response.aread() == bytes(range(256)) * 1024
+    assert response.extensions.get("mpp.body_truncated") is True
+    assert await response.aread() == b""
 
 
 async def test_a_prover_cannot_drop_the_first_origin_the_transport_recorded() -> None:
