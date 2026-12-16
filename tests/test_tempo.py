@@ -2769,6 +2769,37 @@ class TestChargeIntent:
         assert await store.get(f"mpp:charge:{tx_hash}") is None
 
     @pytest.mark.asyncio
+    async def test_reverted_transaction_is_retried_with_a_fresh_challenge(self) -> None:
+        from mpp import Challenge, Credential
+        from mpp.methods.tempo.intents import _assert_not_reverted
+        from mpp.server.verify import verify_or_challenge
+
+        tx_hash = "0x" + "ab" * 32
+
+        class Reverted:
+            name = "charge"
+
+            async def verify(self, credential, request):
+                _assert_not_reverted({"transactionHash": tx_hash, "status": "0x0"}, tx_hash)
+
+        options = {
+            "intent": Reverted(),
+            "request": {"amount": "100"},
+            "realm": "example.com",
+            "secret_key": "secret",
+        }
+        issued = await verify_or_challenge(authorization=None, **options)
+        assert isinstance(issued, Challenge)
+        credential = Credential(challenge=issued.to_echo(), payload={})
+        with pytest.raises(VerificationError, match="transaction reverted") as raised:
+            await verify_or_challenge(authorization=credential.to_authorization(), **options)
+        # The reverted Credential is final, so the 402 offers a new Challenge instead of
+        # inviting the client to resend it.
+        assert isinstance(raised.value.retry_challenge, Challenge)
+        assert raised.value.retry_challenge.id != issued.id
+        assert raised.value.details == {"revertedTransaction": tx_hash}
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("fail_prepare", [False, True])
     async def test_prepare_broadcast_receives_the_broadcast_bytes(self, fail_prepare: bool) -> None:
         from mpp.store import MemoryStore

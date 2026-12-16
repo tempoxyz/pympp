@@ -125,6 +125,18 @@ class _TransactionReverted(VerificationError):
     title = VerificationError.title
 
 
+class _BroadcastReverted(_TransactionReverted):
+    """A confirmed receipt shows this attempt's own transaction reverted.
+
+    Its 402 offers a fresh Challenge: the transaction is final, so its Credential must not be
+    resent, and the submitted Challenge may have expired while the transaction confirmed.
+    """
+
+    type = VerificationError.type
+    title = VerificationError.title
+    _refresh_challenge: bool = True
+
+
 def _assert_not_reverted(receipt: Mapping[str, Any], tx_hash: str) -> None:
     """Raise if ``receipt`` shows the broadcast transaction ``tx_hash`` reverted.
 
@@ -136,7 +148,7 @@ def _assert_not_reverted(receipt: Mapping[str, Any], tx_hash: str) -> None:
         and isinstance(receipt_hash, str)
         and receipt_hash.lower() == tx_hash.lower()
     ):
-        raise _TransactionReverted(
+        raise _BroadcastReverted(
             "Payment verification failed: transaction reverted.",
             details={"revertedTransaction": tx_hash},
         )
