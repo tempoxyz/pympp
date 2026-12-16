@@ -20,7 +20,6 @@ from mpp.errors import (
     PaymentActionRequiredError,
     PaymentExpiredError,
     PaymentOutcomeUnknownError,
-    StripeChargeError,
     VerificationFailedError,
 )
 from mpp.methods.stripe.analytics import merge_metadata
@@ -66,91 +65,6 @@ def _is_idempotent_replay(headers: Any) -> bool:
 
 class _StripeOutcomeUnknown(Exception):
     """A Stripe submission may have reached the processor."""
-
-    def __init__(self, charge_error: StripeChargeError) -> None:
-        super().__init__(str(charge_error))
-        self.charge_error = charge_error
-
-
-_NOT_CHARGED_STATUSES = frozenset({"canceled", "requires_confirmation", "requires_payment_method"})
-"""PaymentIntent statuses that hold no charge. Any other status that is not ``succeeded``
-(``processing``, ``requires_capture``, or one this code does not know) may still charge."""
-
-_REFUSED_STATUS_CODES = frozenset({400, 401, 402, 403, 404, 422, 429})
-"""HTTP statuses Stripe answers a refused request with. Any other status, or none, may have
-charged."""
-
-
-def _string(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None
-
-
-def _api_error_fields(error: object) -> dict[str, Any]:
-    """Stripe's fields from a REST error body's ``error`` object."""
-    if not is_dict(error):
-        return {}
-    payment_intent = error.get("payment_intent")
-    payment_intent = payment_intent if is_dict(payment_intent) else {}
-    fields = {
-        "type": _string(error.get("type")),
-        "code": _string(error.get("code")),
-        "decline_code": _string(error.get("decline_code")),
-        "param": _string(error.get("param")),
-        "payment_intent": _string(payment_intent.get("id")),
-        "status": _string(payment_intent.get("status")),
-    }
-    return {key: value for key, value in fields.items() if value is not None}
-
-
-def _sdk_error_fields(error: BaseException) -> dict[str, Any]:
-    """Stripe's fields from an error the Stripe SDK raised.
-
-    An error without an HTTP status (a connection error, a timeout) got no answer from
-    Stripe, so it carries no ``status_code``.
-    """
-    body = getattr(error, "json_body", None)
-    fields = _api_error_fields(body.get("error") if is_dict(body) else None)
-    status_code = getattr(error, "http_status", None)
-    if isinstance(status_code, int) and not isinstance(status_code, bool):
-        fields["status_code"] = status_code
-    if request_id := _string(getattr(error, "request_id", None)):
-        fields["request_id"] = request_id
-    return fields
-
-
-def _charge_error(stripe: dict[str, Any]) -> StripeChargeError:
-    """Classify a failed PaymentIntent request from Stripe's structured fields, never its message.
-
-    Only a status Stripe refuses requests with is a definitive refusal, and only when any
-    PaymentIntent it carries holds no charge. Otherwise the request may have charged
-    (``stripe.outcome_unknown``). See https://docs.stripe.com/error-low-level.
-    """
-    status = stripe.get("status")
-    refused = (
-        stripe.get("status_code") in _REFUSED_STATUS_CODES
-        and stripe.get("type") != "api_error"
-        and (status is None or status in _NOT_CHARGED_STATUSES)
-    )
-    if not refused:
-        code = "stripe.outcome_unknown"
-    elif stripe.get("code") == "amount_too_small":
-        code = "stripe.amount_too_small"
-    elif stripe.get("type") == "card_error":
-        code = "stripe.card_declined"
-    elif "shared_payment_granted_token" in (stripe.get("param") or ""):
-        code = "stripe.token_rejected"
-    else:
-        code = "stripe.request_rejected"
-    return StripeChargeError(code, stripe=stripe)
-
-
-def _charge_failure(error: StripeChargeError, cause: BaseException | None = None) -> Exception:
-    """The exception a create raises: the error itself when Stripe did not charge, so the client
-    may pay another way, or one that marks the outcome unknown, so the client does not pay again.
-    """
-    if cause is not None:
-        error.__cause__ = cause
-    return error if error.outcome == "not_charged" else _StripeOutcomeUnknown(error)
 
 
 class ChargeIntent:
@@ -315,24 +229,27 @@ class ChargeIntent:
                 )
         except _StripeOutcomeUnknown as err:
             raise PaymentOutcomeUnknownError(
-                challenge, err.charge_error, credential=credential, request=request
-            ) from err.charge_error
+                challenge, err, credential=credential, request=request
+            ) from err
 
         if pi["replayed"] and pi["status"] == "succeeded":
             raise CredentialReplayedError("Payment has already been processed")
-        status_fields = {"payment_intent": pi["id"], "status": pi["status"]}
-        if (pi["replayed"] and pi["status"] == "requires_action") or (
-            pi["status"] not in {"succeeded", "requires_action"}
-            and pi["status"] not in _NOT_CHARGED_STATUSES
-        ):
-            unknown = StripeChargeError("stripe.outcome_unknown", stripe=status_fields)
+        if (pi["replayed"] and pi["status"] == "requires_action") or pi["status"] not in {
+            "succeeded",
+            "requires_action",
+            "requires_payment_method",
+            "canceled",
+        }:
             raise PaymentOutcomeUnknownError(
-                challenge, unknown, credential=credential, request=request
-            ) from unknown
+                challenge,
+                RuntimeError("Stripe settlement requires reconciliation"),
+                credential=credential,
+                request=request,
+            )
         if pi["status"] == "requires_action":
             raise PaymentActionRequiredError("Stripe PaymentIntent requires action")
         if pi["status"] != "succeeded":
-            raise StripeChargeError("stripe.payment_failed", stripe=status_fields)
+            raise VerificationFailedError(f"Stripe PaymentIntent status: {pi['status']}")
 
         return Receipt.success(
             reference=pi["id"],
@@ -383,15 +300,40 @@ class ChargeIntent:
         except (Exception, asyncio.CancelledError) as err:
             error_body = getattr(err, "json_body", None)
             error_detail = error_body.get("error") if is_dict(error_body) else None
-            idempotency_error = type(err).__name__ == "IdempotencyError" or (
-                is_dict(error_detail) and error_detail.get("type") == "idempotency_error"
-            )
-            fields = _sdk_error_fields(err)
-            if idempotency_error:
-                raise _charge_failure(
-                    StripeChargeError("stripe.outcome_unknown", stripe=fields), err
-                ) from err
-            raise _charge_failure(_charge_error(fields), err) from err
+            # The first request with this key may still complete, and a different
+            # Challenge uses a different key, so this credential is spent, as in mppx.
+            if (
+                type(err).__name__ == "IdempotencyError"
+                or getattr(err, "http_status", None) == 409
+                or getattr(err, "code", None) == "idempotency_key_in_use"
+                or (
+                    is_dict(error_detail)
+                    and (
+                        error_detail.get("type") == "idempotency_error"
+                        or error_detail.get("code") == "idempotency_key_in_use"
+                    )
+                )
+            ):
+                raise CredentialReplayedError("Payment is already being processed") from err
+            # A replayed error below 500 is the first request's final answer, as in mppx.
+            status = getattr(err, "http_status", None)
+            if (
+                isinstance(status, int)
+                and status < 500
+                and _is_idempotent_replay(getattr(err, "headers", None))
+            ):
+                raise CredentialReplayedError("Payment has already been processed") from err
+            if getattr(err, "http_status", None) in {
+                400,
+                401,
+                402,
+                403,
+                404,
+                422,
+                429,
+            }:
+                raise VerificationFailedError("Stripe PaymentIntent failed") from err
+            raise _StripeOutcomeUnknown() from err
 
     async def _create_with_secret_key(
         self,
@@ -447,23 +389,50 @@ class ChargeIntent:
                 f"{stripe_defaults.STRIPE_API_BASE}/payment_intents", headers=headers, data=body
             )
         except (Exception, asyncio.CancelledError) as err:
-            # No response: Stripe may have created and confirmed the PaymentIntent.
-            raise _charge_failure(StripeChargeError("stripe.outcome_unknown"), err) from err
+            raise _StripeOutcomeUnknown() from err
 
         if not response.is_success:
-            fields: dict[str, Any] = {"status_code": response.status_code}
-            if request_id := _string(response.headers.get("request-id")):
-                fields["request_id"] = request_id
+            # A 409 means the first request with this key is still in flight; a
+            # replayed error is its final answer. A different Challenge uses a
+            # different key, so this credential is spent, as in mppx.
+            if response.status_code == 409:
+                raise CredentialReplayedError("Payment is already being processed")
+            # A replayed 5xx keeps the first request's unknown outcome, as in mppx.
+            if response.status_code < 500 and _is_idempotent_replay(response.headers):
+                raise CredentialReplayedError("Payment has already been processed")
             try:
-                error_body: Any = response.json()
+                error_detail = response.json().get("error")
             except Exception:
-                error_body = None
-            stripe_error = error_body.get("error") if is_dict(error_body) else None
-            # Without a readable error, nothing shows the request was refused. Stripe's message
-            # stays out of the error: it can echo server-only options and Connect accounts.
-            if not is_dict(stripe_error) or stripe_error.get("type") == "idempotency_error":
-                raise _charge_failure(StripeChargeError("stripe.outcome_unknown", stripe=fields))
-            raise _charge_failure(_charge_error({**_api_error_fields(stripe_error), **fields}))
+                error_detail = None
+            if is_dict(error_detail) and (
+                error_detail.get("type") == "idempotency_error"
+                or error_detail.get("code") == "idempotency_key_in_use"
+            ):
+                raise CredentialReplayedError("Payment is already being processed")
+        if not response.is_success and response.status_code not in {
+            400,
+            401,
+            402,
+            403,
+            404,
+            422,
+            429,
+        }:
+            raise _StripeOutcomeUnknown("Stripe settlement requires reconciliation")
+        if not response.is_success:
+            # Stripe's text can echo server-only options and Connect accounts.
+            if not payment_options and settlement is None:
+                try:
+                    error = response.json().get("error", {})
+                    detail = error.get("message") or error.get("code")
+                except Exception:
+                    detail = response.text[:200] if response.text else None
+                raise VerificationFailedError(
+                    detail or f"Stripe PaymentIntent failed (HTTP {response.status_code})"
+                )
+            raise VerificationFailedError(
+                f"Stripe PaymentIntent failed (HTTP {response.status_code})"
+            )
 
         try:
             result = response.json()
@@ -473,9 +442,4 @@ class ChargeIntent:
                 "replayed": _is_idempotent_replay(response.headers),
             }
         except Exception as err:
-            raise _charge_failure(
-                StripeChargeError(
-                    "stripe.outcome_unknown", stripe={"status_code": response.status_code}
-                ),
-                err,
-            ) from err
+            raise _StripeOutcomeUnknown() from err
