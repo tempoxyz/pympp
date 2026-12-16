@@ -17,7 +17,12 @@ import anyio
 from pydantic import ValidationError
 
 from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest, _https
-from mpp._parsing import ParseError, _b64_decode, _validate_expires
+from mpp._parsing import (
+    ParseError,
+    _b64_decode,
+    _validate_expires,
+    parse_received_authorization,
+)
 from mpp._typing import is_dict, is_mapping
 from mpp._validation import Validation
 from mpp.errors import (
@@ -495,7 +500,7 @@ def _parse_credential(authorization: str | None) -> Credential | None:
     """Parse a Payment authorization header for offer routing."""
     payment_scheme = _extract_payment_scheme(authorization) if authorization else None
     try:
-        return Credential.from_authorization(payment_scheme) if payment_scheme else None
+        return parse_received_authorization(payment_scheme) if payment_scheme else None
     except ParseError:
         return None
 

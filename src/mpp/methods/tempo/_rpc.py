@@ -54,13 +54,15 @@ async def _post(
     """POST ``payload``; an HTTP status error the client raises leaves out the URL."""
     import httpx
 
+    from mpp._proxy import async_client
+
     kwargs: dict[str, Any] = {"json": payload}
     if headers is not None:
         kwargs["headers"] = headers
     try:
         if client is not None:
             return await client.post(rpc_url, **kwargs)
-        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as c:
+        async with async_client(timeout=DEFAULT_TIMEOUT) as c:
             return await c.post(rpc_url, **kwargs)
     except httpx.HTTPStatusError as error:
         # A caller's client can raise this itself, for example from a response hook.

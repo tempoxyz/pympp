@@ -577,7 +577,9 @@ async def test_x402_settlement_failure_rebuilds_the_retry_challenge() -> None:
 class TestComposedDigestSettings:
     """x402 offers advertised in one PAYMENT-REQUIRED share one route binding (mppx#1398)."""
 
-    async def test_rejects_x402_offers_with_different_digest_settings(self) -> None:
+    async def test_keeps_native_challenges_when_digest_settings_cannot_share_a_header(
+        self,
+    ) -> None:
         method = evm_method()
         server = Mpp(methods=method, realm=REALM, secret_key="k")
         handler = server.compose(
@@ -593,8 +595,15 @@ class TestComposedDigestSettings:
             "20000",
         ]
 
-        with pytest.raises(TypeError, match="must use the same `digest` setting"):
-            await handler(http_request(url=URL, method="POST", body=b'{"a":1}'))
+        # With a body, only the first offer's binding fits the header; every Payment
+        # challenge stays.
+        result = await handler(http_request(url=URL, method="POST", body=b'{"a":1}'))
+        assert {c.request["amount"] for c in challenges(result)} == {"10000", "20000"}
+        header = payment_required(result)
+        assert header is not None
+        required = decode_payment_required(header)
+        assert [a["amount"] for a in required["accepts"]] == ["10000"]
+        assert "different digest settings" in required.get("error", "")
 
     async def test_serves_same_terms_offers_with_different_digest_settings(self) -> None:
         method = evm_method()

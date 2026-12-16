@@ -43,6 +43,7 @@ from mpp.methods.tempo._defaults import (
     default_currency_for_chain,
     fee_tokens_for_chain,
     rpc_url_for_chain,
+    token_label,
 )
 from mpp.methods.tempo._fee_token import (
     DEFAULT_FEE_BUDGET,
@@ -929,6 +930,12 @@ class TempoMethod:
         return self._can_handle(challenge, origin=origin, any_origin=False)
 
     def _can_handle(self, challenge: Challenge, *, origin: str | None, any_origin: bool) -> bool:
+        return self._rejection_reason(challenge, origin=origin, any_origin=any_origin) is None
+
+    def _rejection_reason(
+        self, challenge: Challenge, *, origin: str | None, any_origin: bool
+    ) -> str | None:
+        """Why the client's policy rejects a challenge, or ``None`` when it accepts it."""
         try:
             self._check_charge_policy(challenge.request, self._known_expected_chain_id())
             self._rpc_url_for(challenge.request)
@@ -938,9 +945,9 @@ class TempoMethod:
                 details = challenge.request.get("methodDetails")
                 zone_may_pay = self._zone_may_pay(challenge, origin=origin, any_origin=any_origin)
                 self._resolve_mode(details, zone_may_pay=zone_may_pay)
-        except ValueError:
-            return False
-        return True
+        except ValueError as error:
+            return str(error)
+        return None
 
     def _pinned(self) -> bool:
         return not self._follow_challenge_chain
@@ -1093,6 +1100,12 @@ class TempoMethod:
                     wanted=wanted,
                     on_submission=on_submission,
                 )
+            # Not paid from the Zone (the offer names no Zone, or refuses push), yet it may
+            # retry a payment a sent withdrawal already made: that withdrawal's outcome is
+            # settled before anything is paid on Tempo (mppx).
+            await self._reconcile_zone_withdrawals(
+                challenge, origin=origin, wanted=wanted, on_submission=on_submission
+            )
 
         # Only a Zone withdrawal already started may still be redeemed after expiry
         # (resumed above); never start a new payment for an expired challenge.
@@ -1495,7 +1508,9 @@ class TempoMethod:
                 # The estimate simulates the calls as the signing key. A spending-limit or
                 # balance revert there would also revert on chain, at the fee payer's cost when
                 # sponsored, so stop before signing (mppx#1293). Other failures keep the default.
-                mapped = simulation_error(error, account=sender, access_key=key_id)
+                mapped = simulation_error(
+                    error, account=sender, access_key=key_id, chain_id=chain_id
+                )
                 if mapped is not None:
                     raise mapped from error
             return gas_limit
@@ -1862,6 +1877,68 @@ class TempoMethod:
             return None
         return zone_id
 
+    async def _reconcile_zone_withdrawals(
+        self,
+        challenge: Challenge,
+        *,
+        origin: str | None,
+        wanted: Callable[[], bool],
+        on_submission: Callable[[str], None] | None,
+    ) -> None:
+        """Settle any sent Zone withdrawal that may already pay ``challenge`` before it is
+        paid on Tempo.
+
+        A retry's newly issued Challenge may change its offer so the Zone no longer pays it
+        (it names no Zone, or refuses push) while still asking for the same payment. As
+        mppx, which looks for an outstanding withdrawal before any payment, the lookup of
+        :meth:`_find_zone_withdrawal` applies to it as to a Zone offer: one whose Challenge
+        can still be redeemed fails closed, and one whose Challenge can no longer be
+        redeemed is looked up first. If it bounced or moved nothing, ``challenge`` is paid
+        on Tempo; if it settled, it is reported instead.
+
+        Raises:
+            ZoneSettlementPendingError: If such a withdrawal may have paid, or settled.
+            PaymentOutcomeUnknownError: If its receipt can't be read.
+        """
+        zone = self.zone
+        if zone is None or not any(state.sent for _, state in self._zone_withdrawals.values()):
+            return
+        # A sent withdrawal resolved the Zone's chain ID, so this reads no RPC.
+        zone_chain_id = await self._get_zone_chain_id(zone)
+        zone_id = (
+            zone.zone_id if zone.zone_id is not None else _zones.id_from_chain_id(zone_chain_id)
+        )
+        resolved: set[tuple[str, int]] = set()
+        while (key := self._find_zone_withdrawal(challenge, zone_id, origin=origin)) is not None:
+            task, state = self._zone_withdrawals[key]
+            earlier = state.challenge
+            assert earlier is not None
+            # One still redeemable is resumed only by a Zone payment, and one already looked
+            # up for this call is still unresolved: neither may be paid again on Tempo.
+            if (
+                key == _zone_withdrawal_key(challenge)
+                or not _zone_past_redemption(earlier.expires)
+                or (key, id(task)) in resolved
+            ):
+                raise ZoneSettlementPendingError(
+                    challenge_id=earlier.id, zone_id=zone_id, challenge=earlier
+                )
+            resolved.add((key, id(task)))
+            trusted = origin is not None and origin == state.origin
+            await self._resolve_unredeemable_zone_withdrawal(
+                challenge,
+                zone_id,
+                key,
+                task,
+                state,
+                trusted=trusted,
+                bystander=not trusted,
+                origin=origin,
+                wanted=wanted,
+                on_submission=on_submission,
+                pay_from_zone=False,
+            )
+
     def _find_zone_withdrawal(
         self,
         challenge: Challenge,
@@ -2199,7 +2276,7 @@ class TempoMethod:
                 bystander = not trusted and (
                     state.terms is None or state.terms != _zone_terms(challenge, zone_id)
                 )
-                return await self._resolve_unredeemable_zone_withdrawal(
+                credential = await self._resolve_unredeemable_zone_withdrawal(
                     challenge,
                     zone_id,
                     key,
@@ -2211,6 +2288,8 @@ class TempoMethod:
                     wanted=wanted,
                     on_submission=on_submission,
                 )
+                assert credential is not None
+                return credential
             if not trusted:
                 raise ZoneSettlementPendingError(
                     challenge_id=earlier.id, zone_id=zone_id, challenge=earlier
@@ -2248,7 +2327,8 @@ class TempoMethod:
         origin: str | None,
         wanted: Callable[[], bool],
         on_submission: Callable[[str], None] | None,
-    ) -> Credential:
+        pay_from_zone: bool = True,
+    ) -> Credential | None:
         """Settle the outcome of a kept withdrawal whose Challenge can no longer be
         redeemed, before ``challenge`` pays anything.
 
@@ -2273,6 +2353,9 @@ class TempoMethod:
         it finds is still reported, with its sender tag, to that origin
         (``settled_found``).
 
+        Without ``pay_from_zone``, the Zone doesn't pay ``challenge``: where it would be paid
+        afresh from the Zone, ``None`` is returned instead, so the caller pays it on Tempo.
+
         Raises:
             ZoneSettlementPendingError: If the withdrawal settled (``redeemed_late``), or
                 its outcome can't be read.
@@ -2287,8 +2370,16 @@ class TempoMethod:
         assert earlier is not None
 
         def can_pay_afresh() -> bool:
-            return earlier.id != challenge.id and _zone_settles_before_expiry(
-                challenge.expires, zone.settlement_timeout
+            return earlier.id != challenge.id and (
+                not pay_from_zone
+                or _zone_settles_before_expiry(challenge.expires, zone.settlement_timeout)
+            )
+
+        async def pay_afresh() -> Credential | None:
+            if not pay_from_zone:
+                return None
+            return await self._create_zone_credential(
+                challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
             )
 
         def report(sender_tag: str | None) -> ZoneSettlementPendingError:
@@ -2313,9 +2404,7 @@ class TempoMethod:
                 del self._zone_withdrawals[key]
                 raise report(state.sender_tag)
             if can_pay_afresh():
-                return await self._create_zone_credential(
-                    challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
-                )
+                return await pay_afresh()
             raise report(None)
         try:
             task, settled = await self._look_up_unredeemable_zone_withdrawal(
@@ -2328,9 +2417,7 @@ class TempoMethod:
                 raise ZoneSettlementPendingError(
                     challenge_id=earlier.id, zone_id=zone_id, challenge=earlier
                 ) from None
-            return await self._create_zone_credential(
-                challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
-            )
+            return await pay_afresh()
         except (ZoneSettlementPendingError, PaymentOutcomeUnknownError) as error:
             # A receipt that can't be read proves nothing either way, so the terms stay
             # blocked only for a bounded hold, not for the life of the method.
@@ -2344,9 +2431,7 @@ class TempoMethod:
         if settled is None:
             # Its transaction reverted, or can no longer be included: it moved nothing
             # and is forgotten.
-            return await self._create_zone_credential(
-                challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
-            )
+            return await pay_afresh()
         # Concurrent callers share the lookup, so only the one whose lookup still holds the
         # entry reports the settlement, in the same step the lookup returns in with no await
         # between. A caller of the issuing origin forgets it; one of another origin keeps it,
@@ -2379,9 +2464,7 @@ class TempoMethod:
             state.sender_tag = sender_tag
             raise report(None)
         if can_pay_afresh():
-            return await self._create_zone_credential(
-                challenge, zone_id, origin=origin, wanted=wanted, on_submission=on_submission
-            )
+            return await pay_afresh()
         raise report(sender_tag if trusted else None)
 
     async def _look_up_unredeemable_zone_withdrawal(
@@ -3753,6 +3836,14 @@ def _client_method(method: TempoMethod) -> ClientMethod:
             challenge, origin=_request_origin(request)
         )
 
+    def rejection_reason(challenge: Challenge) -> str | None:
+        if not in_pinned_currency(challenge):
+            currency = challenge.request.get("currency")
+            offered = token_label(currency) if isinstance(currency, str) else repr(currency)
+            accepted = ", ".join(token_label(pin) for pin in method._pinned_currencies())
+            return f"currency {offered} is not one of the client's currencies: {accepted}"
+        return method._rejection_reason(challenge, origin=None, any_origin=True)
+
     async def spending_fee(challenge: Challenge, request: Any) -> int:
         return await method.spending_fee(challenge, origin=_request_origin(request))
 
@@ -3763,6 +3854,7 @@ def _client_method(method: TempoMethod) -> ClientMethod:
         can_handle_request=can_handle_request,
         transaction_hash=method.transaction_hash,
         spending_fee=spending_fee,
+        rejection_reason=rejection_reason,
     )
 
 

@@ -60,6 +60,21 @@ def parse_units(value: str, decimals: int) -> int:
     return whole
 
 
+def format_units(value: int, decimals: int) -> str:
+    """Convert base units to a decimal string, the inverse of :func:`parse_units`.
+
+    Matches viem's ``formatUnits``: trailing zeros of the fraction are dropped.
+
+    Example:
+        >>> format_units(10000, 6)
+        '0.01'
+    """
+    whole, fraction = divmod(abs(value), 10**decimals)
+    digits = str(fraction).rjust(decimals, "0").rstrip("0") if decimals else ""
+    sign = "-" if value < 0 else ""
+    return f"{sign}{whole}.{digits}" if digits else f"{sign}{whole}"
+
+
 def _fractional(value: str, decimals: int) -> ValueError:
     return ValueError(f"Amount {value!r} with {decimals} decimals produces fractional base units")
 

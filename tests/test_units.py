@@ -2,7 +2,25 @@
 
 import pytest
 
-from mpp._units import parse_units, transform_units
+from mpp._units import format_units, parse_units, transform_units
+
+
+class TestFormatUnits:
+    @pytest.mark.parametrize(
+        ("value", "decimals", "expected"),
+        [
+            (10_000, 6, "0.01"),
+            (1_500_000, 6, "1.5"),
+            (3_000_000, 6, "3"),
+            (0, 6, "0"),
+            (25, 6, "0.000025"),
+            (-1_250_000, 6, "-1.25"),
+            (100, 0, "100"),
+        ],
+    )
+    def test_formats_base_units(self, value: int, decimals: int, expected: str) -> None:
+        assert format_units(value, decimals) == expected
+        assert parse_units(expected.lstrip("-"), decimals) == abs(value)
 
 
 class TestParseUnits:

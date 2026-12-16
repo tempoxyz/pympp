@@ -1899,7 +1899,7 @@ class _SendTracker:
         self.attempted = False
 
     async def post(self, url: str, *, json: Any = None, **kwargs: Any) -> httpx.Response:
-        import httpx
+        from mpp._proxy import async_client
 
         content: object = json
         method = cast(dict[str, Any], content).get("method") if isinstance(content, dict) else None
@@ -1907,7 +1907,7 @@ class _SendTracker:
             self.attempted = True
         if self._client is not None:
             return await self._client.post(url, json=cast(Any, content), **kwargs)
-        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
+        async with async_client(timeout=DEFAULT_TIMEOUT) as client:
             return await client.post(url, json=cast(Any, content), **kwargs)
 
 

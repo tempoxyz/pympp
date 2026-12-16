@@ -381,10 +381,9 @@ def challenges_payment_required_header(
     They sit beside the route binding, which they can't override. Offers that declare
     different extensions merge them, unless two declare the same key differently.
 
-    Raises:
-        TypeError: When offers that can't share the header differ in whether
-            they bind the request body (``digest``): one header carries one
-            ``extensions.mppx``, so it can't advertise both (as mppx).
+    Offers that bind the request body (``digest``) and offers that don't
+    can't share one ``extensions.mppx``, so the error names the digest settings
+    instead (as mppx).
     """
     offers: list[tuple[Any, PaymentRequirements, dict[str, Any]]] = []
     for challenge in challenges:
@@ -411,11 +410,9 @@ def challenges_payment_required_header(
         if not any(requirements_match(offer[1], other) for other in advertised)
     ]
     first_digest = _binding_digest(offers[0][2] if offers else None)
-    if any((_binding_digest(offer[2]) is None) != (first_digest is None) for offer in incompatible):
-        raise TypeError(
-            "x402 offers advertised together in a composed route must use the same "
-            "`digest` setting."
-        )
+    mixed_digest = any(
+        (_binding_digest(offer[2]) is None) != (first_digest is None) for offer in incompatible
+    )
     accepts: list[PaymentRequirements] = []
     siwx: dict[str, Any] | None = None
     for challenge, accepted, _ in compatible:
@@ -434,7 +431,12 @@ def challenges_payment_required_header(
     if incompatible:
         error = "; ".join(
             part
-            for part in (error, "Cannot merge x402 payment requirements with different routes.")
+            for part in (
+                error,
+                "Cannot merge x402 payment requirements with different digest settings."
+                if mixed_digest
+                else "Cannot merge x402 payment requirements with different routes.",
+            )
             if part
         )
     if siwx is not None and extensions is not None:
