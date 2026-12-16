@@ -25,11 +25,13 @@ from mpp.errors import (
     VerificationFailedError,
 )
 from mpp.methods.stripe import ChargeIntent, StripeMethod
+from mpp.methods.stripe import client as stripe_client
 from mpp.methods.stripe import server as stripe_server
 from mpp.methods.stripe._defaults import MACHINE_PAYMENTS_API_VERSION
-from mpp.methods.stripe.client import OnChallengeParameters
+from mpp.methods.stripe.client import OnChallengeParameters, SptTerms
 from mpp.methods.stripe.intents import _resolve_payment_intents
 from mpp.methods.stripe.schemas import ChargeRequest, StripeCredentialPayload
+from mpp.runtime import CredentialParams
 from mpp.server import Mpp, ServerMethod
 from tests import challenges, http_request
 
@@ -382,6 +384,81 @@ class TestStripeMethod:
         after = math.floor(time.time()) + 3600
 
         assert before <= recorded_params[0].expires_at <= after
+
+
+class TestStripeChargeSpt:
+    @pytest.mark.asyncio
+    async def test_pays_with_held_spt_string(self):
+        method = StripeMethod(spt="spt_held_123")
+        request = {
+            "amount": "150",
+            "currency": "usd",
+            "externalId": "order_456",
+            "methodDetails": {"networkId": "bn_test", "paymentMethodTypes": ["card"]},
+        }
+
+        cred = await method.create_credential(_make_challenge(request=request))
+
+        assert cred.payload == {"spt": "spt_held_123", "externalId": "order_456"}
+
+    @pytest.mark.asyncio
+    async def test_spt_callback_receives_challenge_terms(self):
+        received: list[SptTerms] = []
+
+        async def spt(terms: SptTerms) -> str:
+            received.append(terms)
+            return "spt_held_123"
+
+        challenge = _make_challenge()
+        cred = await StripeMethod(spt=spt).create_credential(challenge)
+
+        assert cred.payload == {"spt": "spt_held_123"}
+        [terms] = received
+        assert terms.amount == "150"
+        assert terms.currency == "usd"
+        assert terms.network_id == "bn_test"
+        assert terms.challenge is challenge
+        assert isinstance(terms.expires_at, int)
+        assert not hasattr(terms, "payment_method")
+
+    @pytest.mark.asyncio
+    async def test_needs_no_payment_method(self):
+        method = stripe_client.charge(spt=lambda _terms: "spt_held_123")
+        challenge = _make_challenge()
+
+        authorization = await method.create_credential(CredentialParams(challenge=challenge))
+
+        assert Credential.from_authorization(authorization).payload == {"spt": "spt_held_123"}
+
+    @pytest.mark.asyncio
+    async def test_rejects_empty_spt(self):
+        async def spt(_terms: SptTerms) -> str:
+            return ""
+
+        with pytest.raises(ValueError, match="An SPT is required to pay"):
+            await StripeMethod(spt=spt).create_credential(_make_challenge())
+
+    @pytest.mark.asyncio
+    async def test_rejects_empty_created_token(self):
+        async def fake_create_token(params: OnChallengeParameters) -> str:
+            return ""
+
+        method = StripeMethod(create_token=fake_create_token, payment_method="pm_card_visa")
+        with pytest.raises(ValueError, match="An SPT is required to pay"):
+            await method.create_credential(_make_challenge())
+
+    def test_requires_create_token_or_spt(self):
+        with pytest.raises(ValueError, match="requires either create_token or spt"):
+            stripe_client.charge()
+
+    def test_rejects_spt_with_create_token_or_payment_method(self):
+        async def fake_create_token(params: OnChallengeParameters) -> str:
+            return "spt_test"
+
+        with pytest.raises(ValueError, match="can't be combined"):
+            stripe_client.charge(spt="spt_held_123", create_token=fake_create_token)
+        with pytest.raises(ValueError, match="can't be combined"):
+            stripe_client.charge(spt="spt_held_123", payment_method="pm_card_visa")
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -1272,3 +1349,10 @@ class TestStripeChallengeBinding:
         )(http_request(authorization=cred.to_authorization()))
         assert isinstance(paid, PaymentVerified)
         assert len(calls) == 1
+
+
+def test_stripe_method_repr_omits_spt() -> None:
+    from mpp.methods.stripe.client import StripeMethod
+
+    method = StripeMethod(spt="spt_secret_value")
+    assert "spt_secret_value" not in repr(method)

@@ -789,14 +789,26 @@ module mpp.methods.stripe.client
         field payment_method_types: list[str]
         field payment_method: str
     CreateTokenFn = collections.abc.Callable[[mpp.methods.stripe.client.OnChallengeParameters], collections.abc.Awaitable[str]]
+    class SptTerms
+        @dataclass(frozen=True, slots=False)
+        field amount: str
+        field challenge: Challenge
+        field currency: str
+        field external_id: str | None
+        field expires_at: int
+        field metadata: dict[str, str] | None
+        field network_id: str
+        field payment_method_types: list[str]
+    SptFn = collections.abc.Callable[[mpp.methods.stripe.client.SptTerms], str | collections.abc.Awaitable[str]]
     class StripeMethod
         @dataclass(frozen=False, slots=False)
         field name: str = 'stripe'
         field create_token: CreateTokenFn | None = None
         field payment_method: str | None = None
         field external_id: str | None = None
+        field spt: str | SptFn | None = None
         async def create_credential(self, challenge: Challenge) -> Credential
-    def charge(*, create_token: CreateTokenFn, payment_method: str, external_id: str | None = None) -> ClientMethod
+    def charge(*, create_token: CreateTokenFn | None = None, payment_method: str | None = None, external_id: str | None = None, spt: str | SptFn | None = None) -> ClientMethod
 
 module mpp.methods.stripe.connect
     class TransferData
