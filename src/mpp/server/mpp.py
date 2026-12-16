@@ -26,6 +26,7 @@ from mpp._parsing import (
     _b64_decode,
     _escape_quoted,
     _parse_timestamp,
+    parse_received_authorization,
 )
 from mpp._replay_store import check_fallback_allowed
 from mpp._typing import is_mapping
@@ -702,7 +703,7 @@ class Mpp:
             return value
         authorization = value if value.lower().startswith("payment ") else f"Payment {value}"
         try:
-            return Credential.from_authorization(authorization)
+            return parse_received_authorization(authorization)
         except ParseError as error:
             raise MalformedCredentialError(str(error)) from error
 

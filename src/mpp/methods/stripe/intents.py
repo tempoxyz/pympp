@@ -137,9 +137,9 @@ class ChargeIntent:
     async def _get_http_client(self) -> Any:
         """Get or create an httpx async client."""
         if self._http_client is None:
-            import httpx
+            from mpp._proxy import async_client
 
-            self._http_client = httpx.AsyncClient(timeout=self._timeout)
+            self._http_client = async_client(timeout=self._timeout)
         return self._http_client
 
     async def verify(

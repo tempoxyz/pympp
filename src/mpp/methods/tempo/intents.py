@@ -1191,9 +1191,9 @@ class ChargeIntent:
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create an HTTP client."""
         if self._http_client is None:
-            import httpx
+            from mpp._proxy import async_client
 
-            self._http_client = httpx.AsyncClient(timeout=self._timeout)
+            self._http_client = async_client(timeout=self._timeout)
         return self._http_client
 
     async def _assert_rpc_chain_id(self, expected: int) -> None:

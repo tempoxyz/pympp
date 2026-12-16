@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.32.2 (2026-12-16)
+
+### Patch Changes
+
+- Updated the README server and client quick start to match the Python quickstart on mpp.dev. (by @brendanjryan, [#589](https://github.com/tempoxyz/pympp/pull/589))
+
+## 0.32.1 (2026-12-15)
+
+### Patch Changes
+
+- Fixed the client's default transport and internal HTTP clients ignoring `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` and failing on `NO_PROXY` entries or proxy URLs httpx can't use; addresses in a `NO_PROXY` range such as `fd7a:115c:a1e0::/48` or `100.64.0.0/10` go direct; loopback hosts always go direct, and `trust_env=False` turns proxies off. A `PaymentTransport` or `SiwxTransport` built without `inner` stays direct unless given `trust_env=True`, so an enclosing client's `trust_env=False` is kept. Added the reason each offered challenge was rejected to `NoMethodFoundError`, and changed `InsufficientBalanceError` to show amounts in token units. (by @brendanjryan, [#585](https://github.com/tempoxyz/pympp/pull/585))
+
+## 0.32.0 (2026-12-15)
+
+### Minor Changes
+
+- Changed `Credential.from_authorization` and `Receipt.from_payment_receipt` to reject padded base64url tokens. Kept legacy padded Credentials working in server verification and custom payment methods with a one-time warning. (by @brendanjryan, [#583](https://github.com/tempoxyz/pympp/pull/583))
+
+## 0.31.9 (2026-12-15)
+
+### Patch Changes
+
+- Fixed the Tempo client paying a retried purchase on Tempo while an earlier Zone withdrawal for it was still unresolved. (by @brendanjryan, [#584](https://github.com/tempoxyz/pympp/pull/584))
+
+## 0.31.8 (2026-12-15)
+
+### Patch Changes
+
+- Fixed composed x402 routes whose offers differ in `digest`: requests with a body now get a 402 that keeps every Payment Challenge, not a `TypeError`. (by @brendanjryan, [#578](https://github.com/tempoxyz/pympp/pull/578))
+
 ## 0.31.7 (2026-12-15)
 
 ### Patch Changes

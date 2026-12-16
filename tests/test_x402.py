@@ -694,13 +694,16 @@ class TestRouteBinding:
         )
         plain = Challenge(id="b", method="evm", intent="charge", request={})
         offers: dict[str, Any] = {"a": requirements(), "b": requirements(amount="20000")}
-        with pytest.raises(TypeError, match="same `digest` setting"):
-            challenges_payment_required_header(
-                [digested, plain],
-                lambda c: offers[c.id],
-                "https://api.example.com/paid",
-                "POST",
-            )
+        value = challenges_payment_required_header(
+            [digested, plain],
+            lambda c: offers[c.id],
+            "https://api.example.com/paid",
+            "POST",
+        )
+        assert value is not None
+        decoded = decode_payment_required(value)
+        assert [a["amount"] for a in decoded["accepts"]] == ["10000"]
+        assert "different digest settings" in decoded.get("error", "")
 
 
 class TestFacilitatorSupported:
