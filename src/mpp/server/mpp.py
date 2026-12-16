@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
@@ -129,9 +129,9 @@ class HandlerFactory:
         Credential runs the handler once. It supports ``evm`` charges settled by an x402
         facilitator only, since its ``/verify`` checks the payer can pay before the handler
         runs, and the authorization must stay valid at least 60 seconds after the request
-        (x402 ``max_timeout_seconds`` of at least 120). Other methods, custom ``settle``
-        hooks, routes offering several methods, ``compose()``, MCP, ``pay()``, the FastAPI
-        integration and ``PaymentMiddleware`` refuse it.
+        (x402 ``max_timeout_seconds`` and any ``expires_in`` of at least 120 seconds). Other
+        methods, custom ``settle`` hooks, routes offering several methods, ``compose()``,
+        MCP, ``pay()``, the FastAPI integration and ``PaymentMiddleware`` refuse it.
         """
         options = _validate_options(options)
         identity = Route.of(options.pop("identity", None))
@@ -222,6 +222,18 @@ def _settle_option(options: dict[str, Any], methods: Sequence[ServerMethod]) -> 
         raise TypeError(
             f"settle='after-handler' needs x402 max_timeout_seconds of at least "
             f"{_AFTER_HANDLER_MIN_TIMEOUT_SECONDS}, but the evm charge has {timeout}."
+        )
+    # The native client signs until the Challenge expires, so a short expires_in leaves no
+    # authorization valid long enough to settle after the handler. An absolute expires is
+    # checked when the Credential arrives.
+    expires_in = options.get("expires_in")
+    if isinstance(expires_in, timedelta) and expires_in < timedelta(
+        seconds=_AFTER_HANDLER_MIN_TIMEOUT_SECONDS
+    ):
+        raise TypeError(
+            f"settle='after-handler' needs expires_in of at least "
+            f"{_AFTER_HANDLER_MIN_TIMEOUT_SECONDS} seconds, but the route has "
+            f"{expires_in.total_seconds():g}."
         )
     return True
 

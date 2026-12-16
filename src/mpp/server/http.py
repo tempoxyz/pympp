@@ -169,8 +169,8 @@ class PaymentVerified:
         return await result.with_receipt(Response.json(content()))
 
     Pass a failing handler's error response to ``with_receipt`` too: that releases the
-    Credential's claim, while a result dropped without it holds the claim until its Challenge
-    expires.
+    Credential's claim at once, while a result dropped without it releases the claim only when
+    it is garbage-collected.
     """
 
     credential: Credential

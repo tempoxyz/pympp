@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+import gc
+import importlib
+import sys
+import types
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from eth_account import Account
 
+from mpp import Challenge
 from mpp.events import PAYMENT_SUCCESS
 from mpp.methods.evm import BASE_SEPOLIA_USDC, BASE_USDC
 from mpp.methods.evm import client as evm_client
@@ -15,13 +20,15 @@ from mpp.methods.evm import server as evm_server
 from mpp.methods.tempo import server as tempo_server
 from mpp.runtime import CredentialParams
 from mpp.server import Mpp, PaymentRequired, PaymentVerified, Response, compose, pay
-from mpp.server.compose import _CredentialClaims
+from mpp.server.compose import _Claim, _CredentialClaims
 from mpp.store import MemoryStore
 from mpp.x402 import FacilitatorError
 from tests import MockRequest, challenge, http_request
 from tests.test_evm import FakeFacilitator
 from tests.test_x402_server import payment_required, x402_request
 from tests.x402_harness import sign_x402_payment
+
+compose_module = importlib.import_module("mpp.server.compose")
 
 PAYER = Account.from_key("0x" + "11" * 32)
 RECIPIENT = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
@@ -104,9 +111,8 @@ class TestSettleAfterHandler:
         result = await route(server)(paid)
         assert isinstance(result, PaymentVerified)
 
-        # In flight: the copy is refused before the facilitator is asked.
+        # In flight: the copy is refused.
         assert isinstance(await route(server)(paid), PaymentRequired)
-        assert len(facilitator.verified) == 1
 
         await result.with_receipt(Response(200))
         assert isinstance(await route(server)(paid), PaymentRequired)
@@ -173,6 +179,105 @@ class TestSettleAfterHandler:
         assert response.status_code == 402
         assert "www-authenticate" in response.headers
 
+    @pytest.mark.parametrize(
+        ("module", "framework"), [("django.http", "django"), ("werkzeug.wrappers", "werkzeug")]
+    )
+    async def test_a_failed_settlement_answers_django_and_flask_in_their_kind(
+        self, module: str, framework: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class FrameworkResponse:
+            """A stand-in for django.http.HttpResponse or werkzeug's Response."""
+
+            def __init__(
+                self, body: bytes = b"", status: int = 200, headers: Any = None, **_: Any
+            ) -> None:
+                self.body = body
+                self.status_code = status
+                self.headers: dict[str, str] = dict(headers or {})
+
+            def __setitem__(self, name: str, value: str) -> None:
+                self.headers[name] = value
+
+        FrameworkResponse.__module__ = module
+        fake = types.ModuleType(module)
+        fake.HttpResponse = FrameworkResponse  # type: ignore[attr-defined]
+        fake.Response = FrameworkResponse  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, module, fake)
+        server, _ = make_server(
+            FakeFacilitator(settle={"success": False, "errorReason": "insufficient_funds"})
+        )
+        result = await route(server)(await paid_request(server))
+        assert isinstance(result, PaymentVerified)
+
+        response = await result.with_receipt(FrameworkResponse(b"paid"))
+
+        assert isinstance(response, FrameworkResponse), framework
+        assert response.status_code == 402
+        assert any(name.lower() == "www-authenticate" for name in response.headers)
+
+    async def test_an_unknown_response_kind_gets_the_engine_response(self) -> None:
+        class Custom:
+            status_code = 200
+            headers: dict[str, str] = {}
+
+        server, _ = make_server(
+            FakeFacilitator(settle={"success": False, "errorReason": "insufficient_funds"})
+        )
+        result = await route(server)(await paid_request(server))
+        assert isinstance(result, PaymentVerified)
+
+        response = await result.with_receipt(Custom())
+
+        assert isinstance(response, Response)
+        assert response.status == 402
+
+    async def test_a_dropped_result_frees_the_credential(self) -> None:
+        server, facilitator = make_server()
+        paid = await paid_request(server)
+        result = await route(server)(paid)
+        assert isinstance(result, PaymentVerified)
+
+        # The handler raised, so with_receipt() was never called.
+        del result
+        gc.collect()
+
+        again = await route(server)(paid)
+        assert isinstance(again, PaymentVerified)
+        await again.with_receipt(Response(200))
+        assert len(facilitator.settled) == 1
+
+    async def test_a_retry_challenge_counts_its_expiry_from_the_failed_settlement(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        server, _ = make_server(
+            FakeFacilitator(settle={"success": False, "errorReason": "insufficient_funds"})
+        )
+        handler = server.charge(
+            amount="0.01", settle="after-handler", expires_in=timedelta(seconds=300)
+        )
+        issued = challenge(await handler(http_request(url=URL)))
+        client = evm_client.charge(currency=BASE_SEPOLIA_USDC, account=PAYER)
+        authorization = await client.create_credential(CredentialParams(challenge=issued))
+        result = await handler(http_request(authorization, url=URL))
+        assert isinstance(result, PaymentVerified)
+
+        # The handler runs for four minutes before the payment settles.
+        later = datetime.now(UTC) + timedelta(seconds=240)
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> Any:
+                return later
+
+        monkeypatch.setattr(compose_module, "datetime", Later)
+        response = await result.with_receipt(Response(200))
+
+        assert response.status == 402
+        retry = Challenge.from_www_authenticate(response.headers["WWW-Authenticate"])
+        assert retry.expires is not None
+        expires = datetime.fromisoformat(retry.expires.replace("Z", "+00:00"))
+        assert expires - later >= timedelta(seconds=299)
+
     async def test_a_sign_in_grant_keeps_an_awaitable_with_receipt(self) -> None:
         from mpp.server.http import Request
         from mpp.x402 import PAYMENT_REQUIRED_HEADER, decode_payment_required, siwx
@@ -207,9 +312,8 @@ class TestSettleAfterHandler:
     async def test_refuses_an_authorization_about_to_expire(self) -> None:
         server, facilitator = make_server()
         # The native client signs until the Challenge expires: 30 seconds is too short.
-        short = server.charge(
-            amount="0.01", settle="after-handler", expires_in=timedelta(seconds=30)
-        )
+        expires = (datetime.now(UTC) + timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+        short = server.charge(amount="0.01", settle="after-handler", expires=expires)
         issued = challenge(await short(http_request(url=URL)))
         client = evm_client.charge(currency=BASE_SEPOLIA_USDC, account=PAYER)
         authorization = await client.create_credential(CredentialParams(challenge=issued))
@@ -258,6 +362,11 @@ class TestRefusals:
         server = Mpp(methods=method, realm=REALM, secret_key="k", store=MemoryStore())
         with pytest.raises(TypeError, match="x402 facilitator only"):
             route(server)
+
+    def test_refuses_a_short_expires_in(self) -> None:
+        server, _ = make_server()
+        with pytest.raises(TypeError, match="expires_in of at least 120 seconds"):
+            server.charge(amount="0.01", settle="after-handler", expires_in=timedelta(seconds=60))
 
     def test_refuses_a_short_x402_timeout(self) -> None:
         server, _ = make_server(max_timeout_seconds=60)
@@ -369,24 +478,55 @@ class TestRefusals:
             await pay(route(server))(handler)(MockRequest())
 
 
+def claimed(result: object) -> _Claim:
+    assert isinstance(result, _Claim), result
+    return result
+
+
 class TestCredentialClaims:
     def test_refuses_new_claims_when_pending_claims_are_full(self) -> None:
         claims = _CredentialClaims(max_claims=2)
-        assert claims.claim("a", None) is True
-        assert claims.claim("b", None) is True
+        a = claimed(claims.claim("a", None))
+        claimed(claims.claim("b", None))
         assert claims.claim("c", None) == "full"
-        claims.release("a")
-        assert claims.claim("c", None) is True
+        claims.release(a)
+        claimed(claims.claim("c", None))
 
     def test_evicts_the_oldest_settled_claims(self) -> None:
         claims = _CredentialClaims(max_claims=2)
         for key in ("a", "b", "c"):
-            assert claims.claim(key, None) is True
-            claims.settle(key)
-        assert claims.claim("a", None) is True
+            claims.settle(claimed(claims.claim(key, None)))
+        claimed(claims.claim("a", None))
         assert claims.claim("c", None) == "replayed"
 
     def test_a_claim_without_a_future_expiry_lasts_15_minutes(self) -> None:
         claims = _CredentialClaims()
-        assert claims.claim("a", "2000-01-01T00:00:00Z") is True
+        claimed(claims.claim("a", "2000-01-01T00:00:00Z"))
         assert claims.claim("a", None) == "replayed"
+
+    def test_a_claim_lasts_until_its_authorization_expires(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = [1_000_000.0]
+        monkeypatch.setattr(compose_module, "time", types.SimpleNamespace(time=lambda: now[0]))
+        claims = _CredentialClaims()
+        claimed(claims.claim("a", None, valid_before=int(now[0]) + 3600))
+
+        now[0] += 16 * 60
+        # Past the 15-minute fallback, the authorization is still payable.
+        assert claims.claim("a", None) == "replayed"
+        now[0] += 3600
+        claimed(claims.claim("a", None))
+
+    def test_a_stale_release_keeps_a_newer_claim(self) -> None:
+        claims = _CredentialClaims()
+        first = claimed(claims.claim("a", None))
+        claims.release(first)
+        second = claimed(claims.claim("a", None))
+
+        claims.release(first)
+        claims.settle(first)
+
+        assert claims.claim("a", None) == "replayed"
+        claims.release(second)
+        claimed(claims.claim("a", None))
