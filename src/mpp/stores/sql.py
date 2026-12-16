@@ -34,6 +34,7 @@ from typing import Any, Literal, Protocol, TypeVar
 from mpp.store import (
     _MAX_UPDATE_ATTEMPTS,
     Change,
+    _claim_owned_by,
     _compare_and_swap,
     _decode_stored,
     _encode_marker,
@@ -41,7 +42,7 @@ from mpp.store import (
     _future_ms,
     _put_expires_ms,
     _put_stored,
-    _replay_marker_owner,
+    _rewrap_stored,
     _ttl_ms_until,
     _validate_expiry,
 )
@@ -312,7 +313,7 @@ class SQLStore:
         Prefer :func:`~mpp.store.release_claim`, which calls this.
         """
         current = await self._read(key)
-        if current is not None and _replay_marker_owner(_decode_stored(current)) == owner:
+        if current is not None and _claim_owned_by(_decode_stored(current), owner):
             await self._query(
                 f"DELETE FROM {self._quoted} WHERE key = ? AND value = ?", [key, current]
             )
@@ -366,7 +367,7 @@ class SQLStore:
         .. deprecated::
             Use :func:`~mpp.store.try_claim` or :meth:`update`.
         """
-        return await self._claim(key, value, None)
+        return await self._claim(key, _encode_stored(value), None)
 
     async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
         """Atomic insert expiring at *expires_at*, replacing only an expired row.
@@ -376,7 +377,7 @@ class SQLStore:
         """
         _validate_expiry(expires_at)
         # The claim's own deadline may have passed while the statement ran.
-        claimed = await self._claim(key, value, expires_at * 1000)
+        claimed = await self._claim(key, _encode_stored(value), expires_at * 1000)
         await self._purge_periodically()
         return claimed and expires_at > time.time()
 
@@ -395,27 +396,40 @@ class SQLStore:
             pass
 
     async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        """Atomic conditional write: one statement keyed on the current live value.
+        """Atomic conditional write: one statement keyed on the current stored value.
+
+        *expected* is compared with the value ``get`` returns, so a value put with
+        ``ttl_ms`` matches; a write keeps its expiry.
 
         .. deprecated::
             Use :meth:`update`.
         """
-        now = _now_ms()
-        if expected is None:
+        raw = await self._read(key)
+        current = None if raw is None else _decode_stored(raw)
+        if current != expected:
+            return False
+        if current is None:
+            # Absent, or an expiring record that has expired: write without an expiry.
             if value is None:
-                return await self.get(key) is None
-            return await self._claim(key, value, None)
-        if value is None:
+                return True
+            if raw is None:
+                return await self._claim(key, _encode_stored(value), None)
+            rows = await self._query(
+                f"UPDATE {self._quoted} SET value = ?, expires = NULL WHERE key = ? AND value = ? "
+                "RETURNING key",
+                [_encode_stored(value), key, raw],
+            )
+        elif value is None:
             rows = await self._query(
                 f"DELETE FROM {self._quoted} WHERE key = ? AND value = ? "
                 "AND (expires IS NULL OR expires > ?) RETURNING key",
-                [key, expected, now],
+                [key, raw, _now_ms()],
             )
         else:
             rows = await self._query(
                 f"UPDATE {self._quoted} SET value = ? WHERE key = ? AND value = ? "
                 "AND (expires IS NULL OR expires > ?) RETURNING key",
-                [value, key, expected, now],
+                [_rewrap_stored(raw, value), key, raw, _now_ms()],
             )
         return len(rows) > 0
 

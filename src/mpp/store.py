@@ -101,6 +101,10 @@ class Change(Generic[_R]):
     value: Any = None
     """The value to write, for ``set``."""
 
+    def __post_init__(self) -> None:
+        if self.op not in ("noop", "set", "delete"):
+            raise ValueError(f"Change.op must be 'noop', 'set' or 'delete', got {self.op!r}.")
+
     @overload
     @staticmethod
     def noop() -> Change[None]: ...
@@ -302,8 +306,11 @@ async def release_claim(store: AtomicStore, key: str, owner: str) -> None:
     store's own ``release_claim`` when it has one (see :class:`AtomicStore`).
 
     Raises:
+        TypeError: When *owner* is not a string.
         RuntimeError: When the store has ``try_claim`` but no ``release_claim``, as mppx.
     """
+    if not isinstance(owner, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise TypeError(f"release_claim: owner must be a string, got {type(owner).__name__}.")
     fast: Any = getattr(store, "release_claim", None)
     if callable(fast):
         released: Any = fast(key, owner)
@@ -313,7 +320,7 @@ async def release_claim(store: AtomicStore, key: str, owner: str) -> None:
         raise RuntimeError(_OWNED_CLAIMS_UNSUPPORTED)
 
     def release(current: Any | None) -> Change[None]:
-        if current is not None and _replay_marker_owner(current) == owner:
+        if _claim_owned_by(current, owner):
             return Change.delete()
         return Change.noop()
 
@@ -348,7 +355,11 @@ def _encode_marker(expires: float, owner: str | None) -> str:
 
 
 def _decode_marker(value: Any) -> dict[str, Any] | None:
-    """The replay marker *value* holds (JSON text, bytes or a dict), or ``None``."""
+    """The replay marker *value* holds (JSON text, bytes or a dict), or ``None``.
+
+    A marker's ``expires`` must be a finite number; anything else is not a marker, so it
+    blocks a claim like any other value.
+    """
     if isinstance(value, bytes | bytearray):
         if b"mppx:replay" not in value:
             return None
@@ -361,7 +372,7 @@ def _decode_marker(value: Any) -> dict[str, Any] | None:
             return None
         try:
             value = json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
     if not isinstance(value, dict):
         return None
@@ -369,7 +380,7 @@ def _decode_marker(value: Any) -> dict[str, Any] | None:
     expires = marker.get("expires")
     if marker.get("type") != _REPLAY_MARKER_TYPE or isinstance(expires, bool):
         return None
-    if not isinstance(expires, int | float):
+    if not isinstance(expires, int | float) or not _finite(expires):
         return None
     return marker
 
@@ -384,6 +395,13 @@ def _replay_marker_owner(value: Any) -> str | None:
     marker = _decode_marker(value)
     owner = None if marker is None else marker.get("owner")
     return owner if isinstance(owner, str) else None
+
+
+def _claim_owned_by(value: Any | None, owner: Any) -> bool:
+    """Whether *value* is a replay marker whose owner is the string *owner*."""
+    if value is None or not isinstance(owner, str):
+        return False
+    return _replay_marker_owner(value) == owner
 
 
 def _validate_ttl_ms(ttl_ms: float) -> None:
@@ -474,7 +492,7 @@ def _to_json_value(text: str) -> Any:
             parsed = _loads(text)
             if parsed is not None and not isinstance(parsed, str) and _dumps(parsed) == text:
                 return parsed
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     return text
 
@@ -490,22 +508,63 @@ def _encode_stored(value: Any, expires_ms: float | None = None) -> Any:
     With *expires_ms* (Unix milliseconds), mppx's expiring record:
     ``{"expires":…,"type":"mppx:expiring","value":…}`` JSON text. Without it, *value* as
     given, or, when it is JSON text for an expiring record, a record around it that never
-    expires, so it reads back as written. A value that is not text is kept as given.
+    expires, so it reads back as written. A record is ``bytes`` when *value* is, so it
+    reads back as the type written. A value that is not text is kept as given.
     """
     text = _stored_text(value)
     if text is None:
         return value
     if expires_ms is not None:
-        return _expiring_record(_to_json_value(text), expires_ms)
-    if not text.startswith("{") or _EXPIRING_TYPE not in text:
-        return value
+        record = _expiring_record(_to_json_value(text), expires_ms)
+    else:
+        if not text.startswith("{") or _EXPIRING_TYPE not in text:
+            return value
+        try:
+            parsed = _loads(text)
+        except (ValueError, RecursionError):
+            return value
+        if not _is_expiring(parsed):
+            return value
+        record = _expiring_record(_to_json_value(text), _NEVER_EXPIRES_MS)
+    return record.encode() if isinstance(value, bytes | bytearray) else record
+
+
+def _stored_record_expires(raw: Any) -> float | None:
+    """When the expiring record stored as *raw* expires (Unix ms), or ``None`` when *raw* is
+    not one or never expires."""
+    record = _parse_expiring(raw)
+    if record is None or record["expires"] == _NEVER_EXPIRES_MS:
+        return None
+    return float(record["expires"])
+
+
+def _rewrap_stored(raw: Any, value: Any) -> Any:  # pyright: ignore[reportUnusedFunction]
+    """What ``compare_and_set`` writes for *value* over the stored *raw*: an expiring record
+    with *raw*'s expiry when *raw* is a live one, so the key keeps its expiry, else as
+    :func:`_encode_stored` writes it without one."""
+    expires = None if raw is None else _stored_record_expires(raw)
+    if expires is not None and _finite(expires) and expires > _now_ms():
+        return _encode_stored(value, expires)
+    return _encode_stored(value)
+
+
+def _parse_expiring(raw: Any) -> dict[str, Any] | None:
+    """The expiring record stored as *raw*, parsed, or ``None`` when *raw* is not one."""
+    if isinstance(raw, bytes | bytearray):
+        if _EXPIRING_TYPE.encode() not in raw:
+            return None
+    elif not isinstance(raw, str) or _EXPIRING_TYPE not in raw:
+        return None
+    text = _stored_text(raw)
+    if text is None or not text.startswith("{"):
+        return None
     try:
-        parsed = _loads(text)
-    except ValueError:
-        return value
-    if not _is_expiring(parsed):
-        return value
-    return _expiring_record(parsed, _NEVER_EXPIRES_MS)
+        record = _loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not _is_expiring(record):
+        return None
+    return record  # pyright: ignore[reportReturnType]
 
 
 def _decode_stored(raw: Any) -> Any | None:  # pyright: ignore[reportUnusedFunction]  # stores/
@@ -513,28 +572,24 @@ def _decode_stored(raw: Any) -> Any | None:  # pyright: ignore[reportUnusedFunct
 
     An expiring record's value as text (``bytes`` when *raw* is), or ``None`` once it
     expired; anything else, including values written before expiring records, as stored.
+    A record whose value has no JSON text (a number too large for a float, read as
+    infinity) is returned as stored.
     """
-    if isinstance(raw, bytes | bytearray):
-        if _EXPIRING_TYPE.encode() not in raw:
-            return raw
-    elif not isinstance(raw, str) or _EXPIRING_TYPE not in raw:
-        return raw
-    text = _stored_text(raw)
-    if text is None or not text.startswith("{"):
-        return raw
-    try:
-        record = _loads(text)
-    except ValueError:
-        return raw
-    if not _is_expiring(record):
+    record = _parse_expiring(raw)
+    if record is None:
         return raw
     if record["expires"] <= _now_ms():
         return None
     inner = record["value"]
     if inner is None:
         return None
-    # Parsed by _loads, so it serializes back.
-    out = inner if isinstance(inner, str) else _dumps(inner)
+    if isinstance(inner, str):
+        out = inner
+    else:
+        try:
+            out = _dumps(inner)
+        except (ValueError, RecursionError):
+            return raw
     return out.encode() if isinstance(raw, bytes | bytearray) else out
 
 
@@ -710,8 +765,7 @@ class MemoryStore:
         Prefer :func:`~mpp.store.release_claim`, which calls this.
         """
         self._prune_expired()
-        current = self._data.get(key)
-        if current is not None and _replay_marker_owner(current) == owner:
+        if _claim_owned_by(self._data.get(key), owner):
             self._remove(key)
 
     async def put_if_absent(self, key: str, value: Any) -> bool:

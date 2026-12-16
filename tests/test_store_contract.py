@@ -345,6 +345,56 @@ class TestPutTtl:
         assert await store.get("k") is None
 
 
+class TestStoredForm:
+    """Values read back as written, whatever form the backend stores them in."""
+
+    async def test_compare_and_set_matches_a_value_put_with_ttl(
+        self, backend: Backend, store: Any
+    ) -> None:
+        await store.put("k", "v", ttl_ms=LIVE_SECONDS * 1000)
+        current = await store.get("k")
+        assert current == "v"
+        assert await store.compare_and_set("k", current, "w") is True
+        assert await store.get("k") == "w"
+        assert await store.compare_and_set("k", "v", "x") is False
+        # The write kept the key's expiry.
+        await backend.advance(EXPIRE_AFTER)
+        assert await store.get("k") is None
+
+    async def test_compare_and_set_deletes_a_value_put_with_ttl(self, store: Any) -> None:
+        await store.put("k", "v", ttl_ms=60_000)
+        assert await store.compare_and_set("k", "v", None) is True
+        assert await store.get("k") is None
+
+    async def test_compare_and_set_reads_back_record_shaped_values(self, store: Any) -> None:
+        shaped = '{"expires":1,"type":"mppx:expiring","value":"x"}'
+        assert await store.compare_and_set("k", None, shaped) is True
+        assert await store.get("k") == shaped
+        assert await store.compare_and_set("k", shaped, "next") is True
+        assert await store.get("k") == "next"
+
+    async def test_put_if_absent_reads_back_record_shaped_values(self, store: Any) -> None:
+        shaped = '{"expires":1,"type":"mppx:expiring","value":"x"}'
+        assert await store.put_if_absent("k", shaped) is True
+        assert await store.get("k") == shaped
+        until = time.time() + 60
+        assert await store.put_if_absent_until("t", shaped, until) is True
+        assert await store.get("t") == shaped
+
+    async def test_put_none_removes_the_key(self, store: Any) -> None:
+        await store.put("k", "v")
+        await store.put("k", None)
+        assert await store.get("k") is None
+
+    async def test_bytes_read_back_as_bytes(self, backend: Backend, store: Any) -> None:
+        if backend.name in ("redis", "sql-postgres"):
+            pytest.skip(f"{backend.name} returns one type for every value")
+        await store.put("k", b"blob", ttl_ms=60_000)
+        await store.put("t", b'{"expires":1,"type":"mppx:expiring","value":2}')
+        assert await store.get("k") == b"blob"
+        assert await store.get("t") == b'{"expires":1,"type":"mppx:expiring","value":2}'
+
+
 class TestReplayClaims:
     async def test_first_claim_wins(self, backend: Backend, store: Any) -> None:
         expires = (backend.now() + LIVE_SECONDS) * 1000

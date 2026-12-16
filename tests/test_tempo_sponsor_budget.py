@@ -421,6 +421,7 @@ async def test_redis_transient_errors_are_not_reported_as_unsupported() -> None:
     from mpp.stores.redis import RedisStore
 
     client = AsyncMock()
+    client.get.return_value = None
     for error in (
         ReadOnlyError("You can't write against a read only replica."),
         OutOfMemoryError("command not allowed when used memory > 'maxmemory'."),
@@ -444,6 +445,7 @@ async def test_redis_without_eval_reports_compare_and_set_unsupported() -> None:
     from mpp.stores.redis import RedisStore
 
     client = AsyncMock()
+    client.get.return_value = None
     client.eval.side_effect = NoPermissionError("no permissions to run the 'eval' command")
     with pytest.raises(NotImplementedError):
         await RedisStore(client).compare_and_set("k", None, "v")

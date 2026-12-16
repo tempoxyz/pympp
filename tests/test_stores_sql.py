@@ -363,6 +363,8 @@ class FakeDriver:
         self.fail_create = fail_create
         self.probe_ok = probe_ok
         self.statements: list[tuple[str, Sequence[Any]]] = []
+        self.values: list[tuple[Any, ...]] = []
+        """Rows a ``SELECT value`` returns."""
 
     async def query(self, sql: str, params: Sequence[Any]) -> Sequence[Sequence[Any]]:
         self.statements.append((sql, params))
@@ -370,6 +372,8 @@ class FakeDriver:
             raise RuntimeError("duplicate key value violates unique constraint")
         if sql.startswith("SELECT 1") and not self.probe_ok:
             raise RuntimeError("relation does not exist")
+        if sql.startswith("SELECT value"):
+            return self.values
         return []
 
 
@@ -401,6 +405,7 @@ class TestDriver:
 
     async def test_postgres_numbers_placeholders(self) -> None:
         driver = FakeDriver("postgres")
+        driver.values = [("a",)]
         store = SQLStore(driver, create_table=False)
         await store.compare_and_set("k", "a", "b")
         sql, params = driver.statements[-1]

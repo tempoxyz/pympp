@@ -91,6 +91,10 @@ def time_ms() -> float:
 
 
 class TestChange:
+    def test_rejects_unknown_ops(self) -> None:
+        with pytest.raises(ValueError, match="Change.op"):
+            Change("put", None)  # pyright: ignore[reportArgumentType]
+
     def test_variants_carry_results(self) -> None:
         assert Change.noop() == Change("noop", None)
         assert Change.noop(1) == Change("noop", 1)
@@ -251,6 +255,11 @@ class TestReplayMarker:
             '{"expires":"1","type":"mppx:replay"}',
             '{"expires":1,"type":"other"}',
             42,
+            '{"expires":NaN,"type":"mppx:replay"}',
+            '{"expires":-1e999,"type":"mppx:replay"}',
+            '{"expires":' + "9" * 400 + ',"type":"mppx:replay"}',
+            {"expires": 10**400, "type": "mppx:replay"},
+            '{"a":' + "[" * 100_000 + "]" * 100_000 + ',"type":"mppx:replay"}',
         ],
     )
     async def test_other_values_are_not_markers(self, value: Any) -> None:
@@ -259,6 +268,23 @@ class TestReplayMarker:
         assert await try_claim(store, "k", time_ms() + 60_000) is False
         await release_claim(store, "k", "a")
         assert await store.get("k") == value
+        # The update path, as a custom store without the fast paths runs it.
+        custom = AtomicDictStore()
+        await custom.put("k", value)
+        assert await try_claim(custom, "k", time_ms() + 60_000) is False
+        assert await custom.update("k", lambda current: Change.set(value)) is None
+        assert custom.data["k"] == value
+
+    async def test_release_requires_a_string_owner(self) -> None:
+        store = MemoryStore()
+        assert await try_claim(store, "k", time_ms() + 60_000) is True
+        with pytest.raises(TypeError, match="owner must be a string"):
+            await release_claim(store, "k", None)  # pyright: ignore[reportArgumentType]
+        await store.release_claim("k", None)  # pyright: ignore[reportArgumentType]
+        await store.put("v", "receipt")
+        await store.release_claim("v", None)  # pyright: ignore[reportArgumentType]
+        assert await store.get("k") is not None
+        assert await store.get("v") == "receipt"
 
 
 class TestCompareAndSwap:
@@ -355,9 +381,15 @@ class TestExpiringRecords:
 
     def test_bytes_values_read_back_as_bytes(self) -> None:
         stored = mpp.store._encode_stored(b'{"a":1}', 9_000_000_000_000)
-        assert stored == '{"expires":9000000000000,"type":"mppx:expiring","value":{"a":1}}'
-        assert mpp.store._decode_stored(stored.encode()) == b'{"a":1}'
-        assert mpp.store._decode_stored(stored) == '{"a":1}'
+        assert stored == b'{"expires":9000000000000,"type":"mppx:expiring","value":{"a":1}}'
+        assert mpp.store._decode_stored(stored) == b'{"a":1}'
+        assert mpp.store._decode_stored(stored.decode()) == '{"a":1}'
+
+    def test_escaped_bytes_stay_bytes(self) -> None:
+        shaped = b'{"expires":1,"type":"mppx:expiring","value":2}'
+        stored = mpp.store._encode_stored(shaped)
+        assert isinstance(stored, bytes)
+        assert mpp.store._decode_stored(stored) == shaped
 
     def test_values_that_are_not_text_are_kept_as_given(self) -> None:
         assert mpp.store._encode_stored(5, 9_000_000_000_000) == 5
@@ -397,10 +429,40 @@ class TestExpiringRecords:
         assert mpp.store._is_expiring({"expires": 1.5, "type": "mppx:expiring", "value": None})
 
     def test_escape_never_expires(self) -> None:
-        shaped = '{"expires": 1, "type": "mppx:expiring", "value": 2}'
+        shaped = '{"expires":1,"type":"mppx:expiring","value":2}'
         stored = mpp.store._encode_stored(shaped)
         assert stored == (
             '{"expires":8640000000000000,"type":"mppx:expiring",'
             '"value":{"expires":1,"type":"mppx:expiring","value":2}}'
         )
-        assert mpp.store._decode_stored(stored) == '{"expires":1,"type":"mppx:expiring","value":2}'
+        assert mpp.store._decode_stored(stored) == shaped
+
+    def test_escape_keeps_text_exactly(self) -> None:
+        shaped = '{"expires": 1, "type": "mppx:expiring", "value": 2}'
+        stored = mpp.store._encode_stored(shaped)
+        assert json.loads(stored)["value"] == shaped
+        assert mpp.store._decode_stored(stored) == shaped
+
+    def test_deeply_nested_record_reads_as_stored(self) -> None:
+        nested = '{"expires":9e15,"type":"mppx:expiring","value":' + "[" * 100_000
+        nested += "]" * 100_000 + "}"
+        assert mpp.store._decode_stored(nested) == nested
+        assert mpp.store._encode_stored(nested) == nested
+
+    def test_value_without_json_text_reads_as_stored(self) -> None:
+        raw = '{"expires":9e15,"type":"mppx:expiring","value":1e999}'
+        assert mpp.store._decode_stored(raw) == raw
+
+    def test_record_with_infinite_expiry_is_live(self) -> None:
+        raw = '{"expires":1e999,"type":"mppx:expiring","value":"v"}'
+        assert mpp.store._decode_stored(raw) == "v"
+        assert mpp.store._rewrap_stored(raw, "w") == "w"
+
+    def test_rewrap_keeps_a_live_records_expiry(self) -> None:
+        raw = mpp.store._encode_stored("v", 9_000_000_000_000)
+        assert mpp.store._rewrap_stored(raw, "w") == mpp.store._encode_stored(
+            "w", 9_000_000_000_000
+        )
+        assert mpp.store._rewrap_stored("plain", "w") == "w"
+        expired = mpp.store._encode_stored("v", 1)
+        assert mpp.store._rewrap_stored(expired, "w") == "w"

@@ -21,6 +21,7 @@ from typing import Any, TypeVar
 from mpp.store import (
     _MAX_UPDATE_ATTEMPTS,
     Change,
+    _claim_owned_by,
     _compare_and_swap,
     _decode_stored,
     _encode_marker,
@@ -28,7 +29,7 @@ from mpp.store import (
     _future_ms,
     _put_expires_ms,
     _put_stored,
-    _replay_marker_owner,
+    _rewrap_stored,
     _ttl_ms_until,
     _validate_expiry,
 )
@@ -188,7 +189,7 @@ class SQLiteStore:
         Prefer :func:`~mpp.store.release_claim`, which calls this.
         """
         current = await self._read(key)
-        if current is not None and _replay_marker_owner(_decode_stored(current)) == owner:
+        if current is not None and _claim_owned_by(_decode_stored(current), owner):
             await self._db.execute("DELETE FROM kv WHERE key = ? AND value = ?", (key, current))
             await self._db.commit()
 
@@ -241,7 +242,7 @@ class SQLiteStore:
         .. deprecated::
             Use :func:`~mpp.store.try_claim` or :meth:`update`.
         """
-        return await self._put_if_absent(key, value, NO_TTL_EXPIRES_AT)
+        return await self._put_if_absent(key, _encode_stored(value), NO_TTL_EXPIRES_AT)
 
     async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
         """Atomically insert with an absolute expiry, overriding the default TTL.
@@ -250,30 +251,46 @@ class SQLiteStore:
             Use :func:`~mpp.store.try_claim` or :meth:`update`.
         """
         _validate_expiry(expires_at)
-        return await self._put_if_absent(key, value, expires_at)
+        return await self._put_if_absent(key, _encode_stored(value), expires_at)
 
     async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        """Atomic conditional write: one SQL statement keyed on the current value.
+        """Atomic conditional write: one SQL statement keyed on the current stored value.
+
+        *expected* is compared with the value ``get`` returns, so a value put with
+        ``ttl_ms`` matches; a write keeps its expiry.
 
         .. deprecated::
             Use :meth:`update`.
         """
         await self._prune_expired(time.time())
-        if expected is None and value is None:
+        raw = await self._read(key)
+        current = None if raw is None else _decode_stored(raw)
+        if current != expected:
             await self._db.commit()
-            return await self.get(key) is None
-        if expected is None:
-            cursor = await self._db.execute(
-                "INSERT OR IGNORE INTO kv (key, value, expires_at) VALUES (?, ?, ?)",
-                (key, value, NO_TTL_EXPIRES_AT),
-            )
+            return False
+        if current is None:
+            # Absent, or an expiring record that has expired: write without an expiry.
+            if value is None:
+                await self._db.commit()
+                return True
+            if raw is None:
+                cursor = await self._db.execute(
+                    "INSERT OR IGNORE INTO kv (key, value, expires_at) VALUES (?, ?, ?)",
+                    (key, _encode_stored(value), NO_TTL_EXPIRES_AT),
+                )
+            else:
+                cursor = await self._db.execute(
+                    "UPDATE kv SET value = ?, expires_at = ? WHERE key = ? AND value = ?",
+                    (_encode_stored(value), NO_TTL_EXPIRES_AT, key, raw),
+                )
         elif value is None:
             cursor = await self._db.execute(
-                "DELETE FROM kv WHERE key = ? AND value = ?", (key, expected)
+                "DELETE FROM kv WHERE key = ? AND value = ?", (key, raw)
             )
         else:
             cursor = await self._db.execute(
-                "UPDATE kv SET value = ? WHERE key = ? AND value = ?", (value, key, expected)
+                "UPDATE kv SET value = ? WHERE key = ? AND value = ?",
+                (_rewrap_stored(raw, value), key, raw),
             )
         await self._db.commit()
         return cursor.rowcount > 0

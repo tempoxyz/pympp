@@ -26,7 +26,7 @@ from mpp.store import (
     _encode_stored,
     _put_expires_ms,
     _put_stored,
-    _replay_marker_expires,
+    _rewrap_stored,
     _ttl_ms_until,
     _validate_expiry,
 )
@@ -133,15 +133,17 @@ class RedisStore:
         return await self._redis.get(self._key(key))
 
     async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
-        """Write *value*; *ttl_ms* overrides the default TTL (``SET PX``).
+        """Write *value*; *ttl_ms* overrides the default TTL (``SET PXAT``).
 
         With *ttl_ms*, the value is stored as mppx's expiring record (see :class:`RedisStore`).
+        Writing ``None`` removes the key.
         """
         stored, expires_ms = _put_stored(value, ttl_ms)
-        if ttl_ms is not None and _replay_marker_expires(value) is None:
-            await self._redis.set(self._key(key), stored, px=math.ceil(ttl_ms))
+        if value is None:
+            await self.delete(key)
             return
         if expires_ms is not None:
+            # The record's own deadline, so get and SET NX see the key expire at once.
             await self._redis.set(self._key(key), stored, pxat=max(1, math.ceil(expires_ms)))
             return
         if self._ttl is None:
@@ -223,7 +225,7 @@ class RedisStore:
         .. deprecated::
             Use :func:`~mpp.store.try_claim` or :meth:`update`.
         """
-        result = await self._redis.set(self._key(key), value, nx=True)
+        result = await self._redis.set(self._key(key), _encode_stored(value), nx=True)
         return result is not None
 
     async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
@@ -236,12 +238,15 @@ class RedisStore:
         """
         _validate_expiry(expires_at)
         result = await self._redis.set(
-            self._key(key), value, nx=True, pxat=math.ceil(expires_at * 1000)
+            self._key(key), _encode_stored(value), nx=True, pxat=math.ceil(expires_at * 1000)
         )
         return result is not None
 
     async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
         """Atomic conditional write in a Lua script; requires Redis server >= 6.0 and EVAL.
+
+        *expected* is compared with the value ``get`` returns, so a value put with
+        ``ttl_ms`` matches; a write keeps its expiry.
 
         Raises:
             NotImplementedError: When the server refuses the script, for example
@@ -250,11 +255,29 @@ class RedisStore:
         .. deprecated::
             Use :meth:`update`.
         """
+        raw = await self._read(key)
+        current = None if raw is None else _decode_stored(raw)
+        if current != expected:
+            return False
+        if current is None:
+            # Absent, or an expiring record that has expired: write without an expiry.
+            if value is None:
+                return True
+            return await self._eval(
+                _SWAP,
+                key,
+                "0" if raw is None else "1",
+                "" if raw is None else raw,
+                "1",
+                _encode_stored(value),
+                "",
+                "",
+            )
         return await self._eval(
             _COMPARE_AND_SET,
             key,
-            "0" if expected is None else "1",
-            "" if expected is None else expected,
+            "1",
+            raw,
             "0" if value is None else "1",
-            "" if value is None else value,
+            "" if value is None else _rewrap_stored(raw, value),
         )
