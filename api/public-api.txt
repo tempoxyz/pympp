@@ -599,6 +599,7 @@ module mpp.identity
         field headers: tuple[str, ...] = ()
         field prepare: Callable[[httpx.Response, PrepareContext], Awaitable[None]] | None = None
         field retry: Callable[[httpx.Response, RetryContext], Awaitable[Mapping[str, str] | None]] | None = None
+        field payment_required: Callable[[httpx.Response, RetryContext], Awaitable[Mapping[str, str] | None]] | None = None
         def covers(self, url: httpx.URL | str) -> bool
     class Rejected
         @dataclass(frozen=True, slots=True)
@@ -2005,4 +2006,5 @@ module mpp.x402.siwx
     def encode(payload: Mapping[str, Any]) -> str
     def from_payment_required(payment_required: Mapping[str, Any]) -> Extension | None
     def to_message(payload: Mapping[str, Any]) -> str
+    def prover(*, account: Any, scope: ProverScope) -> Prover
     async def verify(*, chain_id: int, origin: str, store: Store, payload: Payload, verifier: SignatureVerifier | None = None, claim_nonce: bool = True) -> VerifiedProof

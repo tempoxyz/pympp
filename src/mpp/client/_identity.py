@@ -9,7 +9,7 @@ import time
 import zlib
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import httpx
@@ -103,11 +103,16 @@ class IdentityClient:
 
         Only then must its body stay readable for a second send: a prover in scope has a
         ``retry`` hook and, for a paid attempt, its Payment credential answers a Challenge that
-        has not expired (mppx ``keepReadable``).
+        has not expired, or the attempt is unpaid and a prover in scope has a
+        ``payment_required`` hook (mppx ``keepReadable``).
         """
-        if not any(prover.retry for prover in self.in_scope(request.url)):
+        scoped = self.in_scope(request.url)
+        unpaid = challenge is None and not is_paid(request)
+        if unpaid and any(prover.payment_required for prover in scoped):
+            return True
+        if not any(prover.retry for prover in scoped):
             return False
-        if challenge is None and not is_paid(request):
+        if unpaid:
             return True
         expires = _resendable_expiry(request, challenge)
         return expires is not None and _unexpired(expires)
@@ -128,16 +133,28 @@ class IdentityClient:
         the Challenge its credential answers has not expired; if a retry hook or re-proving
         fails, or the Challenge expires first, that 401 is returned without resending.
 
+        A 402 to an unpaid, replayable attempt is resent once, still unpaid, when a prover's
+        ``payment_required`` hook returns headers; that also holds for a 402 to the resend after a
+        rejection. Those headers answer that one 402 and are not returned to carry on.
+
         Returns the response and the retry headers the last attempt carried, to pass on to the
         paid attempt. The caller's request is never changed: provers work on a copy.
         """
         paid = challenge is not None or is_paid(request)
-        retriers = tuple(p for p in self.in_scope(request.url) if p.retry)
+        scoped = self.in_scope(request.url)
+        retriers = tuple(p for p in scoped if p.retry)
+        # Provers that may answer a 402 to an unpaid attempt with proof instead of payment. A
+        # body that streams is never held for such a resend.
+        unlockers = (
+            tuple(p for p in scoped if p.payment_required) if not paid and replayable else ()
+        )
         # A paid attempt may be resent only with the Payment credential for its Challenge.
         expires = _resendable_expiry(request, challenge) if paid and retriers else None
         if paid and (expires is None or not _unexpired(expires)):
             retriers = ()
         sent, response = await self._send_once(send, request, challenge, carried)
+        if unlockers and response.status_code == 402:
+            return await self._unlock(send, request, unlockers, response, sent, carried), carried
         if not retriers or not replayable or not _can_resend(paid, response, expires):
             return response, carried
         copy: Callable[[], httpx.Response] | None = None
@@ -183,7 +200,35 @@ class IdentityClient:
             return response, carried
         # Sent outside the guard above: once the paid resend went out, a transport failure
         # leaves the payment's outcome unknown and propagates to the caller.
-        return await send(proved), headers
+        resent = await send(proved)
+        if unlockers and resent.status_code == 402:
+            # An unpaid resend after a retry may still get a 402 that a prover answers with
+            # proof; the retry's headers carry on without it.
+            return await self._unlock(send, request, unlockers, resent, proved, headers), headers
+        return resent, headers
+
+    async def _unlock(
+        self,
+        send: Send,
+        request: httpx.Request,
+        unlockers: Sequence[Prover],
+        response: httpx.Response,
+        sent: httpx.Request,
+        carried: HeaderPairs,
+    ) -> httpx.Response:
+        """Ask ``payment_required`` hooks about a 402 to an unpaid attempt and resend it once,
+        still unpaid, with the proof they return; the 402 itself when none returns any."""
+        try:
+            proof = await _resend_headers(unlockers, response, sent, hook="payment_required")
+        except BaseException:
+            await response.aclose()
+            raise
+        if proof is None:
+            return response
+        await response.aclose()
+        proved = await self._prove(request, None, _merge(carried, proof))
+        assert proved is not None
+        return await send(proved)
 
     async def prepare(self, response: httpx.Response, challenge: Challenge, url: httpx.URL) -> None:
         """Let provers in scope of ``url`` prepare proofs for its 402 before the paid retry."""
@@ -270,8 +315,9 @@ async def _resend_headers(
     request: httpx.Request,
     *,
     copy: Callable[[], httpx.Response] | None = None,
+    hook: Literal["retry", "payment_required"] = "retry",
 ) -> HeaderPairs | None:
-    """Ask each prover whether to resend a rejected response.
+    """Ask each prover's ``hook`` whether to resend a response.
 
     With ``copy``, each prover gets a fresh copy of the response instead of ``response``, so a hook
     that reads or iterates it leaves the response returned to the caller readable.
@@ -282,8 +328,9 @@ async def _resend_headers(
     resend = False
     combined: dict[str, tuple[str, list[str]]] = {}
     for prover in provers:
-        assert prover.retry is not None
-        decision = await prover.retry(copy() if copy is not None else response, context)
+        decide = prover.retry if hook == "retry" else prover.payment_required
+        assert decide is not None
+        decision = await decide(copy() if copy is not None else response, context)
         if decision is None:
             continue
         resend = True

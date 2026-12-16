@@ -1206,3 +1206,83 @@ def test_a_prover_scope_keeps_ipv6_hosts_apart(url: str, covered: bool) -> None:
         return request
 
     assert Prover(scope=("http://[2001:db8::1]:8080",), prove=prove).covers(url) is covered
+
+
+# --- Answering a 402 with proof -----------------------------------------------------------------
+
+
+def unlock_prover(calls: list[int], headers: Mapping[str, str] | None = None) -> Prover:
+    async def prove(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return request
+
+    async def payment_required(
+        response: httpx.Response, context: RetryContext
+    ) -> Mapping[str, str] | None:
+        calls.append(response.status_code)
+        return headers
+
+    return Prover(scope="*", prove=prove, payment_required=payment_required)
+
+
+async def test_payment_required_resends_an_unpaid_402_once_without_carrying_its_headers() -> None:
+    calls: list[int] = []
+    client = IdentityClient([unlock_prover(calls, {"X-Proof": "signed"})])
+    send = Script(httpx.Response(402), httpx.Response(402))
+    response, carried = await client.send(send, httpx.Request("GET", API))
+    assert response.status_code == 402
+    assert [request.headers.get("X-Proof") for request in send.sent] == [None, "signed"]
+    assert calls == [402]
+    assert carried == ()
+
+
+async def test_payment_required_never_runs_for_a_paid_attempt_or_a_non_402() -> None:
+    calls: list[int] = []
+    client = IdentityClient([unlock_prover(calls, {"X-Proof": "signed"})])
+    send = Script(httpx.Response(402), httpx.Response(402), httpx.Response(403))
+    await client.send(send, httpx.Request("GET", API), challenge=challenge())
+    await client.send(send, httpx.Request("GET", API, headers={"Authorization": "Payment abc"}))
+    await client.send(send, httpx.Request("GET", API))
+    assert len(send.sent) == 3
+    assert calls == []
+
+
+async def test_payment_required_returning_nothing_leaves_the_402_to_payment() -> None:
+    calls: list[int] = []
+    client = IdentityClient([unlock_prover(calls)])
+    send = Script(httpx.Response(402))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert response.status_code == 402
+    assert len(send.sent) == 1 and calls == [402]
+
+
+async def test_payment_required_never_runs_for_a_streamed_body() -> None:
+    calls: list[int] = []
+    client = IdentityClient([unlock_prover(calls, {"X-Proof": "signed"})])
+    send = Script(httpx.Response(402))
+    response, _ = await client.send(send, httpx.Request("POST", API), replayable=False)
+    assert response.status_code == 402
+    assert len(send.sent) == 1 and calls == []
+
+
+async def test_payment_required_answers_a_402_that_follows_a_retried_401() -> None:
+    calls: list[int] = []
+    client = IdentityClient(
+        [
+            header_prover("X-Id", lambda _: "id", retry=resend_with({"X-Attest": "fresh"})),
+            unlock_prover(calls, {"X-Proof": "signed"}),
+        ]
+    )
+    send = Script(httpx.Response(401), httpx.Response(402), httpx.Response(200))
+    response, carried = await client.send(send, httpx.Request("POST", API, content=b"hello"))
+    assert response.status_code == 200
+    assert [request.headers.get("X-Attest") for request in send.sent] == [None, "fresh", "fresh"]
+    assert [request.headers.get("X-Proof") for request in send.sent] == [None, None, "signed"]
+    assert send.sent[2].read() == b"hello"
+    assert calls == [402]
+    assert carried == (("X-Attest", "fresh"),)
+
+
+def test_payment_required_keeps_an_unpaid_body_readable() -> None:
+    client = IdentityClient([unlock_prover([], {"X-Proof": "signed"})])
+    assert client.may_resend(httpx.Request("POST", API, content=b"x"))
+    assert not client.may_resend(httpx.Request("POST", API), challenge())
