@@ -9,6 +9,7 @@ import types
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import anyio
 import pytest
 from eth_account import Account
 
@@ -245,6 +246,36 @@ class TestSettleAfterHandler:
         assert isinstance(again, PaymentVerified)
         await again.with_receipt(Response(200))
         assert len(facilitator.settled) == 1
+
+    async def test_a_settlement_cancelled_before_it_sends_frees_the_credential(self) -> None:
+        class Slow(FakeFacilitator):
+            async def verify(self, payment_payload: Any, payment_requirements: Any) -> Any:
+                if len(self.verified) == 1:
+                    # The settlement's own check: cancelled before anything is sent.
+                    self.verified.append((payment_payload, payment_requirements))
+                    await anyio.sleep_forever()
+                return await super().verify(payment_payload, payment_requirements)
+
+        server, facilitator = make_server(Slow())
+        paid = await paid_request(server)
+        result = await route(server)(paid)
+        assert isinstance(result, PaymentVerified)
+
+        with anyio.move_on_after(0.05):
+            await result.with_receipt(Response(200))
+
+        assert facilitator.settled == []
+        assert isinstance(await route(server)(paid), PaymentVerified)
+
+    def test_a_dropped_claim_is_released_without_the_store_lock(self) -> None:
+        claims = compose_module._after_handler_claims
+        claim = claimed(claims.claim("dropped-key", None))
+
+        # A finalizer can run on a thread that already holds the lock.
+        with claims._lock:
+            compose_module._release_unsettled(compose_module._SettlementState(), claim)
+
+        claimed(claims.claim("dropped-key", None))
 
     async def test_a_retry_challenge_counts_its_expiry_from_the_failed_settlement(
         self, monkeypatch: pytest.MonkeyPatch

@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import weakref
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -168,6 +169,9 @@ class _CredentialClaims:
         self._pending: dict[str, tuple[float, _Claim]] = {}
         self._settled: dict[str, float] = {}
         self._lock = threading.Lock()
+        # Claims of dropped results, released by the next call that holds the lock: a
+        # garbage-collection finalizer can run on a thread already holding it.
+        self._dropped: deque[_Claim] = deque()
         # Expired claims are swept at most once a minute, so a claim costs O(1) on average.
         self._next_sweep = 0.0
         self._next_full_sweep = 0.0
@@ -187,6 +191,7 @@ class _CredentialClaims:
         seconds), while a copy of the authorization could still be paid.
         """
         with self._lock:
+            self._release_dropped()
             now = time.time()
             if now >= self._next_sweep:
                 self._sweep(now)
@@ -219,6 +224,7 @@ class _CredentialClaims:
     def settle(self, claim: _Claim) -> None:
         """Mark a claim as settled, which lets it be evicted once settled claims are full."""
         with self._lock:
+            self._release_dropped()
             pending = self._pending.get(claim.key)
             if pending is None or pending[1] is not claim:
                 return
@@ -236,9 +242,21 @@ class _CredentialClaims:
         A claim made since by another request for the same Credential is kept.
         """
         with self._lock:
-            pending = self._pending.get(claim.key)
-            if pending is not None and pending[1] is claim:
-                del self._pending[claim.key]
+            self._release_dropped()
+            self._release(claim)
+
+    def release_dropped(self, claim: _Claim) -> None:
+        """Release a dropped result's claim at the next call, without taking the lock."""
+        self._dropped.append(claim)
+
+    def _release_dropped(self) -> None:
+        while self._dropped:
+            self._release(self._dropped.popleft())
+
+    def _release(self, claim: _Claim) -> None:
+        pending = self._pending.get(claim.key)
+        if pending is not None and pending[1] is claim:
+            del self._pending[claim.key]
 
 
 def _expiry_timestamp(expires: str | None) -> float | None:
@@ -539,9 +557,14 @@ class _AfterHandlerSettlement:
                 except Exception as error:
                     self._error = error
                 except BaseException:
-                    # Cancelled mid-settlement: the payment may have landed, so later calls
-                    # answer as for an unknown outcome and the claim stays.
-                    self._error = InternalPaymentError()
+                    if self._state.broadcasting:
+                        # Cancelled once the payment may have gone out: later calls answer
+                        # as for an unknown outcome and the claim stays.
+                        self._error = InternalPaymentError()
+                    else:
+                        # Cancelled before anything was sent: the Credential can pay again.
+                        self._state.started = False
+                        _after_handler_claims.release(self._deferred.claim)
                     raise
             if self._error is not None:
                 raise self._error
@@ -553,10 +576,16 @@ class _AfterHandlerSettlement:
         method = offer.offer.method
         events = offer.offer.server._events
         token = SETTLING_METHOD.set(method)
+        state = self._state
+
+        def before_broadcast(validation: Validation) -> None:
+            deferred.match.before_broadcast(validation)
+            state.broadcasting = True
+
         try:
             try:
                 receipt, _ = await method.settle(
-                    deferred.context, before_broadcast=deferred.match.before_broadcast
+                    deferred.context, before_broadcast=before_broadcast
                 )
                 deferred.match.after_settle(receipt)
             except Exception as error:
@@ -620,15 +649,20 @@ class _AfterHandlerSettlement:
 
 @dataclass(slots=True)
 class _SettlementState:
-    """Whether an after-handler payment's settlement started, read when its result is dropped."""
+    """Whether an after-handler payment's settlement started, and whether it may have sent the
+    payment (its broadcast began), read when its result is dropped."""
 
     started: bool = False
+    broadcasting: bool = False
 
 
 def _release_unsettled(state: _SettlementState, claim: _Claim) -> None:
-    """Release the claim of a result dropped before its settlement started."""
-    if not state.started:
-        _after_handler_claims.release(claim)
+    """Release the claim of a result dropped before its payment could have gone out.
+
+    Runs as a garbage-collection finalizer, so it never takes the claim store's lock.
+    """
+    if not state.broadcasting:
+        _after_handler_claims.release_dropped(claim)
 
 
 async def _resolved(value: Any) -> Any:
