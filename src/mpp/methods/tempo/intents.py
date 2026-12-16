@@ -2814,7 +2814,7 @@ class ChargeIntent:
                 from mpp.methods.tempo.fee_payer_envelope import decode_fee_payer_envelope
 
                 try:
-                    fields, _, _, _ = decode_fee_payer_envelope(
+                    fields, _, _, key_authorization = decode_fee_payer_envelope(
                         bytes.fromhex(raw_tx.removeprefix("0x"))
                     )
                 except ValueError as error:
@@ -2826,7 +2826,10 @@ class ChargeIntent:
                     _fee_payer.sponsored_preflight_gas(
                         int.from_bytes(fields[3], "big"),
                         int.from_bytes(fields[2], "big"),
-                        get_policy(int.from_bytes(fields[0], "big")),
+                        get_policy(
+                            int.from_bytes(fields[0], "big"),
+                            has_key_authorization=key_authorization is not None,
+                        ),
                     ),
                     int.from_bytes(fields[2], "big"),
                 )
@@ -3611,7 +3614,9 @@ class ChargeIntent:
         if fee_payer is None:
             raise InternalPaymentError() from RuntimeError("No fee payer to simulate")
 
-        policy = get_policy(tx.chain_id)
+        policy = get_policy(
+            tx.chain_id, has_key_authorization=getattr(tx, "key_authorization", None) is not None
+        )
 
         def sponsored() -> dict[str, Any]:
             request = _fee_payer.local_sponsored_simulation_request(tx, sender, fee_payer, policy)
@@ -3654,7 +3659,9 @@ class ChargeIntent:
         if sender is None:
             raise VerificationError("Invalid sender signature")
         with _payment_stage.run("assertTransactionPolicy"):
-            _fee_payer.assert_envelope_policy(decoded, policy=get_policy)
+            _fee_payer.assert_envelope_policy(
+                decoded, policy=get_policy, has_key_authorization=key_authorization is not None
+            )
 
         rpc_url = self._get_rpc_url()
         transaction = _fee_payer.envelope_transaction(decoded, key_authorization=key_authorization)
