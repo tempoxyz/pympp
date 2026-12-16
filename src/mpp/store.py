@@ -21,6 +21,7 @@ import inspect
 import json
 import math
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -269,9 +270,12 @@ async def try_claim(store: AtomicStore, key: str, expires: float, owner: str | N
         claimed and unexpired, or *expires* has passed.
 
     Raises:
+        ValueError: When *owner* contains surrogate code points, which would not read back.
         RuntimeError: For an owned claim on a store with ``try_claim`` but no
             ``release_claim``, as mppx.
     """
+    if owner is not None:
+        _check_owner(owner)
     fast: Any = getattr(store, "try_claim", None)
     if owner is not None and callable(fast) and not callable(getattr(store, "release_claim", None)):
         raise RuntimeError(_OWNED_CLAIMS_UNSUPPORTED)
@@ -307,10 +311,12 @@ async def release_claim(store: AtomicStore, key: str, owner: str) -> None:
 
     Raises:
         TypeError: When *owner* is not a string.
+        ValueError: When *owner* contains surrogate code points.
         RuntimeError: When the store has ``try_claim`` but no ``release_claim``, as mppx.
     """
     if not isinstance(owner, str):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise TypeError(f"release_claim: owner must be a string, got {type(owner).__name__}.")
+    _check_owner(owner)
     fast: Any = getattr(store, "release_claim", None)
     if callable(fast):
         released: Any = fast(key, owner)
@@ -344,8 +350,20 @@ def _future_ms(expires: float) -> bool:
     return isinstance(expires, int | float) and _finite(expires) and expires > _now_ms()
 
 
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def _check_owner(owner: str) -> None:
+    """Refuse an owner with surrogate code points: JSON encodes a surrogate pair and the
+    character it stands for alike, so the owner would not read back as written."""
+    if _SURROGATE_RE.search(owner):
+        raise ValueError("Replay claim owner must not contain surrogate code points.")
+
+
 def _encode_marker(expires: float, owner: str | None) -> str:
     # Keys in mppx's order (expires, owner, type), so either SDK reads the other's markers.
+    if owner is not None:
+        _check_owner(owner)
     when: float = int(expires) if float(expires).is_integer() else expires
     marker: dict[str, Any] = {"expires": when}
     if owner is not None:
@@ -399,7 +417,7 @@ def _replay_marker_owner(value: Any) -> str | None:
 
 def _claim_owned_by(value: Any | None, owner: Any) -> bool:
     """Whether *value* is a replay marker whose owner is the string *owner*."""
-    if value is None or not isinstance(owner, str):
+    if value is None or not isinstance(owner, str) or _SURROGATE_RE.search(owner):
         return False
     return _replay_marker_owner(value) == owner
 

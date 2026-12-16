@@ -275,6 +275,20 @@ class TestReplayMarker:
         assert await custom.update("k", lambda current: Change.set(value)) is None
         assert custom.data["k"] == value
 
+    async def test_owners_with_surrogates_are_refused(self) -> None:
+        pair = "\ud83d\ude00"
+        for store in (MemoryStore(), AtomicDictStore()):
+            with pytest.raises(ValueError, match="surrogate"):
+                await try_claim(store, "k", time_ms() + 60_000, pair)
+            assert await try_claim(store, "k", time_ms() + 60_000, "\U0001f600") is True
+            with pytest.raises(ValueError, match="surrogate"):
+                await release_claim(store, "k", pair)
+            assert await store.get("k") is not None
+        memory = MemoryStore()
+        assert await try_claim(memory, "k", time_ms() + 60_000, "\U0001f600") is True
+        await memory.release_claim("k", pair)
+        assert await memory.get("k") is not None
+
     async def test_release_requires_a_string_owner(self) -> None:
         store = MemoryStore()
         assert await try_claim(store, "k", time_ms() + 60_000) is True
