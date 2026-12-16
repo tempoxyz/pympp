@@ -2077,7 +2077,6 @@ def test_parse_www_authenticate_rejects_padded_or_standard_base64_request(reques
         Challenge.from_www_authenticate(header)
 
 
-
 class TestAuthParamWhitespace:
     """Only SP and HTAB are OWS in auth-params (RFC 9110), as in mppx."""
 
@@ -2094,6 +2093,9 @@ class TestAuthParamWhitespace:
             "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, "
             'expires\u2028="2030-01-01T00:00:00Z"',
             "Payment id=a, realm=api, method=tempo, intent=charge, request=e30\u00a0",
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, "
+            'expires \u00a0="2030-01-01T00:00:00Z"',
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, opaque\t\u00a0=e30",
         ],
     )
     def test_rejects_non_ows_whitespace(self, header: str) -> None:
@@ -2103,7 +2105,8 @@ class TestAuthParamWhitespace:
     @pytest.mark.parametrize(
         "header",
         [
-            'Payment id=a, realm=api, method=tempo, intent=charge, request=e30, Custom.Auth realm="x"',
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, "
+            'Custom.Auth realm="x"',
             "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, My+Scheme abc==",
             "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, X~Auth",
         ],

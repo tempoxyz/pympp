@@ -354,7 +354,10 @@ def _parse_auth_params(
             index += 1
         if index >= length or params_str[index] != "=":
             # A token followed by OWS, a comma or the end starts another auth scheme.
-            # Anything else, such as non-OWS whitespace before "=", is malformed.
+            # Anything else, such as non-OWS whitespace before "=", is malformed,
+            # including non-OWS whitespace after the OWS run.
+            if index < length and params_str[index].isspace():
+                raise ParseError("Malformed auth-param")
             if key_end >= length or params_str[key_end] in _OWS or params_str[key_end] == ",":
                 break
             raise ParseError("Malformed auth-param")
