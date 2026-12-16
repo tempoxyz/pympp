@@ -5102,6 +5102,22 @@ class TestCosignAsFeePayer:
         assert calls == ["simulate", "reserve"]
 
     @pytest.mark.asyncio
+    async def test_failed_sponsored_simulation_reports_the_preflight_stage(self):
+        from mpp import _payment_stage
+
+        intent, store, raw, signed, credential, request, receipt = self._recovery_case()
+        intent._http_client = AsyncMock()
+        simulation = PaymentSimulationError("would revert", phase="sponsored")
+
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock(side_effect=simulation)),
+            pytest.raises(PaymentSimulationError) as raised,
+        ):
+            await intent.verify(credential, request)
+        # Like mppx's payment.failed stage: the failing step is named on the error.
+        assert _payment_stage.of(raised.value) == "preflightSponsorship"
+
+    @pytest.mark.asyncio
     async def test_sponsor_budget_wait_is_followed_by_a_fresh_simulation(self):
         from mpp.methods.tempo import sponsor_budget
 

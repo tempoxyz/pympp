@@ -14,8 +14,8 @@ async def test_fastapi_quickstart(monkeypatch):
     scope = {}
     exec(compile(code, "README.md", "exec", dont_inherit=True), scope)
     app = scope["app"]
-    assert not app.openapi()["paths"]["/paid"]["get"].get("parameters")
+    assert not app.openapi()["paths"]["/resource"]["get"].get("parameters")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
-        response = await client.get("https://example.com/paid")
+        response = await client.get("https://example.com/resource")
     assert response.status_code == 402
     assert response.headers["www-authenticate"].startswith("Payment ")

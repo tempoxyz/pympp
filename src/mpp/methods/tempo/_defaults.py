@@ -15,6 +15,16 @@ PATH_USD_DECIMALS = 6
 # Testnet (Moderato)
 TESTNET_CHAIN_ID = 42431
 TESTNET_RPC_URL = "https://rpc.moderato.tempo.xyz"
+TESTNET_FAUCET_URL = "https://tempo.com/developers/docs/quickstart/faucet"
+
+# Lowercase address -> (symbol, decimals) of the stablecoins errors name by symbol.
+KNOWN_TOKENS: MappingProxyType[str, tuple[str, int]] = MappingProxyType(
+    {
+        PATH_USD.lower(): ("pathUSD", PATH_USD_DECIMALS),
+        USDC.lower(): ("USDC.e", 6),
+        OUSD.lower(): ("OUSD", 6),
+    }
+)
 
 # Chain ID -> default currency mapping
 # Mainnet defaults to USDC, testnet defaults to pathUSD
@@ -59,6 +69,12 @@ ESCROW_CONTRACTS: MappingProxyType[int, str] = MappingProxyType(
         TESTNET_CHAIN_ID: "0xe1c4d3dce17bc111181ddf716f75bae49e61a336",
     }
 )
+
+
+def token_label(address: str) -> str:
+    """Return ``address`` followed by its symbol when it is a known stablecoin."""
+    known = KNOWN_TOKENS.get(address.lower())
+    return f"{address} ({known[0]})" if known else address
 
 
 def rpc_url_for_chain(chain_id: int) -> str:
