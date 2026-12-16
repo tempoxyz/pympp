@@ -2649,7 +2649,7 @@ class TestOnChannelOpening:
         store = create_channel_store()
 
         async def on_channel_opening(opening: ChannelOpening) -> None:
-            await persist_channel(store, opening.entry)
+            store.set(opening.entry)
             raise RuntimeError("could not persist channel")
 
         method = SessionMethod(
@@ -2669,6 +2669,93 @@ class TestOnChannelOpening:
             await pay(method)
         restored = store.get(KEY)
         assert restored is not None and restored.channel_id == prior.channel_id
+
+    async def test_rollback_restores_a_row_written_while_the_hook_ran(
+        self, fake_chain: Calls
+    ) -> None:
+        store = create_channel_store()
+        prior = entry_for(account=OTHER)
+        await persist_channel(store, prior)
+        newer = prior.copy(cumulative_amount=prior.cumulative_amount + 50)
+        writes: list[asyncio.Task[None]] = []
+
+        async def on_channel_opening(opening: ChannelOpening) -> None:
+            # A voucher for the displaced channel is written while the hook runs.
+            writes.append(asyncio.create_task(persist_channel(store, newer)))
+            await asyncio.sleep(0.01)
+            assert not writes[0].done()
+            store.set(opening.entry)
+            raise RuntimeError("could not persist channel")
+
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            channel_store=store,
+            on_channel_opening=on_channel_opening,
+        )
+        with pytest.raises(RuntimeError, match="could not persist channel"):
+            await pay(method)
+        await writes[0]
+        # The rollback never replaces the newer row with the copy read before the hook.
+        assert store.get(KEY) is newer
+
+    async def test_keeps_the_hooks_exception_when_the_rollback_fails(
+        self, fake_chain: Calls, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = create_channel_store()
+
+        def refuse_delete(key: str) -> None:
+            raise OSError("store unavailable")
+
+        async def on_channel_opening(opening: ChannelOpening) -> None:
+            store.set(opening.entry)
+            raise RuntimeError("could not persist channel")
+
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            channel_store=store,
+            on_channel_opening=on_channel_opening,
+        )
+        monkeypatch.setattr(store, "delete", refuse_delete)
+        with pytest.raises(RuntimeError, match="could not persist channel"):
+            await pay(method)
+
+    async def test_hook_cannot_change_the_stored_open(self, fake_chain: Calls) -> None:
+        def on_channel_opening(opening: ChannelOpening) -> None:
+            opening.entry.deposit = 1
+
+        store = create_channel_store()
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            channel_store=store,
+            on_channel_opening=on_channel_opening,
+        )
+        await pay(method)
+        stored = store.get(KEY)
+        assert stored is not None and stored.deposit != 1
+
+    async def test_does_not_rewind_an_open_the_hook_stored(self, fake_chain: Calls) -> None:
+        store = create_channel_store()
+        updates: list[ChannelEntry] = []
+
+        def on_channel_opening(opening: ChannelOpening) -> None:
+            # The hook stores the channel, and a voucher signed from it advances it.
+            store.set(opening.entry.copy(cumulative_amount=opening.entry.cumulative_amount + 7))
+
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            channel_store=store,
+            on_channel_update=updates.append,
+            on_channel_opening=on_channel_opening,
+        )
+        first = await pay(method)
+        stored = store.get(KEY)
+        assert stored is not None and stored.channel_id == first["channelId"]
+        assert stored.cumulative_amount == int(first["cumulativeAmount"]) + 7
+        assert updates == []
 
     async def test_reports_an_open_only_after_the_hook_accepts_it(self, fake_chain: Calls) -> None:
         events: list[str] = []

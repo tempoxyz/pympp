@@ -62,9 +62,10 @@ from mpp.methods.tempo.session.client._store import (
     entry_key,
     maybe_await,
     persist_channel,
+    persist_opening,
+    run_opening_hook,
     store_get,
     store_lock,
-    undo_unsent_open,
     with_funding_lock,
 )
 
@@ -536,9 +537,9 @@ class SessionMethod:
                 and payload.channel_id.lower() == pending[0].channel_id.lower()
             ):
                 await self._accept_opening(resolved.key, pending[0], payload.transaction)
-            if not defer and pending:
-                # Without a deferring transport, the accepted open is stored once it is returned.
-                await persist_channel(self.store, pending[0])
+            if not defer and pending and await persist_opening(self.store, pending[0]):
+                # Without a deferring transport, the accepted open is stored once it is returned,
+                # unless the channel is already stored as opened.
                 self._notify(pending[0])
             if attempt is not None:
                 if defer and pending:
@@ -556,15 +557,14 @@ class SessionMethod:
     async def _accept_opening(self, key: str, opening: ChannelEntry, transaction: str) -> None:
         """Run ``on_channel_opening`` for a signed open; if it raises, undo an entry it stored
         for the open in the channel store and re-raise, so the credential is never sent."""
-        assert self.on_channel_opening is not None
-        prior = await store_get(self.store, key)
-        try:
-            await maybe_await(
-                self.on_channel_opening(ChannelOpening(entry=opening, transaction=transaction))
-            )
-        except BaseException:
-            await undo_unsent_open(self.store, key, opening.channel_id, prior)
-            raise
+        hook = self.on_channel_opening
+        assert hook is not None
+
+        async def run() -> None:
+            # The hook gets its own copy, so it cannot change the entry the session stores.
+            await maybe_await(hook(ChannelOpening(entry=opening.copy(), transaction=transaction)))
+
+        await run_opening_hook(self.store, key, opening.channel_id, run)
 
     def _settle_open(
         self, challenge: Challenge, key: str, opened: ChannelEntry, lock: asyncio.Lock
@@ -1037,6 +1037,8 @@ def session(
             on chain until its ``valid_before`` (bound it with ``SessionContext.valid_before``).
             Raising aborts the credential, so it is never sent, and undoes an entry the hook
             stored for it in ``channel_store``.
+            The session's writes to the channel wait while it runs, so it must not pay the
+            same channel.
 
     The spending options never block an explicit close (``SessionContext(action="close")``,
     :meth:`SessionManager.close`), which settles what the channel already spent.
