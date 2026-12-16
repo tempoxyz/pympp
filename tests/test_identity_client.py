@@ -1286,3 +1286,27 @@ def test_payment_required_keeps_an_unpaid_body_readable() -> None:
     client = IdentityClient([unlock_prover([], {"X-Proof": "signed"})])
     assert client.may_resend(httpx.Request("POST", API, content=b"x"))
     assert not client.may_resend(httpx.Request("POST", API), challenge())
+
+
+async def test_an_unpaid_402_is_released_before_payment_required_hooks_run() -> None:
+    stream = TrackedStream(b"pay up")
+    released: list[bool] = []
+
+    async def prove(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return request
+
+    async def payment_required(
+        response: httpx.Response, context: RetryContext
+    ) -> Mapping[str, str] | None:
+        # A hook signing through the same pool needs the connection free.
+        released.append(stream.closed)
+        assert await response.aread() == b"pay up"
+        return None
+
+    client = IdentityClient([Prover(scope=(API,), prove=prove, payment_required=payment_required)])
+    send = Script(httpx.Response(402, stream=stream))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert released == [True]
+    assert len(send.sent) == 1
+    assert response.status_code == 402
+    assert await response.aread() == b"pay up"

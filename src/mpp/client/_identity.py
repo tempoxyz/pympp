@@ -217,15 +217,16 @@ class IdentityClient:
         carried: HeaderPairs,
     ) -> httpx.Response:
         """Ask ``payment_required`` hooks about a 402 to an unpaid attempt and resend it once,
-        still unpaid, with the proof they return; the 402 itself when none returns any."""
-        try:
-            proof = await _resend_headers(unlockers, response, sent, hook="payment_required")
-        except BaseException:
-            await response.aclose()
-            raise
+        still unpaid, with the proof they return; the 402 itself when none returns any.
+
+        The 402 is copied, within a size and time bound, and released before the hooks run, so a
+        hook that signs through the same connection pool never waits on it. Each hook reads its
+        own copy, and an unread copy is returned when nothing is resent.
+        """
+        copy = await _detached(response)
+        proof = await _resend_headers(unlockers, copy(), sent, copy=copy, hook="payment_required")
         if proof is None:
-            return response
-        await response.aclose()
+            return copy()
         proved = await self._prove(request, None, _merge(carried, proof))
         assert proved is not None
         return await send(proved)
