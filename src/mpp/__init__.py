@@ -26,6 +26,7 @@ from mpp._parsing import (
     parse_payment_receipt,
     parse_www_authenticate,
 )
+from mpp._typing import is_dict
 from mpp.errors import (
     BadRequestError,
     CredentialReplayedError,
@@ -496,6 +497,72 @@ class Challenge:
             header=self.header,
             description=self.description,
         )
+
+    def is_same_payment(self, other: Challenge) -> bool:
+        """Whether ``other`` asks for the same payment as this approved Challenge.
+
+        A Credential for ``other`` then pays what the payer approved, as mppx's
+        ``Challenge.isSamePayment``. Servers issue a new Challenge on every 402, so its
+        ``id`` and ``expires`` change, and they add issuance-only metadata to ``opaque``
+        (the per-issuance nonce ``_mpp_nonce``, mppx's legacy ``_mppx_nonce`` and
+        ``_mppx_identity``, and the expiry grace marker). Tempo sessions also advance
+        ``methodDetails.sessionSnapshot``. This ignores those and compares everything else:
+        realm, method, intent, request, description, digest, credential header and the
+        server's own metadata.
+
+        Use it when a payer approves a Challenge, then fetches a fresh one before paying.
+
+        Args:
+            other: The freshly issued Challenge.
+
+        Returns:
+            True when both Challenges ask for the same payment.
+        """
+        return _json_equal(_payment_terms(self), _payment_terms(other))
+
+
+_ISSUANCE_META_KEYS = frozenset(
+    # The last is _credential_expiry.EXPIRY_GRACE_KEY, which imports this module.
+    {"_mpp_nonce", "_mppx_nonce", "_mppx_identity", "_mppx_expiry_grace"}
+)
+"""Reserved opaque keys servers set on each issuance, as mppx's ``ChallengeMeta.routeMeta``."""
+
+
+def _payment_terms(challenge: Challenge) -> dict[str, object]:
+    """A Challenge's payment terms, without the fields that change on every issuance."""
+    request: dict[str, Any] = dict(challenge.request)
+    if challenge.method == "tempo" and challenge.intent == "session":
+        details = request.get("methodDetails")
+        if isinstance(details, dict):
+            # Snapshots advance session state; the session method validates them against
+            # the unchanged payment terms before authorizing the next credential.
+            details = {
+                key: value
+                for key, value in cast("dict[str, object]", details).items()
+                if key != "sessionSnapshot"
+            }
+            if details:
+                request["methodDetails"] = details
+            else:
+                del request["methodDetails"]
+    raw_opaque: object = challenge.opaque
+    # Only metadata objects carry the reserved keys; keep any other opaque value as is,
+    # as mppx does for Challenges received over other transports (MCP).
+    opaque: object = (
+        {key: value for key, value in raw_opaque.items() if key not in _ISSUANCE_META_KEYS}
+        if is_dict(raw_opaque)
+        else raw_opaque
+    )
+    return {
+        "realm": challenge.realm,
+        "method": challenge.method,
+        "intent": challenge.intent,
+        "request": request,
+        "description": challenge.description,
+        "digest": challenge.digest,
+        "header": advertised_credential_header(challenge.header),
+        "opaque": opaque or None,
+    }
 
 
 @dataclass(frozen=True, slots=True)

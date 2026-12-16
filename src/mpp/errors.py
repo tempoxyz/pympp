@@ -255,7 +255,9 @@ class NoMethodFoundError(PaymentError, ValueError):
     """No configured client method can pay any offered challenge.
 
     Raised by clients for a ``402`` they cannot pay. ``challenges`` are the
-    offered challenges and ``methods`` the configured client methods.
+    offered challenges and ``methods`` the configured client methods. ``reasons``
+    says why each offered challenge with a configured method and intent was rejected, such as
+    a currency outside the client's pins, and the default message lists them.
     """
 
     def __init__(
@@ -267,11 +269,36 @@ class NoMethodFoundError(PaymentError, ValueError):
     ) -> None:
         self.challenges = tuple(challenges)
         self.methods = tuple(methods)
+        self.reasons: tuple[str, ...] = _rejection_reasons(self.challenges, self.methods)
         offered = ", ".join(f"{c.method}.{c.intent}" for c in self.challenges)
         available = ", ".join(f"{m.name}.{m.intent}" for m in self.methods)
-        super().__init__(
-            message or f"No method found for challenges: {offered}. Available: {available}"
-        )
+        if message is None:
+            message = f"No method found for challenges: {offered}. Available: {available}"
+            if self.reasons:
+                message += ". Rejected: " + "; ".join(self.reasons)
+        super().__init__(message)
+
+
+def _rejection_reasons(challenges: Sequence[Any], methods: Sequence[Any]) -> tuple[str, ...]:
+    """Why each challenge a configured method and intent could pay was not selected."""
+    reasons: list[str] = []
+    for challenge in challenges:
+        key = f"{getattr(challenge, 'method', '?')}.{getattr(challenge, 'intent', '?')}"
+        for method in methods:
+            if (getattr(method, "name", None), getattr(method, "intent", None)) != (
+                getattr(challenge, "method", None),
+                getattr(challenge, "intent", None),
+            ):
+                continue
+            explain = getattr(method, "rejection_reason", None)
+            try:
+                reason = explain(challenge) if callable(explain) else None
+            except Exception:
+                # Describing the failure must not replace it.
+                reason = None
+            reason = str(reason).rstrip(".") if reason else "the configured method declined it"
+            reasons.append(f"{key}: {reason}")
+    return tuple(reasons)
 
 
 class LegacyUnicodeEscapedChallengeError(NoMethodFoundError):
@@ -315,7 +342,12 @@ class MalformedCredentialError(PaymentError):
     hint = Hints.malformed_credential
 
     def __init__(self, reason: str | None = None) -> None:
-        msg = f"Credential is malformed: {reason}." if reason else "Credential is malformed."
+        # A reason that ends a sentence keeps one period, as mppx does.
+        msg = (
+            f"Credential is malformed: {reason.removesuffix('.')}."
+            if reason
+            else "Credential is malformed."
+        )
         super().__init__(msg)
 
 
@@ -567,6 +599,16 @@ class InsufficientBalanceError(PaymentError):
 
     def __init__(self, reason: str | None = None) -> None:
         super().__init__(f"Insufficient balance: {reason}." if reason else "Insufficient balance.")
+
+
+class OfferUnavailableError(ValueError):
+    """A payment method can't offer a charge for this request.
+
+    Raised, for example, for a Stripe stablecoin charge whose quoted amount is under 0.01,
+    which Stripe can't record. A composed route drops only that offer and serves the
+    others; a route with one method fails the request with this error. Matches mppx's
+    ``OfferUnavailableError``.
+    """
 
 
 class PaymentLimitExceededError(Exception):

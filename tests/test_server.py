@@ -176,6 +176,35 @@ class TestVerifyOrChallenge:
         assert receipt.status == "success"
 
     @pytest.mark.asyncio
+    async def test_verifies_a_padded_credential_from_an_older_client(self) -> None:
+        """Servers keep reading padded base64url credentials, as mppx's server ingestion does."""
+
+        @intent(name="charge")
+        async def test_intent(credential: Credential, request: dict) -> Receipt:
+            return Receipt.success("0x123")
+
+        credential = make_bound_credential(
+            payload={"hash": "0xabc"},
+            request={"amount": "1000"},
+            realm="api.example.com",
+            secret_key="test-secret",
+        )
+        auth_header = credential.to_authorization()
+        auth_header += "=" * max(1, -len(auth_header.removeprefix("Payment ")) % 4)
+
+        result = await verify_or_challenge(
+            authorization=auth_header,
+            intent=test_intent,
+            request={"amount": "1000"},
+            realm="api.example.com",
+            secret_key="test-secret",
+        )
+
+        assert isinstance(result, tuple)
+        _, receipt = result
+        assert receipt.status == "success"
+
+    @pytest.mark.asyncio
     async def test_issues_challenge_with_body_digest(self) -> None:
         """Should bind a supplied server request body into the issued challenge."""
 
