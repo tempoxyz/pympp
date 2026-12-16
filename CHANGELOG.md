@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.32.2 (2026-12-16)
+
+### Patch Changes
+
+- Updated the README server and client quick start to match the Python quickstart on mpp.dev. (by @brendanjryan, [#589](https://github.com/tempoxyz/pympp/pull/589))
+
 ## 0.32.1 (2026-12-15)
 
 ### Patch Changes
