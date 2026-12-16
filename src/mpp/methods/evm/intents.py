@@ -151,6 +151,7 @@ _SIGNATURE_RE = re.compile(r"0x[0-9a-fA-F]{130}")
 # uint256 values have at most 78 digits; longer strings could not be parsed safely.
 _ATOMIC_RE = re.compile(r"[0-9]{1,78}")
 _MAX_X402_EXTRA_BYTES = 8 * 1024
+_MAX_X402_EXTENSIONS_BYTES = 16 * 1024
 
 _MAX_SAFE_INTEGER = 2**53 - 1
 # Nesting past this would exhaust the recursion limit when the terms are deep-copied.
@@ -459,11 +460,17 @@ class ChargeIntent:
                 text = json.dumps(dict(x402_extensions), allow_nan=False)
                 _check_x402_extra(x402_extensions, "x402_extensions")
                 declared = json.loads(text)
-                rfc8785.dumps(declared)
+                encoded = rfc8785.dumps(declared)
             except _X402ExtraError:
                 raise
             except (TypeError, ValueError, RecursionError, rfc8785.CanonicalizationError) as error:
                 raise ValueError("x402_extensions must be canonical JSON (RFC 8785)") from error
+            # PAYMENT-REQUIRED carries it, and the client echoes it in PAYMENT-SIGNATURE, both of
+            # which decoders cap at 64 KiB alongside the offers and the signed authorization.
+            if len(encoded) > _MAX_X402_EXTENSIONS_BYTES:
+                raise ValueError(
+                    f"x402_extensions must be at most {_MAX_X402_EXTENSIONS_BYTES} bytes of JSON"
+                )
             self.x402_extensions = {
                 key: value
                 for key, value in declared.items()
@@ -562,19 +569,26 @@ class ChargeIntent:
             },
         }
         # Facilitators read the client's ``extensions`` and ``resource`` (Bazaar catalogs
-        # resources from them), so forward them as x402 servers do. A SIWX proof is checked
-        # here, not by the facilitator, and its echoed ``uri`` holds the request query string,
-        # so it stays here.
+        # resources from them), so forward them as x402 servers do. A SIWX proof and the route
+        # binding are checked here, not by the facilitator, and both carry the request query
+        # string (the SIWX ``uri``, the binding's scope), so they stay here. Copies, so a
+        # facilitator editing what verify got can't change what settle sends.
         echoed = credential._x402_payment if is_x402_credential(credential) else None
         if echoed is not None:
             extensions = echoed.get("extensions")
             if is_mapping(extensions):
-                forwarded = {k: v for k, v in extensions.items() if k != SIWX_EXTENSION}
+                forwarded = {
+                    k: copy.deepcopy(v)
+                    for k, v in extensions.items()
+                    if k not in (SIWX_EXTENSION, ROUTE_BINDING_EXTENSION)
+                }
                 if forwarded:
                     payment["extensions"] = forwarded
             resource = echoed.get("resource")
             if is_mapping(resource) and isinstance(resource.get("url"), str):
-                payment["resource"] = _facilitator_resource(resource)
+                forwarded_resource = _facilitator_resource(resource)
+                if forwarded_resource is not None:
+                    payment["resource"] = forwarded_resource
         return payment, requirements
 
     # -- verification ----------------------------------------------------
@@ -783,16 +797,22 @@ class ChargeIntent:
         return settled["transaction"], settled.get("extensions")
 
 
-def _facilitator_resource(resource: Mapping[str, Any]) -> ResourceInfo:
+def _facilitator_resource(resource: Mapping[str, Any]) -> ResourceInfo | None:
     """The resource as forwarded to the facilitator: the request URL without its query
     string or fragment, which identify one request rather than the resource and stay on
-    this server."""
+    this server. None for a URL that can't be parsed, which is not forwarded."""
     url: str = resource["url"]
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
     path = parts.path or ("/" if parts.netloc else "")
     return cast(
         "ResourceInfo",
-        {**resource, "url": urlunsplit((parts.scheme, parts.netloc, path, "", ""))},
+        {
+            **copy.deepcopy(dict(resource)),
+            "url": urlunsplit((parts.scheme, parts.netloc, path, "", "")),
+        },
     )
 
 

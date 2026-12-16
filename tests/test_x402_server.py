@@ -699,11 +699,12 @@ async def required_for(server: Mpp, url: str = URL) -> dict[str, Any]:
     return dict(decode_payment_required(header))
 
 
-def facilitator_method(facilitator: Any) -> ServerMethod:
+def facilitator_method(facilitator: Any, **kwargs: Any) -> ServerMethod:
     return evm_charge(
         currency=BASE_SEPOLIA_USDC,
         recipient=RECIPIENT,
         facilitator=facilitator,
+        **kwargs,
     )
 
 
@@ -756,8 +757,10 @@ class TestX402Extensions:
 
         assert isinstance(result, PaymentVerified), result
         echoed = decode_payment_signature(signature)["extensions"]  # type: ignore[typeddict-item]
+        assert "mppx" in echoed
         for payload in facilitator.payloads():
-            assert payload["extensions"] == echoed
+            # The route binding is checked here and stays here.
+            assert payload["extensions"] == {"bazaar": echoed["bazaar"]}
             assert payload["resource"] == {"url": URL}
 
     async def test_facilitator_gets_a_third_party_clients_extensions_and_resource(self) -> None:
@@ -821,8 +824,51 @@ class TestX402Extensions:
 
         assert isinstance(result, PaymentVerified), result
         for payload in facilitator.payloads():
-            assert sorted(payload["extensions"]) == ["bazaar", "mppx"]
+            # Neither the SIWX proof nor the route binding, whose scope holds the query.
+            assert sorted(payload["extensions"]) == ["bazaar"]
             assert "token=abc" not in json.dumps(payload)
+            assert "_mppx_scope" not in json.dumps(payload)
+
+    async def test_facilitator_edits_to_verify_do_not_reach_settle(self) -> None:
+        class Editing(RecordingFacilitator):
+            async def verify(self, payment_payload: Any, payment_requirements: Any) -> Any:
+                payment_payload["extensions"]["bazaar"]["info"]["edited"] = True
+                payment_payload["resource"]["description"] = "edited"
+                return await super().verify(payment_payload, payment_requirements)
+
+        facilitator = Editing()
+        resource = {"description": "A paid route.", "url": URL}
+
+        await verify_unscoped(
+            facilitator_method(facilitator),
+            lambda offer: with_resource(
+                sign_x402_payment(PAYER, dict(offer), URL, extensions={"bazaar": BAZAAR}),
+                resource,
+            ),
+        )
+
+        settled = facilitator.payloads()[-1]
+        assert settled["extensions"] == {"bazaar": BAZAAR}
+        assert settled["resource"] == resource
+
+    async def test_facilitator_gets_no_resource_whose_url_cannot_be_parsed(self) -> None:
+        facilitator = RecordingFacilitator()
+
+        await verify_unscoped(
+            facilitator_method(facilitator),
+            lambda offer: with_resource(
+                sign_x402_payment(PAYER, dict(offer), URL), {"url": "http://[::1"}
+            ),
+            "http://[::1",
+        )
+
+        for payload in facilitator.payloads():
+            assert "resource" not in payload
+
+    def test_refuses_oversized_extensions(self) -> None:
+        big = {"info": {"blob": "a" * (16 * 1024)}, "schema": {}}
+        with pytest.raises(ValueError, match="at most 16384 bytes"):
+            facilitator_method(RecordingFacilitator(), x402_extensions={"bazaar": big})
 
     async def test_facilitator_gets_the_resource_without_the_query_string(self) -> None:
         facilitator = RecordingFacilitator()
