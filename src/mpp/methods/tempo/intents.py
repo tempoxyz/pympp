@@ -1052,7 +1052,9 @@ class ChargeIntent:
             http_client: Optional httpx client for making RPC calls.
                 If provided, the caller is responsible for closing it.
             timeout: Request timeout in seconds (default: 30).
-            store: Key-value store for tx hash replay protection. Defaults to
+            store: Key-value store for tx hash replay protection; zero-amount proof
+                credentials are also claimed in it, once per challenge, until the
+                challenge expires. Defaults to
                 an in-memory store capped at 10,000 entries on first settlement.
                 New payments fail at capacity without evicting used hashes. Use a shared persistent
                 store across server replicas and restarts. A warning is logged once per
@@ -1716,11 +1718,12 @@ class ChargeIntent:
             raise PaymentExpiredError(expires)
 
     def _proof_store(self) -> Store | None:
-        """The store proofs are claimed in: only one configured explicitly (as mppx).
+        """The store proofs are claimed in: the configured store or the fallback one (as mppx).
 
-        Without one, a proof stays reusable until its challenge expires.
+        A proof is single use per challenge. Before the first settlement assigns the
+        fallback store there is nothing to check a proof against yet.
         """
-        return None if self._fallback_store_used else self._store
+        return self._store
 
     @staticmethod
     def _proof_store_key(challenge_id: str) -> str:

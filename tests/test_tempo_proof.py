@@ -410,13 +410,16 @@ class TestProofVerification:
         expires = datetime.fromisoformat(credential.challenge.expires.replace("Z", "+00:00"))
         assert deadline == expires.timestamp() + _PROOF_CLAIM_GRACE
 
-    async def test_without_store_proof_stays_reusable(self) -> None:
-        # As mppx: replay protection for proofs needs an explicitly configured store.
+    async def test_without_store_rejects_replayed_proof(self) -> None:
+        # As mppx: proofs are claimed in the fallback store when none is configured.
         intent = _intent()
         _keychain_rpc(intent, expiry=0)
         credential = _proof_credential(VIEM_SIGNATURE)
         await intent.broadcast(credential, _request())
-        await intent.broadcast(credential, _request())
+        with pytest.raises(CredentialReplayedError, match="already been used"):
+            await intent.validate(credential, _request())
+        with pytest.raises(CredentialReplayedError, match="already been used"):
+            await intent.broadcast(credential, _request())
 
     async def test_mpp_round_trip_with_shared_store(self) -> None:
         server = Mpp(
