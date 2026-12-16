@@ -2,13 +2,17 @@
 
 import pytest
 
+from mpp import errors
 from mpp.errors import (
     BadRequestError,
     CredentialReplayedError,
+    InsufficientBalanceError,
     InternalPaymentError,
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
+    MppError,
+    MultipleCredentialsError,
     PaymentActionRequiredError,
     PaymentError,
     PaymentExpiredError,
@@ -52,10 +56,17 @@ class TestToProblemDetails:
         err = PaymentError("test")
 
         without = err.to_problem_details()
-        assert set(without.keys()) == {"type", "title", "status", "detail"}
+        assert set(without.keys()) == {"type", "title", "status", "code", "detail"}
 
         with_cid = err.to_problem_details(challenge_id="ch-1")
-        assert set(with_cid.keys()) == {"type", "title", "status", "detail", "challengeId"}
+        assert set(with_cid.keys()) == {
+            "type",
+            "title",
+            "status",
+            "code",
+            "detail",
+            "challengeId",
+        }
 
     def test_hint_included_when_present(self) -> None:
         """to_problem_details() should include hint when the error class defines one."""
@@ -307,13 +318,14 @@ class TestSubclassProblemDetails:
 
 class TestServerErrorMapping:
     @pytest.mark.parametrize(
-        ("error", "status", "type_uri", "title", "detail"),
+        ("error", "status", "type_uri", "title", "code", "detail"),
         [
             (
                 VerificationError("Transaction reverted"),
                 402,
                 _VERIFICATION_FAILED,
                 "Verification Failed",
+                "verification_failed",
                 "Transaction reverted",
             ),
             (
@@ -321,6 +333,7 @@ class TestServerErrorMapping:
                 402,
                 _INVALID_CHALLENGE,
                 "Invalid Challenge",
+                "credential_replayed",
                 "Payment verification failed: Credential has already been used.",
             ),
             (
@@ -328,6 +341,7 @@ class TestServerErrorMapping:
                 402,
                 _INVALID_CHALLENGE,
                 "Invalid Challenge",
+                "credential_replayed",
                 "Payment verification failed: Transaction hash already used.",
             ),
             (
@@ -335,18 +349,20 @@ class TestServerErrorMapping:
                 500,
                 "https://paymentauth.org/problems/internal-payment-error",
                 "Internal Payment Error",
+                "internal_payment_error",
                 "An internal payment error occurred.",
             ),
         ],
         ids=["verification", "replay-default", "replay-reason", "internal"],
     )
     def test_problem_details(
-        self, error: PaymentError, status: int, type_uri: str, title: str, detail: str
+        self, error: PaymentError, status: int, type_uri: str, title: str, code: str, detail: str
     ) -> None:
         assert error.to_problem_details() == {
             "type": type_uri,
             "title": title,
             "status": status,
+            "code": code,
             "detail": detail,
         }
 
@@ -359,6 +375,7 @@ class TestServerErrorMapping:
             "type": _INVALID_CHALLENGE,
             "title": "Invalid Challenge",
             "status": 402,
+            "code": "credential_replayed",
         }
 
     def test_internal_error_keeps_cause_out_of_problem_details(self) -> None:
@@ -414,3 +431,99 @@ def test_payment_simulation_error_round_trips_through_pickle_and_copy() -> None:
             "0x20c0000000000000000000000000000000000001",
             {"reason": "simulation"},
         )
+
+
+class TestErrorCodes:
+    """Stable error codes (mppx MppxError.code, Errors.find and Errors.code)."""
+
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [
+            (PaymentRequiredError(), "payment_required"),
+            (MalformedCredentialError(), "malformed_credential"),
+            (InvalidChallengeError(), "invalid_challenge"),
+            (VerificationFailedError(), "verification_failed"),
+            (VerificationError("reverted"), "verification_failed"),
+            (InternalPaymentError(), "internal_payment_error"),
+            (PaymentExpiredError(), "payment_expired"),
+            (InvalidPayloadError(), "invalid_payload"),
+            (BadRequestError(), "bad_request"),
+            (PaymentInsufficientError(), "payment_insufficient"),
+            (PaymentMethodUnsupportedError(), "method_unsupported"),
+            (PaymentActionRequiredError(), "payment_action_required"),
+            (InsufficientBalanceError(), "session.insufficient_balance"),
+            (CredentialReplayedError(), "credential_replayed"),
+            (MultipleCredentialsError(), "multiple_credentials"),
+        ],
+    )
+    def test_code_on_error_and_problem_details(self, error: PaymentError, expected: str) -> None:
+        assert isinstance(error, MppError)
+        assert error.code == expected
+        assert error.to_problem_details()["code"] == expected
+
+    def test_custom_problem_type_uses_last_segment(self) -> None:
+        class QuotaExceededError(PaymentError):
+            type = "https://example.com/problems/quota-exceeded"
+
+        assert QuotaExceededError("over quota").code == "quota_exceeded"
+
+    def test_nested_core_problem_type_is_dotted(self) -> None:
+        class ChannelNotFound(PaymentError):
+            type = "https://paymentauth.org/problems/session/channel-not-found"
+
+        assert ChannelNotFound("missing").code == "session.channel_not_found"
+
+    def test_instance_code_overrides_default(self) -> None:
+        error = VerificationFailedError()
+        error.code = "custom.code"
+        assert error.code == "custom.code"
+        assert error.to_problem_details()["code"] == "custom.code"
+        assert VerificationFailedError().code == "verification_failed"
+
+    def test_replay_problem_differs_from_invalid_challenge_only_in_code(self) -> None:
+        replayed = CredentialReplayedError().to_problem_details("ch")
+        invalid = InvalidChallengeError().to_problem_details("ch")
+        replayed.pop("detail")
+        invalid.pop("detail")
+        assert replayed["code"] == "credential_replayed"
+        assert {**replayed, "code": "invalid_challenge"} == invalid
+
+    def test_find_and_code_follow_cause_chain(self) -> None:
+        inner = VerificationFailedError("bad signature")
+        try:
+            try:
+                raise inner
+            except VerificationFailedError as e:
+                raise RuntimeError("wrapped") from e
+        except RuntimeError as outer:
+            wrapped = outer
+
+        assert errors.find(wrapped, VerificationFailedError) is inner
+        assert errors.code(wrapped) == "verification_failed"
+        assert errors.find(wrapped, CredentialReplayedError) is None
+
+    def test_find_follows_cause_attribute(self) -> None:
+        inner = InternalPaymentError()
+        outer = RuntimeError("wrapped")
+        outer.cause = inner  # type: ignore[attr-defined]
+        assert errors.find(outer, InternalPaymentError) is inner
+        assert errors.code(outer) == "internal_payment_error"
+
+    def test_find_starts_with_the_error_itself(self) -> None:
+        error = CredentialReplayedError()
+        assert errors.find(error, VerificationFailedError) is error
+        assert errors.code(error) == "credential_replayed"
+
+    def test_code_ignores_non_mpp_errors(self) -> None:
+        assert errors.code(ConnectionResetError("reset")) is None
+        assert errors.code(None) is None
+        assert errors.code("not an error") is None
+        assert errors.find(None, PaymentError) is None
+
+    def test_cyclic_cause_chain_stops(self) -> None:
+        first = RuntimeError("first")
+        second = RuntimeError("second")
+        first.__cause__ = second
+        second.__cause__ = first
+        assert errors.code(first) is None
+        assert errors.find(first, ValueError) is None
