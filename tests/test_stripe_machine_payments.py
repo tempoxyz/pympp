@@ -335,3 +335,40 @@ async def test_payment_intent_input_keeps_async_resolvers_coroutine_functions() 
         RequestContext(request={"amount": "1", "payment_intent_options": options})
     )
     assert resolved == {"amount": "1", "resolved": True, "payment_intent_options": options}
+
+
+@pytest.mark.asyncio
+async def test_base_charge_passes_a_failed_recording_to_on_record_error() -> None:
+    from eth_account import Account
+
+    from mpp.methods.evm import BASE_SEPOLIA_USDC
+    from mpp.methods.evm import client as evm_client
+    from mpp.methods.stripe.crypto_payment_recorder import RecordErrorPayment
+    from mpp.runtime import CredentialParams
+
+    failures: list[tuple[Exception, RecordErrorPayment]] = []
+    client, payments = make_payments(
+        deposit_addresses={"base": BASE_ADDRESS},
+        metadata={"order": "123"},
+        on_record_error=lambda error, payment: failures.append((error, payment)),
+    )
+    failure = RuntimeError("stripe down")
+    client.payment_intents.error = failure
+    reference = "0x" + "cd" * 32
+    method = payments.base.charge(settle=lambda _: reference)
+    server = Mpp(methods=method, realm="api.example.com", secret_key="secret")
+    handler = server.charge(amount="0.25")
+    issued = challenge(await handler(http_request()))
+    payer = evm_client.charge(
+        currency=BASE_SEPOLIA_USDC, account=Account.from_key("0x" + "11" * 32)
+    )
+    authorization = await payer.create_credential(CredentialParams(challenge=issued))
+
+    await handler(http_request(authorization))
+
+    [(error, payment)] = failures
+    assert error is failure
+    assert payment.network == "base"
+    assert payment.reference == reference
+    assert payment.amount == "250000"
+    assert payment.metadata["order"] == "123"

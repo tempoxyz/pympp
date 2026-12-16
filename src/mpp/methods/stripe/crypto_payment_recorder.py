@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
-from typing import Any
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any, TypeAlias
 
 from mpp import Credential, Receipt
 from mpp._typing import is_dict
@@ -15,6 +18,31 @@ from mpp.methods.stripe.intents import _create_payment_intent
 logger = logging.getLogger(__name__)
 
 _NETWORK_DECIMALS = {"tempo": 6, "base": 6, "solana": 6}
+
+
+@dataclass(frozen=True, slots=True)
+class RecordErrorPayment:
+    """A settled crypto payment that could not be recorded as a Stripe PaymentIntent.
+
+    It carries what recording it again needs, such as from a queue (mppx ``RecordErrorPayment``).
+
+    Attributes:
+        amount: Amount in the token's raw units (6 decimals), as a decimal string.
+        network: Network the payment settled on, such as ``"tempo"`` or ``"base"``.
+        reference: Transaction hash of the settled payment.
+        metadata: PaymentIntent metadata sent with the recording.
+        connect: Stripe Connect settings, when the payment belongs to a connected account.
+    """
+
+    amount: str
+    network: str
+    reference: str
+    metadata: dict[str, str]
+    connect: ConnectSettlement | None = None
+
+
+OnRecordError: TypeAlias = Callable[[Exception, RecordErrorPayment], Awaitable[None] | None]
+"""Called with the error and the payment when a settled crypto payment could not be recorded."""
 
 
 def recorded_cents(network: str, request: dict[str, Any]) -> int:
@@ -33,11 +61,16 @@ async def record_crypto_payment(
     payment_intent_options: dict[str, Any] | None = None,
     resolved_metadata: dict[str, str] | None = None,
     connect: ConnectSettlement | None = None,
+    on_record_error: OnRecordError | None = None,
 ) -> None:
-    """Record a settled crypto transfer; failure cannot undo settlement."""
+    """Record a settled crypto transfer; failure cannot undo settlement.
+
+    Errors are logged and passed to ``on_record_error``, but never raised.
+    """
     reference = receipt.reference
     idempotency_key = _idempotency_key(reference, credential)
     options = payment_intent_options or {}
+    sent_metadata: dict[str, str] = {}
     try:
         cents = recorded_cents(network, request)
         if cents < 1:
@@ -66,6 +99,7 @@ async def record_crypto_payment(
             "machine_payment": "true",
             **options.get("metadata", {}),
         }
+        sent_metadata = resolved_metadata
         params = {**required, **options, "metadata": resolved_metadata}
         try:
             await _create(client, params, idempotency_key, connect)
@@ -84,6 +118,28 @@ async def record_crypto_payment(
             reference,
             error,
         )
+        if on_record_error is not None:
+            payment = RecordErrorPayment(
+                amount=str(request.get("amount", "")),
+                network=network,
+                reference=reference,
+                metadata=dict(sent_metadata),
+                connect=connect,
+            )
+            await _notify(on_record_error, error, payment)
+
+
+async def _notify(
+    on_record_error: OnRecordError, error: Exception, payment: RecordErrorPayment
+) -> None:
+    """Run ``on_record_error``, logging an error it raises instead of raising it."""
+    try:
+        result = on_record_error(error, payment)
+        if inspect.isawaitable(result):
+            await result
+    except Exception as hook_error:  # noqa: BLE001 - the recording never raises
+        # Only the error's type: the hook may forward an upstream error carrying credentials.
+        logger.error("[stripe] on_record_error raised: %s", type(hook_error).__name__)
 
 
 def _idempotency_key(reference: str, credential: Credential | None) -> str:

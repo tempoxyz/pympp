@@ -818,8 +818,16 @@ module mpp.methods.stripe.connect
 
 module mpp.methods.stripe.crypto_payment_recorder
     logger: logging.Logger
+    class RecordErrorPayment
+        @dataclass(frozen=True, slots=True)
+        field amount: str
+        field network: str
+        field reference: str
+        field metadata: dict[str, str]
+        field connect: ConnectSettlement | None = None
+    OnRecordError = collections.abc.Callable[[Exception, mpp.methods.stripe.crypto_payment_recorder.RecordErrorPayment], collections.abc.Awaitable[None] | None]
     def recorded_cents(network: str, request: dict[str, Any]) -> int
-    async def record_crypto_payment(*, client: Any, network: str, metadata: dict[str, str] | None, credential: Credential | None, request: dict[str, Any], receipt: Receipt, payment_intent_options: dict[str, Any] | None = None, resolved_metadata: dict[str, str] | None = None, connect: ConnectSettlement | None = None) -> None
+    async def record_crypto_payment(*, client: Any, network: str, metadata: dict[str, str] | None, credential: Credential | None, request: dict[str, Any], receipt: Receipt, payment_intent_options: dict[str, Any] | None = None, resolved_metadata: dict[str, str] | None = None, connect: ConnectSettlement | None = None, on_record_error: OnRecordError | None = None) -> None
 
 module mpp.methods.stripe.intents
     class ChargeIntent
@@ -837,15 +845,15 @@ module mpp.methods.stripe.machine_payments
         def __init__(self, network_id: str, client: StripeClient, metadata: dict[str, str] | None, connect: ConnectSettlement | None = None) -> None
         def charge(self) -> ServerMethod
     class TempoPayments
-        def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None) -> None
+        def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None, on_record_error: OnRecordError | None = None) -> None
         def charge(self) -> ServerMethod
     class BasePayments
-        def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None) -> None
+        def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None, on_record_error: OnRecordError | None = None) -> None
         def charge(self, *, metadata: Mapping[str, str] | None = None, **options: Any) -> ServerMethod
     class MachinePayments
-        def __init__(self, *, network_id: str, livemode: bool, client: StripeClient, store: Store, deposit_addresses: DepositAddresses | None = None, metadata: Mapping[str, str] | None = None, connect: ConnectSettlement | None = None) -> None
+        def __init__(self, *, network_id: str, livemode: bool, client: StripeClient, store: Store, deposit_addresses: DepositAddresses | None = None, metadata: Mapping[str, str] | None = None, connect: ConnectSettlement | None = None, on_record_error: OnRecordError | None = None) -> None
         def default_methods(self, *, base: Mapping[str, Any] | None = None) -> list[ServerMethod]
-    def create(*, network_id: str, livemode: bool, client: StripeClient, store: Store, deposit_addresses: DepositAddresses | None = None, metadata: Mapping[str, str] | None = None, connect: ConnectSettlement | None = None) -> MachinePayments
+    def create(*, network_id: str, livemode: bool, client: StripeClient, store: Store, deposit_addresses: DepositAddresses | None = None, metadata: Mapping[str, str] | None = None, connect: ConnectSettlement | None = None, on_record_error: OnRecordError | None = None) -> MachinePayments
 
 module mpp.methods.stripe.payment_intent_method
     RecordPayment = collections.abc.Callable[[mpp.Credential, dict[str, typing.Any], mpp.Receipt, dict[str, typing.Any], dict[str, str]], collections.abc.Awaitable[None]]
