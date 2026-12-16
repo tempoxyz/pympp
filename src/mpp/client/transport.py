@@ -395,9 +395,8 @@ async def _sent_problem(
         problem = json.loads(decoded)
     except Exception:
         return InvalidChallengeError.type
-    if not is_dict(problem):
-        return InvalidChallengeError.type
-    problem_type = problem.get("type")
+    # A problem that is not an object can't rule a replay out either.
+    problem_type = problem.get("type") if is_dict(problem) else InvalidChallengeError.type
     return problem_type if isinstance(problem_type, str) else None
 
 
@@ -412,12 +411,13 @@ def _may_resend(sent: _SentCredential | None, method: ClientMethod, challenge: C
     A credential that echoes another Challenge than the one selected for it (a handler's, or a
     payment a method resumed) is never sent again (mppx Fetch).
     """
-    if sent is None or sent.method is not method:
-        return False
-    echo = getattr(sent.credential, "challenge", None)
-    if isinstance(echo, ChallengeEcho) and echo.id != sent.challenge.id:
-        return False
-    return same_challenge(challenge, sent.challenge)
+    echo = getattr(sent.credential, "challenge", None) if sent is not None else None
+    return (
+        sent is not None
+        and sent.method is method
+        and not (isinstance(echo, ChallengeEcho) and echo.id != sent.challenge.id)
+        and same_challenge(challenge, sent.challenge)
+    )
 
 
 def _is_pushed(credential: Credential) -> bool:

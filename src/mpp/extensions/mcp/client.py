@@ -37,6 +37,7 @@ from mpp._challenge_identity import same_challenge
 from mpp._parsing import is_payment_authorization_header
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict, is_list
+from mpp.client.transport import _is_zero_tempo_charge
 from mpp.errors import (
     InvalidChallengeError,
     NoMethodFoundError,
@@ -582,23 +583,11 @@ def _is_invalid_challenge(error: Exception) -> bool:
     )
 
 
-def _is_zero_tempo_charge(challenge: CoreChallenge) -> bool:
-    """Whether ``challenge`` is a zero-amount ``tempo/charge`` proof, which settles nothing."""
-    if challenge.method != "tempo" or challenge.intent != "charge":
-        return False
-    try:
-        return int(challenge.request["amount"]) == 0
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return False
-
-
 def _is_payment_expired(error: Exception) -> bool:
     """Whether a refusal carries a ``payment-expired`` problem, as ``problem.type`` or as the
     ``failure.reason`` slug."""
     data = _error_data(error)
-    if not is_dict(data):
-        return False
-    problem, failure = data.get("problem"), data.get("failure")
+    problem, failure = (data.get("problem"), data.get("failure")) if is_dict(data) else (None, None)
     return (is_dict(problem) and problem.get("type") == PaymentExpiredError.type) or (
         is_dict(failure) and failure.get("reason") == PaymentExpiredError.type.rsplit("/", 1)[-1]
     )
