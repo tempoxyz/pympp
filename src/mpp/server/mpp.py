@@ -35,6 +35,7 @@ from mpp.errors import (
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
+    OfferUnavailableError,
     PaymentExpiredError,
     PaymentMethodUnsupportedError,
     VerificationFailedError,
@@ -288,7 +289,11 @@ def _check_input(method: ServerMethod, options: Mapping[str, Any]) -> None:
     if method.resolve_request is not None:
         if inspect.iscoroutinefunction(method.resolve_request):
             return
-        input = method.resolve_request(RequestContext(request=input))
+        try:
+            input = method.resolve_request(RequestContext(request=input))
+        except OfferUnavailableError:
+            # Refused per request instead, so a composed route can still drop only this offer.
+            return
         if inspect.isawaitable(input):
             if inspect.iscoroutine(input):
                 input.close()

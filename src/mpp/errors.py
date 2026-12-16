@@ -596,6 +596,16 @@ class InsufficientBalanceError(PaymentError):
         super().__init__(f"Insufficient balance: {reason}." if reason else "Insufficient balance.")
 
 
+class OfferUnavailableError(ValueError):
+    """A payment method can't offer a charge for this request.
+
+    Raised, for example, for a Stripe stablecoin charge whose quoted amount is under 0.01,
+    which Stripe can't record. A composed route drops only that offer and serves the
+    others; a route with one method fails the request with this error. Matches mppx's
+    ``OfferUnavailableError``.
+    """
+
+
 class PaymentLimitExceededError(Exception):
     """The client's spending options refused a payment, so no credential was created.
 

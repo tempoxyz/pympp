@@ -311,6 +311,7 @@ module mpp.errors
         status = 402
         title = 'Insufficient Balance'
         type = 'https://paymentauth.org/problems/session/insufficient-balance'
+    class OfferUnavailableError(ValueError)
     class PaymentLimitExceededError(Exception)
         reason: str
         limit: str
