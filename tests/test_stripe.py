@@ -1349,3 +1349,10 @@ class TestStripeChallengeBinding:
         )(http_request(authorization=cred.to_authorization()))
         assert isinstance(paid, PaymentVerified)
         assert len(calls) == 1
+
+
+def test_stripe_method_repr_omits_spt() -> None:
+    from mpp.methods.stripe.client import StripeMethod
+
+    method = StripeMethod(spt="spt_secret_value")
+    assert "spt_secret_value" not in repr(method)

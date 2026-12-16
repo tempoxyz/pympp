@@ -11,7 +11,7 @@ import inspect
 import math
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from mpp import Challenge, Credential
@@ -78,7 +78,7 @@ class StripeMethod:
     create_token: CreateTokenFn | None = None
     payment_method: str | None = None
     external_id: str | None = None
-    spt: str | SptFn | None = None
+    spt: str | SptFn | None = field(default=None, repr=False)
 
     async def create_credential(self, challenge: Challenge) -> Credential:
         """Create a credential to satisfy the given challenge.
