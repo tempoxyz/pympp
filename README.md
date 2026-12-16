@@ -32,26 +32,37 @@ and keep it out of source control:
 export MPP_SECRET_KEY="$(openssl rand -hex 32)"
 ```
 
+A complete FastAPI server: `GET /resource` costs 0.1 OUSD on Moderato, Tempo's testnet.
+
 ```python
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-
 from mpp import Credential, Receipt
-from mpp.server import Mpp, pay
+from mpp.methods.tempo import OUSD
 from mpp.methods.tempo import server as tempo
+from mpp.server import Mpp, pay
 
 app = FastAPI()
-server = Mpp(methods=tempo.charge(recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00"))
+
+# Reads MPP_SECRET_KEY from the environment.
+payment = Mpp(
+    methods=tempo.charge(
+        chain_id=42431,  # Tempo testnet (Moderato)
+        currencies=[OUSD],
+        recipient="0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",  # Your address
+    ),
+)
 
 
-@app.get("/paid")
-@pay(server.charge(amount="0.50"))
-async def handler(request: Request, credential: Credential, receipt: Receipt):
-    return JSONResponse({"data": "...", "payer": receipt.payer})
+# @pay returns the 402 Challenge until the request carries a valid Credential.
+@app.get("/resource")
+@pay(payment.charge(amount="0.1"))
+async def resource(request: Request, credential: Credential, receipt: Receipt):
+    return JSONResponse({"data": "..."})
 ```
 
-Save it as `server.py` and start it with `uvicorn server:app --port 8000`. The server
-offers OUSD first by default; pass `currencies=[...]` to `tempo.charge` to choose others.
+Save it as `server.py` and start it with `uvicorn server:app --port 3000`. Without
+`currencies`, the server offers OUSD first by default.
 
 For FastAPI, apply the FastAPI decorator below the route decorator. It runs after
 FastAPI validates inputs. Return ordinary data or a response object. Declare only
@@ -62,13 +73,13 @@ from mpp.server.fastapi import pay as paid
 
 
 @app.get("/report/{item}")
-@paid(server.charge(amount="0.50"))
+@paid(payment.charge(amount="0.50"))
 async def report(item: int, receipt: Receipt):
     return {"item": item, "payer": receipt.payer}
 
 
 @app.get("/status")
-@paid(server.charge(amount="0.01"))
+@paid(payment.charge(amount="0.01"))
 async def status():
     return {"status": "ok"}
 ```
@@ -82,7 +93,7 @@ from decimal import Decimal
 
 from mpp.server import Request, Response
 
-charge = server.charge(amount=Decimal("0.50"))
+charge = payment.charge(amount=Decimal("0.50"))
 
 
 async def handle(request: Request) -> Response:
@@ -102,7 +113,7 @@ routes are exempt). Before broadcasting a sponsored charge it simulates it with
 If the endpoint already uses `Authorization` (API keys, Bearer tokens), create the server with `requires_auth=True`. Challenges then advertise `header="Payment-Authorization"`, and clients send the Payment credential in that header instead of `Authorization`.
 
 ```python
-server = Mpp(methods=tempo.charge(recipient="0x..."), requires_auth=True)
+payment = Mpp(methods=tempo.charge(recipient="0x..."), requires_auth=True)
 ```
 
 ### Serve x402 clients
@@ -165,35 +176,56 @@ response object rather than plain data.
 
 ### Client
 
-Save this as `client.py` and run `python client.py` with `TEMPO_PRIVATE_KEY` set to a funded
-key (see [Testnet](#testnet)):
+A complete client that pays the [paid ping demo](https://mpp.dev/api/ping/paid) on Moderato
+with the key in `MPP_PRIVATE_KEY` (see [Testnet](#testnet) to create and fund one). Save it
+as `client.py` and run `python client.py`:
 
 ```python
 import asyncio
+import os
 
-from mpp import Client, Receipt, tempo
+from mpp import Receipt
+from mpp.client import Mpp
+from mpp.methods.tempo import OUSD, PATH_USD, TempoAccount
+from mpp.methods.tempo import client as tempo
 
 
 async def main() -> None:
-    account = tempo.TempoAccount.from_env()  # reads TEMPO_PRIVATE_KEY explicitly
-    async with Client(tempo.charge(account=account)) as client:
-        response = await client.get("https://mpp.dev/api/ping/paid")
-    receipt = Receipt.from_payment_receipt(response.headers["Payment-Receipt"])
-    print(response.status_code, receipt.reference)
+    method = tempo.charge(
+        account=TempoAccount.from_key(os.environ["MPP_PRIVATE_KEY"]),
+        allowed_chain_ids=[42431],  # Tempo testnet (Moderato)
+        currencies=[OUSD, PATH_USD],  # Stablecoins this client pays with
+        max_amount="0.10",  # Pay at most 0.10 per request
+        max_amount_decimals=6,
+    )
+
+    async with Mpp(allowed_origins=["https://mpp.dev"], methods=[method]) as payment:
+        response = await payment.fetch("https://mpp.dev/api/ping/paid")
+
+    print("Status:", response.status_code)
+    if header := response.headers.get("payment-receipt"):
+        receipt = Receipt.from_payment_receipt(header)
+        print("Reference:", receipt.reference)
+    print("Body:", response.text)
 
 
 asyncio.run(main())
 ```
 
+To pay the server above, fetch `http://localhost:3000/resource` and allow
+`http://localhost:3000`.
+
+`allowed_origins` authorizes automatic payment only to exact HTTP origins. An empty list
+disables automatic payment, and `allowed_origins=None` (the default) pays any origin you
+request directly. `max_amount` caps each payment and requires `currency` or `currencies`.
+
 For a Tempo charge, `receipt.reference` is the transaction hash: look it up with
 `eth_getTransactionReceipt` on the chain's RPC. The `Payment-Receipt` header doesn't name
 the payer, so `receipt.payer` is set only on the server.
 
-`Client` is an async HTTPX client. Pass one method or a list. Use `allowed_origins`
-to restrict where the client pays and `max_payment` to limit spending.
-
-For a custom runtime or payment events, use `from mpp.client import Mpp`.
-Pass `transport=mpp.payment_transport` to your own HTTPX client or call `mpp.client()`.
+Pass `transport=payment.payment_transport` to your own HTTPX client or call
+`payment.client()`. `from mpp import Client` is an async HTTPX client that takes the same
+methods, `allowed_origins` and a `max_payment` spending limit.
 
 A `402` with no challenge a configured method can pay raises `NoMethodFoundError`
 (a `PaymentError`), as mppx does; a `402` answering a paid retry is returned. To
@@ -223,15 +255,15 @@ Moderato, Tempo's testnet (chain ID `42431`), pays with free test stablecoins. C
 fund it from the faucet:
 
 ```bash
-export TEMPO_PRIVATE_KEY="0x$(openssl rand -hex 32)"
-ADDRESS=$(python -c "from mpp import tempo; print(tempo.TempoAccount.from_env().address)")
+export MPP_PRIVATE_KEY="0x$(openssl rand -hex 32)"
+ADDRESS=$(python -c "import os; from mpp.methods.tempo import TempoAccount; print(TempoAccount.from_key(os.environ['MPP_PRIVATE_KEY']).address)")
 curl -s https://rpc.moderato.tempo.xyz -H "Content-Type: application/json" \
   -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tempo_fundAddress\",\"params\":[\"$ADDRESS\"]}"
 ```
 
-The [faucet page](https://tempo.com/developers/docs/quickstart/faucet) funds an address too. To
-charge on testnet, pass `chain_id=42431` to the server's `tempo.charge(...)`; it then offers
-OUSD, then pathUSD. A client follows the Challenge's chain unless you pin `chain_id`.
+The [faucet page](https://tempo.com/developers/docs/quickstart/faucet) funds an address too. The
+quick start pins Moderato with `chain_id=42431` on the server and `allowed_chain_ids=[42431]`
+on the client. Before going live, use `4217` (Tempo mainnet) in both and fund a mainnet account.
 
 ### Identity
 
