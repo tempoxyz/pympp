@@ -25,11 +25,13 @@ from mpp.errors import (
     VerificationFailedError,
 )
 from mpp.methods.stripe import ChargeIntent, StripeMethod
+from mpp.methods.stripe import client as stripe_client
 from mpp.methods.stripe import server as stripe_server
 from mpp.methods.stripe._defaults import MACHINE_PAYMENTS_API_VERSION
-from mpp.methods.stripe.client import OnChallengeParameters
+from mpp.methods.stripe.client import OnChallengeParameters, SptTerms
 from mpp.methods.stripe.intents import _resolve_payment_intents
 from mpp.methods.stripe.schemas import ChargeRequest, StripeCredentialPayload
+from mpp.runtime import CredentialParams
 from mpp.server import Mpp, ServerMethod
 from tests import challenges, http_request
 
@@ -382,6 +384,81 @@ class TestStripeMethod:
         after = math.floor(time.time()) + 3600
 
         assert before <= recorded_params[0].expires_at <= after
+
+
+class TestStripeChargeSpt:
+    @pytest.mark.asyncio
+    async def test_pays_with_held_spt_string(self):
+        method = StripeMethod(spt="spt_held_123")
+        request = {
+            "amount": "150",
+            "currency": "usd",
+            "externalId": "order_456",
+            "methodDetails": {"networkId": "bn_test", "paymentMethodTypes": ["card"]},
+        }
+
+        cred = await method.create_credential(_make_challenge(request=request))
+
+        assert cred.payload == {"spt": "spt_held_123", "externalId": "order_456"}
+
+    @pytest.mark.asyncio
+    async def test_spt_callback_receives_challenge_terms(self):
+        received: list[SptTerms] = []
+
+        async def spt(terms: SptTerms) -> str:
+            received.append(terms)
+            return "spt_held_123"
+
+        challenge = _make_challenge()
+        cred = await StripeMethod(spt=spt).create_credential(challenge)
+
+        assert cred.payload == {"spt": "spt_held_123"}
+        [terms] = received
+        assert terms.amount == "150"
+        assert terms.currency == "usd"
+        assert terms.network_id == "bn_test"
+        assert terms.challenge is challenge
+        assert isinstance(terms.expires_at, int)
+        assert not hasattr(terms, "payment_method")
+
+    @pytest.mark.asyncio
+    async def test_needs_no_payment_method(self):
+        method = stripe_client.charge(spt=lambda _terms: "spt_held_123")
+        challenge = _make_challenge()
+
+        authorization = await method.create_credential(CredentialParams(challenge=challenge))
+
+        assert Credential.from_authorization(authorization).payload == {"spt": "spt_held_123"}
+
+    @pytest.mark.asyncio
+    async def test_rejects_empty_spt(self):
+        async def spt(_terms: SptTerms) -> str:
+            return ""
+
+        with pytest.raises(ValueError, match="An SPT is required to pay"):
+            await StripeMethod(spt=spt).create_credential(_make_challenge())
+
+    @pytest.mark.asyncio
+    async def test_rejects_empty_created_token(self):
+        async def fake_create_token(params: OnChallengeParameters) -> str:
+            return ""
+
+        method = StripeMethod(create_token=fake_create_token, payment_method="pm_card_visa")
+        with pytest.raises(ValueError, match="An SPT is required to pay"):
+            await method.create_credential(_make_challenge())
+
+    def test_requires_create_token_or_spt(self):
+        with pytest.raises(ValueError, match="requires either create_token or spt"):
+            stripe_client.charge()
+
+    def test_rejects_spt_with_create_token_or_payment_method(self):
+        async def fake_create_token(params: OnChallengeParameters) -> str:
+            return "spt_test"
+
+        with pytest.raises(ValueError, match="can't be combined"):
+            stripe_client.charge(spt="spt_held_123", create_token=fake_create_token)
+        with pytest.raises(ValueError, match="can't be combined"):
+            stripe_client.charge(spt="spt_held_123", payment_method="pm_card_visa")
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -1080,7 +1157,7 @@ async def test_cached_stripe_success_never_issues_replacement_challenge(backend,
         "405",
         "408",
         "425",
-        "idempotency",
+        "replayed-500",
         "processing",
         "requires_capture",
         "malformed",
@@ -1098,16 +1175,11 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
             import asyncio
 
             client.payment_intents.create_async.side_effect = asyncio.CancelledError()
-        elif outcome == "idempotency":
-
-            class IdempotencyError(RuntimeError):
-                http_status = 400
-
-            client.payment_intents.create_async.side_effect = IdempotencyError()
-        elif outcome in {"500", "302", "405", "408", "425"}:
+        elif outcome in {"500", "replayed-500", "302", "405", "408", "425"}:
 
             class ServerError(RuntimeError):
-                http_status = int(outcome)
+                http_status = 500 if outcome == "replayed-500" else int(outcome)
+                headers = {"idempotent-replayed": "true"} if outcome == "replayed-500" else {}
 
             client.payment_intents.create_async.side_effect = ServerError("internal error")
         intent = ChargeIntent(client=client)
@@ -1119,9 +1191,10 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
             import asyncio
 
             client.post.side_effect = asyncio.CancelledError()
-        elif outcome == "idempotency":
+        elif outcome == "replayed-500":
+            # Stripe replays a stored 5xx: the first request's outcome stays unknown.
             client.post.return_value = httpx.Response(
-                400, json={"error": {"type": "idempotency_error"}}
+                500, json={"error": {}}, headers={"idempotent-replayed": "true"}
             )
         else:
             client.post.return_value = httpx.Response(
@@ -1143,6 +1216,67 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
         await verify_or_challenge(authorization=credential.to_authorization(), **options)
     assert caught.value.retry_challenge is None
     assert caught.value.credential.payload == credential.payload
+
+
+@pytest.mark.parametrize(
+    ("backend", "status", "error", "replayed", "detail"),
+    [
+        ("sdk", 409, {"code": "idempotency_key_in_use"}, False, "already being processed"),
+        ("sdk", 400, {"type": "idempotency_error"}, False, "already being processed"),
+        ("sdk", 400, None, False, "already being processed"),
+        ("sdk", 402, {"code": "card_declined"}, True, "already been processed"),
+        ("http", 409, {"code": "idempotency_key_in_use"}, False, "already being processed"),
+        ("http", 402, {"code": "card_declined"}, True, "already been processed"),
+        ("http", 400, {"type": "idempotency_error"}, False, "already being processed"),
+        ("http", 400, {"code": "idempotency_key_in_use"}, False, "already being processed"),
+    ],
+)
+async def test_stripe_idempotency_conflict_is_invalid_challenge(
+    backend, status, error, replayed, detail
+):
+    from mpp.server.verify import verify_or_challenge
+    from tests import TEST_SECRET
+
+    if backend == "sdk":
+        client = FakeAsyncStripeClient(FakePaymentIntent(status="succeeded"))
+
+        class IdempotencyError(RuntimeError):
+            http_status = status
+            json_body = None if error is None else {"error": error}
+
+        class CardError(RuntimeError):
+            http_status = status
+            json_body = {"error": error}
+            headers = {"idempotent-replayed": "true"}
+
+        # Without a JSON body, the Stripe SDK's error class name marks the conflict.
+        client.payment_intents.create_async.side_effect = (
+            CardError() if replayed else IdempotencyError()
+        )
+        intent = ChargeIntent(client=client)
+    else:
+        client = AsyncMock(spec=httpx.AsyncClient)
+        client.post.return_value = httpx.Response(
+            status,
+            json={"error": error} if error else {},
+            headers={"idempotent-replayed": "true"} if replayed else {},
+        )
+        intent = ChargeIntent(secret_key="sk_test", http_client=client)
+    options: dict[str, Any] = {
+        "intent": intent,
+        "request": SAMPLE_REQUEST,
+        "realm": "test",
+        "secret_key": TEST_SECRET,
+        "method": "stripe",
+    }
+    challenge = await verify_or_challenge(authorization=None, **options)
+    assert isinstance(challenge, Challenge)
+    credential = Credential(challenge=challenge.to_echo(), payload={"spt": "spt_test"})
+    with pytest.raises(CredentialReplayedError) as caught:
+        await verify_or_challenge(authorization=credential.to_authorization(), **options)
+    assert detail in str(caught.value)
+    assert caught.value.type == "https://paymentauth.org/problems/invalid-challenge"
+    assert caught.value.retry_challenge is not None
 
 
 @pytest.mark.parametrize("backend", ["sdk", "http"])
@@ -1325,3 +1459,10 @@ class TestStripeChallengeBinding:
         )(http_request(authorization=cred.to_authorization()))
         assert isinstance(paid, PaymentVerified)
         assert len(calls) == 1
+
+
+def test_stripe_method_repr_omits_spt() -> None:
+    from mpp.methods.stripe.client import StripeMethod
+
+    method = StripeMethod(spt="spt_secret_value")
+    assert "spt_secret_value" not in repr(method)

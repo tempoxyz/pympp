@@ -74,17 +74,30 @@ def test_unknown_export():
 
 
 @pytest.mark.asyncio
-async def test_client_quickstart(monkeypatch, httpx_mock):
+async def test_client_quickstart(monkeypatch, httpx_mock, capsys):
+    from datetime import UTC, datetime
     from pathlib import Path
-    from textwrap import indent
 
-    monkeypatch.setenv("TEMPO_PRIVATE_KEY", Account.create().key.hex())
+    from mpp import Receipt
+
+    monkeypatch.setenv("MPP_PRIVATE_KEY", Account.create().key.hex())
     readme = (Path(__file__).parents[1] / "README.md").read_text()
     code = readme.split("### Client", 1)[1].split("```python\n", 1)[1].split("```", 1)[0]
+    # The README shows a whole script; run its main() on this test's event loop.
+    assert code.startswith("import asyncio\n")
+    assert code.endswith("\nasyncio.run(main())\n")
     scope = {}
-    exec("async def main():\n" + indent(code, "    ") + "    return response\n", scope)
-    httpx_mock.add_response(url="https://mpp.dev/api/ping/paid", status_code=200)
-    assert (await scope["main"]()).status_code == 200
+    exec(code.removesuffix("asyncio.run(main())\n"), scope)
+    reference = "0x" + "ab" * 32
+    receipt = Receipt(status="success", timestamp=datetime.now(UTC), reference=reference)
+    httpx_mock.add_response(
+        url="https://mpp.dev/api/ping/paid",
+        status_code=200,
+        headers={"Payment-Receipt": receipt.to_payment_receipt()},
+        text="pong",
+    )
+    await scope["main"]()
+    assert capsys.readouterr().out == f"Status: 200\nReference: {reference}\nBody: pong\n"
 
 
 @pytest.mark.asyncio

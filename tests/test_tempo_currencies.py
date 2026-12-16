@@ -710,6 +710,33 @@ class TestClientSelection:
         with pytest.raises(NoMethodFoundError, match="No method found for challenges"):
             PaymentRuntime([client]).match_challenge(offers)
 
+    def test_no_method_found_names_the_rejected_currency(
+        self, offers: tuple[Challenge, ...]
+    ) -> None:
+        client = tempo_client.charge(account=ACCOUNT, currency=PATH_USD)
+        with pytest.raises(NoMethodFoundError) as raised:
+            PaymentRuntime([client]).match_challenge(offers)
+        expected = (
+            f"tempo.charge: currency {OUSD} (OUSD) is not one of the client's currencies: "
+            f"{PATH_USD} (pathUSD)"
+        )
+        assert raised.value.reasons[0] == expected
+        assert len(raised.value.reasons) == len(offers)
+        assert str(raised.value).startswith(
+            "No method found for challenges: tempo.charge, tempo.charge. "
+            f"Available: tempo.charge. Rejected: {expected}; "
+        )
+
+    def test_no_method_found_names_the_client_policy(self, offers: tuple[Challenge, ...]) -> None:
+        client = tempo_client.charge(account=ACCOUNT, allowed_chain_ids=[TESTNET_CHAIN_ID])
+        with pytest.raises(NoMethodFoundError) as raised:
+            PaymentRuntime([client]).match_challenge(offers)
+        assert raised.value.reasons
+        assert all(
+            reason.startswith("tempo.charge: Chain ID not allowed")
+            for reason in raised.value.reasons
+        )
+
 
 # Pre-change single defaults, pinned literally (main: DEFAULT_CURRENCIES).
 PRE_CHANGE_DEFAULTS = {
