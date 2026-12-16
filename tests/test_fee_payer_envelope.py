@@ -483,7 +483,9 @@ class TestKeyAuthorizationRoundtrip:
             return "0x" + encode_fee_payer_envelope(tx.sign(root.private_key)).hex()
 
         _, simulate_payload = intent._cosign_as_fee_payer(envelope(4_922_387), CURRENCY)
-        sponsored = simulate_payload[1]()
+        build_sponsored = simulate_payload[1]
+        assert callable(build_sponsored)
+        sponsored = build_sponsored()
         assert int(sponsored["gas"], 16) == 4_922_387 + SPONSORED_SIMULATION_GAS_BUFFER
 
         intent._cosign_as_fee_payer(envelope(8_000_000), CURRENCY)
