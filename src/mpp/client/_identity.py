@@ -219,14 +219,18 @@ class IdentityClient:
         """Ask ``payment_required`` hooks about a 402 to an unpaid attempt and resend it once,
         still unpaid, with the proof they return; the 402 itself when none returns any.
 
-        The 402 is copied, within a size and time bound, and released before the hooks run, so a
-        hook that signs through the same connection pool never waits on it. Each hook reads its
-        own copy, and an unread copy is returned when nothing is resent.
+        The 402 is read in full, which releases its connection, before the hooks run, so a hook
+        that signs through the same connection pool never waits on it. When nothing is resent,
+        that 402 is returned with its whole body for the payment that follows.
         """
-        copy = await _detached(response)
-        proof = await _resend_headers(unlockers, copy(), sent, copy=copy, hook="payment_required")
+        try:
+            await response.aread()
+        except BaseException:
+            await response.aclose()
+            raise
+        proof = await _resend_headers(unlockers, response, sent, hook="payment_required")
         if proof is None:
-            return copy()
+            return response
         proved = await self._prove(request, None, _merge(carried, proof))
         assert proved is not None
         return await send(proved)

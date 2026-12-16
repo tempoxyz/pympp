@@ -1310,3 +1310,13 @@ async def test_an_unpaid_402_is_released_before_payment_required_hooks_run() -> 
     assert len(send.sent) == 1
     assert response.status_code == 402
     assert await response.aread() == b"pay up"
+
+
+async def test_a_declined_payment_required_hook_returns_the_whole_402() -> None:
+    body = b"x" * (200 * 1024)
+    client = IdentityClient([unlock_prover([])])
+    send = Script(httpx.Response(402, stream=TrackedStream(body)))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert response.status_code == 402
+    assert "Mppx-Body-Truncated" not in response.headers
+    assert await response.aread() == body
