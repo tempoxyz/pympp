@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import gc
 import json
 import os
@@ -2555,3 +2556,78 @@ class TestOriginBinding:
         assert payload_of(sent.headers["authorization"])["action"] == "topUp"
         entry = store.get(KEY)
         assert entry is not None and entry.origin == ORIGIN and entry.deposit == 200
+
+
+OTHER_TOKEN = "0x" + "ab" * 20
+
+
+def in_other_currency(challenge: Challenge, challenge_id: str) -> Challenge:
+    return dataclasses.replace(
+        challenge, id=challenge_id, request={**challenge.request, "currency": OTHER_TOKEN}
+    )
+
+
+def required_all(*challenges: Challenge) -> httpx.Response:
+    return httpx.Response(
+        402,
+        headers=[("WWW-Authenticate", c.to_www_authenticate("api.test")) for c in challenges],
+    )
+
+
+class TestSessionChallengeCurrency:
+    def test_select_session_challenge(self) -> None:
+        first = in_other_currency(make_challenge(challenge_id="a"), "a")
+        second = make_challenge(challenge_id="b")
+        charge = dataclasses.replace(make_challenge(challenge_id="c"), intent="charge")
+
+        assert _session.select_session_challenge([first, second]) is first
+        assert _session.select_session_challenge([charge, second]) is second
+        assert (
+            _session.select_session_challenge([first, second], _session.in_currency(TOKEN.upper()))
+            is second
+        )
+        assert _session.select_session_challenge([first], _session.in_currency(TOKEN)) is None
+        assert _session.select_session_challenge([]) is None
+
+    async def test_management_retry_takes_the_challenge_in_the_channels_currency(self) -> None:
+        first = make_challenge(challenge_id="first")
+        other = in_other_currency(make_challenge(challenge_id="other"), "other")
+        fresh = make_challenge(challenge_id="fresh")
+        sent: list[httpx.Request] = []
+
+        async def send(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return required_all(other, fresh) if len(sent) == 1 else httpx.Response(204)
+
+        response = await post(send, challenge=first, currency=TOKEN)
+
+        assert response.status_code == 204
+        assert [r.headers["authorization"] for r in sent] == [
+            f"Payment {first.id}",
+            f"Payment {fresh.id}",
+        ]
+
+    async def test_management_retry_without_a_challenge_in_the_channels_currency(self) -> None:
+        first = make_challenge(challenge_id="first")
+        other = in_other_currency(make_challenge(challenge_id="other"), "other")
+        sent: list[httpx.Request] = []
+
+        async def send(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return required_all(other)
+
+        response = await post(send, challenge=first, currency=TOKEN)
+
+        assert response.status_code == 402
+        assert len(sent) == 1
+
+    async def test_session_manager_passes_currencies_to_the_session_method(self) -> None:
+        manager = session_manager(account=ACCOUNT, max_deposit="10", currencies=[TOKEN])
+        try:
+            method = manager._method  # pyright: ignore[reportPrivateUsage]
+            assert method.can_handle_challenge(make_challenge())
+            assert not method.can_handle_challenge(
+                in_other_currency(make_challenge(challenge_id="other"), "other")
+            )
+        finally:
+            await manager.aclose()

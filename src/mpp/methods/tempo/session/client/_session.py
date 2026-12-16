@@ -141,6 +141,29 @@ def session_challenges(response: httpx.Response) -> list[Challenge]:
     return found
 
 
+def select_session_challenge(
+    challenges: Sequence[Challenge], accepts: Callable[[Challenge], bool] | None = None
+) -> Challenge | None:
+    """The first TIP-1034 session challenge ``accepts`` returns true for (mppx
+    ``selectSessionChallenge``), or the first one when ``accepts`` is omitted."""
+    for challenge in challenges:
+        if is_tip1034_session_challenge(challenge) and (accepts is None or accepts(challenge)):
+            return challenge
+    return None
+
+
+def in_currency(token: str) -> Callable[[Challenge], bool]:
+    """Accepts a challenge whose currency is ``token``, compared case-insensitively (mppx
+    ``inCurrency``)."""
+    expected = token.lower()
+
+    def accepts(challenge: Challenge) -> bool:
+        currency = challenge.request.get("currency")
+        return isinstance(currency, str) and currency.lower() == expected
+
+    return accepts
+
+
 def read_receipt(response: httpx.Response) -> SessionReceipt | None:
     """The response's session ``Payment-Receipt``, or ``None`` when absent or invalid."""
     header = response.headers.get("payment-receipt")
@@ -165,8 +188,13 @@ async def post_management_credential(
     authorization: str | None = None,
     on_challenge: Callable[[Challenge], None] | None = None,
     on_cancelled_top_up: Callable[[], Awaitable[None]] | None = None,
+    currency: str | None = None,
 ) -> httpx.Response:
     """POST a management credential (top-up or close), retrying once on a fresh challenge.
+
+    With ``currency`` (the channel's token), the retry takes the fresh session challenge in that
+    currency, so a server offering one session challenge per currency never gets a credential
+    for the channel against another currency's challenge; without one, the 402 is returned.
 
     A top-up whose request fails is reported as :class:`UncertainFundingError`,
     since the server may have broadcast its transaction. A top-up cancelled while
@@ -197,12 +225,14 @@ async def post_management_credential(
     response = await post(challenge)
     if response.status_code != 402:
         return response
-    fresh = session_challenges(response)
-    if not fresh:
+    selected = select_session_challenge(
+        session_challenges(response), in_currency(currency) if currency is not None else None
+    )
+    if selected is None:
         return response
     if on_challenge is not None:
-        on_challenge(fresh[0])
-    return await post(fresh[0])
+        on_challenge(selected)
+    return await post(selected)
 
 
 @dataclass(frozen=True, slots=True)
@@ -802,6 +832,7 @@ class SessionMethod:
                 authorization=authorization,
                 on_challenge=on_challenge,
                 on_cancelled_top_up=mark_uncertain,
+                currency=channel.descriptor.token,
             )
         except UncertainFundingError:
             await mark_uncertain()
