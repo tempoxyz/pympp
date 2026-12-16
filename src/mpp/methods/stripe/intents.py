@@ -315,6 +315,14 @@ class ChargeIntent:
                 )
             ):
                 raise CredentialReplayedError("Payment is already being processed") from err
+            # A replayed error below 500 is the first request's final answer, as in mppx.
+            status = getattr(err, "http_status", None)
+            if (
+                isinstance(status, int)
+                and status < 500
+                and _is_idempotent_replay(getattr(err, "headers", None))
+            ):
+                raise CredentialReplayedError("Payment has already been processed") from err
             if getattr(err, "http_status", None) in {
                 400,
                 401,

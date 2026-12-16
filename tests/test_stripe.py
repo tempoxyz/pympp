@@ -1049,7 +1049,7 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
 
             class ServerError(RuntimeError):
                 http_status = 500 if outcome == "replayed-500" else int(outcome)
-                headers = {"idempotent-replayed": "true"}
+                headers = {"idempotent-replayed": "true"} if outcome == "replayed-500" else {}
 
             client.payment_intents.create_async.side_effect = ServerError("internal error")
         intent = ChargeIntent(client=client)
@@ -1094,6 +1094,7 @@ async def test_uncertain_stripe_payment_has_no_retry_offer(backend, outcome):
         ("sdk", 409, {"code": "idempotency_key_in_use"}, False, "already being processed"),
         ("sdk", 400, {"type": "idempotency_error"}, False, "already being processed"),
         ("sdk", 400, None, False, "already being processed"),
+        ("sdk", 402, {"code": "card_declined"}, True, "already been processed"),
         ("http", 409, {"code": "idempotency_key_in_use"}, False, "already being processed"),
         ("http", 402, {"code": "card_declined"}, True, "already been processed"),
         ("http", 400, {"type": "idempotency_error"}, False, "already being processed"),
@@ -1113,8 +1114,15 @@ async def test_stripe_idempotency_conflict_is_invalid_challenge(
             http_status = status
             json_body = None if error is None else {"error": error}
 
+        class CardError(RuntimeError):
+            http_status = status
+            json_body = {"error": error}
+            headers = {"idempotent-replayed": "true"}
+
         # Without a JSON body, the Stripe SDK's error class name marks the conflict.
-        client.payment_intents.create_async.side_effect = IdempotencyError()
+        client.payment_intents.create_async.side_effect = (
+            CardError() if replayed else IdempotencyError()
+        )
         intent = ChargeIntent(client=client)
     else:
         client = AsyncMock(spec=httpx.AsyncClient)
