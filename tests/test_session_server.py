@@ -1822,7 +1822,7 @@ class TestEngineHooks:
 
 
 class DictStore:
-    """A store without compare-and-set: updates are serialized in this process only."""
+    """A store without update: updates are serialized in this process only."""
 
     __slots__ = ("data",)
 
@@ -1839,24 +1839,25 @@ class DictStore:
         self.data.pop(key, None)
 
 
-class BytesCasStore(DictStore):
-    """A store that keeps values as bytes and compares expected values as given."""
+class BytesAtomicStore(DictStore):
+    """An atomic store that keeps values as bytes."""
 
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        return self.data.setdefault(key, value) is value
-
-    async def compare_and_set(self, key: str, expected: Any, value: Any) -> bool:
-        if self.data.get(key) != expected:
-            return False
-        if value is None:
-            self.data.pop(key, None)
-        else:
+    async def update(self, key: str, fn: Any) -> Any:
+        change = fn(self.data.get(key))
+        self._check(change)
+        if change.op == "set" and change.value is not None:
+            value = change.value
             self.data[key] = value.encode() if isinstance(value, str) else value
-        return True
+        elif change.op != "noop":
+            self.data.pop(key, None)
+        return change.result
+
+    def _check(self, change: Any) -> None:
+        pass
 
 
-class RefusingCasStore(BytesCasStore):
-    """A store whose compare_and_set is refused, like Redis denying EVAL."""
+class RefusingAtomicStore(BytesAtomicStore):
+    """A store whose update is refused, like Redis denying EVAL."""
 
     __slots__ = ("attempts",)
 
@@ -1864,27 +1865,25 @@ class RefusingCasStore(BytesCasStore):
         super().__init__()
         self.attempts = 0
 
-    async def compare_and_set(self, key: str, expected: Any, value: Any) -> bool:
+    async def update(self, key: str, fn: Any) -> Any:
         self.attempts += 1
         raise NotImplementedError("EVAL denied")
 
 
-class WriteRefusingCasStore(BytesCasStore):
-    """A store whose compare_and_set refuses only writes, like Redis without KEEPTTL."""
+class WriteRefusingAtomicStore(BytesAtomicStore):
+    """A store whose update refuses only writes."""
 
-    async def compare_and_set(self, key: str, expected: Any, value: Any) -> bool:
-        if value is not None:
-            raise NotImplementedError("SET KEEPTTL: syntax error")
-        return await super().compare_and_set(key, expected, value)
+    def _check(self, change: Any) -> None:
+        if change.op == "set":
+            raise NotImplementedError("SET denied")
 
 
-class DeleteRefusingCasStore(BytesCasStore):
+class DeleteRefusingAtomicStore(BytesAtomicStore):
     """A store that writes but refuses deletes, like a Redis ACL that denies DEL."""
 
-    async def compare_and_set(self, key: str, expected: Any, value: Any) -> bool:
-        if value is None:
+    def _check(self, change: Any) -> None:
+        if change.op == "delete":
             raise NotImplementedError("DEL denied")
-        return await super().compare_and_set(key, expected, value)
 
 
 class TestChannelStore:
@@ -2023,13 +2022,13 @@ class TestChannelStore:
         assert ref() is None
 
 
-class TestCompareAndSetRefused:
+class TestAtomicUpdateRefused:
     async def test_open_fails_before_broadcast(self, life: Lifecycle) -> None:
-        raw = RefusingCasStore()
+        raw = RefusingAtomicStore()
         channel_store = StoreChannelStore(raw)
         assert channel_store.atomic
         life.store = channel_store
-        with pytest.raises(NotImplementedError, match="refused compare_and_set"):
+        with pytest.raises(NotImplementedError, match="refused an atomic update"):
             await life.open(300)
         # Nothing was broadcast and nothing was stored: the payer's deposit never moved.
         assert not life.rpc.sent
@@ -2039,20 +2038,20 @@ class TestCompareAndSetRefused:
     async def test_top_up_fails_before_broadcast(self, life: Lifecycle) -> None:
         await life.open(300)
         sent = len(life.rpc.sent)
-        raw = RefusingCasStore()
+        raw = RefusingAtomicStore()
         raw.data.update(life.raw._data)  # pyright: ignore[reportPrivateUsage]
         payload = await life.top_up_payload(500)
-        with pytest.raises(NotImplementedError, match="refused compare_and_set"):
+        with pytest.raises(NotImplementedError, match="refused an atomic update"):
             await life.accept(payload, store=StoreChannelStore(raw))
         assert len(life.rpc.sent) == sent
 
     async def test_updates_raise_instead_of_dropping_atomicity(self, life: Lifecycle) -> None:
         await life.open(300)
-        raw = RefusingCasStore()
+        raw = RefusingAtomicStore()
         raw.data.update(life.raw._data)  # pyright: ignore[reportPrivateUsage]
         channel_store = StoreChannelStore(raw)
         for _ in range(2):
-            with pytest.raises(NotImplementedError, match="refused compare_and_set"):
+            with pytest.raises(NotImplementedError, match="refused an atomic update"):
                 await channel_store.update_channel(
                     life.channel_id, lambda c: replace(c, spent=10) if c else c
                 )
@@ -2060,10 +2059,10 @@ class TestCompareAndSetRefused:
         assert (await channel_store.get_channel(life.channel_id)).spent == 0  # type: ignore[union-attr]
 
     async def test_probe_exercises_the_write_a_channel_update_makes(self, life: Lifecycle) -> None:
-        # Like Redis without KEEPTTL: a CAS that only reads or deletes succeeds, a write fails.
-        raw = WriteRefusingCasStore()
+        # An update that only reads or deletes succeeds, a write fails.
+        raw = WriteRefusingAtomicStore()
         life.store = StoreChannelStore(raw)
-        with pytest.raises(NotImplementedError, match="refused compare_and_set"):
+        with pytest.raises(NotImplementedError, match="refused an atomic update"):
             await life.open(300)
         assert not life.rpc.sent and not raw.data
 
@@ -2075,7 +2074,7 @@ class TestCompareAndSetRefused:
         assert life.raw._data == before  # pyright: ignore[reportPrivateUsage]
 
     async def test_probe_on_bytes_stores(self) -> None:
-        raw = BytesCasStore()
+        raw = BytesAtomicStore()
         channel_store = StoreChannelStore(raw)
         await channel_store.check_atomic_update("0x" + "ab" * 32)
         assert not raw.data
@@ -2091,7 +2090,7 @@ class TestCompareAndSetRefused:
         assert not raw.data
 
     async def test_failed_cleanup_leaves_one_key_per_adapter(self) -> None:
-        raw = DeleteRefusingCasStore()
+        raw = DeleteRefusingAtomicStore()
         for _ in range(3):
             await StoreChannelStore(raw).check_atomic_update("0x" + "ab" * 32)
         assert len(raw.data) == 3
@@ -2447,7 +2446,7 @@ async def test_zero_capture_close_falls_back_when_exhausted_while_spent_stays_sp
     assert sent_call(paid.rpc, -1)[3] is True
 
 
-async def test_sponsored_open_requires_compare_and_set_budget_store() -> None:
+async def test_sponsored_open_requires_an_atomic_budget_store() -> None:
     from mpp.methods.tempo.session.server._store import ChannelStore
 
     class PlainChannelStore(ChannelStore):
@@ -2459,7 +2458,7 @@ async def test_sponsored_open_requires_compare_and_set_budget_store() -> None:
 
     life = await Lifecycle().build(fee_payer=True)
     context = life.context(life.open_payload(100), fee_payer=SPONSOR, store=PlainChannelStore())
-    with pytest.raises(VerificationFailedError, match="compare-and-set store"):
+    with pytest.raises(VerificationFailedError, match="shared atomic store"):
         await verification.broadcast_credential_payload(context)
 
 
@@ -2831,7 +2830,7 @@ async def test_exhausted_sponsorship_keeps_fee_payer_and_retries_open_self_paid(
     assert (await self_paid.channel()).spent == 100
 
 
-async def test_session_requires_a_compare_and_set_store() -> None:
+async def test_session_requires_an_atomic_store() -> None:
     class PlainStore:
         def __init__(self) -> None:
             self.values: dict[str, Any] = {}
@@ -2845,12 +2844,6 @@ async def test_session_requires_a_compare_and_set_store() -> None:
         async def delete(self, key: str) -> None:
             self.values.pop(key, None)
 
-        async def put_if_absent(self, key: str, value: Any) -> bool:
-            if key in self.values:
-                return False
-            self.values[key] = value
-            return True
-
     life = await Lifecycle().build()
     options: dict[str, Any] = {
         "account": PAYEE,
@@ -2860,8 +2853,8 @@ async def test_session_requires_a_compare_and_set_store() -> None:
         "chain_id": CHAIN_ID,
     }
     # Charges need atomic updates, so the store is refused before any open is broadcast.
-    with pytest.raises(TypeError, match="requires a compare-and-set store"):
+    with pytest.raises(TypeError, match="requires an atomic store"):
         tempo_server.session(store=PlainStore(), **options)
     method = tempo_server.session(**options)
-    with pytest.raises(TypeError, match="requires a compare-and-set store"):
+    with pytest.raises(TypeError, match="requires an atomic store"):
         Mpp(methods=[method], store=PlainStore(), realm="api.test", secret_key="secret")
