@@ -414,8 +414,11 @@ class McpClient:
                     # payment-expired doesn't say whether the Credential settled: a paid call
                     # sent again after its Challenge expired gets the same answer. Paying
                     # another Challenge could pay twice, for the rest of this call.
+                    # A zero-amount Tempo proof settles nothing, so a fresh one may be signed.
                     resend_only = resend_only or (
-                        isinstance(exc, Exception) and _is_payment_expired(exc)
+                        isinstance(exc, Exception)
+                        and _is_payment_expired(exc)
+                        and not _is_zero_tempo_charge(core_challenge)
                     )
                     if resend_only and not same:
                         await _settle_attempt(
@@ -427,6 +430,11 @@ class McpClient:
                             credential=pushed_credential,
                             transaction_hash=pushed_hash,
                         ) from exc
+                    if resend_only:
+                        # After payment-expired, the same Credential goes again as it is. Its
+                        # attempt stays unsettled, so the resend's outcome still reaches the
+                        # method (mppx McpClient).
+                        continue
                     settled = await _settle_reporting(
                         attempt,
                         AttemptOutcome(
@@ -437,10 +445,9 @@ class McpClient:
                         # The method failed to settle: its state is unknown, so neither
                         # resend nor pay again.
                         raise PaymentOutcomeUnknownError(challenge, exc) from exc
-                    if same and (resend_only or not settled):
+                    if same and not settled:
                         # The method still holds this credential (a session voucher or open):
-                        # resend it rather than sign another (mppx ``canReusePrevious``). After
-                        # payment-expired, the same Credential goes again as it is.
+                        # resend it rather than sign another (mppx ``canReusePrevious``).
                         continue
                     if pushed:
                         # A payment already on chain: paying again could pay twice.
@@ -573,6 +580,16 @@ def _is_invalid_challenge(error: Exception) -> bool:
     return (is_dict(problem) and problem.get("type") == InvalidChallengeError.type) or (
         is_dict(failure) and failure.get("reason") == InvalidChallengeError.type.rsplit("/", 1)[-1]
     )
+
+
+def _is_zero_tempo_charge(challenge: CoreChallenge) -> bool:
+    """Whether ``challenge`` is a zero-amount ``tempo/charge`` proof, which settles nothing."""
+    if challenge.method != "tempo" or challenge.intent != "charge":
+        return False
+    try:
+        return int(challenge.request["amount"]) == 0
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def _is_payment_expired(error: Exception) -> bool:

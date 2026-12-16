@@ -1534,3 +1534,5 @@ class TestPaymentExpiredMcpAnswer:
         assert session.call_tool.await_count == 3
         first, second = session.call_tool.await_args_list[1:]
         assert first.kwargs["meta"] == second.kwargs["meta"]
+        # The resend's outcome still reaches the method that created the Credential.
+        assert [outcome.status for outcome in outcomes] == ["accepted"]

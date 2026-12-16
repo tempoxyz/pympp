@@ -401,9 +401,23 @@ async def _sent_problem(
     return problem_type if isinstance(problem_type, str) else None
 
 
+def _is_zero_proof(sent: _SentCredential | None) -> bool:
+    """Whether the sent credential is a zero-amount Tempo proof, which settles nothing."""
+    return sent is not None and _is_zero_tempo_charge(sent.challenge)
+
+
 def _may_resend(sent: _SentCredential | None, method: ClientMethod, challenge: Challenge) -> bool:
-    """Whether the selected offer is the one the sent credential pays, so it may go again."""
-    return sent is not None and sent.method is method and same_challenge(challenge, sent.challenge)
+    """Whether the selected offer is the one the sent credential pays, so it may go again.
+
+    A credential that echoes another Challenge than the one selected for it (a handler's, or a
+    payment a method resumed) is never sent again (mppx Fetch).
+    """
+    if sent is None or sent.method is not method:
+        return False
+    echo = getattr(sent.credential, "challenge", None)
+    if isinstance(echo, ChallengeEcho) and echo.id != sent.challenge.id:
+        return False
+    return same_challenge(challenge, sent.challenge)
 
 
 def _is_pushed(credential: Credential) -> bool:
@@ -745,8 +759,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     return response
                 # payment-expired answering a sent credential doesn't say whether it settled:
                 # a paid request sent again after its Challenge expired gets the same answer.
-                # Only that credential may be sent again, for the rest of the request.
-                if answer == PaymentExpiredError.type:
+                # Only that credential may be sent again, for the rest of the request. A
+                # zero-amount Tempo proof settles nothing, so a fresh one may still be signed.
+                if answer == PaymentExpiredError.type and not _is_zero_proof(sent):
                     resend_only = True
 
                 order_options = {"request": request} if self._order_request else {}
@@ -992,8 +1007,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 if resend_only and not _may_resend(sent, matched_method, challenge):
                     # Paying another Challenge could pay twice: the 402 is final (mppx Fetch).
                     if sent is not None:
+                        # Cleared first, so the rejection is reported once.
+                        refused_attempt, sent = sent.attempt, None
                         await _settle_attempt(
-                            sent.attempt,
+                            refused_attempt,
                             AttemptOutcome(
                                 status="rejected", response=response, challenges=tuple(challenges)
                             ),
@@ -1024,17 +1041,23 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     same = previous.method is matched_method and same_challenge(
                         challenge, previous.challenge
                     )
-                    settled = await _settle_attempt(
-                        previous.attempt,
-                        AttemptOutcome(
-                            status="pending" if same else "rejected",
-                            response=response,
-                            challenges=tuple(challenges),
-                        ),
-                    )
                     # After payment-expired, the same credential goes again as it is, without
-                    # signing it again or checking spending options a second time.
-                    if same and (not settled or resend_only):
+                    # signing it again or checking spending options a second time: its attempt
+                    # stays unsettled, so the resend's outcome still reaches the method (mppx
+                    # Fetch). Only the same Challenge gets this far then.
+                    settled = (
+                        False
+                        if resend_only
+                        else await _settle_attempt(
+                            previous.attempt,
+                            AttemptOutcome(
+                                status="pending" if same else "rejected",
+                                response=response,
+                                challenges=tuple(challenges),
+                            ),
+                        )
+                    )
+                    if same and not settled:
                         # The method still holds this credential's state: resend it.
                         reused, sent = previous.credential, previous
 
