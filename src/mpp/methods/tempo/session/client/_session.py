@@ -59,12 +59,12 @@ from mpp.methods.tempo.session.client._store import (
     ChannelStore,
     UncertainFundingError,
     create_channel_store,
-    delete_channel,
     entry_key,
     maybe_await,
     persist_channel,
     store_get,
     store_lock,
+    undo_unsent_open,
     with_funding_lock,
 )
 
@@ -563,12 +563,7 @@ class SessionMethod:
                 self.on_channel_opening(ChannelOpening(entry=opening, transaction=transaction))
             )
         except BaseException:
-            current = await store_get(self.store, key)
-            if current is not None and current.channel_id.lower() == opening.channel_id.lower():
-                if prior is not None and prior.channel_id.lower() != opening.channel_id.lower():
-                    await persist_channel(self.store, prior)
-                else:
-                    await delete_channel(self.store, key)
+            await undo_unsent_open(self.store, key, opening.channel_id, prior)
             raise
 
     def _settle_open(

@@ -84,6 +84,7 @@ from mpp.methods.tempo.session.client._store import (
     entry_key,
     persist_channel,
     store_lock,
+    undo_unsent_open,
 )
 from mpp.runtime import (
     AttemptOutcome,
@@ -2680,3 +2681,43 @@ class TestOnChannelOpening:
         await pay(method)
         assert events == ["opening", "update"]
         assert method.store.get(KEY) is not None
+
+
+class TestUndoUnsentOpen:
+    async def test_leaves_an_entry_another_writer_stored(self) -> None:
+        store = create_channel_store()
+        opening = entry_for(account=ACCOUNT)
+        replacement = entry_for(account=OTHER, deposit=5000)
+        store.set(replacement)
+        await undo_unsent_open(store, KEY, opening.channel_id, None)
+        assert store.get(KEY) is replacement
+
+    async def test_restores_the_prior_entry_as_it_was_read(self) -> None:
+        store = create_channel_store()
+        prior = entry_for(account=OTHER)
+        opening = entry_for(account=ACCOUNT).copy(origin="https://api.example.com")
+        store.set(opening)
+        await undo_unsent_open(store, KEY, opening.channel_id, prior)
+        assert store.get(KEY) is prior
+        assert prior.origin is None
+
+    async def test_deletes_an_uncertain_flagged_opening(self) -> None:
+        store = create_channel_store()
+        opening = entry_for(account=ACCOUNT).copy(uncertain_top_up=True)
+        store.set(opening)
+        await undo_unsent_open(store, KEY, opening.channel_id, None)
+        assert store.get(KEY) is None
+
+    async def test_checks_the_entry_under_the_write_lock(self) -> None:
+        store = create_channel_store()
+        opening = entry_for(account=ACCOUNT)
+        replacement = entry_for(account=OTHER, deposit=5000)
+        store.set(opening)
+        lock = store_lock(store, f"write:{KEY}")
+        await lock.acquire()
+        undo = asyncio.create_task(undo_unsent_open(store, KEY, opening.channel_id, None))
+        await asyncio.sleep(0)
+        store.set(replacement)
+        lock.release()
+        await undo
+        assert store.get(KEY) is replacement

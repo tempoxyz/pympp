@@ -373,3 +373,22 @@ async def delete_channel(store: ChannelStore, key: str) -> None:
         if current is not None and current.uncertain_top_up:
             return
         await store_delete(store, key)
+
+
+async def undo_unsent_open(
+    store: ChannelStore, key: str, channel_id: str, prior: ChannelEntry | None
+) -> None:
+    """Undo an entry stored for an open that is never sent.
+
+    Under the key's write lock, and only while ``key`` still holds ``channel_id``, put
+    ``prior`` back exactly as it was read, or delete the key when there was no other entry.
+    An entry another writer stored for the key in the meantime is left alone.
+    """
+    async with store_lock(store, f"write:{key}"):
+        current = await store_get(store, key)
+        if current is None or current.channel_id.lower() != channel_id.lower():
+            return
+        if prior is not None and prior.channel_id.lower() != channel_id.lower():
+            await store_set(store, prior)
+        else:
+            await store_delete(store, key)
