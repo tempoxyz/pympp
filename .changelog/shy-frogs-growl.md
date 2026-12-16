@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added an optional `stage` field to `ServerPaymentFailedPayload` that names the verification step (e.g. `sendRawTransaction`, `preflightSponsorship`, `tryClaim`) that raised a payment failure. Introduced the internal `_payment_stage` module to tag errors with their originating step and propagate it through the `payment.failed` event.
+Added an optional `stage` field to `ServerPaymentFailedPayload` that names the verification step that raised a payment failure, such as `sendRawTransaction`, `preflightSponsorship` or `tryClaim`.
