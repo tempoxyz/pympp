@@ -51,6 +51,14 @@ Without services, `integration`, `redis` and `x402_localnet` tests skip. CI's in
 - Commits and pull request titles use Conventional Commits (`feat: ...`, `fix: ...`); the release workflow reads them.
 - mpp-tools' daily SDK Conformance Monitor runs the cross-SDK conformance suite against `main` with the `python` adapter and opens a `conformance-failure` issue in tempoxyz/mpp-tools when it fails; this repository's CI does not run it. Protocol changes add or update vectors there.
 
+## Stores
+
+- The interface matches mppx's `Store` module (`src/Store.ts`), and mpp-rs and mpp-go carry the same one: `Store` (`get`, `put`, `delete`), `AtomicStore` (adds `put(..., ttl_ms=)` and `update(key, fn)`, where `fn` returns `Change.noop/set/delete` with a result), `UpdateConflictError`, and `try_claim`/`release_claim` on top of `update`. `AtomicStore` is a separate protocol and `Store.put`'s protocol has no `ttl_ms`, so custom stores written against the older four-method `Store` still type-check.
+- Every built-in store (`MemoryStore`, `RedisStore`, `SQLiteStore`, `SQLStore`) implements `AtomicStore`. Compare-and-swap backends implement `_swap(key, expected, value)` and call `mpp.store._compare_and_swap`, which retries 32 times with jittered backoff, as mppx does.
+- Keep each backend's existing expiry representation: Redis native TTLs, `kv.expires_at` in seconds for `SQLiteStore`, the `expires` column in milliseconds for `SQLStore`. An `update` write replaces the expiry with the store's default; a replay marker (`{"expires":…,"owner":…,"type":"mppx:replay"}` JSON, as mppx writes) expires at its own deadline.
+- `put_if_absent`, `put_if_absent_until`/`ExpiringStore`, `put_until`/`ExpiringPutStore` and `compare_and_set`/`CompareAndSetStore` are deprecated in docs but still used by the server; don't remove them or change what they write.
+- `tests/test_store_contract.py` runs every backend through one suite (Redis with `REDIS_URL`, Postgres with `POSTGRES_URL`); add new store behavior there.
+
 ## Releases
 
 Releases use [changelogs](https://github.com/tempoxyz/changelogs) (`publish.yml`). A push to main opens or updates a version pull request that bumps `pyproject.toml` and writes `CHANGELOG.md` from the fragments; merging it publishes to PyPI through trusted publishing. A Monday 15:17 UTC run sets that pull request to auto-merge. Never edit `CHANGELOG.md` or the version by hand.

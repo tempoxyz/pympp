@@ -20,7 +20,17 @@ from typing import Any
 
 import pytest
 
-from mpp.store import ExpiringStore, MemoryStore, Store
+import mpp.store
+from mpp.store import (
+    AtomicStore,
+    Change,
+    ExpiringStore,
+    MemoryStore,
+    Store,
+    UpdateConflictError,
+    release_claim,
+    try_claim,
+)
 from mpp.stores.sql import SQLStore
 from mpp.stores.sqlite import SQLiteStore
 
@@ -175,6 +185,199 @@ class TestProtocol:
         typed: Store = store
         assert isinstance(typed, ExpiringStore)
 
+    async def test_implements_atomic_store(self, store: Any) -> None:
+        typed: AtomicStore = store
+        assert isinstance(typed, AtomicStore)
+
+
+def _increment(current: Any | None) -> Change[int]:
+    count = int(current or 0) + 1
+    return Change.set(str(count), count)
+
+
+class TestUpdate:
+    async def test_set_on_missing_key_returns_result(self, store: Any) -> None:
+        seen: list[Any] = []
+
+        def write(current: Any | None) -> Change[str]:
+            seen.append(current)
+            return Change.set("v", "written")
+
+        assert await store.update("k", write) == "written"
+        assert seen[-1] is None
+        assert await store.get("k") == "v"
+
+    async def test_receives_current_value(self, store: Any) -> None:
+        await store.put("k", "1")
+        assert await store.update("k", _increment) == 2
+        assert await store.get("k") == "2"
+
+    async def test_noop_leaves_value_and_returns_result(self, store: Any) -> None:
+        await store.put("k", "kept")
+        assert await store.update("k", lambda current: Change.noop(current)) == "kept"
+        assert await store.get("k") == "kept"
+        assert await store.update("missing", lambda _: Change.noop()) is None
+        assert await store.get("missing") is None
+
+    async def test_delete_removes_key_and_returns_result(self, store: Any) -> None:
+        await store.put("k", "gone")
+        assert await store.update("k", lambda _: Change.delete(True)) is True
+        assert await store.get("k") is None
+        assert await store.update("k", lambda _: Change.delete(False)) is False
+
+    async def test_concurrent_updates_lose_no_writes(self, store: Any) -> None:
+        results = await asyncio.gather(*(store.update("counter", _increment) for _ in range(25)))
+
+        assert sorted(results) == list(range(1, 26))
+        assert await store.get("counter") == "25"
+
+    async def test_concurrent_updates_on_distinct_keys(self, store: Any) -> None:
+        keys = [f"k{index}" for index in range(10)]
+
+        results = await asyncio.gather(*(store.update(key, _increment) for key in keys))
+
+        assert results == [1] * len(keys)
+        assert [await store.get(key) for key in keys] == ["1"] * len(keys)
+
+    async def test_retries_from_a_fresh_read_after_a_conflict(
+        self, backend: Backend, store: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if backend.name == "memory":
+            pytest.skip("MemoryStore.update never conflicts")
+        swap = store._swap
+        raced = False
+
+        async def race_once(key: str, expected: Any, value: Any) -> bool:
+            nonlocal raced
+            if not raced:
+                raced = True
+                await store.put(key, "10")
+            return await swap(key, expected, value)
+
+        monkeypatch.setattr(store, "_swap", race_once)
+        assert await store.update("k", _increment) == 11
+        assert await store.get("k") == "11"
+
+    async def test_exhausted_conflicts_raise(
+        self, backend: Backend, store: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if backend.name == "memory":
+            pytest.skip("MemoryStore.update never conflicts")
+        swaps = 0
+        calls = 0
+
+        async def lose(key: str, expected: Any, value: Any) -> bool:
+            nonlocal swaps
+            swaps += 1
+            return False
+
+        async def no_backoff(attempt: int) -> None:
+            pass
+
+        def write(current: Any | None) -> Change[bool]:
+            nonlocal calls
+            calls += 1
+            return Change.set("v", True)
+
+        monkeypatch.setattr(store, "_swap", lose)
+        monkeypatch.setattr(mpp.store, "_backoff", no_backoff)
+        with pytest.raises(UpdateConflictError, match='update of "k" conflicted 32 times'):
+            await store.update("k", write)
+        assert (swaps, calls) == (32, 32)
+        assert await store.get("k") is None
+
+
+class TestPutTtl:
+    async def test_value_expires_after_ttl(self, backend: Backend, store: Any) -> None:
+        await store.put("k", "v", ttl_ms=LIVE_SECONDS * 1000)
+        assert await store.get("k") == "v"
+        await backend.advance(EXPIRE_AFTER)
+        assert await store.get("k") is None
+
+    async def test_later_put_replaces_value_and_expiry(self, backend: Backend, store: Any) -> None:
+        await store.put("k", "temp", ttl_ms=LIVE_SECONDS * 1000)
+        await store.put("k", "kept")
+        await store.put("t", "persistent")
+        await store.put("t", "temp", ttl_ms=LIVE_SECONDS * 1000)
+        await backend.advance(EXPIRE_AFTER)
+        assert await store.get("k") == "kept"
+        assert await store.get("t") is None
+
+    async def test_update_replaces_expiry(self, backend: Backend, store: Any) -> None:
+        await store.put("k", "1", ttl_ms=LIVE_SECONDS * 1000)
+        assert await store.update("k", _increment) == 2
+        await backend.advance(EXPIRE_AFTER)
+        assert await store.get("k") == "2"
+
+    async def test_update_sees_expired_value_as_missing(self, backend: Backend, store: Any) -> None:
+        await store.put("k", "41", ttl_ms=LIVE_SECONDS * 1000)
+        await backend.advance(EXPIRE_AFTER)
+        assert await store.update("k", _increment) == 1
+        assert await store.get("k") == "1"
+
+    @pytest.mark.parametrize("ttl_ms", [0, -1, float("nan"), float("inf")])
+    async def test_rejects_invalid_ttl(self, store: Any, ttl_ms: float) -> None:
+        with pytest.raises(ValueError, match="positive finite"):
+            await store.put("k", "v", ttl_ms=ttl_ms)
+        assert await store.get("k") is None
+
+
+class TestReplayClaims:
+    async def test_first_claim_wins(self, backend: Backend, store: Any) -> None:
+        expires = (backend.now() + LIVE_SECONDS) * 1000
+        assert await try_claim(store, "k", expires) is True
+        assert await try_claim(store, "k", expires) is False
+        assert await try_claim(store, "k", expires + 60_000, "other") is False
+
+    async def test_concurrent_first_claims_have_exactly_one_winner(
+        self, backend: Backend, store: Any
+    ) -> None:
+        expires = (backend.now() + 60) * 1000
+        owners = [f"owner-{index}" for index in range(25)]
+
+        results = await asyncio.gather(*(try_claim(store, "k", expires, o) for o in owners))
+
+        assert sum(results) == 1
+
+    async def test_expired_claim_can_be_claimed_again(self, backend: Backend, store: Any) -> None:
+        assert await try_claim(store, "k", (backend.now() + LIVE_SECONDS) * 1000)
+        await backend.advance(EXPIRE_AFTER)
+        assert await try_claim(store, "k", (backend.now() + LIVE_SECONDS) * 1000) is True
+
+    async def test_rejects_passed_or_invalid_expiry(self, backend: Backend, store: Any) -> None:
+        now_ms = backend.now() * 1000
+        for expires in (now_ms - 1, now_ms - 60_000, float("nan"), float("inf")):
+            assert await try_claim(store, "k", expires) is False
+        assert await store.get("k") is None
+
+    async def test_other_values_block_the_claim(self, backend: Backend, store: Any) -> None:
+        await store.put("k", "receipt")
+        assert await try_claim(store, "k", (backend.now() + 60) * 1000) is False
+        assert await store.get("k") == "receipt"
+
+    async def test_reads_an_expired_mppx_marker_as_absent(
+        self, backend: Backend, store: Any
+    ) -> None:
+        past = int((backend.now() - 60) * 1000)
+        await store.put("k", f'{{"expires":{past},"type":"mppx:replay"}}')
+        assert await try_claim(store, "k", (backend.now() + 60) * 1000) is True
+
+    async def test_release_only_by_its_owner(self, backend: Backend, store: Any) -> None:
+        expires = (backend.now() + 60) * 1000
+        assert await try_claim(store, "owned", expires, "a")
+        await release_claim(store, "owned", "b")
+        assert await try_claim(store, "owned", expires, "b") is False
+        await release_claim(store, "owned", "a")
+        assert await try_claim(store, "owned", expires, "b") is True
+
+        assert await try_claim(store, "unowned", expires)
+        await release_claim(store, "unowned", "a")
+        assert await try_claim(store, "unowned", expires) is False
+
+        await store.put("value", "receipt")
+        await release_claim(store, "value", "a")
+        assert await store.get("value") == "receipt"
+
 
 class TestKeyValue:
     async def test_missing_key_reads_none(self, store: Any) -> None:
@@ -266,6 +469,19 @@ class TestTtl:
         await ttl_backend.advance(TTL_SECONDS + 0.5)
         assert await store.put_if_absent("k", "fresh") is True
         assert await store.get("k") == "fresh"
+
+    async def test_update_writes_follow_the_store_ttl(self, ttl_backend: Backend) -> None:
+        store = await ttl_backend.make(ttl_seconds=TTL_SECONDS)
+        assert await store.update("k", _increment) == 1
+        await ttl_backend.advance(TTL_SECONDS + 0.5)
+        assert await store.get("k") is None
+
+    async def test_claims_keep_their_own_deadline(self, ttl_backend: Backend) -> None:
+        store = await ttl_backend.make(ttl_seconds=TTL_SECONDS)
+        expires = (ttl_backend.now() + TTL_SECONDS + 3) * 1000
+        assert await try_claim(store, "k", expires)
+        await ttl_backend.advance(TTL_SECONDS + 0.5)
+        assert await try_claim(store, "k", expires) is False
 
     async def test_replay_claims_ignore_ttl(self, ttl_backend: Backend) -> None:
         store = await ttl_backend.make(ttl_seconds=TTL_SECONDS)

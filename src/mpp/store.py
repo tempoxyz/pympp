@@ -1,22 +1,58 @@
-"""Pluggable key-value store for replay protection.
+"""Pluggable key-value store for replay protection and shared server state.
 
-Modeled after Cloudflare KV's API (get/put/delete).
+Modeled after Cloudflare KV's API (get/put/delete) and mppx's ``Store`` module:
+
+- :class:`Store`: ``get``, ``put`` (with an optional ``ttl_ms``) and ``delete``.
+- :class:`AtomicStore`: adds :meth:`AtomicStore.update`, an atomic read-modify-write whose
+  callback returns a :class:`Change`.
+- :func:`try_claim` and :func:`release_claim`: replay claims built on ``update``, as mppx's
+  ``tryClaim`` and ``releaseClaim``.
+
+Every built-in store (``MemoryStore``, ``RedisStore``, ``SQLiteStore`` and ``SQLStore``)
+implements both protocols.
 """
 
 from __future__ import annotations
 
+import asyncio
 import heapq
+import json
 import math
+import random
 import time
-from typing import Any, Protocol, runtime_checkable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any, Generic, Literal, Protocol, TypeVar, overload, runtime_checkable
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+_MAX_UPDATE_ATTEMPTS = 32
+"""Compare-and-swap attempts before :meth:`AtomicStore.update` gives up, as in mppx."""
+
+_REPLAY_MARKER_TYPE = "mppx:replay"
 
 
 class Store(Protocol):
-    """Async key-value store interface."""
+    """Async key-value store interface, as mppx's ``Store``."""
 
-    async def get(self, key: str) -> Any | None: ...
-    async def put(self, key: str, value: Any) -> None: ...
-    async def delete(self, key: str) -> None: ...
+    async def get(self, key: str) -> Any | None:
+        """Return the value at *key*, or ``None`` when it is missing or expired."""
+        ...
+
+    async def put(self, key: str, value: Any) -> None:
+        """Write *value* at *key*, replacing any value and its expiry.
+
+        The value gets the store's default expiry: none, unless the store was built with a
+        store-wide TTL. Every built-in store also takes ``ttl_ms``, as
+        :meth:`AtomicStore.put` describes; the protocol leaves it out so existing custom
+        stores still satisfy it.
+        """
+        ...
+
+    async def delete(self, key: str) -> None:
+        """Remove *key*; deleting a missing key does nothing."""
+        ...
 
     async def put_if_absent(self, key: str, value: Any) -> bool:
         """Store *value* under *key* only if *key* does not already exist.
@@ -28,26 +64,142 @@ class Store(Protocol):
         A successful claim must remain protected until explicitly deleted.
 
         Maps to ``SETNX`` in Redis, conditional put in DynamoDB, etc.
+
+        .. deprecated::
+            New code should use :func:`try_claim` or :meth:`AtomicStore.update`. The SDK's
+            replay protection still calls it, so custom stores keep implementing it.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class Change(Generic[_R]):
+    """The outcome of an :meth:`AtomicStore.update` callback, as mppx's ``Change``.
+
+    Build one with :meth:`noop` (leave the value unchanged), :meth:`set` (write a value)
+    or :meth:`delete` (remove the key). Every variant carries a *result* that ``update``
+    returns to its caller.
+    """
+
+    op: Literal["noop", "set", "delete"]
+    """Which write to perform."""
+    result: _R
+    """What ``update`` returns to its caller."""
+    value: Any = None
+    """The value to write, for ``set``."""
+
+    @overload
+    @staticmethod
+    def noop() -> Change[None]: ...
+    @overload
+    @staticmethod
+    def noop(result: _T) -> Change[_T]: ...
+    @staticmethod
+    def noop(result: Any = None) -> Change[Any]:
+        """Leave the stored value unchanged and return *result*."""
+        return Change("noop", result)
+
+    @overload
+    @staticmethod
+    def set(value: Any) -> Change[None]: ...
+    @overload
+    @staticmethod
+    def set(value: Any, result: _T) -> Change[_T]: ...
+    @staticmethod
+    def set(value: Any, result: Any = None) -> Change[Any]:
+        """Write *value*, replacing any expiry, and return *result*.
+
+        Raises:
+            ValueError: If *value* is ``None``, which stores read as missing; use
+                :meth:`delete` instead.
+        """
+        if value is None:
+            raise ValueError("Change.set needs a value; use Change.delete to remove the key")
+        return Change("set", result, value)
+
+    @overload
+    @staticmethod
+    def delete() -> Change[None]: ...
+    @overload
+    @staticmethod
+    def delete(result: _T) -> Change[_T]: ...
+    @staticmethod
+    def delete(result: Any = None) -> Change[Any]:
+        """Remove the key and return *result*."""
+        return Change("delete", result)
+
+
+class UpdateConflictError(RuntimeError):
+    """Raised when :meth:`AtomicStore.update` loses every compare-and-swap attempt.
+
+    Other writers changed the key between the update's read and its write 32 times in a
+    row, mppx's default limit.
+    """
+
+
+@runtime_checkable
+class AtomicStore(Store, Protocol):
+    """A :class:`Store` with atomic read-modify-write, as mppx's ``AtomicStore``.
+
+    A separate protocol, so custom stores without ``update`` still satisfy :class:`Store`.
+    Require it where atomicity matters, such as replay claims and shared counters.
+    """
+
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
+        """Write *value* at *key*, replacing any value and its expiry.
+
+        With *ttl_ms* (milliseconds, positive and finite, as mppx's ``PutOptions.ttlMs``),
+        reads return ``None`` once the value expires, and :meth:`update` and
+        :func:`try_claim` see the key as absent. A later ``put`` or ``update`` replaces the
+        value and its expiry. Without it, the value gets the store's default expiry: none,
+        unless the store was built with a store-wide TTL.
+
+        Raises:
+            ValueError: If *ttl_ms* is not a positive finite number.
+        """
+        ...
+
+    async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
+        """Atomically apply *fn* to the value at *key* and return its result.
+
+        *fn* receives the current value (``None`` when missing or expired) and returns a
+        :class:`Change`. Stores that use compare-and-swap call *fn* again after a conflict,
+        so it must be synchronous and free of side effects. A ``set`` replaces the value
+        and its expiry, as ``put`` without ``ttl_ms`` does.
+
+        Raises:
+            UpdateConflictError: When the write conflicted on every attempt.
         """
         ...
 
 
 @runtime_checkable
 class ExpiringStore(Store, Protocol):
-    """Optional atomic absolute-expiry support for temporary recovery records."""
+    """Optional atomic absolute-expiry support for temporary recovery records.
+
+    .. deprecated::
+        Use :func:`try_claim` for expiring replay claims, or :meth:`AtomicStore.update`.
+    """
 
     async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
         """Insert without replacing a live key, expiring at this Unix timestamp.
 
         An existing key's value and expiry must remain unchanged. This deadline
         overrides a store-wide TTL and must be finite and in the future.
+
+        .. deprecated::
+            Use :func:`try_claim` for expiring replay claims, or :meth:`AtomicStore.update`.
         """
         ...
 
 
 @runtime_checkable
 class ExpiringPutStore(Store, Protocol):
-    """Optional expiring writes, as mppx's ``Store.put`` with ``ttlMs``."""
+    """Optional expiring writes, as mppx's ``Store.put`` with ``ttlMs``.
+
+    .. deprecated::
+        Use ``put(key, value, ttl_ms=...)`` (see :meth:`AtomicStore.put`).
+    """
 
     async def put_until(self, key: str, value: Any, expires_at: float) -> None:
         """Write *value* under *key*, replacing any value, until this Unix timestamp.
@@ -55,21 +207,176 @@ class ExpiringPutStore(Store, Protocol):
         Once *expires_at* passes, ``get`` returns ``None`` and atomic inserts see the key
         as absent. A later ``put`` or ``put_until`` replaces the value and its expiry. This
         deadline overrides a store-wide TTL and must be finite and in the future.
+
+        .. deprecated::
+            Use ``put(key, value, ttl_ms=...)``.
         """
         ...
 
 
 @runtime_checkable
 class CompareAndSetStore(Store, Protocol):
-    """Optional atomic compare-and-set support for state shared across processes."""
+    """Optional atomic compare-and-set support for state shared across processes.
+
+    .. deprecated::
+        Use :class:`AtomicStore` and :meth:`AtomicStore.update`.
+    """
 
     async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
         """Write *value* under *key* only while its current value equals *expected*.
 
         ``expected=None`` requires *key* to be absent and ``value=None`` deletes it.
         Returns whether the write happened. An existing key keeps its expiry.
+
+        .. deprecated::
+            Use :meth:`AtomicStore.update`.
         """
         ...
+
+
+async def try_claim(store: AtomicStore, key: str, expires: float, owner: str | None = None) -> bool:
+    """Atomically record first use of a replay *key* until *expires*, as mppx's ``tryClaim``.
+
+    Writes a replay marker (``{"expires":…,"owner":…,"type":"mppx:replay"}`` as JSON text,
+    the shape mppx stores) through :meth:`AtomicStore.update`. An expired marker counts as
+    absent; any other value at *key* blocks the claim.
+
+    Args:
+        store: The store holding the claim.
+        key: The replay key.
+        expires: When the claim lapses, in Unix milliseconds.
+        owner: Identifies the attempt that may release the claim with :func:`release_claim`.
+
+    Returns:
+        ``True`` when this call recorded the claim, ``False`` when the key was already
+        claimed and unexpired, or *expires* has passed.
+    """
+    if not _future_ms(expires):
+        return False
+    marker = _encode_marker(expires, owner)
+
+    def claim(current: Any | None) -> Change[bool]:
+        if not _future_ms(expires):
+            return Change.noop(False)
+        if current is not None:
+            existing = _replay_marker_expires(current)
+            if existing is None or existing > _now_ms():
+                return Change.noop(False)
+        return Change.set(marker, True)
+
+    claimed = await store.update(key, claim)
+    # The claim's own expiry may have passed while the write ran.
+    return claimed and _future_ms(expires)
+
+
+async def release_claim(store: AtomicStore, key: str, owner: str) -> None:
+    """Release *key*'s replay claim only while it belongs to *owner*, as mppx's ``releaseClaim``.
+
+    Leaves any other value, an unowned claim and another owner's claim in place.
+    """
+
+    def release(current: Any | None) -> Change[None]:
+        if current is not None and _replay_marker_owner(current) == owner:
+            return Change.delete()
+        return Change.noop()
+
+    await store.update(key, release)
+
+
+def _now_ms() -> float:
+    return time.time() * 1000
+
+
+def _future_ms(expires: float) -> bool:
+    return isinstance(expires, int | float) and math.isfinite(expires) and expires > _now_ms()
+
+
+def _encode_marker(expires: float, owner: str | None) -> str:
+    # Keys in mppx's order (expires, owner, type), so either SDK reads the other's markers.
+    when: float = int(expires) if float(expires).is_integer() else expires
+    marker: dict[str, Any] = {"expires": when}
+    if owner is not None:
+        marker["owner"] = owner
+    marker["type"] = _REPLAY_MARKER_TYPE
+    return json.dumps(marker, separators=(",", ":"))
+
+
+def _decode_marker(value: Any) -> dict[str, Any] | None:
+    """The replay marker *value* holds (JSON text, bytes or a dict), or ``None``."""
+    if isinstance(value, bytes | bytearray):
+        try:
+            value = bytes(value).decode()
+        except UnicodeDecodeError:
+            return None
+    if isinstance(value, str):
+        if not value.startswith("{"):
+            return None
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    if not isinstance(value, dict):
+        return None
+    marker: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
+    expires = marker.get("expires")
+    if marker.get("type") != _REPLAY_MARKER_TYPE or isinstance(expires, bool):
+        return None
+    if not isinstance(expires, int | float):
+        return None
+    return marker
+
+
+def _replay_marker_expires(value: Any) -> float | None:
+    """When the replay marker *value* holds expires, in Unix milliseconds, or ``None``."""
+    marker = _decode_marker(value)
+    return None if marker is None else float(marker["expires"])
+
+
+def _replay_marker_owner(value: Any) -> str | None:
+    marker = _decode_marker(value)
+    owner = None if marker is None else marker.get("owner")
+    return owner if isinstance(owner, str) else None
+
+
+def _validate_ttl_ms(ttl_ms: float) -> None:
+    if isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int | float):
+        raise ValueError(f"ttl_ms must be a positive finite number, got {ttl_ms!r}")
+    if not math.isfinite(ttl_ms) or ttl_ms <= 0:
+        raise ValueError(f"ttl_ms must be a positive finite number, got {ttl_ms!r}")
+
+
+async def _backoff(attempt: int) -> None:
+    """Jittered backoff before compare-and-swap attempt *attempt* + 1, as mppx's."""
+    await asyncio.sleep(random.random() * min(2 ** (attempt + 1), 200) / 1000)
+
+
+async def _compare_and_swap(  # pyright: ignore[reportUnusedFunction]  # used by stores/
+    *,
+    key: str,
+    fn: Callable[[Any | None], Change[_T]],
+    read: Callable[[], Awaitable[Any | None]],
+    swap: Callable[[Any | None, Any | None], Awaitable[bool]],
+    label: str,
+    max_attempts: int = _MAX_UPDATE_ATTEMPTS,
+) -> _T:
+    """Run *fn* on the stored value and commit its change with *swap*, a compare-and-swap.
+
+    *swap(expected, value)* writes *value* (or deletes, for ``None``) only while the key
+    holds *expected* (``None`` for absent) and returns whether it did. When another writer
+    won, retries from a fresh read after a jittered backoff.
+    """
+    current = await read()
+    for attempt in range(max_attempts):
+        change = fn(current)
+        if change.op == "noop":
+            return change.result
+        if await swap(current, change.value if change.op == "set" else None):
+            return change.result
+        if attempt + 1 == max_attempts:
+            break
+        await _backoff(attempt)
+        current = await read()
+    raise UpdateConflictError(f'{label} update of "{key}" conflicted {max_attempts} times.')
 
 
 def _validate_expiry(expires_at: float) -> None:
@@ -79,6 +386,9 @@ def _validate_expiry(expires_at: float) -> None:
 
 class MemoryStore:
     """In-memory store for development/testing.
+
+    Implements :class:`AtomicStore`: ``update`` runs its callback and write without
+    yielding to the event loop, so it never conflicts.
 
     ``max_entries`` caps retained keys without evicting replay protection.
     New writes fail at capacity; existing keys can still be read or updated.
@@ -117,16 +427,46 @@ class MemoryStore:
         self._prune_expired()
         return self._data.get(key)
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
+        """Write *value* at *key*; with *ttl_ms*, until it expires (see :meth:`AtomicStore.put`)."""
+        expires_at: float | None = None
+        if ttl_ms is not None:
+            _validate_ttl_ms(ttl_ms)
+            expires_at = time.time() + ttl_ms / 1000
         self._check_capacity(key)
         self._data[key] = value
         self._expiry_deadlines.pop(key, None)
+        if expires_at is not None:
+            self._set_deadline(key, expires_at)
 
     async def delete(self, key: str) -> None:
         self._data.pop(key, None)
         self._expiry_deadlines.pop(key, None)
 
+    async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
+        """Apply *fn* to the value at *key* atomically (see :meth:`AtomicStore.update`).
+
+        A replay marker set through it is dropped at its own expiry.
+        """
+        self._prune_expired()
+        change = fn(self._data.get(key))
+        if change.op == "set":
+            self._check_capacity(key)
+            self._data[key] = change.value
+            self._expiry_deadlines.pop(key, None)
+            marker_expires = _replay_marker_expires(change.value)
+            if marker_expires is not None and math.isfinite(marker_expires):
+                self._set_deadline(key, marker_expires / 1000)
+        elif change.op == "delete":
+            await self.delete(key)
+        return change.result
+
     async def put_if_absent(self, key: str, value: Any) -> bool:
+        """Insert *value* unless *key* holds a live value.
+
+        .. deprecated::
+            Use :func:`try_claim` or :meth:`update`.
+        """
         self._prune_expired()
         if key in self._data:
             return False
@@ -135,6 +475,11 @@ class MemoryStore:
         return True
 
     async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
+        """Insert *value* until *expires_at* unless *key* holds a live value.
+
+        .. deprecated::
+            Use :func:`try_claim` or :meth:`update`.
+        """
         _validate_expiry(expires_at)
         if not await self.put_if_absent(key, value):
             return False
@@ -142,7 +487,11 @@ class MemoryStore:
         return True
 
     async def put_until(self, key: str, value: Any, expires_at: float) -> None:
-        """Write *value* under *key* until *expires_at*, replacing any value and expiry."""
+        """Write *value* under *key* until *expires_at*, replacing any value and expiry.
+
+        .. deprecated::
+            Use ``put(key, value, ttl_ms=...)``.
+        """
         _validate_expiry(expires_at)
         await self.put(key, value)
         self._set_deadline(key, expires_at)
@@ -155,6 +504,11 @@ class MemoryStore:
             heapq.heapify(self._expiry_heap)
 
     async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
+        """Write *value* only while *key* holds *expected*, keeping its expiry.
+
+        .. deprecated::
+            Use :meth:`update`.
+        """
         self._prune_expired()
         if self._data.get(key) != expected:
             return False

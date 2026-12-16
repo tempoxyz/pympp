@@ -15,9 +15,18 @@ Example::
 from __future__ import annotations
 
 import math
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
-from mpp.store import _validate_expiry
+from mpp.store import (
+    Change,
+    _compare_and_swap,
+    _replay_marker_expires,
+    _validate_expiry,
+    _validate_ttl_ms,
+)
+
+_T = TypeVar("_T")
 
 # KEYS[1]; ARGV: has_expected, expected, has_value, value.
 _COMPARE_AND_SET = """
@@ -31,6 +40,27 @@ if ARGV[3] == '0' then
   redis.call('DEL', KEYS[1])
 else
   redis.call('SET', KEYS[1], ARGV[4], 'KEEPTTL')
+end
+return 1
+"""
+
+# KEYS[1]; ARGV: has_expected, expected, has_value, value, pxat ('0' for none), ex ('0' for none).
+# Unlike _COMPARE_AND_SET, a write replaces the key's expiry, as put does.
+_SWAP = """
+local current = redis.call('GET', KEYS[1])
+if ARGV[1] == '0' then
+  if current then return 0 end
+elseif current ~= ARGV[2] then
+  return 0
+end
+if ARGV[3] == '0' then
+  redis.call('DEL', KEYS[1])
+elseif ARGV[5] ~= '0' then
+  redis.call('SET', KEYS[1], ARGV[4], 'PXAT', ARGV[5])
+elseif ARGV[6] ~= '0' then
+  redis.call('SET', KEYS[1], ARGV[4], 'EX', ARGV[6])
+else
+  redis.call('SET', KEYS[1], ARGV[4])
 end
 return 1
 """
@@ -56,8 +86,9 @@ class RedisStore:
     """Async key-value store backed by Redis.
 
     Each key is prefixed with ``key_prefix`` (default ``"mpp:"``).
-    Keys written by ``put`` do not expire by default; set ``ttl_seconds``
-    to opt into expiry for those writes.
+    Implements :class:`~mpp.store.AtomicStore`. Keys written by ``put`` and ``update`` do
+    not expire by default; set ``ttl_seconds`` to opt into expiry for those writes, or pass
+    ``put(..., ttl_ms=...)`` for one write (``SET PX``).
 
     ``put_if_absent`` always creates persistent replay claims using
     ``SET key value NX``, regardless of ``ttl_seconds``. Existing keys
@@ -81,16 +112,72 @@ class RedisStore:
     async def get(self, key: str) -> Any | None:
         return await self._redis.get(self._key(key))
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
+        """Write *value*; *ttl_ms* overrides the default TTL with ``SET PX``."""
+        if ttl_ms is not None:
+            _validate_ttl_ms(ttl_ms)
+            await self._redis.set(self._key(key), value, px=math.ceil(ttl_ms))
+            return
         if self._ttl is None:
             await self._redis.set(self._key(key), value)
             return
         await self._redis.set(self._key(key), value, ex=self._ttl)
 
+    async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
+        """Atomic read-modify-write: compare-and-swap in a Lua script, retried on conflict.
+
+        A write replaces the key's expiry with the default TTL, as ``put`` does; a replay
+        marker from :func:`~mpp.store.try_claim` expires at its own deadline (``SET PXAT``).
+        Requires Redis server >= 6.2 and EVAL.
+
+        Raises:
+            NotImplementedError: When the server refuses the script.
+            UpdateConflictError: When the write conflicted on every attempt.
+        """
+        return await _compare_and_swap(
+            key=key,
+            fn=fn,
+            read=lambda: self.get(key),
+            swap=lambda expected, value: self._swap(key, expected, value),
+            label="Redis store",
+        )
+
+    async def _swap(self, key: str, expected: Any | None, value: Any | None) -> bool:
+        pxat = 0
+        ex = 0
+        if value is not None:
+            marker_expires = _replay_marker_expires(value)
+            if marker_expires is not None and math.isfinite(marker_expires):
+                pxat = max(1, math.ceil(marker_expires))
+            elif self._ttl is not None:
+                ex = self._ttl
+        return await self._eval(
+            _SWAP,
+            key,
+            "0" if expected is None else "1",
+            "" if expected is None else expected,
+            "0" if value is None else "1",
+            "" if value is None else value,
+            str(pxat),
+            str(ex),
+        )
+
+    async def _eval(self, script: str, key: str, *args: Any) -> bool:
+        try:
+            result = await self._redis.eval(script, 1, self._key(key), *args)
+        except Exception as error:
+            if _scripting_unavailable(error):
+                raise NotImplementedError("Redis server refused EVAL") from error
+            raise
+        return bool(result)
+
     async def put_until(self, key: str, value: Any, expires_at: float) -> None:
         """Write with an absolute expiry, overriding the default TTL, using ``SET PXAT``.
 
         Requires Redis server >= 6.2.
+
+        .. deprecated::
+            Use ``put(key, value, ttl_ms=...)``.
         """
         _validate_expiry(expires_at)
         await self._redis.set(self._key(key), value, pxat=math.ceil(expires_at * 1000))
@@ -103,6 +190,9 @@ class RedisStore:
 
         Returns ``True`` when the key was new and the write succeeded,
         ``False`` when the key already existed (duplicate).
+
+        .. deprecated::
+            Use :func:`~mpp.store.try_claim` or :meth:`update`.
         """
         result = await self._redis.set(self._key(key), value, nx=True)
         return result is not None
@@ -111,6 +201,9 @@ class RedisStore:
         """Atomically insert with absolute expiry; requires Redis server >= 6.2.
 
         Overrides the default TTL using ``SET NX PXAT``.
+
+        .. deprecated::
+            Use :func:`~mpp.store.try_claim` or :meth:`update`.
         """
         _validate_expiry(expires_at)
         result = await self._redis.set(
@@ -124,19 +217,15 @@ class RedisStore:
         Raises:
             NotImplementedError: When the server refuses the script, for example
                 because ACLs deny scripting or a proxy lacks EVAL.
+
+        .. deprecated::
+            Use :meth:`update`.
         """
-        try:
-            result = await self._redis.eval(
-                _COMPARE_AND_SET,
-                1,
-                self._key(key),
-                "0" if expected is None else "1",
-                "" if expected is None else expected,
-                "0" if value is None else "1",
-                "" if value is None else value,
-            )
-        except Exception as error:
-            if _scripting_unavailable(error):
-                raise NotImplementedError("Redis server refused EVAL") from error
-            raise
-        return bool(result)
+        return await self._eval(
+            _COMPARE_AND_SET,
+            key,
+            "0" if expected is None else "1",
+            "" if expected is None else expected,
+            "0" if value is None else "1",
+            "" if value is None else value,
+        )

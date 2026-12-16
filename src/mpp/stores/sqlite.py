@@ -14,10 +14,20 @@ Example::
 
 from __future__ import annotations
 
+import math
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
-from mpp.store import _validate_expiry
+from mpp.store import (
+    Change,
+    _compare_and_swap,
+    _replay_marker_expires,
+    _validate_expiry,
+    _validate_ttl_ms,
+)
+
+_T = TypeVar("_T")
 
 NO_TTL_EXPIRES_AT = 253402300799.0
 
@@ -25,7 +35,8 @@ NO_TTL_EXPIRES_AT = 253402300799.0
 class SQLiteStore:
     """Async key-value store backed by a local SQLite file.
 
-    Keys are stored in a ``kv`` table. Optional TTL applies to ``put``;
+    Implements :class:`~mpp.store.AtomicStore`. Keys are stored in a ``kv`` table with
+    ``expires_at`` in Unix seconds. Optional TTL applies to ``put`` and ``update``;
     expired rows are pruned globally on writes. New ``put_if_absent``
     claims do not expire, preserving replay protection independently of TTL.
     Existing rows retain their stored expiry when upgrading.
@@ -99,18 +110,71 @@ class SQLiteStore:
         row = await cursor.fetchone()
         return row[0] if row else None
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
+        """Write *value*; *ttl_ms* overrides the default TTL for this write."""
+        if ttl_ms is None:
+            expires_at = self._expires_at()
+        else:
+            _validate_ttl_ms(ttl_ms)
+            expires_at = time.time() + ttl_ms / 1000
         await self._prune_expired(time.time())
         await self._db.execute(
             "INSERT INTO kv (key, value, expires_at) VALUES (?, ?, ?)"
             " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
             " expires_at = excluded.expires_at",
-            (key, value, self._expires_at()),
+            (key, value, expires_at),
         )
         await self._db.commit()
 
+    async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
+        """Atomic read-modify-write: a conditional SQL statement, retried on conflict.
+
+        A write replaces the row's expiry with the default TTL, as ``put`` does; a replay
+        marker from :func:`~mpp.store.try_claim` expires at its own deadline.
+
+        Raises:
+            UpdateConflictError: When the write conflicted on every attempt.
+        """
+        return await _compare_and_swap(
+            key=key,
+            fn=fn,
+            read=lambda: self.get(key),
+            swap=lambda expected, value: self._swap(key, expected, value),
+            label="SQLite store",
+        )
+
+    async def _swap(self, key: str, expected: Any | None, value: Any | None) -> bool:
+        if expected is None:
+            if value is None:
+                return await self.get(key) is None
+            return await self._put_if_absent(key, value, self._update_expires_at(value))
+        now = time.time()
+        if value is None:
+            cursor = await self._db.execute(
+                "DELETE FROM kv WHERE key = ? AND value = ? AND expires_at > ?",
+                (key, expected, now),
+            )
+        else:
+            cursor = await self._db.execute(
+                "UPDATE kv SET value = ?, expires_at = ? WHERE key = ? AND value = ?"
+                " AND expires_at > ?",
+                (value, self._update_expires_at(value), key, expected, now),
+            )
+        await self._db.commit()
+        return cursor.rowcount > 0
+
+    def _update_expires_at(self, value: Any) -> float:
+        marker_expires = _replay_marker_expires(value)
+        if marker_expires is not None and math.isfinite(marker_expires):
+            return marker_expires / 1000
+        return self._expires_at()
+
     async def put_until(self, key: str, value: Any, expires_at: float) -> None:
-        """Write with an absolute expiry, overriding the default TTL."""
+        """Write with an absolute expiry, overriding the default TTL.
+
+        .. deprecated::
+            Use ``put(key, value, ttl_ms=...)``.
+        """
         _validate_expiry(expires_at)
         await self._prune_expired(time.time())
         await self._db.execute(
@@ -133,16 +197,27 @@ class SQLiteStore:
         do not expire, regardless of ``ttl_seconds``.
 
         Returns ``True`` if the key was new, ``False`` if it existed.
+
+        .. deprecated::
+            Use :func:`~mpp.store.try_claim` or :meth:`update`.
         """
         return await self._put_if_absent(key, value, NO_TTL_EXPIRES_AT)
 
     async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
-        """Atomically insert with an absolute expiry, overriding the default TTL."""
+        """Atomically insert with an absolute expiry, overriding the default TTL.
+
+        .. deprecated::
+            Use :func:`~mpp.store.try_claim` or :meth:`update`.
+        """
         _validate_expiry(expires_at)
         return await self._put_if_absent(key, value, expires_at)
 
     async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        """Atomic conditional write: one SQL statement keyed on the current value."""
+        """Atomic conditional write: one SQL statement keyed on the current value.
+
+        .. deprecated::
+            Use :meth:`update`.
+        """
         await self._prune_expired(time.time())
         if expected is None and value is None:
             await self._db.commit()

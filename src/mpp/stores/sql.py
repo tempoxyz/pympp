@@ -22,13 +22,22 @@ Example::
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 import weakref
-from collections.abc import Sequence
-from typing import Any, Literal, Protocol
+from collections.abc import Callable, Sequence
+from typing import Any, Literal, Protocol, TypeVar
 
-from mpp.store import _validate_expiry
+from mpp.store import (
+    Change,
+    _compare_and_swap,
+    _replay_marker_expires,
+    _validate_expiry,
+    _validate_ttl_ms,
+)
+
+_T = TypeVar("_T")
 
 SQLDialect = Literal["postgres", "sqlite"]
 """Placeholder style: Postgres numbers them (``$1``), SQLite uses ``?``."""
@@ -105,10 +114,12 @@ class _SQLiteDriver:
 class SQLStore:
     """Atomic key-value store on a SQL database, shared by every process using the table.
 
-    Implements :class:`~mpp.store.ExpiringStore`, :class:`~mpp.store.ExpiringPutStore` and
+    Implements :class:`~mpp.store.AtomicStore`, and the older
+    :class:`~mpp.store.ExpiringStore`, :class:`~mpp.store.ExpiringPutStore` and
     :class:`~mpp.store.CompareAndSetStore`.
-    Keys written by ``put``, ``put_if_absent`` and ``compare_and_set`` never expire;
-    ``put_until`` values and ``put_if_absent_until`` claims expire at their deadline, after
+    Keys written by ``put``, ``update``, ``put_if_absent`` and ``compare_and_set`` never
+    expire; ``put(..., ttl_ms=...)`` and ``put_until`` values, replay markers from
+    :func:`~mpp.store.try_claim` and ``put_if_absent_until`` claims expire at their deadline, after
     which ``get`` reports them missing and the next claim replaces them in the same statement.
     Expiring writes also purge expired rows, at most once a minute per store, so the table
     stays bounded although replay keys are rarely written twice; :meth:`purge_expired` purges
@@ -211,11 +222,65 @@ class SQLStore:
         )
         return rows[0][0] if rows else None
 
-    async def put(self, key: str, value: Any) -> None:
-        await self._upsert(key, value, None)
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
+        """Write *value*, replacing any value and expiry; with *ttl_ms*, until it expires."""
+        if ttl_ms is None:
+            await self._upsert(key, value, None)
+            return
+        _validate_ttl_ms(ttl_ms)
+        await self._upsert(key, value, _now_ms() + ttl_ms)
+        await self._purge_periodically()
+
+    async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
+        """Atomic read-modify-write: one conditional statement per attempt, retried on conflict.
+
+        A write replaces the row's expiry: none, or a replay marker's own deadline.
+
+        Raises:
+            UpdateConflictError: When the write conflicted on every attempt.
+        """
+        return await _compare_and_swap(
+            key=key,
+            fn=fn,
+            read=lambda: self.get(key),
+            swap=lambda expected, value: self._swap(key, expected, value),
+            label="SQL store",
+        )
+
+    async def _swap(self, key: str, expected: Any | None, value: Any | None) -> bool:
+        expires: float | None = None
+        if value is not None:
+            marker_expires = _replay_marker_expires(value)
+            if marker_expires is not None and math.isfinite(marker_expires):
+                expires = marker_expires
+        if expected is None:
+            if value is None:
+                return await self.get(key) is None
+            claimed = await self._claim(key, value, expires)
+        elif value is None:
+            rows = await self._query(
+                f"DELETE FROM {self._quoted} WHERE key = ? AND value = ? "
+                "AND (expires IS NULL OR expires > ?) RETURNING key",
+                [key, expected, _now_ms()],
+            )
+            return len(rows) > 0
+        else:
+            rows = await self._query(
+                f"UPDATE {self._quoted} SET value = ?, expires = ? WHERE key = ? AND value = ? "
+                "AND (expires IS NULL OR expires > ?) RETURNING key",
+                [value, expires, key, expected, _now_ms()],
+            )
+            claimed = len(rows) > 0
+        if expires is not None:
+            await self._purge_periodically()
+        return claimed
 
     async def put_until(self, key: str, value: Any, expires_at: float) -> None:
-        """Write expiring at *expires_at*, replacing any value and expiry, in one statement."""
+        """Write expiring at *expires_at*, replacing any value and expiry, in one statement.
+
+        .. deprecated::
+            Use ``put(key, value, ttl_ms=...)``.
+        """
         _validate_expiry(expires_at)
         await self._upsert(key, value, expires_at * 1000)
         await self._purge_periodically()
@@ -231,11 +296,19 @@ class SQLStore:
         await self._query(f"DELETE FROM {self._quoted} WHERE key = ?", [key])
 
     async def put_if_absent(self, key: str, value: Any) -> bool:
-        """Atomic insert of a claim that never expires, replacing only an expired row."""
+        """Atomic insert of a claim that never expires, replacing only an expired row.
+
+        .. deprecated::
+            Use :func:`~mpp.store.try_claim` or :meth:`update`.
+        """
         return await self._claim(key, value, None)
 
     async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
-        """Atomic insert expiring at *expires_at*, replacing only an expired row."""
+        """Atomic insert expiring at *expires_at*, replacing only an expired row.
+
+        .. deprecated::
+            Use :func:`~mpp.store.try_claim` or :meth:`update`.
+        """
         _validate_expiry(expires_at)
         # The claim's own deadline may have passed while the statement ran.
         claimed = await self._claim(key, value, expires_at * 1000)
@@ -257,7 +330,11 @@ class SQLStore:
             pass
 
     async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        """Atomic conditional write: one statement keyed on the current live value."""
+        """Atomic conditional write: one statement keyed on the current live value.
+
+        .. deprecated::
+            Use :meth:`update`.
+        """
         now = _now_ms()
         if expected is None:
             if value is None:
