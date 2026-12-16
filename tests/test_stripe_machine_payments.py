@@ -335,3 +335,39 @@ async def test_payment_intent_input_keeps_async_resolvers_coroutine_functions() 
         RequestContext(request={"amount": "1", "payment_intent_options": options})
     )
     assert resolved == {"amount": "1", "resolved": True, "payment_intent_options": options}
+
+
+def facilitator_url(method: ServerMethod) -> str:
+    return method.x402.facilitator.url
+
+
+def test_base_charge_defaults_to_the_testnet_facilitator_in_test_mode() -> None:
+    _, payments = make_payments(deposit_addresses={"base": BASE_ADDRESS})
+
+    method = payments.base.charge()
+    [default] = [m for m in payments.default_methods(base={}) if m.name == "evm"]
+
+    assert facilitator_url(method) == "https://x402.org/facilitator"
+    assert facilitator_url(default) == "https://x402.org/facilitator"
+
+
+def test_base_charge_requires_a_facilitator_in_live_mode() -> None:
+    _, payments = make_payments(livemode=True, deposit_addresses={"base": BASE_ADDRESS})
+
+    with pytest.raises(ValueError, match="need a `facilitator` in live mode"):
+        payments.base.charge()
+    method = payments.base.charge(facilitator="https://facilitator.example")
+    assert facilitator_url(method) == "https://facilitator.example"
+
+
+def test_base_charge_keeps_an_explicit_facilitator_and_a_custom_settle() -> None:
+    _, test = make_payments(deposit_addresses={"base": BASE_ADDRESS})
+    _, live = make_payments(livemode=True, deposit_addresses={"base": BASE_ADDRESS})
+
+    explicit = test.base.charge(facilitator="https://facilitator.example")
+    settled = live.base.charge(settle=lambda _: "0x" + "cd" * 32)
+    test_settled = test.base.charge(settle=lambda _: "0x" + "cd" * 32)
+
+    assert facilitator_url(explicit) == "https://facilitator.example"
+    assert settled.x402.facilitator is None
+    assert test_settled.x402.facilitator is None
