@@ -2811,6 +2811,27 @@ async def test_supplied_payment_keeps_redirect_guards(header: str) -> None:
     method.create_credential.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb", ["GET", "POST", "HEAD"])
+async def test_legacy_x402_credential_never_follows_a_cross_origin_redirect(verb: str) -> None:
+    method = MockMethod()
+    inner = MockTransport(
+        [
+            httpx.Response(307, headers={"location": "https://other.example/paid"}),
+            httpx.Response(200),
+        ]
+    )
+    async with httpx.AsyncClient(
+        transport=PaymentTransport(methods=[method.client], inner=inner), follow_redirects=True
+    ) as client:
+        with pytest.raises(PaymentError, match="across redirect"):
+            await client.request(
+                verb, "https://example.com", headers={"X-PAYMENT": "caller-signature"}
+            )
+    assert len(inner.requests) == 1
+    method.create_credential.assert_not_called()
+
+
 @pytest.mark.parametrize("fresh_id", [False, True])
 async def test_native_evm_authorization_is_not_replaced_after_402(fresh_id):
     challenges = [
