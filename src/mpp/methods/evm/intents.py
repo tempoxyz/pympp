@@ -51,6 +51,7 @@ from mpp.x402._types import (
     PaymentPayload,
     PaymentRequirements,
     X402FormatError,
+    failure_reason,
     parse_eip3009_payload,
 )
 from mpp.x402.facilitator import Facilitator, FacilitatorError
@@ -604,12 +605,9 @@ class ChargeIntent:
             except FacilitatorError as error:
                 raise InternalPaymentError() from error
             if not verified["isValid"]:
-                reason = (
-                    verified.get("invalidMessage")
-                    or verified.get("invalidReason")
-                    or "EVM facilitator verify failed"
+                raise VerificationFailedError(
+                    failure_reason(verified.get("invalidReason"), "EVM facilitator verify failed")
                 )
-                raise VerificationFailedError(reason)
 
         return Validation(
             credential=credential,
@@ -720,12 +718,9 @@ class ChargeIntent:
                 raise InternalPaymentError() from FacilitatorError(
                     "facilitator settlement is pending"
                 )
-            reason = (
-                settled.get("errorMessage")
-                or settled.get("errorReason")
-                or "EVM facilitator settlement failed"
+            raise VerificationFailedError(
+                failure_reason(settled.get("errorReason"), "EVM facilitator settlement failed")
             )
-            raise VerificationFailedError(reason)
         if not settled["transaction"]:
             raise InternalPaymentError() from ValueError(
                 "facilitator reported success without a transaction"

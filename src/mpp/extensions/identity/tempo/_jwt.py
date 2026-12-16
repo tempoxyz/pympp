@@ -20,6 +20,8 @@ from cryptography.hazmat.primitives.asymmetric.utils import (
     encode_dss_signature,
 )
 
+from mpp._proxy import async_client
+
 MAX_TOKEN_LENGTH = 16_384
 KEY_SET_MAX_AGE = 300.0
 """Seconds a loaded key set serves before it is refetched."""
@@ -234,7 +236,7 @@ class KeySet:
 
     async def _load(self) -> dict[str, rsa.RSAPublicKey]:
         if self._http is None:
-            async with httpx.AsyncClient() as http:
+            async with async_client() as http:
                 response = await http.get(self.url, timeout=KEY_SET_TIMEOUT)
         else:
             # The configured client may pay 402s (an mpp client): the key set is never paid for.

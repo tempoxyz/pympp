@@ -13,7 +13,8 @@ class Client(httpx.AsyncClient):
     """An async HTTPX client that pays with one or more explicit methods.
 
     Use with ``async with``. The optional transport is the inner HTTP transport,
-    owned by the client. For custom payment runtimes use ``mpp.client.Mpp.client()``.
+    owned by the client. Without it, requests use the environment's proxy settings unless
+    ``trust_env`` is false. For custom payment runtimes use ``mpp.client.Mpp.client()``.
     """
 
     def __init__(
@@ -27,6 +28,7 @@ class Client(httpx.AsyncClient):
         headers: dict[str, str] | None = None,
         timeout: float | httpx.Timeout | None = 5.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        trust_env: bool = True,
     ) -> None:
         payments = PaymentTransport(
             [methods] if isinstance(methods, ClientMethod) else methods,
@@ -34,5 +36,12 @@ class Client(httpx.AsyncClient):
             allowed_origins=allowed_origins,
             max_payment=max_payment,
             authorize=authorize,
+            trust_env=trust_env,
         )
-        super().__init__(transport=payments, base_url=base_url, headers=headers, timeout=timeout)
+        super().__init__(
+            transport=payments,
+            base_url=base_url,
+            headers=headers,
+            timeout=timeout,
+            trust_env=trust_env,
+        )
