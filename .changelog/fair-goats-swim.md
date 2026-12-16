@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added `MppError` base class with a stable `code` property, and `errors.find`/`errors.code` helpers for traversing exception cause chains. `PaymentError` now inherits from `MppError` and `to_problem_details()` includes a `"code"` field in its output.
+Added `MppError` with a stable `code`, plus `errors.find` and `errors.code` to read it through a cause chain. `PaymentError` is now an `MppError`, and `to_problem_details()` includes its `code`.

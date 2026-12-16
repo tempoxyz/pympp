@@ -109,10 +109,17 @@ def code(error: object) -> str | None:
     """Return the ``code`` of the first :class:`MppError` in ``error``'s cause chain.
 
     Errors that are not MPP errors, such as connection or RPC errors, are skipped. Returns
-    ``None`` when the chain holds none. Matches mppx's ``Errors.code``.
+    ``None`` when the chain holds none, or when that error has no string ``code`` (a bare
+    :class:`MppError` or a subclass that defines none). Matches mppx's ``Errors.code``.
     """
     found = find(error, MppError)
-    return found.code if found is not None else None
+    if found is None:
+        return None
+    try:
+        value: object = found.code
+    except NotImplementedError:
+        return None
+    return value if isinstance(value, str) else None
 
 
 class PaymentError(MppError):
@@ -161,6 +168,15 @@ class PaymentError(MppError):
         """The code this problem reports unless an instance sets its own: derived from ``type``."""
         return _code_from_type(self.type)
 
+    def _problem_code(self) -> str:
+        """The code its Problem Details carry: ``code``, unless a subclass keeps its parent's.
+
+        A ``code`` that is not a string, such as a subclass's own ``code`` attribute from before
+        codes existed, is never sent: the type-derived code is.
+        """
+        value: object = self.code
+        return value if isinstance(value, str) else self._default_code()
+
     @property
     def retry_after(self) -> int | None:
         """Seconds after which the client may retry, sent as the HTTP ``Retry-After`` header
@@ -184,7 +200,7 @@ class PaymentError(MppError):
             "type": self.type,
             "title": self.title,
             "status": self.status,
-            "code": self.code,
+            "code": self._problem_code(),
             "detail": str(self),
         }
         if challenge_id is not None:
