@@ -21,6 +21,7 @@ from mpp import (
     _challenge_mac,
     _constant_time_equal,
     _credential_expiry,
+    _payment_stage,
 )
 from mpp._canonical import canonical_b64url
 from mpp._parsing import (
@@ -29,6 +30,7 @@ from mpp._parsing import (
     _b64_decode,
     count_payment_credentials,
     is_valid_payment_method_id,
+    parse_received_authorization,
     with_received_credential_header,
 )
 from mpp._replay_store import check_fallback_allowed
@@ -345,6 +347,7 @@ async def _verify_or_challenge(
                     "intent": intent.name,
                     "method": method_name,
                     "request": event_request,
+                    **_payment_stage.failure_fields(error),
                 },
             )
 
@@ -425,7 +428,7 @@ async def _verify_or_challenge(
         return await new_challenge()
 
     try:
-        credential = Credential.from_authorization(payment_scheme)
+        credential = parse_received_authorization(payment_scheme)
     except ParseError as error:
         return await fail(MalformedCredentialError(str(error)))
 

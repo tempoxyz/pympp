@@ -37,6 +37,7 @@ from pydantic import ValidationError as _PydanticValidationError
 from pydantic_core import PydanticCustomError
 
 from mpp._typing import is_mapping
+from mpp.errors import OfferUnavailableError
 from mpp.server.compose import ROUTE_OPTION_KEYS, ComposedHandler
 from mpp.server.method import RequestContext, ServerMethod
 
@@ -329,10 +330,10 @@ def _resolve(
         if not isinstance(route.handler, ComposedHandler):
             raise ValueError(f"Route {label} is missing discovery metadata")
         payment: dict[str, Any] = {
-            "offers": [
-                _payment_offer(offer.method, offer.options, offer.options.get("description"))
+            "offers": _available_offers(
+                (offer.method, offer.options, offer.options.get("description"))
                 for offer in route.handler._offers
-            ]
+            )
         }
     else:
         from mpp.server.mpp import _select
@@ -346,9 +347,9 @@ def _resolve(
         description = options.pop("description", None)
         # The runtime challenge carries one offer per selected method, such as one per
         # accepted currency.
-        offers = [
-            _payment_offer(method, options, description) for method in _select(group, options)
-        ]
+        offers = _available_offers(
+            (method, options, description) for method in _select(group, options)
+        )
         payment = offers[0] if len(offers) == 1 else {"offers": offers}
     return ProxyRoute(
         method=route.method,
@@ -357,6 +358,24 @@ def _resolve(
         request_body=route.request_body,
         summary=route.summary,
     )
+
+
+def _available_offers(
+    offers: Iterable[tuple[ServerMethod, Mapping[str, Any], object]],
+) -> list[dict[str, Any]]:
+    """Describe each offer, leaving out any its method can't make, as a composed route
+    drops it at runtime. Raises :class:`~mpp.errors.OfferUnavailableError` only when no
+    offer is left."""
+    described: list[dict[str, Any]] = []
+    unavailable: str | None = None
+    for method, options, description in offers:
+        try:
+            described.append(_payment_offer(method, options, description))
+        except OfferUnavailableError as error:
+            unavailable = str(error)
+    if unavailable is not None and not described:
+        raise OfferUnavailableError(unavailable)
+    return described
 
 
 def _payment_offer(

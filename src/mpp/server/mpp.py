@@ -19,6 +19,7 @@ from mpp import (
     Receipt,
     _credential_expiry,
     _https,
+    _payment_stage,
 )
 from mpp._parsing import (
     _PAYMENT_METHOD_ID_RE,
@@ -26,6 +27,7 @@ from mpp._parsing import (
     _b64_decode,
     _escape_quoted,
     _parse_timestamp,
+    parse_received_authorization,
 )
 from mpp._replay_store import check_fallback_allowed
 from mpp._typing import is_mapping
@@ -34,6 +36,7 @@ from mpp.errors import (
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
+    OfferUnavailableError,
     PaymentExpiredError,
     PaymentMethodUnsupportedError,
     VerificationFailedError,
@@ -350,7 +353,11 @@ def _check_input(method: ServerMethod, options: Mapping[str, Any]) -> None:
     if method.resolve_request is not None:
         if inspect.iscoroutinefunction(method.resolve_request):
             return
-        input = method.resolve_request(RequestContext(request=input))
+        try:
+            input = method.resolve_request(RequestContext(request=input))
+        except OfferUnavailableError:
+            # Refused per request instead, so a composed route can still drop only this offer.
+            return
         if inspect.isawaitable(input):
             if inspect.iscoroutine(input):
                 input.close()
@@ -762,7 +769,7 @@ class Mpp:
             return value
         authorization = value if value.lower().startswith("payment ") else f"Payment {value}"
         try:
-            return Credential.from_authorization(authorization)
+            return parse_received_authorization(authorization)
         except ParseError as error:
             raise MalformedCredentialError(str(error)) from error
 
@@ -932,6 +939,7 @@ class Mpp:
                     "intent": intent or echo.intent,
                     "method": event_method,
                     "request": failed_request,
+                    **_payment_stage.failure_fields(error),
                 },
             )
             raise
@@ -952,7 +960,10 @@ class Mpp:
                 )
             )
         except Exception as error:
-            await self._events.emit(PAYMENT_FAILED, {**context, "error": error})
+            await self._events.emit(
+                PAYMENT_FAILED,
+                {**context, "error": error, **_payment_stage.failure_fields(error)},
+            )
             raise
         token = SETTLING_METHOD.set(method)
         try:

@@ -19,7 +19,7 @@ from pytest_httpx import HTTPXMock
 
 from mpp import Challenge
 from mpp.errors import InsufficientBalanceError, SpendingLimitExceededError
-from mpp.methods.tempo import TempoAccount
+from mpp.methods.tempo import OUSD, PATH_USD, TESTNET_CHAIN_ID, USDC, TempoAccount
 from mpp.methods.tempo._rpc import RpcError
 from mpp.methods.tempo._simulation import (
     INSUFFICIENT_BALANCE_SELECTOR,
@@ -73,6 +73,37 @@ class TestSimulationError:
         assert error.account == ACCOUNT.address
         assert error.access_key == ACCESS_KEY.address
         assert f"key {ACCESS_KEY.address} of account {ACCOUNT.address}" in str(error)
+
+    def test_names_a_known_stablecoin_in_its_units(self) -> None:
+        error = simulation_error(
+            revert(insufficient_balance(0, 10_000, OUSD)), account=ACCOUNT.address
+        )
+        assert isinstance(error, InsufficientBalanceError)
+        assert str(error) == (
+            f"Insufficient balance: {ACCOUNT.address} holds 0 OUSD, but the payment requires "
+            f"0.01 OUSD (token {OUSD.lower()})."
+        )
+
+    def test_points_to_the_faucet_on_testnet(self) -> None:
+        error = simulation_error(
+            revert(insufficient_balance(2_500_000, 3_000_000, PATH_USD)),
+            account=ACCOUNT.address,
+            chain_id=TESTNET_CHAIN_ID,
+        )
+        assert isinstance(error, InsufficientBalanceError)
+        assert "holds 2.5 pathUSD, but the payment requires 3 pathUSD" in str(error)
+        assert str(error).endswith(
+            "Fund the account from the testnet faucet "
+            "(https://tempo.com/developers/docs/quickstart/faucet)."
+        )
+
+    def test_leaves_out_the_faucet_on_mainnet(self) -> None:
+        error = simulation_error(
+            revert(insufficient_balance(487, 20_000, USDC)), account=ACCOUNT.address, chain_id=4217
+        )
+        assert isinstance(error, InsufficientBalanceError)
+        assert "holds 0.000487 USDC.e, but the payment requires 0.02 USDC.e" in str(error)
+        assert "faucet" not in str(error)
 
     def test_maps_insufficient_balance(self) -> None:
         error = simulation_error(revert(insufficient_balance(487, 20_000)), account=ACCOUNT.address)
@@ -208,9 +239,9 @@ def sponsored_challenge(currency: str = "0x20c0000000000000000000000000000000000
     )
 
 
-def add_reverting_estimate(httpx_mock: HTTPXMock, data: str) -> None:
+def add_reverting_estimate(httpx_mock: HTTPXMock, data: str, chain_id: int = 4217) -> None:
     httpx_mock.add_response(
-        url="https://rpc.test", json={"jsonrpc": "2.0", "result": "0x1079", "id": 1}
+        url="https://rpc.test", json={"jsonrpc": "2.0", "result": hex(chain_id), "id": 1}
     )
     httpx_mock.add_response(
         url="https://rpc.test", json={"jsonrpc": "2.0", "result": "0x1", "id": 1}
@@ -255,3 +286,22 @@ class TestSponsoredCharge:
 
         with pytest.raises(InsufficientBalanceError, match="requires 1000000"):
             await method.create_credential(sponsored_challenge())
+
+    async def test_insufficient_balance_on_testnet_names_units_and_the_faucet(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        method = _tempo_method(
+            account=TempoAccount.from_key(TEST_PRIVATE_KEY),
+            rpc_url="https://rpc.test",
+            chain_id=TESTNET_CHAIN_ID,
+        )
+        add_reverting_estimate(
+            httpx_mock, insufficient_balance(0, 1_000_000, PATH_USD), chain_id=TESTNET_CHAIN_ID
+        )
+
+        with pytest.raises(InsufficientBalanceError) as raised:
+            await method.create_credential(sponsored_challenge())
+        assert "holds 0 pathUSD, but the payment requires 1 pathUSD" in str(raised.value)
+        assert "testnet faucet (https://tempo.com/developers/docs/quickstart/faucet)" in str(
+            raised.value
+        )
