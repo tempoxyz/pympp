@@ -437,10 +437,12 @@ class _Call:
 
     ``identity`` runs each identity verifier once for the whole call; ``settled`` is the offer
     that settled a payment, and ``checked`` the payment check values its gate recorded.
+    ``advertised`` holds the ids of the prepared offers advertised to the caller.
     """
 
     bodies: dict[int, BodyType | None] = field(default_factory=dict[int, BodyType | None])
     prepared: list[_PreparedOffer] = field(default_factory=list[_PreparedOffer])
+    advertised: set[int] = field(default_factory=set[int])
     identity: IdentityContext | None = None
     settled: _PreparedOffer | None = None
     checked: dict[PaymentCheck[Any], Any] = field(default_factory=dict[PaymentCheck[Any], Any])
@@ -1154,6 +1156,7 @@ class ComposedHandler:
         selected = {id(offer.offer) for offer in advertised}
         unselected = {id(offer.offer) for offer in eligible if id(offer) in dropped} - selected
         call.prepared = [offer for offer in call.prepared if id(offer.offer) not in unselected]
+        call.advertised.update(id(offer) for offer in advertised)
         return advertised
 
     async def _verify_x402(
@@ -1382,13 +1385,19 @@ async def _x402_offers_network(call: _Call, challenge: Challenge) -> bool:
     """Whether the offer that issued a challenge still offers x402 on its network.
 
     Only offers that advertise x402 at all (see :func:`_x402_accepts`) ask their facilitator.
+    An offer with the same terms that was not advertised (its identity verifier or
+    ``can_offer`` refused) did not issue the challenge, so its facilitator is not asked.
     """
+    intents: list[tuple[bool, _X402MethodIntent]] = []
     for prepared in _issuers(call, (challenge,)):
         if (
             isinstance(prepared.intent, _X402MethodIntent)
             and prepared.offer.identity.payment is None
         ):
-            return await prepared.intent.x402_offers_network(challenge.request)
+            intents.append((id(prepared) in call.advertised, prepared.intent))
+    advertised = [intent for was_advertised, intent in intents if was_advertised]
+    for intent in advertised or [intent for _, intent in intents]:
+        return await intent.x402_offers_network(challenge.request)
     return True
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -790,6 +792,108 @@ class TestFacilitatorNetworkCheck:
 
         server = Mpp(methods=facilitator_method(Plain()), realm=REALM, secret_key="k")
         assert payment_required(await unpaid(server)) is not None
+
+    async def test_a_synchronous_supported_does_not_withhold(self) -> None:
+        class Blocking(SupportedFacilitator):
+            def supported(self) -> Any:  # type: ignore[override]
+                self.calls += 1
+                return kinds("eip155:8453")
+
+        facilitator = Blocking()
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+
+        assert payment_required(await unpaid(server)) is not None
+        assert facilitator.calls == 1
+
+    async def test_logs_only_network_ids(self, caplog: pytest.LogCaptureFixture) -> None:
+        answer = kinds("eip155:8453", "bad\nline", "x" * 200)
+        server = Mpp(
+            methods=facilitator_method(SupportedFacilitator(answer)), realm=REALM, secret_key="k"
+        )
+
+        with caplog.at_level("WARNING"):
+            await unpaid(server)
+
+        assert "It supports: eip155:8453." in caplog.text
+        assert "bad" not in caplog.text
+
+    async def test_equal_clients_get_their_own_checks(self) -> None:
+        class Equal(SupportedFacilitator):
+            def __eq__(self, other: object) -> bool:
+                return isinstance(other, Equal)
+
+            def __hash__(self) -> int:
+                return 0
+
+        first = Equal(kinds("eip155:8453"))
+        second = Equal(kinds("eip155:84532"))
+        request = {"methodDetails": {"chainId": 84532}}
+
+        assert not await ChargeIntent(
+            name="USDC", version="2", facilitator=first
+        ).x402_offers_network(request)
+        assert await ChargeIntent(name="USDC", version="2", facilitator=second).x402_offers_network(
+            request
+        )
+        assert (first.calls, second.calls) == (1, 1)
+
+    async def test_a_collected_client_drops_its_check(self) -> None:
+        facilitator = SupportedFacilitator(kinds("eip155:84532"))
+        key = id(facilitator)
+        intent = ChargeIntent(name="USDC", version="2", facilitator=facilitator)
+        assert await intent.x402_offers_network({"methodDetails": {"chainId": 84532}})
+        assert key in evm_intents._support_checks  # pyright: ignore[reportPrivateUsage]
+
+        del intent, facilitator
+        gc.collect()
+
+        assert key not in evm_intents._support_checks  # pyright: ignore[reportPrivateUsage]
+
+    async def test_a_cancelled_402_still_records_the_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(evm_intents, "_SUPPORTED_TIMEOUT_SECONDS", 0.05)
+        facilitator = SupportedFacilitator(kinds("eip155:8453"), delay=5)
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+
+        with anyio.move_on_after(0.01):
+            await unpaid(server)
+        with anyio.fail_after(2):
+            assert payment_required(await unpaid(server)) is not None
+        assert facilitator.calls == 1
+
+    def test_checks_on_separate_event_loops(self) -> None:
+        facilitator = SupportedFacilitator(kinds("eip155:84532"), delay=0.2)
+        intent = ChargeIntent(name="USDC", version="2", facilitator=facilitator)
+        request = {"methodDetails": {"chainId": 84532}}
+        results: list[bool] = []
+
+        def run() -> None:
+            results.append(anyio.run(intent.x402_offers_network, request))
+
+        threads = [threading.Thread(target=run, daemon=True) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+
+        assert results == [True, True]
+
+    async def test_an_offer_that_was_not_advertised_is_not_asked(self) -> None:
+        unavailable = SupportedFacilitator(kinds("eip155:8453"))
+        available = SupportedFacilitator(kinds("eip155:84532"))
+        off = facilitator_method(unavailable, can_offer=lambda request: False)
+        on = facilitator_method(available)
+        server = Mpp(methods=[off, on], realm=REALM, secret_key="k")
+        handler = server.compose((off, {"amount": "0.01"}), (on, {"amount": "0.01"}))
+
+        header = payment_required(await handler(x402_request()))
+
+        assert header is not None
+        assert [a["network"] for a in decode_payment_required(header)["accepts"]] == [
+            "eip155:84532"
+        ]
+        assert (unavailable.calls, available.calls) == (0, 1)
 
 
 class TestComposedDigestSettings:

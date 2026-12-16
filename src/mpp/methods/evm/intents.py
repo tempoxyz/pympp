@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import anyio
+import anyio.lowlevel
 import rfc8785
 from eth_utils.address import to_checksum_address
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
@@ -418,7 +419,7 @@ class ChargeIntent:
         self.domain_name = name
         self.domain_version = version
         self.facilitator = facilitator
-        self._support_check: _SupportCheck | None = None
+        self._support_check: tuple[Facilitator, _SupportCheck] | None = None
         self.settle = settle
         self.max_timeout_seconds = max_timeout_seconds
         self._store = store
@@ -495,10 +496,12 @@ class ChargeIntent:
         """
         if self.settle is not None or self.siwx is not None or self.facilitator is None:
             return True
+        facilitator = self.facilitator
+        checked = self._support_check
         # Follow a facilitator swapped in after construction.
-        if self._support_check is None or self._support_check.facilitator is not self.facilitator:
-            self._support_check = _support_check(self.facilitator)
-        return await self._support_check.supports(network_of(self._chain_id(request)))
+        if checked is None or checked[0] is not facilitator:
+            checked = self._support_check = (facilitator, _support_check(facilitator))
+        return await checked[1].supports(facilitator, network_of(self._chain_id(request)))
 
     def x402_credential_payload(
         self, payment: PaymentPayload, request: dict[str, Any]
@@ -766,17 +769,20 @@ class _SupportCheck:
     A supported network is remembered for the process. An unsupported one, and a
     check that fails, times out or returns something unreadable, are remembered for
     a minute, so a facilitator outage costs at most one wait a minute rather than
-    one on every 402. Failed checks never withhold the offer.
+    one on every 402. Failed checks never withhold the offer. The check holds no
+    reference to its facilitator, so the registry below can drop it with the client.
     """
 
-    def __init__(self, facilitator: Facilitator) -> None:
-        self.facilitator = facilitator
+    def __init__(self) -> None:
         self._supported: set[str] = set()
         self._unsupported_until: dict[str, float] = {}
         self._unchecked_until: dict[str, float] = {}
-        self._pending: dict[str, anyio.Event] = {}
+        self._pending: dict[tuple[str, object], anyio.Event] = {}
 
-    async def supports(self, network: str) -> bool:
+    async def supports(self, facilitator: Facilitator, network: str) -> bool:
+        # Concurrent 402s share one request per event loop: an anyio.Event can only be
+        # awaited on the loop that created it.
+        key = (network, anyio.lowlevel.current_token())
         while True:
             if network in self._supported:
                 return True
@@ -785,30 +791,32 @@ class _SupportCheck:
                 return False
             if self._unchecked_until.get(network, 0.0) > now:
                 return True
-            pending = self._pending.get(network)
+            pending = self._pending.get(key)
             if pending is None:
                 break
-            # Concurrent 402s share one request; read its answer once it lands.
+            # Read the in-flight request's answer once it lands.
             await pending.wait()
-        event = self._pending[network] = anyio.Event()
+        event = self._pending[key] = anyio.Event()
+        answer = True
         try:
-            return await self._ask(network)
+            # Finish the check (bounded by its timeout) even if this request is cancelled,
+            # so its answer is remembered for the 402s that follow.
+            with anyio.CancelScope(shield=True):
+                answer = await self._ask(facilitator, network)
         finally:
-            del self._pending[network]
+            del self._pending[key]
             event.set()
+        return answer
 
-    async def _ask(self, network: str) -> bool:
-        supported = getattr(self.facilitator, "supported", None)
+    async def _ask(self, facilitator: Facilitator, network: str) -> bool:
+        supported: Any = getattr(facilitator, "supported", None)
         if not callable(supported):
             self._supported.add(network)
             return True
         response: Any = None
         try:
             with anyio.move_on_after(_SUPPORTED_TIMEOUT_SECONDS):
-                # The protocol declares it async, but accept a custom client's plain method too.
-                response = supported()
-                if inspect.isawaitable(response):
-                    response = await response
+                response = await cast("Callable[[], Awaitable[Any]]", supported)()
         except Exception:
             response = None
         kinds = response.get("kinds") if is_mapping(response) else None
@@ -826,30 +834,42 @@ class _SupportCheck:
             self._supported.add(network)
             return True
         self._unsupported_until[network] = time.monotonic() + _SUPPORT_CHECK_TTL_SECONDS
-        listed = ", ".join(str(item) for item in networks) or "none"
+        # Log only network ids, a bounded number of them, never other facilitator text.
+        listed = [item for item in networks if isinstance(item, str) and _NETWORK.fullmatch(item)]
         logger.warning(
             "the x402 facilitator does not support exact payments on %s, so routes on it "
             "offer no x402 payment. It supports: %s.",
             network,
-            listed,
+            ", ".join(dict.fromkeys(listed[:_LOGGED_NETWORKS])) or "none",
         )
         return False
 
 
-_support_checks: weakref.WeakKeyDictionary[Any, _SupportCheck] = weakref.WeakKeyDictionary()
+_NETWORK = re.compile(r"[-a-z0-9]{3,8}:[-_a-zA-Z0-9]{1,32}")
+"""A CAIP-2 network id, such as ``eip155:8453``."""
+
+_LOGGED_NETWORKS = 20
+"""How many supported networks the unsupported-network warning lists at most."""
+
+_support_checks: dict[int, _SupportCheck] = {}
 
 
 def _support_check(facilitator: Facilitator) -> _SupportCheck:
     """The ``GET /supported`` check of a facilitator client, shared by every offer using it.
 
-    A client that can't be weakly referenced or hashed gets a check of its own.
+    Checks are keyed by the client object itself (not by equality), as mppx keys them,
+    and dropped once the client is collected. A client that can't be weakly referenced
+    gets a check of its own.
     """
-    try:
-        check = _support_checks.get(facilitator)
-        if check is None:
-            check = _support_checks[facilitator] = _SupportCheck(facilitator)
-    except TypeError:
-        return _SupportCheck(facilitator)
+    key = id(facilitator)
+    check = _support_checks.get(key)
+    if check is None:
+        check = _SupportCheck()
+        try:
+            weakref.finalize(facilitator, _support_checks.pop, key, None)
+        except TypeError:
+            return check
+        _support_checks[key] = check
     return check
 
 
