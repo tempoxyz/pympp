@@ -296,7 +296,7 @@ class PaymentCheck(Generic[T]):
     - ``challenge``: returns headers to add to every 402 of the route, such as a proof request
       bound to its Challenges. Receives every Payment Challenge of the 402, including those of
       composed offers. A header not listed in ``response_headers`` raises ``TypeError``, so
-      a check cannot overwrite ``WWW-Authenticate`` or other payment headers.
+      a check overwrites only the headers it lists.
 
     Raises:
         ValueError: If a requirement cannot be serialized.
@@ -312,6 +312,8 @@ class PaymentCheck(Generic[T]):
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "requires", tuple(self.requires))
+        if isinstance(cast("object", self.response_headers), str):
+            raise TypeError("PaymentCheck response_headers must be a sequence of header names")
         object.__setattr__(self, "response_headers", tuple(self.response_headers))
         _requirements.serialize(self.requires)
 

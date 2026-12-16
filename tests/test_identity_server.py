@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -753,3 +753,15 @@ async def test_a_payment_check_header_it_does_not_list_is_refused() -> None:
     )
     with pytest.raises(TypeError, match="must be listed"):
         await handler(http_request())
+
+
+def test_a_payment_check_refuses_one_header_name_as_a_string() -> None:
+    async def verify(input: PaymentCheckInput) -> Verification[Any]:
+        return Valid("ok")
+
+    with pytest.raises(TypeError, match="sequence of header names"):
+        PaymentCheck(
+            requires=(Requirement("kyc"),),
+            verify=verify,
+            response_headers=cast("Any", "proof-request"),
+        )
