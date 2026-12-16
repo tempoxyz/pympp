@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from eth_account import Account
@@ -37,7 +39,7 @@ from mpp.methods.evm._eip3009 import authorization_domain, sign_authorization, t
 from mpp.runtime import ClientMethod, CredentialParams
 from mpp.server import Mpp, PaymentRequired
 from mpp.server.method import RequestContext, ServerMethod
-from mpp.store import MemoryStore
+from mpp.store import MemoryStore, release_claim, try_claim
 from mpp.x402 import FacilitatorError, PaymentPayload, PaymentRequirements
 from tests import http_request
 
@@ -691,27 +693,19 @@ class TestBroadcast:
         with pytest.raises(CredentialReplayedError):
             await intent.broadcast(credential, req)
 
-    async def test_snapshots_settle_extensions_before_recording_the_claim(self) -> None:
+    async def test_snapshots_settle_extensions(self) -> None:
         shared: dict[str, Any] = {"payout": "first"}
-
-        class RefillingStore(MemoryStore):
-            async def compare_and_set(
-                self, key: str, expected: Any | None, value: Any | None
-            ) -> bool:
-                # Another payment reuses the settler's mapping while this one records its claim.
-                shared["payout"] = "second"
-                return await super().compare_and_set(key, expected, value)
-
         method = evm(
             currency=BASE_SEPOLIA_USDC,
             recipient=RECIPIENT,
             settle=lambda authorization: Settlement(reference="0xhook", extensions=shared),
         )
         intent = charge_intent(method)
-        intent._store = RefillingStore()
+        intent._store = MemoryStore()
         req = request(method)
         receipt = await intent.broadcast(native_credential(req), req)
-        assert shared == {"payout": "second"}
+        # Another payment reuses the settler's mapping after this one settled.
+        shared["payout"] = "second"
         assert receipt.extensions == {"extensions": {"payout": "first"}}
 
     async def test_keeps_settle_extensions_at_the_depth_limit(self) -> None:
@@ -783,7 +777,10 @@ class TestBroadcast:
         }
         receipt = await intent.broadcast(credential, req)
         assert receipt.reference == "0xdone"
-        assert list(store._data.values()) == ["0xdone"]
+        [claim] = store._data.values()
+        assert json.loads(claim)["type"] == "mppx:replay"
+        with pytest.raises(CredentialReplayedError):
+            await intent.broadcast(credential, req)
 
     async def test_unknown_settlement_outcome_keeps_the_claim(self) -> None:
         store = MemoryStore()
@@ -815,7 +812,8 @@ class TestBroadcast:
         credential = native_credential(req)
         with pytest.raises(InternalPaymentError):
             await intent.broadcast(credential, req)
-        assert list(store._data.values()) == ["pending"]
+        [claim] = store._data.values()
+        assert json.loads(claim)["type"] == "mppx:replay"
         with pytest.raises(CredentialReplayedError):
             await intent.validate(credential, req)
 
@@ -850,16 +848,31 @@ class TestBroadcast:
         from mpp.methods.evm.intents import _ClaimCache
 
         cache = _ClaimCache()
-        assert await cache.put_if_absent("old", "pending")
-        cache.claim_until("old", int(time.time()) - 120)
-        assert await cache.put_if_absent("new", "pending")
-        cache.claim_until("new", int(time.time()) + 300)
-        # Writing prunes expired claims; live ones still block duplicates.
-        assert await cache.put_if_absent("another", "pending")
-        assert await cache.get("old") is None
-        assert not await cache.put_if_absent("new", "pending")
-        await cache.delete("new")
-        assert await cache.put_if_absent("new", "pending")
+        now = time.time()
+        assert await try_claim(cache, "old", (now + 1) * 1000)
+        assert await try_claim(cache, "new", (now + 300) * 1000, "owner")
+        with patch("time.time", return_value=now + 2):
+            # Writing prunes expired claims; live ones still block duplicates.
+            assert await try_claim(cache, "another", (now + 300) * 1000)
+            assert await cache.get("old") is None
+            assert not await try_claim(cache, "new", (now + 300) * 1000)
+            await release_claim(cache, "new", "owner")
+            assert await try_claim(cache, "new", (now + 300) * 1000)
+
+    async def test_claims_stored_by_earlier_releases_still_block(self) -> None:
+        # An earlier release stored "pending", then the settlement reference, at the key.
+        for stored in ("pending", "0xdone"):
+            store = MemoryStore()
+            method = server_method()
+            intent = charge_intent(method)
+            intent._store = store
+            req = request(method)
+            credential = native_credential(req)
+            await store.put(intent._claim_key(credential.payload, req), stored)
+            with pytest.raises(CredentialReplayedError):
+                await intent.validate(credential, req)
+            with pytest.raises(CredentialReplayedError):
+                await intent.broadcast(credential, req)
 
     async def test_explicit_memory_store_claims_expire_with_their_authorization(self) -> None:
         store = MemoryStore()
@@ -882,10 +895,9 @@ class TestBroadcast:
         from mpp.methods.evm.intents import _ClaimCache
 
         cache = _ClaimCache(max_entries=2)
-        now = int(time.time())
+        until = (time.time() + 300) * 1000
         for key in ("a", "b"):
-            assert await cache.put_if_absent(key, "pending")
-            cache.claim_until(key, now + 300)
+            assert await try_claim(cache, key, until)
         method = server_method()
         intent = charge_intent(method)
         intent._store = cache
@@ -893,20 +905,19 @@ class TestBroadcast:
         with pytest.raises(InternalPaymentError):
             await intent.broadcast(native_credential(req), req)
         # Live claims are kept and still block duplicates.
-        assert not await cache.put_if_absent("a", "pending")
-        assert not await cache.put_if_absent("b", "pending")
+        assert not await try_claim(cache, "a", until)
+        assert not await try_claim(cache, "b", until)
 
     async def test_rolled_back_claims_do_not_grow_the_heap(self) -> None:
         from mpp.methods.evm.intents import _ClaimCache
 
         cache = _ClaimCache()
-        now = int(time.time())
+        until = (time.time() + 300) * 1000
         for _ in range(5000):
-            assert await cache.put_if_absent("k", "pending")
-            cache.claim_until("k", now + 300)
-            await cache.delete("k")
-        assert len(cache._heap) <= 1025
-        assert cache._data == {} and cache._expires == {}
+            assert await try_claim(cache, "k", until, "owner")
+            await release_claim(cache, "k", "owner")
+        assert len(cache._expiry_heap) <= 1025
+        assert cache._data == {} and cache._expiry_deadlines == {}
 
     async def test_claims_each_authorization_once(self) -> None:
         facilitator = FakeFacilitator()
