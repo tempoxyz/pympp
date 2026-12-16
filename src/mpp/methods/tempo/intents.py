@@ -11,7 +11,7 @@ import logging
 import math
 import re
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
@@ -123,6 +123,41 @@ class _TransactionReverted(VerificationError):
 
     type = VerificationError.type
     title = VerificationError.title
+
+
+def _assert_not_reverted(receipt: Mapping[str, Any], tx_hash: str) -> None:
+    """Raise if ``receipt`` shows the broadcast transaction ``tx_hash`` reverted.
+
+    As mppx, the failure names the reverted hash in ``details["revertedTransaction"]``.
+    """
+    receipt_hash = receipt.get("transactionHash")
+    if (
+        receipt.get("status") == "0x0"
+        and isinstance(receipt_hash, str)
+        and receipt_hash.lower() == tx_hash.lower()
+    ):
+        raise _TransactionReverted(
+            "Payment verification failed: transaction reverted.",
+            details={"revertedTransaction": tx_hash},
+        )
+
+
+async def _cancel_and_join(task: asyncio.Future[Any]) -> None:
+    """Cancel ``task`` and wait for it to settle, discarding its outcome.
+
+    A second cancellation of the caller while waiting propagates; the task's outcome is
+    then still retrieved when it settles, so it is never reported as unhandled.
+    """
+    task.cancel()
+    task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    await asyncio.wait({task})
+
+
+def _is_reverted_broadcast(error: BaseException) -> bool:
+    """Whether ``error`` reports a reverted receipt for the broadcast transaction."""
+    return isinstance(error, _TransactionReverted) and bool(
+        error.details and "revertedTransaction" in error.details
+    )
 
 
 class _TransactionNotIncluded(VerificationError):
@@ -520,6 +555,10 @@ class SenderValidation:
 # Authorizes a transfer whose sender differs from the expected sender;
 # return ``True`` to accept.
 ValidateSender = Callable[[SenderValidation], bool]
+
+# Receives a transaction credential's exact final serialized bytes (``0x``-prefixed hex)
+# before they are broadcast; see ``ChargeIntent``'s ``prepare_broadcast``.
+PrepareBroadcast = Callable[[str], Awaitable[None]]
 
 
 def _rpc_error_msg(result: dict[str, Any]) -> str:
@@ -1056,6 +1095,7 @@ class ChargeIntent:
         sponsor_budget: _sponsor_budget.SponsorBudget | Literal[False] | None = None,
         zone_credential_grace: float | None = None,
         credential_grace: float | None = None,
+        prepare_broadcast: PrepareBroadcast | None = None,
     ) -> None:
         """Initialize the charge intent.
 
@@ -1103,6 +1143,13 @@ class ChargeIntent:
                 transaction or withdrawal settled on Tempo before the expiry: a client whose
                 payment settled late can still redeem it instead of paying again. No other
                 credential gets a grace. Equivalent to mppx's ``credentialGraceMs``.
+            prepare_broadcast: Async callback that receives a ``transaction`` credential's
+                exact final bytes (``0x``-prefixed hex: the co-signed envelope when
+                sponsored, the client's signed transaction otherwise) before they are
+                broadcast, for example to persist a broadcast fence. It runs beside the final
+                pre-broadcast simulation and must not broadcast; the broadcast waits for it,
+                and if it raises, the payment fails and nothing is broadcast. Equivalent to
+                mppx's ``prepareBroadcast``.
 
         Raises:
             ValueError: If ``credential_grace`` is not a finite number of seconds
@@ -1148,6 +1195,7 @@ class ChargeIntent:
             None if sponsor_budget is False else sponsor_budget or _sponsor_budget.SponsorBudget()
         )
         self._sponsor_budget_shared = True
+        self._prepare_broadcast = prepare_broadcast
 
     def _credential_grace(self, credential: Credential) -> float:
         """Seconds past its challenge's expiry this intent accepts ``credential``.
@@ -2324,6 +2372,7 @@ class ChargeIntent:
         receipt_tx_hash = receipt_data.get("transactionHash")
         if not isinstance(receipt_tx_hash, str) or receipt_tx_hash.lower() != tx_hash.lower():
             raise VerificationError("Receipt transaction hash does not match submitted transaction")
+        _assert_not_reverted(receipt_data, tx_hash)
 
         self._verify_receipt_transfers(
             receipt_data,
@@ -3092,9 +3141,10 @@ class ChargeIntent:
                     return prior
                 # Simulate before reserving, like mppx, so a transaction that
                 # reverts (such as one from an unfunded key) never holds sponsor
-                # budget that honest charges wait on.
+                # budget that honest charges wait on. The final bytes are prepared
+                # beside the final simulation; nothing is broadcast before both pass.
                 with _payment_stage.run("preflightSponsorship"):
-                    await self._simulate_before_broadcast(client, simulate_payload, rpc_url)
+                    await self._simulate_and_prepare(client, simulate_payload, rpc_url, raw_tx)
                 prior = await self._check_sponsored_validity(
                     client, raw_tx, broadcast_key, request, challenge_id, realm
                 )
@@ -3117,6 +3167,27 @@ class ChargeIntent:
                 if prior is not None:
                     verified = True
                     return prior
+            elif self._prepare_broadcast is not None:
+                # Nothing is simulated before this broadcast, so the bytes are prepared alone.
+                await self._prepare_broadcast(raw_tx)
+                if reconciling:
+                    # Preparing can take a while: reconcile again so the stored envelope is
+                    # resent only while it still clears the validity floor.
+                    prior = await self._check_sponsored_validity(
+                        client,
+                        raw_tx,
+                        broadcast_key,
+                        request,
+                        challenge_id,
+                        realm,
+                        reconcile=True,
+                        legacy_record=legacy_record,
+                        bound_memo_required=bound_memo_required,
+                    )
+                    if prior is not None:
+                        verified = True
+                        await self._clear_broadcast_marker(broadcast_key)
+                        return prior
 
             # The send and any receipt recovery share one confirmation deadline.
             # The send may use at most two thirds of it, leaving the rest for
@@ -3252,6 +3323,7 @@ class ChargeIntent:
             outcome_unknown = False
             if not is_dict(receipt_data):
                 raise VerificationError("Invalid transaction receipt")
+            _assert_not_reverted(receipt_data, reserved_tx_hash or _raw_transaction_hash(raw_tx))
 
             self._verify_receipt_transfers(
                 receipt_data,
@@ -3299,14 +3371,18 @@ class ChargeIntent:
                 and recovery_expires_at is not None
                 and recovery_expires_at <= time.time()
                 and isinstance(err, VerificationError)
+                and not _is_reverted_broadcast(err)
             ):
                 raise InternalPaymentError() from err
             # Once broadcast, the transaction may have landed: never report a
             # retryable verification failure that would invite a second payment.
+            # A reverted receipt for the signed hash is final: that transaction can never
+            # settle, so it is reported as such (mppx).
             if (
                 broadcast_attempted
                 and isinstance(err, Exception)
                 and not isinstance(err, (CredentialReplayedError, InternalPaymentError))
+                and not _is_reverted_broadcast(err)
             ):
                 raise InternalPaymentError() from err
             if (
@@ -3712,6 +3788,44 @@ class ChargeIntent:
         )
         max_fee = sponsored.gas_limit * sponsored.max_fee_per_gas
         return cosigned, [sender_request, simulation], sponsor, max_fee
+
+    async def _simulate_and_prepare(
+        self,
+        client: Any,
+        simulate_payload: list[_SimulationRequest],
+        rpc_url: str,
+        raw_tx: str,
+    ) -> None:
+        """Run the pre-broadcast simulations, preparing ``raw_tx`` beside the final one.
+
+        ``prepare_broadcast`` starts once every earlier simulation passed. Both must
+        succeed; when the final simulation fails, preparation settles before its error
+        is raised, so a caller cleaning up on failure never races it (mppx).
+        """
+        prepare = self._prepare_broadcast
+        if prepare is None or not simulate_payload:
+            await self._simulate_before_broadcast(client, simulate_payload, rpc_url)
+            return
+        await self._simulate_before_broadcast(client, simulate_payload[:-1], rpc_url)
+        preparing = asyncio.ensure_future(prepare(raw_tx))
+        try:
+            await self._simulate_before_broadcast(client, simulate_payload[-1:], rpc_url)
+        except asyncio.CancelledError:
+            # A cancelled request stops preparing too, and still waits for it to settle
+            # before its claims are released.
+            await _cancel_and_join(preparing)
+            raise
+        except BaseException:
+            try:
+                await asyncio.wait({preparing})
+            except asyncio.CancelledError:
+                await _cancel_and_join(preparing)
+                raise
+            if not preparing.cancelled():
+                preparing.exception()
+            raise
+        # Awaiting the task directly cancels it when this request is cancelled.
+        await preparing
 
     async def _simulate_before_broadcast(
         self, client: Any, simulate_payload: list[_SimulationRequest], rpc_url: str
