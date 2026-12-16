@@ -20,7 +20,7 @@ from eth_abi.abi import decode
 from eth_abi.exceptions import DecodingError
 from pydantic import AliasPath, Field, ValidationError
 
-from mpp import Credential, Receipt
+from mpp import Credential, Receipt, _payment_stage
 from mpp._defaults import DEFAULT_CONFIRMATION_TIMEOUT, DEFAULT_PAID_RETRY_TIMEOUT, DEFAULT_TIMEOUT
 from mpp._did import parse_pkh_source
 from mpp._replay_store import check_fallback_allowed
@@ -1586,7 +1586,9 @@ class ChargeIntent:
         if self._store is None:
             return None
         store_key = self._hash_store_key(tx_hash)
-        if not await self._store.put_if_absent(store_key, tx_hash):
+        with _payment_stage.run("tryClaim"):
+            claimed = await self._store.put_if_absent(store_key, tx_hash)
+        if not claimed:
             raise CredentialReplayedError("Transaction hash already used")
         return store_key
 
@@ -2872,12 +2874,13 @@ class ChargeIntent:
                     # Apply the floor after reserving the hash so a settled
                     # replay receives the terminal replay error even near expiry.
                     try:
-                        raw_tx, simulate_payload = self._cosign_as_fee_payer(
-                            raw_tx,
-                            fee_token,
-                            request=request,
-                            require_remaining_validity=False,
-                        )
+                        with _payment_stage.run("prepareSponsoredTransaction"):
+                            raw_tx, simulate_payload = self._cosign_as_fee_payer(
+                                raw_tx,
+                                fee_token,
+                                request=request,
+                                require_remaining_validity=False,
+                            )
                     except VerificationError as error:
                         if (
                             self._store is not None
@@ -2918,12 +2921,13 @@ class ChargeIntent:
                     raw_tx = prior_hosted
                     reconciling = True
                 else:
-                    (
-                        raw_tx,
-                        simulate_payload,
-                        sponsor,
-                        sponsored_fee,
-                    ) = await self._fill_hosted_fee_payer(client, raw_tx, request)
+                    with _payment_stage.run("fillHostedFeePayerTransaction"):
+                        (
+                            raw_tx,
+                            simulate_payload,
+                            sponsor,
+                            sponsored_fee,
+                        ) = await self._fill_hosted_fee_payer(client, raw_tx, request)
             else:
                 raise InternalPaymentError() from RuntimeError(
                     "No fee payer configured: pass fee_payer to tempo.charge()"
@@ -2948,7 +2952,9 @@ class ChargeIntent:
                 keys.insert(0, client_store_key)
             try:
                 for key in keys:
-                    if not await self._store.put_if_absent(key, reserved_tx_hash):
+                    with _payment_stage.run("tryClaim"):
+                        claimed = await self._store.put_if_absent(key, reserved_tx_hash)
+                    if not claimed:
                         raise CredentialReplayedError("Transaction hash already used")
                     store_keys.append(key)
             except (Exception, asyncio.CancelledError) as error:
@@ -3087,7 +3093,8 @@ class ChargeIntent:
                 # Simulate before reserving, like mppx, so a transaction that
                 # reverts (such as one from an unfunded key) never holds sponsor
                 # budget that honest charges wait on.
-                await self._simulate_before_broadcast(client, simulate_payload, rpc_url)
+                with _payment_stage.run("preflightSponsorship"):
+                    await self._simulate_before_broadcast(client, simulate_payload, rpc_url)
                 prior = await self._check_sponsored_validity(
                     client, raw_tx, broadcast_key, request, challenge_id, realm
                 )
@@ -3100,7 +3107,8 @@ class ChargeIntent:
                 # Chain state can change while waiting for budget: re-simulate so
                 # the sponsor doesn't pay gas for a transaction that now reverts.
                 if reservation is not None and reservation.waited:
-                    await self._simulate_before_broadcast(client, simulate_payload, rpc_url)
+                    with _payment_stage.run("preflightSponsorship"):
+                        await self._simulate_before_broadcast(client, simulate_payload, rpc_url)
                 # The store reservation and budget wait can take a while:
                 # recheck the sponsored window right before submission.
                 prior = await self._check_sponsored_validity(
@@ -3158,27 +3166,29 @@ class ChargeIntent:
             broadcast_attempted = True
             outcome_unknown = True
             try:
-                response = await asyncio.wait_for(
-                    _post(
-                        rpc_url,
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "eth_sendRawTransactionSync",
-                            "params": [raw_tx, send_timeout_ms],
-                            "id": 1,
-                        },
-                        client,
-                    ),
-                    send_timeout,
-                )
-                _raise_for_status(response)
-                result = response.json()
+                with _payment_stage.run("sendRawTransaction"):
+                    response = await asyncio.wait_for(
+                        _post(
+                            rpc_url,
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "eth_sendRawTransactionSync",
+                                "params": [raw_tx, send_timeout_ms],
+                                "id": 1,
+                            },
+                            client,
+                        ),
+                        send_timeout,
+                    )
+                    _raise_for_status(response)
+                    result = response.json()
             except Exception as error:
                 send_error = error
                 if isinstance(error, TimeoutError):
                     # The local deadline cut the send off before it settled.
-                    send_error = TimeoutError(
-                        f"Transaction submission timed out after {send_timeout:g}s"
+                    send_error = _payment_stage.tag(
+                        TimeoutError(f"Transaction submission timed out after {send_timeout:g}s"),
+                        "sendRawTransaction",
                     )
                 if not _is_ambiguous_broadcast_error(send_error, resubmitted=reconciling):
                     outcome_unknown = False
@@ -3199,8 +3209,9 @@ class ChargeIntent:
                 return receipt
 
             if "error" in result:
-                rpc_error = VerificationError(
-                    f"Transaction submission failed: {_rpc_error_msg(result)}"
+                rpc_error = _payment_stage.tag(
+                    VerificationError(f"Transaction submission failed: {_rpc_error_msg(result)}"),
+                    "sendRawTransaction",
                 )
                 if not _is_ambiguous_broadcast_error(result, resubmitted=reconciling):
                     outcome_unknown = False
@@ -3642,12 +3653,14 @@ class ChargeIntent:
         sender = _transaction_sender(raw_tx)
         if sender is None:
             raise VerificationError("Invalid sender signature")
-        _fee_payer.assert_envelope_policy(decoded, policy=get_policy)
+        with _payment_stage.run("assertTransactionPolicy"):
+            _fee_payer.assert_envelope_policy(decoded, policy=get_policy)
 
         rpc_url = self._get_rpc_url()
         transaction = _fee_payer.envelope_transaction(decoded, key_authorization=key_authorization)
         sender_request = self._sender_simulation_request(transaction, sender)
-        await self._simulate_before_broadcast(client, [sender_request], rpc_url)
+        with _payment_stage.run("preflightSponsorship"):
+            await self._simulate_before_broadcast(client, [sender_request], rpc_url)
 
         try:
             headers = await remote.resolve_headers()

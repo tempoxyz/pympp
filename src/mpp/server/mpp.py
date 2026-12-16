@@ -19,6 +19,7 @@ from mpp import (
     Receipt,
     _credential_expiry,
     _https,
+    _payment_stage,
 )
 from mpp._parsing import (
     _PAYMENT_METHOD_ID_RE,
@@ -873,6 +874,7 @@ class Mpp:
                     "intent": intent or echo.intent,
                     "method": event_method,
                     "request": failed_request,
+                    **_payment_stage.failure_fields(error),
                 },
             )
             raise
@@ -893,7 +895,10 @@ class Mpp:
                 )
             )
         except Exception as error:
-            await self._events.emit(PAYMENT_FAILED, {**context, "error": error})
+            await self._events.emit(
+                PAYMENT_FAILED,
+                {**context, "error": error, **_payment_stage.failure_fields(error)},
+            )
             raise
         token = SETTLING_METHOD.set(method)
         try:
