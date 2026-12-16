@@ -926,3 +926,11 @@ class TestX402Extensions:
     def test_rejects_non_json_extensions(self) -> None:
         with pytest.raises(ValueError, match="x402_extensions must be canonical JSON"):
             evm_method(x402_extensions={"bazaar": object()})
+
+    @pytest.mark.parametrize(
+        "declared",
+        [{"bazaar": "on"}, {"bazaar": {"info": {}}}, {"bazaar": {"info": [], "schema": {}}}],
+    )
+    def test_rejects_extensions_without_info_and_schema(self, declared: dict[str, Any]) -> None:
+        with pytest.raises(ValueError, match="x402_extensions.bazaar must be an object"):
+            evm_method(x402_extensions=declared)

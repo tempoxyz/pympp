@@ -469,6 +469,16 @@ class ChargeIntent:
                 for key, value in declared.items()
                 if key not in (ROUTE_BINDING_EXTENSION, SIWX_EXTENSION)
             }
+            # PAYMENT-REQUIRED decoders require each extension to hold info and schema objects.
+            for key, value in self.x402_extensions.items():
+                if not (
+                    is_mapping(value)
+                    and is_mapping(value.get("info"))
+                    and is_mapping(value.get("schema"))
+                ):
+                    raise ValueError(
+                        f"x402_extensions.{key} must be an object with info and schema objects"
+                    )
 
     # -- request helpers -------------------------------------------------
 

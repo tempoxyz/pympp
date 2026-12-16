@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added `x402_extensions` parameter to `charge()` and `ChargeIntent` for declaring x402 extensions (such as Bazaar discovery) in `PAYMENT-REQUIRED` responses. Added forwarding of client payment payload extensions and resource (stripped of query string and fragment) to the facilitator during verify and settle.
+Added `x402_extensions` to `charge()` and `ChargeIntent` for declaring x402 extensions (such as Bazaar discovery) in `PAYMENT-REQUIRED` responses. Forwarded the client's payment payload extensions and resource (without query string and fragment) to the facilitator on verify and settle.
