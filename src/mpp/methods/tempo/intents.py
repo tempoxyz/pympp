@@ -145,12 +145,15 @@ def _assert_not_reverted(receipt: Mapping[str, Any], tx_hash: str) -> None:
 async def _cancel_and_join(task: asyncio.Future[Any]) -> None:
     """Cancel ``task`` and wait for it to settle, discarding its outcome.
 
-    A second cancellation of the caller while waiting propagates; the task's outcome is
-    then still retrieved when it settles, so it is never reported as unhandled.
+    The wait outlasts further cancellations of the caller, so nothing the caller releases
+    afterwards races the task; the caller re-raises its own cancellation.
     """
     task.cancel()
-    task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-    await asyncio.wait({task})
+    while not task.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({task})
+    if not task.cancelled():
+        task.exception()
 
 
 def _is_reverted_broadcast(error: BaseException) -> bool:
@@ -3169,7 +3172,13 @@ class ChargeIntent:
                     return prior
             elif self._prepare_broadcast is not None:
                 # Nothing is simulated before this broadcast, so the bytes are prepared alone.
-                await self._prepare_broadcast(raw_tx)
+                try:
+                    await self._prepare_broadcast(raw_tx)
+                except Exception as error:
+                    if reconciling:
+                        # The earlier submission may still land: never invite a new payment.
+                        raise InternalPaymentError() from error
+                    raise
                 if reconciling:
                     # Preparing can take a while: reconcile again so the stored envelope is
                     # resent only while it still clears the validity floor.
@@ -3352,7 +3361,9 @@ class ChargeIntent:
                 outcome_unknown = reconciling = False
                 # A reverted or excluded transaction moved no funds: release the
                 # challenge so the retry its 402 invites can bind a new transaction.
-                challenge_excluded = not broadcast_attempted
+                # A confirmed revert of this attempt's own broadcast is reported as a
+                # verification failure, so it releases the challenge too.
+                challenge_excluded = not broadcast_attempted or _is_reverted_broadcast(err)
             # Remove admission ownership before reopening transaction replay claims.
             # A same-envelope retry must not adopt a binding we later delete.
             await cleanup_admission()
@@ -3559,6 +3570,7 @@ class ChargeIntent:
         receipt_tx_hash = receipt_data.get("transactionHash")
         if not isinstance(receipt_tx_hash, str) or receipt_tx_hash.lower() != tx_hash.lower():
             raise VerificationError("Receipt transaction hash does not match submitted transaction")
+        _assert_not_reverted(receipt_data, tx_hash)
         self._verify_receipt_transfers(
             receipt_data,
             request,

@@ -4608,6 +4608,15 @@ class TestCosignAsFeePayer:
                 with pytest.raises(VerificationError, match="preflight failed"):
                     await intent.verify(second, request)
                 assert simulation.await_count == calls + 1
+            elif outcome == "reverted":
+                # A confirmed revert moved no funds and its 402 reoffers the Challenge, so a
+                # replacement transaction for it is admitted rather than refused as replayed.
+                with pytest.raises((VerificationError, InternalPaymentError)) as replacement:
+                    await intent.verify(second, request)
+                assert not isinstance(replacement.value, CredentialReplayedError)
+                assert simulation.await_count == calls + 1
+                assert post.await_count > sends
+                return
             else:
                 with pytest.raises(CredentialReplayedError):
                     await intent.verify(second, request)
@@ -4792,6 +4801,90 @@ class TestCosignAsFeePayer:
             for call in intent._http_client.post.await_args_list
             if call.kwargs["json"]["method"] == "eth_sendRawTransactionSync"
         ]
+
+    @pytest.mark.asyncio
+    async def test_repeated_cancellation_still_waits_for_preparation(self):
+        intent, store, raw, signed, credential, request, receipt = self._recovery_case()
+        events: list[str] = []
+        preparing = asyncio.Event()
+        unwinding = asyncio.Event()
+        finish_unwinding = asyncio.Event()
+        simulations = 0
+
+        async def prepare_broadcast(serialized_transaction: str) -> None:
+            preparing.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # Cancellation cleanup that takes a while, such as rolling back a fence write.
+                unwinding.set()
+                await finish_unwinding.wait()
+                events.append("preparation settled")
+                raise
+
+        async def simulate(client, payload, rpc_url) -> None:
+            nonlocal simulations
+            simulations += 1
+            if simulations == 2:
+                await asyncio.Event().wait()
+
+        intent._prepare_broadcast = prepare_broadcast
+        intent._http_client = AsyncMock(
+            post=AsyncMock(return_value=mock_response(200, {"result": receipt}))
+        )
+
+        async def run() -> None:
+            try:
+                await intent.verify(credential, request)
+            finally:
+                events.append("released")
+
+        with patch.object(intent, "_simulate_before_broadcast", side_effect=simulate):
+            task = asyncio.create_task(run())
+            await asyncio.wait_for(preparing.wait(), 1)
+            task.cancel()
+            await asyncio.wait_for(unwinding.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0.01)
+            assert events == []
+            finish_unwinding.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        assert events == ["preparation settled", "released"]
+
+    @pytest.mark.asyncio
+    async def test_failed_preparation_of_a_reconciled_resend_is_not_retryable(self):
+        intent, store, raw, signed, credential, request, receipt = self._recovery_case()
+        marker = f"mpp:charge-broadcast:{_raw_transaction_hash(raw)}"
+        await store.put(marker, signed)
+
+        async def prepare_broadcast(serialized_transaction: str) -> None:
+            raise VerificationError("fence write refused")
+
+        async def post(url, *, json):
+            if json["method"] == "eth_getTransactionReceipt":
+                return mock_response(200, {"result": None})
+            return mock_response(200, {"result": receipt})
+
+        intent._prepare_broadcast = prepare_broadcast
+        intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
+        # The earlier submission may still land, so the failure never invites a new payment.
+        with pytest.raises(InternalPaymentError):
+            await intent.verify(credential, request)
+        assert await store.get(marker) == signed
+
+    @pytest.mark.asyncio
+    async def test_reconciled_revert_names_the_reverted_transaction(self):
+        intent, store, raw, signed, credential, request, receipt = self._recovery_case()
+        marker = f"mpp:charge-broadcast:{_raw_transaction_hash(raw)}"
+        await store.put(marker, signed)
+        reverted = {**receipt, "status": "0x0", "logs": []}
+        intent._http_client = AsyncMock(
+            post=AsyncMock(return_value=mock_response(200, {"result": reverted}))
+        )
+        with pytest.raises(VerificationError, match="transaction reverted") as raised:
+            await intent.verify(credential, request)
+        assert raised.value.details == {"revertedTransaction": receipt["transactionHash"]}
 
     @pytest.mark.asyncio
     async def test_sponsored_revert_after_challenge_expiry_reports_the_revert(self):
