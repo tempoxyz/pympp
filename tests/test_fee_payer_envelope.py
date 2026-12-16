@@ -501,6 +501,26 @@ class TestKeyAuthorizationRoundtrip:
         )
         assert get_policy(42431).max_gas == 2_000_000
 
+    def test_custom_chain_gas_ceiling_binds_key_authorization(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A per-chain policy's own gas ceiling is not raised for a key authorization."""
+        from mpp.methods.tempo import fee_payer_policy
+        from mpp.methods.tempo.fee_payer_policy import DEFAULT_POLICY, Policy, get_policy
+
+        custom = Policy(
+            max_gas=1_000_000,
+            max_fee_per_gas=DEFAULT_POLICY.max_fee_per_gas,
+            max_priority_fee_per_gas=DEFAULT_POLICY.max_priority_fee_per_gas,
+            max_total_fee=DEFAULT_POLICY.max_total_fee,
+            max_validity_window_seconds=DEFAULT_POLICY.max_validity_window_seconds,
+        )
+        monkeypatch.setitem(fee_payer_policy.POLICY_BY_CHAIN_ID, 7, custom)
+        assert get_policy(7, has_key_authorization=True).max_gas == 1_000_000
+        assert get_policy(7, {"max_gas": 3_000_000}, has_key_authorization=True).max_gas == (
+            3_000_000
+        )
+
     def test_key_authorization_gas_is_still_capped_by_the_total_fee(self) -> None:
         """As in mppx, the raised gas cap keeps the default total fee budget."""
         import functools

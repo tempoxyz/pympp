@@ -57,13 +57,19 @@ def get_policy(
     A transaction that carries an inline key authorization
     (``has_key_authorization``) may use up to
     :data:`DEFAULT_KEY_AUTHORIZATION_MAX_GAS` gas by default; a ``max_gas``
-    override still replaces that default. As in mppx, ``max_total_fee`` keeps its
+    override, or a :data:`POLICY_BY_CHAIN_ID` entry with its own ``max_gas``, still
+    replaces that default. As in mppx, ``max_total_fee`` keeps its
     default and still caps ``gas_limit * max_fee_per_gas``: at 20 gwei the default
     covers 2,500,000 gas, so sponsoring a larger key authorization transaction
     also needs a ``max_total_fee`` override.
     """
     base = POLICY_BY_CHAIN_ID.get(chain_id, DEFAULT_POLICY)
-    max_gas = DEFAULT_KEY_AUTHORIZATION_MAX_GAS if has_key_authorization else base.max_gas
+    # A per-chain policy with its own gas ceiling keeps it; only the stock ceiling is raised.
+    max_gas = (
+        DEFAULT_KEY_AUTHORIZATION_MAX_GAS
+        if has_key_authorization and base.max_gas == DEFAULT_POLICY.max_gas
+        else base.max_gas
+    )
     if not overrides and max_gas == base.max_gas:
         return base
     overrides = overrides or {}
