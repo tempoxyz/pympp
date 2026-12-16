@@ -290,6 +290,8 @@ def session(
             Deprecated: use ``mpp.on("settlement.success", handler)`` on the server ``Mpp``.
         on_session_settlement_failure: Called when a scheduled settlement or close fails.
             Deprecated: use ``mpp.on("settlement.failed", handler)`` on the server ``Mpp``.
+            The events cover settlements this method sends; ``supervise_closes``, ``settle``
+            and ``settle_batch`` still report only through the callbacks passed to them.
         channel_state_ttl: Milliseconds validation trusts a cached on-chain read (default 5000).
         reusable_challenges: Let a challenge pay later requests to the same route until it
             expires: it is bound to the route and channel terms, not the amount it quoted,

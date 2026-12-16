@@ -18,7 +18,9 @@ class MethodEvents:
     """Forwards one server method's events to the event dispatchers of its ``Mpp`` instances.
 
     Dispatchers are held weakly, so a method shared by short-lived ``Mpp`` instances does not
-    keep them alive. The dispatcher isolates handler errors.
+    keep them alive. An ``Mpp`` holds reference cycles, so a discarded instance keeps receiving
+    events until the garbage collector frees it: share one ``Mpp`` per method rather than
+    discarding instances whose handlers must stop. The dispatcher isolates handler errors.
     """
 
     def __init__(self) -> None:

@@ -44,9 +44,12 @@ PAYMENT_SUCCESS: Final = PaymentEventName.PAYMENT_SUCCESS
 PAYMENT_FAILED: Final = PaymentEventName.PAYMENT_FAILED
 SETTLEMENT_SUCCESS: Final = PaymentEventName.SETTLEMENT_SUCCESS
 """A payment channel's settlement or close transaction confirmed, such as a Tempo session's.
-It can fire outside any request, such as for a scheduled settlement."""
+It can fire outside any request, such as for a scheduled settlement. It covers settlements a
+configured server method sends; the standalone session helpers (``supervise_closes``,
+``settle``, ``settle_batch``) report only through their own callbacks."""
 SETTLEMENT_FAILED: Final = PaymentEventName.SETTLEMENT_FAILED
-"""A payment channel's scheduled settlement or close transaction failed."""
+"""A payment channel's scheduled settlement or close transaction failed, for settlements a
+configured server method sends (see ``SETTLEMENT_SUCCESS``)."""
 WILDCARD_EVENT: Final = PaymentEventName.WILDCARD
 
 ClientEventName = Literal[
