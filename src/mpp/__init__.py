@@ -26,6 +26,7 @@ from mpp._parsing import (
     parse_payment_receipt,
     parse_www_authenticate,
 )
+from mpp._typing import is_dict
 from mpp.errors import (
     BadRequestError,
     CredentialReplayedError,
@@ -498,10 +499,10 @@ class Challenge:
         )
 
     def is_same_payment(self, other: Challenge) -> bool:
-        """Whether ``other`` asks for the same payment as this approved challenge.
+        """Whether ``other`` asks for the same payment as this approved Challenge.
 
-        A credential for ``other`` then pays what the payer approved, as mppx's
-        ``Challenge.isSamePayment``. Servers issue a new challenge on every 402, so its
+        A Credential for ``other`` then pays what the payer approved, as mppx's
+        ``Challenge.isSamePayment``. Servers issue a new Challenge on every 402, so its
         ``id`` and ``expires`` change, and they add issuance-only metadata to ``opaque``
         (the per-issuance nonce ``_mpp_nonce``, mppx's legacy ``_mppx_nonce`` and
         ``_mppx_identity``, and the expiry grace marker). Tempo sessions also advance
@@ -509,13 +510,13 @@ class Challenge:
         realm, method, intent, request, description, digest, credential header and the
         server's own metadata.
 
-        Use it when a payer approves a challenge, then fetches a fresh one before paying.
+        Use it when a payer approves a Challenge, then fetches a fresh one before paying.
 
         Args:
-            other: The freshly issued challenge.
+            other: The freshly issued Challenge.
 
         Returns:
-            True when both challenges ask for the same payment.
+            True when both Challenges ask for the same payment.
         """
         return _json_equal(_payment_terms(self), _payment_terms(other))
 
@@ -528,7 +529,7 @@ _ISSUANCE_META_KEYS = frozenset(
 
 
 def _payment_terms(challenge: Challenge) -> dict[str, object]:
-    """A challenge's payment terms, without the fields that change on every issuance."""
+    """A Challenge's payment terms, without the fields that change on every issuance."""
     request: dict[str, Any] = dict(challenge.request)
     if challenge.method == "tempo" and challenge.intent == "session":
         details = request.get("methodDetails")
@@ -544,11 +545,14 @@ def _payment_terms(challenge: Challenge) -> dict[str, object]:
                 request["methodDetails"] = details
             else:
                 del request["methodDetails"]
-    opaque = {
-        key: value
-        for key, value in (challenge.opaque or {}).items()
-        if key not in _ISSUANCE_META_KEYS
-    }
+    raw_opaque: object = challenge.opaque
+    # Only metadata objects carry the reserved keys; keep any other opaque value as is,
+    # as mppx does for Challenges received over other transports (MCP).
+    opaque: object = (
+        {key: value for key, value in raw_opaque.items() if key not in _ISSUANCE_META_KEYS}
+        if is_dict(raw_opaque)
+        else raw_opaque
+    )
     return {
         "realm": challenge.realm,
         "method": challenge.method,

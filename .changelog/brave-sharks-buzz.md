@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added `Challenge.is_same_payment()` method to compare whether two challenges request the same payment, ignoring per-issuance fields like `id`, `expires`, nonce metadata, and Tempo session snapshots.
+Added `Challenge.is_same_payment()` to check whether two Challenges request the same payment, ignoring per-issuance fields such as `id`, `expires`, nonce metadata and Tempo session snapshots.

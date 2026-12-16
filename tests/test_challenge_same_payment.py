@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from typing import Any, cast
 
 import pytest
 
@@ -66,3 +67,9 @@ def test_ignores_tempo_session_snapshots() -> None:
 )
 def test_rejects_changed_payment_terms(change: dict[str, object]) -> None:
     assert not BASE.is_same_payment(dataclasses.replace(BASE, **change))  # pyright: ignore[reportArgumentType]
+
+
+def test_non_object_opaque_compares_without_raising() -> None:
+    approved = dataclasses.replace(BASE, opaque=cast("Any", "raw"))
+    assert approved.is_same_payment(dataclasses.replace(approved, id="ch_2"))
+    assert not approved.is_same_payment(dataclasses.replace(BASE, opaque=cast("Any", "other")))
