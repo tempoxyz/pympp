@@ -2075,3 +2075,79 @@ def test_parse_www_authenticate_rejects_padded_or_standard_base64_request(reques
     )
     with pytest.raises(ParseError, match="Invalid base64url request encoding"):
         Challenge.from_www_authenticate(header)
+
+
+
+class TestAuthParamWhitespace:
+    """Only SP and HTAB are OWS in auth-params (RFC 9110), as in mppx."""
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "Payment id\u00a0=a, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=\u00a0a, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a,\u2028realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a\u000b, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a,\u000crealm=api, method=tempo, intent=charge, request=e30",
+            "Payment\u00a0id=a, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, opaque\u00a0=e30",
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, "
+            'expires\u2028="2030-01-01T00:00:00Z"',
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30\u00a0",
+        ],
+    )
+    def test_rejects_non_ows_whitespace(self, header: str) -> None:
+        with pytest.raises(ParseError):
+            Challenge.from_www_authenticate(header)
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            'Payment id=a, realm=api, method=tempo, intent=charge, request=e30, Custom.Auth realm="x"',
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, My+Scheme abc==",
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, X~Auth",
+        ],
+    )
+    def test_ends_payment_params_at_a_later_scheme_with_any_tchar(self, header: str) -> None:
+        from mpp._parsing import split_payment_challenges
+
+        assert Challenge.from_www_authenticate(header).request == {}
+        assert len(split_payment_challenges(header)) == 1
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "Payment id=a, x.vendor=v, realm=api, method=tempo, intent=charge, request=e30",
+            'Payment id=a, x~y="z", realm=api, method=tempo, intent=charge, request=e30',
+            "Payment id=a, x.vendor =v, realm=api, method=tempo, intent=charge, request=e30",
+            "Payment id=a, realm=api, method=tempo, intent=charge, request=e30, ext.v=1",
+        ],
+    )
+    def test_accepts_extension_params_named_with_any_tchar(self, header: str) -> None:
+        challenge = Challenge.from_www_authenticate(header)
+        assert (challenge.id, challenge.realm) == ("a", "api")
+
+    def test_rejects_a_non_ows_boundary_before_a_payment_challenge(self) -> None:
+        from mpp._parsing import split_payment_challenges
+
+        header = (
+            'Basic realm="other",\u00a0Payment id=a, realm=api, method=tempo, '
+            "intent=charge, request=e30"
+        )
+        with pytest.raises(ParseError, match="Invalid Payment scheme separator"):
+            Challenge.from_www_authenticate(header)
+        chunks = split_payment_challenges(header)
+        assert len(chunks) == 1
+        with pytest.raises(ParseError, match="Invalid Payment scheme separator"):
+            Challenge.from_www_authenticate(chunks[0])
+
+    def test_keeps_an_ows_boundary_out_of_the_chunk(self) -> None:
+        from mpp._parsing import split_payment_challenges
+
+        header = (
+            'Basic realm="other", \tPayment id=a, realm=api, method=tempo, '
+            "intent=charge, request=e30"
+        )
+        chunks = split_payment_challenges(header)
+        assert chunks[0].startswith("Payment ")
+        assert Challenge.from_www_authenticate(chunks[0]).id == "a"
