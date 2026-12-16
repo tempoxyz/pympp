@@ -781,9 +781,9 @@ class _SupportCheck:
         self._unsupported_until: dict[str, float] = {}
         self._unchecked_until: dict[str, float] = {}
         self._pending: dict[tuple[str, object], anyio.Event] = {}
-        # Set while a synchronous supported() runs in a worker thread, which a timeout
-        # abandons but can't stop: no second thread starts until it returns.
-        self._worker = threading.Event()
+        # Networks whose synchronous supported() runs in a worker thread, which a timeout
+        # abandons but can't stop: no second thread starts for one until it returns.
+        self._workers: set[str] = set()
 
     async def supports(self, facilitator: Facilitator, network: str) -> bool:
         # Concurrent 402s share one request per event loop: an anyio.Event can only be
@@ -816,29 +816,43 @@ class _SupportCheck:
             event.set()
         return answer
 
-    async def _call(self, supported: Callable[[], Any]) -> Any:
+    async def _call(self, supported: Callable[[], Any], network: str) -> Any:
         """Call a facilitator's ``supported()`` so the check's timeout can bound it.
 
         A coroutine function is awaited. Any other callable runs in a worker thread, so a
         blocking client can't hold up the event loop, and its answer is dropped once the
-        timeout passes. While an earlier call's thread is still running, the check fails
-        (and offers x402) without starting another.
+        timeout passes. While an earlier call's thread for the network is still running, the
+        check fails (and offers x402) without starting another.
         """
         if inspect.iscoroutinefunction(supported):
             return await supported()
-        worker = self._worker
+        workers = self._workers
         with _support_checks_lock:
-            if worker.is_set():
+            if network in workers:
                 raise RuntimeError("an earlier supported() call is still running")
-            worker.set()
+            workers.add(network)
+        # "started" once the thread runs; "dropped" when the wait ended before it did, so a
+        # thread starting later does nothing and the network can be checked again.
+        state = {"started": False, "dropped": False}
 
         def run() -> Any:
+            with _support_checks_lock:
+                if state["dropped"]:
+                    return None
+                state["started"] = True
             try:
                 return supported()
             finally:
-                worker.clear()
+                with _support_checks_lock:
+                    workers.discard(network)
 
-        result = await anyio.to_thread.run_sync(run, abandon_on_cancel=True)
+        try:
+            result = await anyio.to_thread.run_sync(run, abandon_on_cancel=True)
+        finally:
+            with _support_checks_lock:
+                if not state["started"]:
+                    state["dropped"] = True
+                    workers.discard(network)
         if inspect.isawaitable(result):
             result = await result
         return result
@@ -851,7 +865,7 @@ class _SupportCheck:
         response: Any = None
         try:
             with anyio.move_on_after(_SUPPORTED_TIMEOUT_SECONDS):
-                response = parse_supported_response(await self._call(supported))
+                response = parse_supported_response(await self._call(supported, network))
         except Exception:
             response = None
         if response is None:

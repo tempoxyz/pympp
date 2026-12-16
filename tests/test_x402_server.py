@@ -831,6 +831,48 @@ class TestFacilitatorNetworkCheck:
         assert payment_required(await unpaid(server)) is not None
         assert facilitator.calls == 1
 
+    async def test_a_blocked_supported_does_not_hold_up_another_network(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(evm_intents, "_SUPPORTED_TIMEOUT_SECONDS", 0.05)
+        released = threading.Event()
+
+        class FirstBlocks(SupportedFacilitator):
+            def supported(self) -> Any:  # type: ignore[override]
+                self.calls += 1
+                if self.calls == 1:
+                    released.wait(5)
+                return kinds("eip155:84532")
+
+        facilitator = FirstBlocks()
+        check = evm_intents._SupportCheck()  # pyright: ignore[reportPrivateUsage]
+        try:
+            assert await check.supports(facilitator, "eip155:8453") is True
+            assert await check.supports(facilitator, "eip155:84532") is True
+            assert facilitator.calls == 2
+        finally:
+            released.set()
+
+    async def test_a_thread_that_never_started_leaves_the_check_usable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(evm_intents, "_SUPPORTED_TIMEOUT_SECONDS", 0.05)
+
+        async def never_dispatched(*args: Any, **kwargs: Any) -> Any:
+            await anyio.sleep_forever()
+
+        class Synchronous(SupportedFacilitator):
+            def supported(self) -> Any:  # type: ignore[override]
+                self.calls += 1
+                return kinds("eip155:84532")
+
+        facilitator = Synchronous()
+        check = evm_intents._SupportCheck()  # pyright: ignore[reportPrivateUsage]
+        with monkeypatch.context() as patch:
+            patch.setattr(anyio.to_thread, "run_sync", never_dispatched)
+            assert await check.supports(facilitator, "eip155:84532") is True
+        assert check._workers == set()  # pyright: ignore[reportPrivateUsage]
+
     async def test_a_still_blocked_supported_starts_no_second_thread(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -862,7 +904,7 @@ class TestFacilitatorNetworkCheck:
         assert await anyio.to_thread.run_sync(returned.wait, 5)
         check = evm_intents._support_check(facilitator)  # pyright: ignore[reportPrivateUsage]
         with anyio.fail_after(5):
-            while check._worker.is_set():  # pyright: ignore[reportPrivateUsage]
+            while check._workers:  # pyright: ignore[reportPrivateUsage]
                 await anyio.sleep(0.01)
         # Once it returned, the next check after the cooldown asks again.
         now[0] += 61
