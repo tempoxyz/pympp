@@ -11,10 +11,11 @@ import pytest
 from eth_account import Account
 
 from mpp import Challenge, ChallengeEcho, Credential, Receipt
-from mpp.errors import VerificationFailedError
+from mpp.errors import InvalidPayloadError, VerificationFailedError
 from mpp.events import PAYMENT_FAILED, EventDispatcher
 from mpp.methods.evm import BASE_SEPOLIA_USDC, evm
 from mpp.methods.evm import client as evm_client
+from mpp.methods.evm.intents import AuthorizationPayload
 from mpp.methods.evm.server import charge as evm_charge
 from mpp.methods.evm.server import facilitator_pay_to
 from mpp.methods.tempo import ChargeIntent as TempoChargeIntent
@@ -494,6 +495,49 @@ class TestX402Extra:
         )
         assert isinstance(result, PaymentVerified), result
         assert calls and all("tempoSettlementSalt" not in payload for _, payload in calls)
+
+    async def test_a_settle_hook_never_sees_a_native_credentials_salt(self) -> None:
+        seen: list[dict[str, Any]] = []
+
+        def settle(authorization: Any) -> str:
+            seen.append(authorization.payload)
+            return "0x" + "cd" * 32
+
+        server = Mpp(methods=evm_method(settle=settle), realm=REALM, secret_key="k")
+        issued = await server.charge(amount="0.01")(http_request(url=URL))
+        client = evm_client.charge(currency=BASE_SEPOLIA_USDC, account=PAYER)
+        authorization = await client.create_credential(
+            CredentialParams(challenge=challenge(issued))
+        )
+        credential = Credential.from_authorization(authorization)
+        salted = Credential(
+            challenge=credential.challenge,
+            payload={**credential.payload, "tempoSettlementSalt": "0x" + "ab" * 32},
+            source=credential.source,
+        )
+
+        result = await server.charge(amount="0.01")(
+            http_request(salted.to_authorization(), url=URL)
+        )
+
+        assert isinstance(result, PaymentVerified), result
+        assert len(seen) == 1 and "tempoSettlementSalt" not in seen[0]
+
+    @pytest.mark.parametrize("key", ["tempoSettlementSalt", "tempo_settlement_salt"])
+    def test_a_malformed_salt_is_refused_under_either_name(self, key: str) -> None:
+        payload = {
+            "type": "authorization",
+            "from": PAYER.address,
+            "to": RECIPIENT,
+            "value": "1",
+            "validAfter": "0",
+            "validBefore": "1",
+            "nonce": "0x" + "00" * 32,
+            "signature": "0x" + "00" * 65,
+            key: "not a salt",
+        }
+        with pytest.raises(InvalidPayloadError, match="tempoSettlementSalt is malformed"):
+            AuthorizationPayload.model_validate(payload)
 
     @staticmethod
     def _extensions_facilitator(extensions: dict[str, Any] | None) -> Any:

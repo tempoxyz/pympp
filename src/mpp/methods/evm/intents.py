@@ -21,7 +21,15 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import rfc8785
 from eth_utils.address import to_checksum_address
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 from mpp import Credential, Receipt
 from mpp._did import parse_pkh_source
@@ -312,6 +320,14 @@ class AuthorizationPayload(BaseModel):
     @classmethod
     def _check(cls, data: Any) -> dict[str, Any]:
         return _parse_authorization_payload(data)
+
+    @field_validator("tempo_settlement_salt")
+    @classmethod
+    def _check_salt(cls, salt: str | None) -> str | None:
+        # Checked here too, since the field also fills from its Python name.
+        if salt is not None and not _HASH_RE.fullmatch(salt):
+            raise InvalidPayloadError(f"EVM charge payload {TEMPO_SETTLEMENT_SALT} is malformed")
+        return salt
 
 
 class MethodDetails(BaseModel):
@@ -710,6 +726,9 @@ class ChargeIntent:
         self, credential: Credential, payload: dict[str, Any], request: dict[str, Any]
     ) -> tuple[str, Any]:
         if self.settle is not None:
+            if not is_x402_credential(credential):
+                # Only an x402 payment carries the Tempo recipient-binding salt.
+                payload = {k: v for k, v in payload.items() if k != TEMPO_SETTLEMENT_SALT}
             authorization = Authorization(
                 credential=credential,
                 payload=payload,
