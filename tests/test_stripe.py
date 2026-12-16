@@ -19,6 +19,7 @@ from mpp import Challenge, ChallengeEcho, Credential
 from mpp.errors import (
     CredentialReplayedError,
     InvalidChallengeError,
+    NoMethodFoundError,
     PaymentActionRequiredError,
     PaymentExpiredError,
     PaymentOutcomeUnknownError,
@@ -1118,6 +1119,33 @@ class TestStripeLivemode:
         ):
             await method.create_credential(_livemode_challenge(False))
         create_token.assert_not_called()
+
+    def test_charge_skips_an_offer_for_the_other_mode(self):
+        from mpp.runtime import PaymentRuntime
+
+        method = stripe_client.charge(spt="spt_live_123", livemode=True)
+        test_offer, live_offer, unstated = (
+            _livemode_challenge(False),
+            _livemode_challenge(True),
+            _livemode_challenge(None),
+        )
+        runtime = PaymentRuntime([method])
+        candidates = runtime.challenge_candidates([test_offer, live_offer, unstated])
+        assert [candidate.challenge for candidate in candidates] == [live_offer, unstated]
+
+    def test_charge_explains_a_skipped_offer_for_the_other_mode(self):
+        method = stripe_client.charge(spt="spt_live_123", livemode=True)
+        error = NoMethodFoundError([_livemode_challenge(False)], [method])
+        assert error.reasons == (
+            "stripe.charge: This client pays in live mode, but the challenge is for test mode",
+        )
+        assert method.rejection_reason is not None
+        assert method.rejection_reason(_livemode_challenge(True)) is None
+
+    def test_charge_without_livemode_selects_every_offer(self):
+        method = stripe_client.charge(spt="spt_123")
+        assert method.can_handle_challenge is None
+        assert method.rejection_reason is None
 
 
 @pytest.mark.parametrize("backend", ["sdk", "http"])

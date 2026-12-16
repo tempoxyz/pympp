@@ -109,17 +109,10 @@ class StripeMethod:
 
         request = challenge.request
         method_details = request.get("methodDetails", {})
-        raw_livemode = method_details.get("livemode") if is_dict(method_details) else None
-        challenge_livemode = raw_livemode if isinstance(raw_livemode, bool) else None
-        if (
-            self.livemode is not None
-            and challenge_livemode is not None
-            and self.livemode != challenge_livemode
-        ):
-            raise ValueError(
-                f"This client pays in {_mode(self.livemode)} mode, "
-                f"but the challenge is for {_mode(challenge_livemode)} mode."
-            )
+        challenge_livemode = _challenge_livemode(challenge)
+        mismatch = _mode_mismatch(self.livemode, challenge)
+        if mismatch is not None:
+            raise ValueError(mismatch)
 
         amount = str(request.get("amount", ""))
         currency = str(request.get("currency", ""))
@@ -205,6 +198,24 @@ def _mode(livemode: bool) -> str:
     return "live" if livemode else "test"
 
 
+def _challenge_livemode(challenge: Challenge) -> bool | None:
+    """The Stripe mode a challenge says it is for (``methodDetails.livemode``), if any."""
+    method_details = challenge.request.get("methodDetails")
+    raw = method_details.get("livemode") if is_dict(method_details) else None
+    return raw if isinstance(raw, bool) else None
+
+
+def _mode_mismatch(livemode: bool | None, challenge: Challenge) -> str | None:
+    """Why a client in ``livemode`` does not pay ``challenge``, or ``None`` when it does."""
+    challenge_livemode = _challenge_livemode(challenge)
+    if livemode is None or challenge_livemode is None or livemode == challenge_livemode:
+        return None
+    return (
+        f"This client pays in {_mode(livemode)} mode, "
+        f"but the challenge is for {_mode(challenge_livemode)} mode."
+    )
+
+
 def _parse_iso_timestamp(iso_str: str) -> float:
     """Parse an ISO 8601 timestamp to a Unix timestamp (seconds)."""
     from datetime import datetime
@@ -237,8 +248,9 @@ def charge(
             with ``create_token`` or ``payment_method``.
         livemode: Whether this client pays with live (``True``) or test
             (``False``) SPTs. A challenge whose ``methodDetails.livemode`` says
-            it is for the other mode is refused before ``create_token`` or ``spt``
-            runs; a challenge that does not say is paid as before.
+            it is for the other mode is skipped, so another offer in the same
+            ``402`` can be paid, and never reaches ``create_token`` or ``spt``; a
+            challenge that does not say is paid as before.
 
     Raises:
         ValueError: If neither ``create_token`` nor ``spt`` is given, or
@@ -276,4 +288,17 @@ def charge(
     async def create_credential(params: CredentialParams) -> str:
         return (await method.create_credential(params.challenge)).to_authorization()
 
-    return ClientMethod(method=definition, create_credential=create_credential)
+    if livemode is None:
+        return ClientMethod(method=definition, create_credential=create_credential)
+
+    def rejection_reason(challenge: Challenge) -> str | None:
+        return _mode_mismatch(livemode, challenge)
+
+    # A challenge for the other mode is skipped like any offer this client can't pay, so
+    # another offer in the same 402 can still be paid.
+    return ClientMethod(
+        method=definition,
+        create_credential=create_credential,
+        can_handle_challenge=lambda challenge: rejection_reason(challenge) is None,
+        rejection_reason=rejection_reason,
+    )
