@@ -21,6 +21,7 @@ module mpp
         @classmethod def create(cls, *, secret_key: str, realm: str, method: str, intent: str, request: dict[str, Any], expires: str | None = None, digest: str | None = None, description: str | None = None, meta: dict[str, str] | None = None, header: str | None = None) -> Challenge
         property credential_header: str
         @classmethod def from_www_authenticate(cls, header: str) -> Challenge
+        def is_same_payment(self, other: Challenge) -> bool
         def to_echo(self) -> ChallengeEcho
         def to_www_authenticate(self, realm: str) -> str
         def verify(self, secret_key: str, realm: str) -> bool
