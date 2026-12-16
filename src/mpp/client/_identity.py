@@ -15,7 +15,11 @@ import anyio
 import httpx
 
 from mpp import AUTHORIZATION_HEADER, PAYMENT_AUTHORIZATION_HEADER, Challenge, ChallengeEcho
-from mpp._parsing import parse_authorization
+from mpp._parsing import (
+    MAX_AUTHORIZATION_SIZE,
+    parse_authorization,
+    parse_received_authorization,
+)
 from mpp.identity import (
     REQUEST_HEADERS,
     HeaderPairs,
@@ -48,9 +52,39 @@ _FALLBACK_TIMEOUT = 2.0
 """Longest wait, in seconds, for a rejected paid response's body."""
 
 
+_ORIGIN_EXTENSIONS = ("mpp.original_origin", "mpp.siwx.original_origin")
+"""Request extensions recording the first origin a transport sent to. Provers that sign read
+them to refuse a cross-origin redirect, so no prover may drop or change them."""
+
+
 def holds_payment(value: str) -> bool:
     """Whether a header value carries a Payment credential."""
     return _PAYMENT_SCHEME_RE.search(value) is not None
+
+
+def _holds_credential(name: str, value: str) -> bool:
+    """Whether header ``name`` carries a Payment credential.
+
+    In ``Authorization`` or ``Payment-Authorization``, any ``Payment`` scheme part does. In
+    another header, such as one a Challenge names, the part's token must decode as a credential
+    (or be too large to decode), so a value that only starts with the word, such as a
+    ``User-Agent`` of ``Payment Bot/1.0``, carries none.
+    """
+    if not holds_payment(value):
+        return False
+    if name.lower() in (AUTHORIZATION_HEADER.lower(), PAYMENT_AUTHORIZATION_HEADER.lower()):
+        return True
+    for part in value.split(","):
+        if not part.strip().lower().startswith("payment "):
+            continue
+        if len(part) > MAX_AUTHORIZATION_SIZE:
+            return True
+        try:
+            parse_received_authorization(part)
+        except Exception:  # noqa: BLE001 - a token that does not decode is not a credential
+            continue
+        return True
+    return False
 
 
 def is_paid(request: httpx.Request) -> bool:
@@ -63,7 +97,7 @@ def is_paid(request: httpx.Request) -> bool:
         name.lower() in _X402_HEADERS
         or (name.lower() == PAYMENT_AUTHORIZATION_HEADER.lower() and value.strip() != "")
         for name, value in request.headers.items()
-    ) or any(holds_payment(value) for value in request.headers.values())
+    ) or any(_holds_credential(name, value) for name, value in request.headers.multi_items())
 
 
 class IdentityClient:
@@ -219,18 +253,22 @@ class IdentityClient:
         """Ask ``payment_required`` hooks about a 402 to an unpaid attempt and resend it once,
         still unpaid, with the proof they return; the 402 itself when none returns any.
 
-        The 402 is read in full, which releases its connection, before the hooks run, so a hook
-        that signs through the same connection pool never waits on it. When nothing is resent,
-        that 402 is returned with its whole body for the payment that follows.
+        Up to 64 KiB of the 402's body is read, for at most 2 seconds, before the hooks run. A body
+        that fits releases its connection, so a hook that signs through the same connection pool
+        does not wait on it. Each hook reads its own copy. When nothing is resent, that 402 is
+        returned whole, a larger body with the part already read replayed in front of the rest.
         """
         try:
-            await response.aread()
+            copy = await _peeked(response)
+            proof = await _resend_headers(
+                unlockers, response, sent, copy=copy, hook="payment_required"
+            )
         except BaseException:
             await response.aclose()
             raise
-        proof = await _resend_headers(unlockers, response, sent, hook="payment_required")
         if proof is None:
             return response
+        await response.aclose()
         proved = await self._prove(request, None, _merge(carried, proof))
         assert proved is not None
         return await send(proved)
@@ -309,6 +347,11 @@ class IdentityClient:
                 raise TypeError("Prover.prove must return an httpx.Request")
         for name, value in credentials:
             proved.headers[name] = value
+        origins = {
+            key: request.extensions[key] for key in _ORIGIN_EXTENSIONS if key in request.extensions
+        }
+        if origins:
+            proved.extensions = {**proved.extensions, **origins}
         if proceed is not None and not proceed():
             return None
         return proved
@@ -402,6 +445,50 @@ def _resendable_expiry(request: httpx.Request, challenge: Challenge | None) -> d
             return _parse_expires(challenge.expires)
         return None
     return _parse_expires(echoes[0].expires) if echoes else None
+
+
+async def _peeked(response: httpx.Response) -> Callable[[], httpx.Response]:
+    """Read up to 64 KiB of an unpaid 402's body, for at most 2 seconds, leaving it readable
+    whole, and return a function that makes a fresh, unread copy of the part read on each call.
+
+    A body that fits is complete in every copy and the 402 no longer holds its connection. A
+    copy of a larger body holds the part read, or nothing if it is encoded, marked with an
+    ``Mppx-Body-Truncated: true`` header; the 402 replays that part in front of the rest.
+    """
+    # The payment transport imports this module, so its helpers are imported here.
+    from mpp.client import transport
+
+    await transport._peek_problem_body(response)  # pyright: ignore[reportPrivateUsage]
+    stream = response.stream
+    headers = httpx.Headers(response.headers)
+    if isinstance(stream, httpx.ByteStream):
+        # Complete, or cut after 2 seconds, which the 402 itself then says too.
+        body = b"".join([chunk async for chunk in stream])
+    else:
+        prefix = getattr(stream, "prefix", b"")
+        body = prefix[:_MAX_FALLBACK_BYTES] if isinstance(prefix, bytes) else b""
+        if headers.pop("content-encoding", "identity").lower() != "identity":
+            # A cut-off encoded body cannot be decoded reliably, so it is dropped.
+            body = b""
+        headers.pop("content-length", None)
+        headers["Mppx-Body-Truncated"] = "true"
+    try:
+        request: httpx.Request | None = response.request
+    except RuntimeError:  # the transport sets no request
+        request = None
+
+    def copy() -> httpx.Response:
+        fresh = httpx.Response(
+            response.status_code,
+            headers=headers,
+            stream=httpx.ByteStream(body),
+            extensions=dict(response.extensions),
+        )
+        if request is not None:
+            fresh.request = request
+        return fresh
+
+    return copy
 
 
 async def _detached(response: httpx.Response) -> Callable[[], httpx.Response]:
