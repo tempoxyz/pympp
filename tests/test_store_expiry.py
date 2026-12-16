@@ -1,11 +1,11 @@
-"""Absolute recovery deadlines must not shorten or refresh on duplicate writes."""
+"""Absolute claim and put deadlines must not shorten or refresh on duplicate writes."""
 
 import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mpp.store import ExpiringPutStore, ExpiringStore, MemoryStore
+from mpp.store import AtomicStore, MemoryStore, _encode_marker, try_claim
 from mpp.stores.redis import RedisStore
 from mpp.stores.sqlite import SQLiteStore
 
@@ -26,52 +26,63 @@ async def expiring_store(request):
 
 async def test_absolute_expiry_without_retry_or_refresh(expiring_store):
     store = expiring_store
-    assert isinstance(store, ExpiringStore)
+    assert isinstance(store, AtomicStore)
     with patch("time.time", return_value=1000):
-        assert await store.put_if_absent_until("abandoned", "original", 1100)
+        assert await try_claim(store, "abandoned", 1_100_000, "a")
     with patch("time.time", return_value=1099):
-        assert await store.get("abandoned") == "original"
-        assert not await store.put_if_absent_until("abandoned", "replacement", 1200)
+        assert await store.get("abandoned") == _encode_marker(1_100_000, "a")
+        assert not await try_claim(store, "abandoned", 1_200_000, "b")
+        assert await store.get("abandoned") == _encode_marker(1_100_000, "a")
     with patch("time.time", return_value=1100):
         # A new write reclaims abandoned records without retrying their keys.
-        assert await store.put_if_absent("new", "value")
+        assert await try_claim(store, "new", 1_200_000)
         assert await store.get("abandoned") is None
-        assert await store.get("new") == "value"
+        assert await store.get("new") == _encode_marker(1_200_000, None)
     if isinstance(store, SQLiteStore):
         cursor = await store._db.execute("SELECT count(*) FROM kv")
         assert (await cursor.fetchone())[0] == 1
-
-
-@pytest.mark.parametrize("deadline", [1000, 999, float("nan"), float("inf")])
-async def test_invalid_expiry_leaves_no_record(expiring_store, deadline):
-    with patch("time.time", return_value=1000):
-        with pytest.raises(ValueError, match="finite future"):
-            await expiring_store.put_if_absent_until("invalid", "value", deadline)
-        assert await expiring_store.get("invalid") is None
 
 
 async def test_expiry_reclaims_capacity_without_evicting_replay_keys():
     store = MemoryStore(max_entries=2)
     with patch("time.time", return_value=1000):
         await store.put("paid", "receipt")
-        await store.put_if_absent_until("abandoned", "raw", 1100)
+        assert await try_claim(store, "abandoned", 1_100_000)
         with pytest.raises(RuntimeError, match="capacity"):
             await store.put("new", "value")
     with patch("time.time", return_value=1100):
         await store.put("new", "value")
         assert await store.get("paid") == "receipt"
-        assert not await store.put_if_absent("paid", "replay")
+        assert not await try_claim(store, "paid", 1_200_000)
 
 
-@pytest.mark.parametrize("result, inserted", [(True, True), (None, False)])
-async def test_redis_uses_atomic_absolute_deadline_over_default_ttl(result, inserted):
+@pytest.mark.parametrize("existing, claimed", [(None, True), ("raw", False)])
+async def test_redis_claim_uses_atomic_absolute_deadline_over_default_ttl(existing, claimed):
     client = AsyncMock()
-    client.set.return_value = result
+    client.get.return_value = existing
+    client.eval.return_value = 1
     store = RedisStore(client, ttl_seconds=1)
-    assert isinstance(store, ExpiringStore)
+    assert isinstance(store, AtomicStore)
     with patch("time.time", return_value=1000):
-        assert await store.put_if_absent_until("recovery", "raw", 1100.0001) is inserted
-    client.set.assert_awaited_once_with("mpp:recovery", "raw", nx=True, pxat=1100001)
+        assert await try_claim(store, "recovery", 1_100_000.1) is claimed
+    if not claimed:
+        # Any value at the key blocks the claim without a write.
+        client.eval.assert_not_awaited()
+        return
+    client.eval.assert_awaited_once()
+    args = client.eval.await_args.args
+    # One compare-and-swap: only while absent, the marker, expiring PXAT its own deadline
+    # rather than the store's default TTL.
+    assert args[1:] == (
+        1,
+        "mpp:recovery",
+        "0",
+        "",
+        "1",
+        _encode_marker(1_100_000.1, None),
+        "1100001",
+        "",
+    )
 
 
 async def test_settled_evm_claim_keeps_its_own_expiry():
@@ -79,14 +90,12 @@ async def test_settled_evm_claim_keeps_its_own_expiry():
 
     cache = _ClaimCache(max_entries=1)
     with patch("time.time", return_value=1000):
-        assert await cache.put_if_absent("claim", "pending")
-        cache.claim_until("claim", 1100)
-        await cache.put("claim", "settled")
+        assert await try_claim(cache, "claim", 1_160_000, "attempt")
     with patch("time.time", return_value=1159):
-        assert await cache.get("claim") == "settled"
-        assert not await cache.put_if_absent("claim", "pending")
+        assert await cache.get("claim") == _encode_marker(1_160_000, "attempt")
+        assert not await try_claim(cache, "claim", 1_220_000, "replay")
     with patch("time.time", return_value=1160):
-        assert await cache.put_if_absent("new", "pending")
+        assert await try_claim(cache, "new", 1_220_000, "next")
         assert await cache.get("claim") is None
 
 
@@ -94,12 +103,12 @@ async def test_memory_store_prunes_only_expired_keys():
     store = MemoryStore()
     with patch("time.time", return_value=1000):
         for i in range(100):
-            await store.put_if_absent_until(f"live-{i}", "v", 2000)
-        await store.put_if_absent_until("expiring", "v", 1100)
-        await store.put_if_absent_until("deleted", "v", 1100)
+            assert await try_claim(store, f"live-{i}", 2_000_000)
+        assert await try_claim(store, "expiring", 1_100_000)
+        await store.put("deleted", "v", ttl_ms=100_000)
         await store.delete("deleted")
-        await store.put_if_absent_until("deleted", "again", 1500)
-        await store.put_if_absent_until("made-permanent", "v", 1100)
+        await store.put("deleted", "again", ttl_ms=500_000)
+        assert await try_claim(store, "made-permanent", 1_100_000)
         await store.put("made-permanent", "receipt")
     with patch("time.time", return_value=1100):
         assert await store.get("expiring") is None
@@ -113,52 +122,41 @@ async def test_memory_store_prunes_only_expired_keys():
         assert store._expiry_heap == []
 
 
-async def test_put_until_expires_and_a_later_put_replaces_the_expiry(expiring_store):
+async def test_put_ttl_expires_and_a_later_put_replaces_the_expiry(expiring_store):
     store = expiring_store
-    assert isinstance(store, ExpiringPutStore)
     with patch("time.time", return_value=1000):
-        await store.put_until("k", "value", 1100)
-        await store.put_until("replaced", "first", 1100)
+        await store.put("k", "value", ttl_ms=100_000)
+        await store.put("replaced", "first", ttl_ms=100_000)
         await store.put("replaced", "second")
     with patch("time.time", return_value=1099):
         assert await store.get("k") == "value"
-        assert not await store.put_if_absent("k", "other")
+        assert not await try_claim(store, "k", 1_200_000)
     with patch("time.time", return_value=1100):
         assert await store.get("k") is None
-        assert await store.put_if_absent("k", "other")
-        assert await store.get("k") == "other"
+        assert await try_claim(store, "k", 1_200_000, "o")
+        assert json.loads(await store.get("k"))["owner"] == "o"
     if not isinstance(store, SQLiteStore) or store._ttl is None:
         with patch("time.time", return_value=5000):
             assert await store.get("replaced") == "second"
 
 
-async def test_put_until_replaces_a_live_value_and_its_expiry(expiring_store):
+async def test_put_ttl_replaces_a_live_value_and_its_expiry(expiring_store):
     store = expiring_store
     with patch("time.time", return_value=1000):
-        await store.put_until("k", "first", 1100)
-        await store.put_until("k", "second", 1200)
+        await store.put("k", "first", ttl_ms=100_000)
+        await store.put("k", "second", ttl_ms=200_000)
     with patch("time.time", return_value=1150):
         assert await store.get("k") == "second"
     with patch("time.time", return_value=1200):
         assert await store.get("k") is None
 
 
-@pytest.mark.parametrize("deadline", [1000, 999, float("nan"), float("inf")])
-async def test_put_until_rejects_invalid_expiry(expiring_store, deadline):
-    with patch("time.time", return_value=1000):
-        with pytest.raises(ValueError, match="finite future"):
-            await expiring_store.put_until("invalid", "value", deadline)
-        assert await expiring_store.get("invalid") is None
-
-
-async def test_redis_put_until_sets_an_absolute_deadline_over_default_ttl():
+async def test_redis_put_ttl_sets_its_own_expiry_over_default_ttl():
     client = AsyncMock()
     store = RedisStore(client, ttl_seconds=1)
-    assert isinstance(store, ExpiringPutStore)
     with patch("time.time", return_value=1000):
-        await store.put_until("recovery", "raw", 1100.0001)
-    # A thin wrapper around put(ttl_ms=...): the deadline, as milliseconds from now, and the
-    # value in mppx's expiring record.
+        await store.put("recovery", "raw", ttl_ms=100_000.1)
+    # The expiry as milliseconds from now, and the value in mppx's expiring record.
     client.set.assert_awaited_once()
     (key, raw), kwargs = client.set.await_args
     assert (key, kwargs) == ("mpp:recovery", {"px": 100001})

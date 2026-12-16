@@ -14,6 +14,7 @@ Example::
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -29,8 +30,6 @@ from mpp.store import (
     _put_expires_ms,
     _put_stored,
     _replay_marker_owner,
-    _ttl_ms_until,
-    _validate_expiry,
 )
 
 _T = TypeVar("_T")
@@ -46,17 +45,13 @@ class SQLiteStore:
     compare-and-swaps (32, as mppx). Keys are stored in a ``kv`` table with
     ``expires_at`` in Unix seconds. Optional TTL applies to ``put`` and ``update``, and
     replay markers expire at their own deadline; expired rows are pruned globally on writes.
-    New ``put_if_absent`` claims do not expire, preserving replay protection independently of TTL.
-    Existing rows retain their stored expiry when upgrading.
+    Rows written by earlier releases keep their stored expiry.
 
     A value put with ``ttl_ms`` is stored as mppx stores it, in its expiring record
     (``{"expires":…,"type":"mppx:expiring","value":…}`` JSON text), as well as with
     ``expires_at``; a value put without one that has that record's shape is stored inside
     a record that never expires, so it reads back as written. Expiring values written as is
     by earlier versions still read back.
-
-    ``put_if_absent`` uses ``INSERT OR IGNORE``, a single atomic SQL
-    statement with no TOCTOU race.
     """
 
     def __init__(
@@ -67,6 +62,10 @@ class SQLiteStore:
         max_attempts: int = _MAX_UPDATE_ATTEMPTS,
     ) -> None:
         self._db = db
+        # One statement or write transaction at a time on this connection: one left open while
+        # another coroutine runs a write holds a lock that can deadlock with another
+        # connection's write.
+        self._lock = asyncio.Lock()
         self._ttl = ttl_seconds
         self._max_attempts = max_attempts
 
@@ -84,7 +83,7 @@ class SQLiteStore:
             path: Filesystem path for the database file.
                 Use ``":memory:"`` for an ephemeral in-memory database.
             ttl_seconds: Optional TTL in seconds for ``put`` writes.
-                Defaults to no expiry; ``put_if_absent`` claims never expire.
+                Defaults to no expiry; replay markers expire at their own deadline.
             max_attempts: Compare-and-swap attempts before ``update`` raises
                 :class:`~mpp.store.UpdateConflictError`.
         """
@@ -120,17 +119,37 @@ class SQLiteStore:
     async def _prune_expired(self, now: float) -> None:
         await self._db.execute("DELETE FROM kv WHERE expires_at <= ?", (now,))
 
+    async def _write(self, sql: str, params: tuple[Any, ...], *, prune: bool = False) -> int:
+        """Run one write statement in its own transaction; return the rows it changed."""
+        async with self._lock:
+            if not self._db.in_transaction:
+                # Take the write lock up front, waiting for it: a deferred transaction that
+                # reads first fails at once when another connection is writing.
+                await self._db.execute("BEGIN IMMEDIATE")
+            try:
+                if prune:
+                    await self._prune_expired(time.time())
+                cursor = await self._db.execute(sql, params)
+                await self._db.commit()
+            except BaseException:
+                await self._db.rollback()
+                raise
+            return cursor.rowcount
+
     async def get(self, key: str) -> Any | None:
         return _decode_stored(await self._read(key))
 
     async def _read(self, key: str) -> Any | None:
         now = time.time()
-        cursor = await self._db.execute(
-            "SELECT value FROM kv WHERE key = ? AND expires_at > ?",
-            (key, now),
-        )
-        row = await cursor.fetchone()
-        return row[0] if row else None
+        # Finish the SELECT before another statement runs on this connection: while it is
+        # open it holds a read lock, and a write started under it fails at once.
+        async with self._lock:
+            async with self._db.execute(
+                "SELECT value FROM kv WHERE key = ? AND expires_at > ?",
+                (key, now),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return rows[0][0] if rows else None
 
     async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         """Write *value*; *ttl_ms* overrides the default TTL for this write.
@@ -142,14 +161,13 @@ class SQLiteStore:
             await self.delete(key)
             return
         expires_at = self._expires_at() if expires_ms is None else expires_ms / 1000
-        await self._prune_expired(time.time())
-        await self._db.execute(
+        await self._write(
             "INSERT INTO kv (key, value, expires_at) VALUES (?, ?, ?)"
             " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
             " expires_at = excluded.expires_at",
             (key, stored, expires_at),
+            prune=True,
         )
-        await self._db.commit()
 
     async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
         """Atomic read-modify-write: a conditional SQL statement, retried on conflict.
@@ -178,7 +196,7 @@ class SQLiteStore:
         """
         if not _future_ms(expires):
             return False
-        claimed = await self._put_if_absent(key, _encode_marker(expires, owner), expires / 1000)
+        claimed = await self._insert(key, _encode_marker(expires, owner), expires / 1000)
         # The claim's own expiry may have passed while the statement ran.
         return claimed and _future_ms(expires)
 
@@ -189,101 +207,38 @@ class SQLiteStore:
         """
         current = await self._read(key)
         if current is not None and _replay_marker_owner(_decode_stored(current)) == owner:
-            await self._db.execute("DELETE FROM kv WHERE key = ? AND value = ?", (key, current))
-            await self._db.commit()
+            await self._write("DELETE FROM kv WHERE key = ? AND value = ?", (key, current))
 
     async def _swap(self, key: str, expected: Any | None, value: Any | None) -> bool:
         if expected is None:
             if value is None:
                 return await self.get(key) is None
-            return await self._put_if_absent(key, value, self._update_expires_at(value))
+            return await self._insert(key, value, self._update_expires_at(value))
         now = time.time()
         if value is None:
-            cursor = await self._db.execute(
+            changed = await self._write(
                 "DELETE FROM kv WHERE key = ? AND value = ? AND expires_at > ?",
                 (key, expected, now),
             )
         else:
-            cursor = await self._db.execute(
+            changed = await self._write(
                 "UPDATE kv SET value = ?, expires_at = ? WHERE key = ? AND value = ?"
                 " AND expires_at > ?",
                 (value, self._update_expires_at(value), key, expected, now),
             )
-        await self._db.commit()
-        return cursor.rowcount > 0
+        return changed > 0
 
     def _update_expires_at(self, value: Any, ttl_ms: float | None = None) -> float:
         expires_ms = _put_expires_ms(value, ttl_ms)
         return self._expires_at() if expires_ms is None else expires_ms / 1000
 
-    async def put_until(self, key: str, value: Any, expires_at: float) -> None:
-        """Write with an absolute expiry, overriding the default TTL.
-
-        .. deprecated::
-            Use ``put(key, value, ttl_ms=...)``; this is a thin wrapper around it.
-        """
-        _validate_expiry(expires_at)
-        await self.put(key, value, ttl_ms=_ttl_ms_until(expires_at))
-
     async def delete(self, key: str) -> None:
-        await self._db.execute("DELETE FROM kv WHERE key = ?", (key,))
-        await self._db.commit()
+        await self._write("DELETE FROM kv WHERE key = ?", (key,))
 
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        """Atomic conditional insert.
-
-        Prunes expired rows first, then uses ``INSERT OR IGNORE`` so the
-        write only succeeds when the key does not already exist. New claims
-        do not expire, regardless of ``ttl_seconds``.
-
-        Returns ``True`` if the key was new, ``False`` if it existed.
-
-        .. deprecated::
-            Use :func:`~mpp.store.try_claim` or :meth:`update`.
-        """
-        return await self._put_if_absent(key, value, NO_TTL_EXPIRES_AT)
-
-    async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
-        """Atomically insert with an absolute expiry, overriding the default TTL.
-
-        .. deprecated::
-            Use :func:`~mpp.store.try_claim` or :meth:`update`.
-        """
-        _validate_expiry(expires_at)
-        return await self._put_if_absent(key, value, expires_at)
-
-    async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        """Atomic conditional write: one SQL statement keyed on the current value.
-
-        .. deprecated::
-            Use :meth:`update`.
-        """
-        await self._prune_expired(time.time())
-        if expected is None and value is None:
-            await self._db.commit()
-            return await self.get(key) is None
-        if expected is None:
-            cursor = await self._db.execute(
-                "INSERT OR IGNORE INTO kv (key, value, expires_at) VALUES (?, ?, ?)",
-                (key, value, NO_TTL_EXPIRES_AT),
-            )
-        elif value is None:
-            cursor = await self._db.execute(
-                "DELETE FROM kv WHERE key = ? AND value = ?", (key, expected)
-            )
-        else:
-            cursor = await self._db.execute(
-                "UPDATE kv SET value = ? WHERE key = ? AND value = ?", (value, key, expected)
-            )
-        await self._db.commit()
-        return cursor.rowcount > 0
-
-    async def _put_if_absent(self, key: str, value: Any, expires_at: float) -> bool:
-        now = time.time()
-        await self._prune_expired(now)
-        cursor = await self._db.execute(
+    async def _insert(self, key: str, value: Any, expires_at: float) -> bool:
+        changed = await self._write(
             "INSERT OR IGNORE INTO kv (key, value, expires_at) VALUES (?, ?, ?)",
             (key, value, expires_at),
+            prune=True,
         )
-        await self._db.commit()
-        return cursor.rowcount > 0
+        return changed > 0
