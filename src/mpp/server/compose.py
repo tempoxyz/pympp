@@ -31,6 +31,7 @@ from mpp.errors import (
     InvalidPayloadError,
     MalformedCredentialError,
     MultipleCredentialsError,
+    OfferUnavailableError,
     PaymentError,
     PaymentRequiredError,
     VerificationFailedError,
@@ -47,6 +48,7 @@ from mpp.server._identity import (
     IdentityContext,
     IdentityRejectedError,
 )
+from mpp.server._problem import problem_details
 from mpp.server.http import PaymentRequired, PaymentResult, PaymentVerified, Request, Response
 from mpp.server.method import (
     SETTLING_METHOD,
@@ -551,6 +553,34 @@ async def _prepare_offer(
     return prepared
 
 
+async def _prepare_offers(
+    offers: Sequence[_Offer],
+    request: Request,
+    credential: Credential | None,
+    call: _Call,
+    *,
+    allow_empty: bool = False,
+) -> list[_PreparedOffer]:
+    """Prepare ``offers`` for this call, dropping any that can't be made for it.
+
+    Like mppx's compose, an offer whose method raises :class:`~mpp.errors.OfferUnavailableError`
+    is dropped and the others still go out. The error is raised only when no offer is left,
+    unless ``allow_empty`` is set.
+    """
+    prepared: list[_PreparedOffer] = []
+    # Keep only the message: the caught error's traceback references this call's frames,
+    # including the request body.
+    unavailable: str | None = None
+    for offer in offers:
+        try:
+            prepared.append(await _prepare_offer(offer, request, credential, call))
+        except OfferUnavailableError as error:
+            unavailable = str(error)
+    if unavailable is not None and not prepared and not allow_empty:
+        raise OfferUnavailableError(unavailable)
+    return prepared
+
+
 _RETRY_CHALLENGE_TIMEOUT = 2.0
 """Longest wait, in seconds, for a ``rebuild_challenge_on_failure`` rebuild of the retry challenge.
 
@@ -834,8 +864,8 @@ class ComposedHandler:
             # Like mppx's compose, only offers can_offer and select_offers keep run their
             # preflight hook.
             call = _Call()
-            prepared = [await _prepare_offer(offer, request, None, call) for offer in self._offers]
             try:
+                prepared = await _prepare_offers(self._offers, request, None, call)
                 kept = {
                     id(offer.offer) for offer in await self._advertised(prepared, request, call)
                 }
@@ -915,10 +945,16 @@ class ComposedHandler:
                 headers.append((PAYMENT_REQUIRED_HEADER, x402))
         # A channel that is gone (session channel-not-found or channel-finalized) answers 410
         # as mppx's HTTP transport does; every other rejection stays a retryable 402.
+        # Over HTTP the hint quotes every offer and says how to recover, as mppx's does.
+        details = (
+            problem_details(problem, challenges)
+            if request.url.startswith(("http://", "https://"))
+            else problem.to_problem_details(challenges[0].id)
+        )
         return Response(
             status=410 if problem.status == 410 else 402,
             headers=headers,
-            body=json.dumps(problem.to_problem_details(challenges[0].id)),
+            body=json.dumps(details),
         )
 
     async def _available(self, offer: _PreparedOffer) -> bool:
@@ -942,12 +978,20 @@ class ComposedHandler:
             # Offers whose identity verifiers reject were never advertised to this caller, so
             # they cannot make the credential's offer ambiguous.
             prepared_offers = await self._identified(
-                [
-                    await _prepare_offer(offer, request, credential, call)
-                    for offer in self._offers
-                    if offer.method.name == credential.challenge.method
-                    and offer.method.intent == credential.challenge.intent
-                ],
+                await _prepare_offers(
+                    [
+                        offer
+                        for offer in self._offers
+                        if offer.method.name == credential.challenge.method
+                        and offer.method.intent == credential.challenge.intent
+                    ],
+                    request,
+                    credential,
+                    call,
+                    # An unavailable offer matches no credential; the full offer list below
+                    # still serves the others.
+                    allow_empty=True,
+                ),
                 call,
             )
             try:
@@ -977,7 +1021,7 @@ class ComposedHandler:
                 return result
 
         prepared = await self._identified(
-            [await _prepare_offer(offer, request, None, call) for offer in self._offers], call
+            await _prepare_offers(self._offers, request, None, call), call
         )
         advertised = await self._advertised(prepared, request, call)
         siwx_error: Exception | None = None
@@ -1155,7 +1199,7 @@ class ComposedHandler:
     ) -> ComposedResult | None:
         """Pay the offer an x402 payload addresses, or return every challenge."""
         prepared = await self._identified(
-            [await _prepare_offer(offer, request, None, call) for offer in self._offers], call
+            await _prepare_offers(self._offers, request, None, call), call
         )
         x402_offers = [offer for offer in prepared if isinstance(offer.intent, _X402MethodIntent)]
         if not x402_offers:

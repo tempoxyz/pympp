@@ -19,6 +19,7 @@ from mpp import (
     Receipt,
     _credential_expiry,
     _https,
+    _payment_stage,
 )
 from mpp._parsing import (
     _PAYMENT_METHOD_ID_RE,
@@ -35,6 +36,7 @@ from mpp.errors import (
     InvalidChallengeError,
     InvalidPayloadError,
     MalformedCredentialError,
+    OfferUnavailableError,
     PaymentExpiredError,
     PaymentMethodUnsupportedError,
     VerificationFailedError,
@@ -288,7 +290,11 @@ def _check_input(method: ServerMethod, options: Mapping[str, Any]) -> None:
     if method.resolve_request is not None:
         if inspect.iscoroutinefunction(method.resolve_request):
             return
-        input = method.resolve_request(RequestContext(request=input))
+        try:
+            input = method.resolve_request(RequestContext(request=input))
+        except OfferUnavailableError:
+            # Refused per request instead, so a composed route can still drop only this offer.
+            return
         if inspect.isawaitable(input):
             if inspect.iscoroutine(input):
                 input.close()
@@ -868,6 +874,7 @@ class Mpp:
                     "intent": intent or echo.intent,
                     "method": event_method,
                     "request": failed_request,
+                    **_payment_stage.failure_fields(error),
                 },
             )
             raise
@@ -888,7 +895,10 @@ class Mpp:
                 )
             )
         except Exception as error:
-            await self._events.emit(PAYMENT_FAILED, {**context, "error": error})
+            await self._events.emit(
+                PAYMENT_FAILED,
+                {**context, "error": error, **_payment_stage.failure_fields(error)},
+            )
             raise
         token = SETTLING_METHOD.set(method)
         try:

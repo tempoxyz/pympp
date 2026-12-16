@@ -284,6 +284,27 @@ def parse_settle_response(value: Any) -> SettleResponse:
     return _response_extensions(record)  # type: ignore[return-value]
 
 
+def failure_reason(reason: object, fallback: str) -> str:
+    """Pick what a client sees when a facilitator rejects a payment.
+
+    Returns the facilitator's short reason code (``invalidReason`` or ``errorReason``,
+    such as ``insufficient_funds``), or ``fallback``. The free-text ``invalidMessage`` or
+    ``errorMessage`` is never used: facilitators fill it with raw upstream errors, such as
+    a contract revert with every signature argument, which don't belong in a response to
+    the client. A reason code that is not a string, is long or spans lines is treated the
+    same way.
+    """
+    if (
+        not isinstance(reason, str)
+        or not reason
+        or len(reason) > 128
+        or "\r" in reason
+        or "\n" in reason
+    ):
+        return fallback
+    return reason
+
+
 def parse_supported_response(value: Any) -> SupportedResponse:
     """Validate a facilitator ``GET /supported`` response."""
     record = _object(value, "supportedResponse")

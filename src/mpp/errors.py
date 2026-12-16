@@ -437,7 +437,12 @@ class MalformedCredentialError(PaymentError):
     hint = Hints.malformed_credential
 
     def __init__(self, reason: str | None = None) -> None:
-        msg = f"Credential is malformed: {reason}." if reason else "Credential is malformed."
+        # A reason that ends a sentence keeps one period, as mppx does.
+        msg = (
+            f"Credential is malformed: {reason.removesuffix('.')}."
+            if reason
+            else "Credential is malformed."
+        )
         super().__init__(msg)
 
 
@@ -754,6 +759,16 @@ class InsufficientBalanceError(PaymentError):
 
     def __init__(self, reason: str | None = None) -> None:
         super().__init__(f"Insufficient balance: {reason}." if reason else "Insufficient balance.")
+
+
+class OfferUnavailableError(ValueError):
+    """A payment method can't offer a charge for this request.
+
+    Raised, for example, for a Stripe stablecoin charge whose quoted amount is under 0.01,
+    which Stripe can't record. A composed route drops only that offer and serves the
+    others; a route with one method fails the request with this error. Matches mppx's
+    ``OfferUnavailableError``.
+    """
 
 
 class PaymentLimitExceededError(Exception):

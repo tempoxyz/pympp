@@ -21,6 +21,7 @@ module mpp
         @classmethod def create(cls, *, secret_key: str, realm: str, method: str, intent: str, request: dict[str, Any], expires: str | None = None, digest: str | None = None, description: str | None = None, meta: dict[str, str] | None = None, header: str | None = None) -> Challenge
         property credential_header: str
         @classmethod def from_www_authenticate(cls, header: str) -> Challenge
+        def is_same_payment(self, other: Challenge) -> bool
         def to_echo(self) -> ChallengeEcho
         def to_www_authenticate(self, realm: str) -> str
         def verify(self, secret_key: str, realm: str) -> bool
@@ -322,6 +323,7 @@ module mpp.errors
         status = 402
         title = 'Insufficient Balance'
         type = 'https://paymentauth.org/problems/session/insufficient-balance'
+    class OfferUnavailableError(ValueError)
     class PaymentLimitExceededError(Exception)
         reason: str
         limit: str
@@ -397,6 +399,7 @@ module mpp.events
         request: dict[str, Any]
         credential: Credential | None
         error: Exception
+        stage: NotRequired[str]
     class ServerPaymentSuccessPayload(mpp.events.ServerChallengeCreatedPayload)
         challenge: Challenge
         intent: str
@@ -801,14 +804,26 @@ module mpp.methods.stripe.client
         field payment_method_types: list[str]
         field payment_method: str
     CreateTokenFn = collections.abc.Callable[[mpp.methods.stripe.client.OnChallengeParameters], collections.abc.Awaitable[str]]
+    class SptTerms
+        @dataclass(frozen=True, slots=False)
+        field amount: str
+        field challenge: Challenge
+        field currency: str
+        field external_id: str | None
+        field expires_at: int
+        field metadata: dict[str, str] | None
+        field network_id: str
+        field payment_method_types: list[str]
+    SptFn = collections.abc.Callable[[mpp.methods.stripe.client.SptTerms], str | collections.abc.Awaitable[str]]
     class StripeMethod
         @dataclass(frozen=False, slots=False)
         field name: str = 'stripe'
         field create_token: CreateTokenFn | None = None
         field payment_method: str | None = None
         field external_id: str | None = None
+        field spt: str | SptFn | None = None
         async def create_credential(self, challenge: Challenge) -> Credential
-    def charge(*, create_token: CreateTokenFn, payment_method: str, external_id: str | None = None) -> ClientMethod
+    def charge(*, create_token: CreateTokenFn | None = None, payment_method: str | None = None, external_id: str | None = None, spt: str | SptFn | None = None) -> ClientMethod
 
 module mpp.methods.stripe.connect
     class TransferData
