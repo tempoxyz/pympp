@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from mpp import Challenge, Credential, Receipt
 from mpp.extensions.identity import tempo
 from mpp.extensions.identity.tempo import _jwt as jwt
+from mpp.extensions.identity.tempo import server as tempo_server
 from mpp.extensions.identity.tempo.client import DpopKey, prover
 from mpp.extensions.identity.tempo.server import TempoId, create
 from mpp.identity import PaymentCheckInput, ProveContext, Rejected, Route, Valid
@@ -24,6 +25,7 @@ from mpp.store import MemoryStore
 from tests import http_request
 
 ISSUER = "https://id.tempo.xyz"
+AUDIENCE = "https://api.example"
 API = "https://api.example/paid"
 ALICE = "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed"
 ALICE_CHECKSUM = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
@@ -72,7 +74,7 @@ class Issuer:
         claims: dict[str, Any] = {
             "iss": ISSUER,
             "sub": "user-1",
-            "aud": ISSUER,
+            "aud": AUDIENCE,
             "client_id": "app_1",
             "exp": int(time.time()) + 600,
             "access_keys": [{"account": ALICE, "chain_id": 4217}, {"account": BOB, "chain_id": 1}],
@@ -103,7 +105,7 @@ def issuer() -> Issuer:
 
 
 def tempo_id(issuer: Issuer, **options: Any) -> TempoId:
-    return create(client_id="app_1", http=issuer.http(), **options)
+    return create(**{"audience": AUDIENCE, "client_id": "app_1", "http": issuer.http(), **options})
 
 
 def bearer(token: str, **headers: str) -> Request:
@@ -163,13 +165,18 @@ TOKEN_CASES: list[tuple[str, Callable[[Issuer], Request], tuple[str, str]]] = [
         ("invalid", "The access token is not from Tempo ID."),
     ),
     (
+        "issuer audience",
+        lambda i: bearer(i.access_token(aud=ISSUER)),
+        ("invalid", "The access token is for another API."),
+    ),
+    (
         "other audience",
         lambda i: bearer(i.access_token(aud="https://other.example")),
         ("invalid", "The access token is for another API."),
     ),
     (
         "extra audience",
-        lambda i: bearer(i.access_token(aud=[ISSUER, "https://other.example"])),
+        lambda i: bearer(i.access_token(aud=[AUDIENCE, "https://other.example"])),
         ("invalid", "The access token is for another API."),
     ),
     (
@@ -237,7 +244,7 @@ async def test_access_token_rejections(
     "overrides",
     [
         lambda: {},
-        lambda: {"aud": [ISSUER, f"{ISSUER}/oauth2/userinfo"]},
+        lambda: {"aud": [AUDIENCE, f"{ISSUER}/oauth2/userinfo"]},
         lambda: {"exp": int(time.time()) - 30},  # within clock tolerance
     ],
     ids=["plain", "several audiences", "just expired"],
@@ -542,9 +549,19 @@ async def test_allow_sees_the_payer_on_the_paid_retry(issuer: Issuer) -> None:
     assert [type(user).__name__ for user in seen] == ["Payer"]
 
 
+@pytest.mark.parametrize(
+    "audience",
+    [None, "", "  ", ISSUER, f"{ISSUER}/", f"{ISSUER}/oauth2/userinfo"],
+    ids=["missing", "empty", "blank", "issuer", "issuer slash", "userinfo"],
+)
+def test_create_needs_an_api_specific_audience(audience: str | None) -> None:
+    with pytest.raises(TypeError, match="API-specific audience"):
+        create(audience=audience, client_id="app_1")
+
+
 def test_create_needs_an_app() -> None:
     with pytest.raises(ValueError, match="at least one app"):
-        create(client_id=[])
+        create(audience=AUDIENCE, client_id=[])
 
 
 @pytest.mark.parametrize(
@@ -553,7 +570,7 @@ def test_create_needs_an_app() -> None:
 async def test_without_client_id_any_apps_token_passes(
     issuer: Issuer, client_id: Any, accepted: bool
 ) -> None:
-    verifier = create(http=issuer.http()).verifier
+    verifier = create(audience=AUDIENCE, http=issuer.http()).verifier
     outcome = await verifier.verify(bearer(issuer.access_token(client_id=client_id)))
     if accepted:
         assert isinstance(outcome, Valid) and outcome.value.client_id == client_id
@@ -855,7 +872,10 @@ async def test_mppx_proofs_get_the_same_verdict(
     http = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(200, json=jwks))
     )
-    tempo_ids = create(client_id="app_1", http=http, store=MemoryStore())
+    # The vectors' tokens name Tempo ID's origin as their audience, which create() now refuses
+    # as a configuration; the proof checks they cover do not depend on it.
+    monkeypatch.setattr(tempo_server, "_check_audience", lambda _audience, _issuer: None)
+    tempo_ids = create(audience=ISSUER, client_id="app_1", http=http, store=MemoryStore())
     wire = vector["request"]
     request = Request(wire["method"], wire["url"], headers=list(wire["headers"].items()))
     caller = await tempo_ids.verifier.verify(request)

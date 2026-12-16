@@ -94,7 +94,9 @@ def create(
             any app's, and ``allow`` can still decide by ``Caller.client_id``.
         store: Accepts each DPoP proof once.
         chain_id: The chain payments settle on.
-        audience: The audience tokens must name; defaults to the issuer's origin.
+        audience: The API-specific audience tokens must name, such as
+            ``"https://api.example"``. Required: Tempo ID's own origin or userinfo endpoint is
+            refused, so a token issued for another API never passes.
         issuer: Tempo ID's origin.
         allow: Decides by the user's ID, app, accounts, compliance states and email, and on
             the paid retry the paying account (a :class:`Payer`).
@@ -103,6 +105,7 @@ def create(
     Example::
 
         tempo_id = create(
+            audience="https://api.example",
             client_id="app_...",
             store=store,
             allow=lambda user: user.email_verified is True
@@ -116,9 +119,11 @@ def create(
         if not client_ids:
             raise ValueError("client_id must name at least one app")
     origin = _origin(issuer)
+    _check_audience(audience, origin)
+    assert audience is not None
     rules = _Rules(
         issuer=origin,
-        audience=audience or origin,
+        audience=audience,
         client_ids=client_ids,
         chain_id=chain_id,
         store=store,
@@ -176,6 +181,17 @@ class _PerRequest:
         key = id(request)
         reference = weakref.ref(request, lambda _: self._outcomes.pop(key, None))
         self._outcomes[key] = (reference, outcome)
+
+
+def _check_audience(audience: str | None, issuer: str) -> None:
+    """Refuse a missing audience, or one any Tempo ID token for another API also names."""
+    if (
+        audience is None
+        or not audience.strip()
+        or audience.rstrip("/") == issuer
+        or audience == f"{issuer}/oauth2/userinfo"
+    ):
+        raise TypeError("An API-specific audience is required.")
 
 
 @dataclass(frozen=True, slots=True)
