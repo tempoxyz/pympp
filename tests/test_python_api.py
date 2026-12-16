@@ -80,7 +80,7 @@ async def test_client_quickstart(monkeypatch, httpx_mock, capsys):
 
     from mpp import Receipt
 
-    monkeypatch.setenv("TEMPO_PRIVATE_KEY", Account.create().key.hex())
+    monkeypatch.setenv("MPP_PRIVATE_KEY", Account.create().key.hex())
     readme = (Path(__file__).parents[1] / "README.md").read_text()
     code = readme.split("### Client", 1)[1].split("```python\n", 1)[1].split("```", 1)[0]
     # The README shows a whole script; run its main() on this test's event loop.
@@ -94,9 +94,10 @@ async def test_client_quickstart(monkeypatch, httpx_mock, capsys):
         url="https://mpp.dev/api/ping/paid",
         status_code=200,
         headers={"Payment-Receipt": receipt.to_payment_receipt()},
+        text="pong",
     )
     await scope["main"]()
-    assert capsys.readouterr().out == f"200 {reference}\n"
+    assert capsys.readouterr().out == f"Status: 200\nReference: {reference}\nBody: pong\n"
 
 
 @pytest.mark.asyncio
