@@ -161,6 +161,10 @@ class PaymentError(MppError):
         """The code this problem reports unless an instance sets its own: derived from ``type``."""
         return _code_from_type(self.type)
 
+    def _problem_code(self) -> str:
+        """The code its Problem Details carry: ``code``, unless a subclass keeps its parent's."""
+        return self.code
+
     @property
     def retry_after(self) -> int | None:
         """Seconds after which the client may retry, sent as the HTTP ``Retry-After`` header
@@ -184,7 +188,7 @@ class PaymentError(MppError):
             "type": self.type,
             "title": self.title,
             "status": self.status,
-            "code": self.code,
+            "code": self._problem_code(),
             "detail": str(self),
         }
         if challenge_id is not None:
@@ -317,6 +321,9 @@ class ZoneSettlementPendingError(PaymentError, RuntimeError):
                 "waiting instead of paying again."
             )
         super().__init__(message)
+
+    def _default_code(self) -> str:
+        return "tempo.zone_settlement_pending"
 
 
 class ZoneWithdrawalBouncedError(PaymentError, RuntimeError):
@@ -466,6 +473,9 @@ class VerificationFailedError(PaymentError):
             f"Payment verification failed: {reason}." if reason else "Payment verification failed."
         )
         super().__init__(msg)
+        self.reason = reason
+        """Why verification failed, as passed in, without the message's "Payment verification
+        failed:" prefix. Server-side diagnostics; clients get it inside ``detail``."""
         self.details = details
         self.retry_after = retry_after
 
@@ -593,6 +603,7 @@ class VerificationError(VerificationFailedError):
     ) -> None:
         """``retry_after`` is as for :class:`VerificationFailedError`."""
         PaymentError.__init__(self, message)
+        self.reason = message
         self.details = details
         self.retry_after = retry_after
 
@@ -614,6 +625,13 @@ class PaymentSimulationError(VerificationError):
 
     type = VerificationFailedError.type
     title = VerificationFailedError.title
+
+    def _default_code(self) -> str:
+        return "tempo.simulation_failed"
+
+    def _problem_code(self) -> str:
+        # HTTP responses stay a ``verification_failed`` problem.
+        return _code_from_type(self.type)
 
     phase: Literal["sender", "sponsored"]
     """The simulation that failed."""
@@ -695,7 +713,7 @@ class InsufficientBalanceError(PaymentError):
         super().__init__(f"Insufficient balance: {reason}." if reason else "Insufficient balance.")
 
 
-class PaymentLimitExceededError(Exception):
+class PaymentLimitExceededError(MppError):
     """The client's spending options refused a payment, so no credential was created.
 
     ``reason`` is ``amount`` (over ``max_payment``), ``asset`` (no limit names the payment's
@@ -706,6 +724,12 @@ class PaymentLimitExceededError(Exception):
 
     reason: str
     """Why the payment was refused: ``amount``, ``asset`` or ``intent``."""
+
+    @property
+    def code(self) -> str:
+        """``payment_limit_exceeded``."""
+        return "payment_limit_exceeded"
+
     limit: str
     """The option that refused it: ``max_payment`` or ``authorize``."""
 
@@ -738,7 +762,7 @@ def _payment_limit_exceeded(
     return cls(reason, limit=limit)
 
 
-class SpendingLimitExceededError(Exception):
+class SpendingLimitExceededError(MppError):
     """The access key that signs a Tempo payment has less spending limit left than it needs.
 
     The client simulates a payment (estimates its gas as the signing key) before it signs.
@@ -751,6 +775,12 @@ class SpendingLimitExceededError(Exception):
 
     account: str
     """Account that pays."""
+
+    @property
+    def code(self) -> str:
+        """``tempo.spending_limit_exceeded``."""
+        return "tempo.spending_limit_exceeded"
+
     access_key: str | None
     """Access key that signs the payment, when the account pays through an access key."""
 
