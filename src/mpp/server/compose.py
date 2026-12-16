@@ -557,21 +557,26 @@ async def _prepare_offers(
     request: Request,
     credential: Credential | None,
     call: _Call,
+    *,
+    allow_empty: bool = False,
 ) -> list[_PreparedOffer]:
     """Prepare ``offers`` for this call, dropping any that can't be made for it.
 
     Like mppx's compose, an offer whose method raises :class:`~mpp.errors.OfferUnavailableError`
-    is dropped and the others still go out. The error is raised only when no offer is left.
+    is dropped and the others still go out. The error is raised only when no offer is left,
+    unless ``allow_empty`` is set.
     """
     prepared: list[_PreparedOffer] = []
-    unavailable: OfferUnavailableError | None = None
+    # Keep only the message: the caught error's traceback references this call's frames,
+    # including the request body.
+    unavailable: str | None = None
     for offer in offers:
         try:
             prepared.append(await _prepare_offer(offer, request, credential, call))
         except OfferUnavailableError as error:
-            unavailable = error
-    if unavailable is not None and not prepared:
-        raise unavailable
+            unavailable = str(error)
+    if unavailable is not None and not prepared and not allow_empty:
+        raise OfferUnavailableError(unavailable)
     return prepared
 
 
@@ -976,6 +981,9 @@ class ComposedHandler:
                     request,
                     credential,
                     call,
+                    # An unavailable offer matches no credential; the full offer list below
+                    # still serves the others.
+                    allow_empty=True,
                 ),
                 call,
             )

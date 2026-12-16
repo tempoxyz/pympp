@@ -332,6 +332,28 @@ async def test_composed_route_drops_only_a_sub_cent_crypto_quote() -> None:
     issued = challenges(await server.charge(amount="0.50")(http_request()))
 
     assert [item.method for item in issued] == ["stripe"]
+
+    # A Tempo credential issued before the quote dropped under 0.01 gets the remaining offer.
+    earlier = challenge(
+        await Mpp(
+            methods=payments.tempo.charge(), realm="api.example.com", secret_key="secret"
+        ).charge(amount="0.50")(http_request())
+    )
+    authorization = Credential(
+        challenge=earlier.to_echo(), payload={"type": "hash", "hash": "0x" + "ab" * 32}
+    ).to_authorization()
+    retried = challenges(await server.charge(amount="0.50")(http_request(authorization)))
+    assert [item.method for item in retried] == ["stripe"]
+
+    # Discovery leaves out the unavailable offer and keeps the others.
+    from mpp.discovery import HandlerRoute, generate
+
+    document = generate(
+        server, [HandlerRoute(method="get", path="/r", handler=server.charge(amount="0.50"))]
+    )
+    offers = document["paths"]["/r"]["get"]["x-payment-info"]["offers"]
+    assert [offer["method"] for offer in offers] == ["stripe"]
+
     with pytest.raises(OfferUnavailableError):
         await Mpp(methods=[tempo], realm="api.example.com", secret_key="secret").charge(
             amount="0.50"

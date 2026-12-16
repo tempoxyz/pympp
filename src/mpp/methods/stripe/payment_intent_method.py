@@ -76,11 +76,11 @@ def with_payment_intent_input(
 
 
 _RAW_UNITS_PER_CENT = 10_000
-"""Raw units of a 6-decimal stablecoin in 0.01, the smallest crypto charge Stripe records."""
+"""Raw units of a 6-decimal stablecoin in 0.01, the smallest stablecoin charge Stripe records."""
 
 
 def _assert_recordable_amount(definition: Method[Any, Any], request: dict[str, Any]) -> None:
-    """Refuse a crypto charge Stripe can't record.
+    """Refuse a stablecoin charge Stripe can't record.
 
     ``can_offer`` drops such offers from a composed route, but a route with one method
     doesn't run it, so without this check a sub-cent charge is offered, paid and never
@@ -95,7 +95,7 @@ def _assert_recordable_amount(definition: Method[Any, Any], request: dict[str, A
         return
     if 0 < int(amount) < _RAW_UNITS_PER_CENT:
         raise OfferUnavailableError(
-            f"Stripe can't record a crypto charge under 0.01 (got {amount} raw units). "
+            f"Stripe can't record a stablecoin charge under 0.01 (got {amount} raw units). "
             "Charge at least 0.01."
         )
 
