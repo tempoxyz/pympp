@@ -165,7 +165,10 @@ class AtomicStore(Store, Protocol):
         *fn* receives the current value (``None`` when missing or expired) and returns a
         :class:`Change`. Stores that use compare-and-swap call *fn* again after a conflict,
         so it must be synchronous and free of side effects. A ``set`` replaces the value
-        and its expiry, as ``put`` without ``ttl_ms`` does.
+        and its expiry, as ``put`` without ``ttl_ms`` does. A store must keep a replay marker
+        written by :func:`try_claim` at least until the marker's own ``expires``, even when it
+        gives other writes a shorter default TTL; the built-in stores expire it at exactly
+        that deadline.
 
         Raises:
             UpdateConflictError: When the write conflicted on every attempt.
@@ -239,7 +242,9 @@ async def try_claim(store: AtomicStore, key: str, expires: float, owner: str | N
 
     Writes a replay marker (``{"expires":…,"owner":…,"type":"mppx:replay"}`` as JSON text,
     the shape mppx stores) through :meth:`AtomicStore.update`. An expired marker counts as
-    absent; any other value at *key* blocks the claim.
+    absent; any other value at *key* blocks the claim. The claim lasts only as long as the
+    store keeps the marker, so a custom store must not expire it before *expires* (see
+    :meth:`AtomicStore.update`).
 
     Args:
         store: The store holding the claim.
