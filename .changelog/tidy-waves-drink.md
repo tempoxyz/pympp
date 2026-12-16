@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added `MppError` base class with a stable `code` property, and `errors.find()`/`errors.code()` helpers to traverse error cause chains. All existing error classes (`PaymentError`, `PaymentLimitExceededError`, `SpendingLimitExceededError`, `SignerConfigChangedError`, `ConfigurableVouchersUnsupportedError`) now inherit from `MppError` and expose machine-readable codes; `to_problem_details()` now includes a `code` field, and `VerificationFailedError`/`VerificationError` now store a `reason` attribute.
+Added `MppError` with a stable `code`, plus `errors.find` and `errors.code`, and gave the SDK's errors machine-readable codes, which `to_problem_details()` now includes. Added `reason` to `VerificationFailedError` so callers can stop parsing error messages.

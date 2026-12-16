@@ -521,6 +521,30 @@ class TestErrorCodes:
         assert errors.code("not an error") is None
         assert errors.find(None, PaymentError) is None
 
+    def test_code_is_none_for_an_error_without_one(self) -> None:
+        class CodelessError(MppError):
+            pass
+
+        assert errors.code(MppError("bare")) is None
+        assert errors.code(CodelessError("x")) is None
+        wrapped = CodelessError("outer")
+        wrapped.__cause__ = VerificationFailedError()
+        assert errors.code(wrapped) is None
+
+    def test_non_string_subclass_code_is_not_sent(self) -> None:
+        class StatusError(PaymentError):
+            type = "https://example.com/problems/quota-exceeded"
+            code = 429  # pyright: ignore
+
+        class AssignedError(PaymentError):
+            def __init__(self) -> None:
+                super().__init__("assigned")
+                self.code = {"provider": "x"}  # pyright: ignore[reportAttributeAccessIssue]
+
+        assert StatusError("slow down").to_problem_details()["code"] == "quota_exceeded"
+        assert AssignedError().to_problem_details()["code"] == "assigned"
+        assert errors.code(StatusError("slow down")) is None
+
     def test_cyclic_cause_chain_stops(self) -> None:
         first = RuntimeError("first")
         second = RuntimeError("second")
@@ -536,6 +560,7 @@ class TestOperatorErrorCodes:
     def test_codes(self) -> None:
         from mpp.errors import (
             LegacyUnicodeEscapedChallengeError,
+            OfferUnavailableError,
             PaymentLimitExceededError,
             SpendingLimitExceededError,
             ZoneSettlementPendingError,
@@ -563,6 +588,7 @@ class TestOperatorErrorCodes:
                 "tempo.zone_settlement_pending",
             ),
             (PaymentLimitExceededError("amount"), "payment_limit_exceeded"),
+            (OfferUnavailableError("amount under 0.01"), "offer_unavailable"),
         ]
         for error, expected in cases:
             assert isinstance(error, MppError)
@@ -590,6 +616,12 @@ class TestOperatorErrorCodes:
         error = PaymentSimulationError("Payment verification failed.", phase="sender")
         assert error.code == "tempo.simulation_failed"
         assert error.to_problem_details() == VerificationError().to_problem_details()
+
+    def test_simulation_error_sends_an_assigned_code(self) -> None:
+        error = PaymentSimulationError(phase="sender")
+        error.code = "custom.code"
+        assert error.code == "custom.code"
+        assert error.to_problem_details()["code"] == "custom.code"
 
     def test_code_and_find_reach_a_simulation_error_behind_an_internal_error(self) -> None:
         simulation = PaymentSimulationError(phase="sender")
