@@ -270,9 +270,9 @@ class NoMethodFoundError(PaymentError, ValueError):
         self.challenges = tuple(challenges)
         self.methods = tuple(methods)
         self.reasons: tuple[str, ...] = _rejection_reasons(self.challenges, self.methods)
-        offered = ", ".join(_printable(f"{c.method}.{c.intent}") for c in self.challenges)
-        available = ", ".join(f"{m.name}.{m.intent}" for m in self.methods)
         if message is None:
+            offered = ", ".join(_printable(f"{c.method}.{c.intent}") for c in self.challenges)
+            available = ", ".join(f"{m.name}.{m.intent}" for m in self.methods)
             message = f"No method found for challenges: {offered}. Available: {available}"
             if self.reasons:
                 message += ". Rejected: " + "; ".join(self.reasons)
@@ -284,8 +284,11 @@ _NON_PRINTABLE_RE = re.compile(r"[^\x20-\x7e]")
 
 def _printable(value: object, max_length: int = 100) -> str:
     """Make a server-supplied value safe to show in an error message, as mppx does: replace
-    control and non-ASCII characters with ``?`` and truncate it to ``max_length`` characters."""
-    text = _NON_PRINTABLE_RE.sub("?", str(value))
+    control and non-ASCII characters with ``?`` and truncate it to ``max_length`` characters.
+
+    Only the part that can be shown is scanned, so a long value costs no more than a short one.
+    """
+    text = _NON_PRINTABLE_RE.sub("?", str(value)[: max_length + 1])
     return f"{text[: max_length - 3]}..." if len(text) > max_length else text
 
 

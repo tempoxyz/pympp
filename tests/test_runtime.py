@@ -405,3 +405,12 @@ def test_no_method_found_message_keeps_server_values_printable() -> None:
     assert len(error.reasons[1]) == len("tempo.charge: ") + 300
     assert error.reasons[1].endswith("...")
     assert "\n" not in str(error)
+
+
+def test_printable_scans_only_what_it_shows() -> None:
+    from mpp.errors import _printable  # pyright: ignore[reportPrivateUsage]
+
+    assert _printable("\u00e9" * 1_000_000) == "?" * 97 + "..."
+    assert _printable("a" * 100) == "a" * 100
+    assert _printable("a" * 101) == "a" * 97 + "..."
+    assert _printable("ab\n") == "ab?"
