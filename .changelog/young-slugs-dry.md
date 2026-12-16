@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added `on_record_error` callback parameter to `record_crypto_payment`, `TempoPayments`, `BasePayments`, `MachinePayments`, and `create`, along with the new `RecordErrorPayment` dataclass and `OnRecordError` type alias. When a settled crypto payment cannot be recorded as a Stripe PaymentIntent, the hook receives the error and payment details for retry (e.g. via a queue) without raising.
+Added an `on_record_error` hook to the Stripe machine payments methods and `record_crypto_payment`, called with the error and a `RecordErrorPayment` when a settled stablecoin payment could not be recorded as a Stripe PaymentIntent. The payment carries the amount, transaction hash, metadata and idempotency key needed to record it again later, such as from a queue.

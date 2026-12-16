@@ -1,10 +1,21 @@
 """Crypto PaymentIntent amounts must not exceed the settled on-chain amount."""
 
+import asyncio
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 
-from mpp import Receipt
+from mpp import Challenge, Credential, Receipt
+from mpp.methods.stripe import crypto_payment_recorder
 from mpp.methods.stripe.crypto_payment_recorder import RecordErrorPayment, record_crypto_payment
 from tests.test_stripe_machine_payments import FakeStripeClient
+
+
+async def drain_hooks() -> None:
+    """Wait for the ``on_record_error`` tasks the recorder started."""
+    while crypto_payment_recorder._hook_tasks:
+        await asyncio.gather(*crypto_payment_recorder._hook_tasks, return_exceptions=True)
 
 
 @pytest.mark.parametrize("network", ["tempo", "base", "solana"])
@@ -59,6 +70,7 @@ async def test_passes_a_failed_recording_to_on_record_error() -> None:
         payment_intent_options={"metadata": {"order": "o_1"}},
         on_record_error=on_record_error,
     )
+    await drain_hooks()
 
     assert calls == [
         (
@@ -68,6 +80,7 @@ async def test_passes_a_failed_recording_to_on_record_error() -> None:
                 network="base",
                 reference="0xtx123",
                 metadata={"machine_payment": "true", "order": "o_1"},
+                idempotency_key="0xtx123",
             ),
         )
     ]
@@ -91,6 +104,7 @@ async def test_logs_an_on_record_error_that_raises_instead_of_raising(
         receipt=Receipt.success("0xtx123", method="tempo"),
         on_record_error=on_record_error,
     )
+    await drain_hooks()
 
     assert "on_record_error raised: ValueError" in caplog.text
     assert "queue down" not in caplog.text
@@ -109,6 +123,144 @@ async def test_on_record_error_is_not_called_for_a_recorded_payment() -> None:
         receipt=Receipt.success("0xtx123", method="tempo"),
         on_record_error=lambda _error, payment: calls.append(payment),
     )
+    await drain_hooks()
 
     assert len(client.payment_intents.calls) == 1
     assert calls == []
+
+
+class ScriptedPaymentIntents:
+    """Raise each scripted error in turn, recording every attempted request."""
+
+    def __init__(self, *errors: Exception) -> None:
+        self.errors = list(errors)
+        self.calls: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    async def create_async(self, params: dict[str, Any], *, options: dict[str, Any]) -> Any:
+        self.calls.append((params, options))
+        raise self.errors.pop(0)
+
+
+async def test_reports_the_fallback_request_when_the_fallback_recording_fails() -> None:
+    import stripe
+
+    intents = ScriptedPaymentIntents(
+        stripe.InvalidRequestError("No such customer", "customer"), RuntimeError("stripe down")
+    )
+    client = SimpleNamespace(v1=SimpleNamespace(payment_intents=intents))
+    calls: list[RecordErrorPayment] = []
+
+    await record_crypto_payment(
+        client=client,
+        network="tempo",
+        metadata=None,
+        credential=None,
+        request={"amount": "500000"},
+        receipt=Receipt.success("0xtx123", method="tempo"),
+        payment_intent_options={"customer": "cus_1", "metadata": {"order": "o_1"}},
+        on_record_error=lambda _error, payment: calls.append(payment),
+    )
+    await drain_hooks()
+
+    [payment] = calls
+    fallback_params, fallback_options = intents.calls[-1]
+    assert payment.idempotency_key == "0xtx123_fallback" == fallback_options["idempotency_key"]
+    assert payment.metadata == {"machine_payment": "true"} == fallback_params["metadata"]
+    assert payment.payment_intent_options == {}
+
+
+async def test_reports_the_options_sent_with_a_failed_recording() -> None:
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+    calls: list[RecordErrorPayment] = []
+
+    await record_crypto_payment(
+        client=client,
+        network="tempo",
+        metadata=None,
+        credential=None,
+        request={"amount": "500000"},
+        receipt=Receipt.success("0xtx123", method="tempo"),
+        payment_intent_options={"customer": "cus_1", "metadata": {"order": "o_1"}},
+        on_record_error=lambda _error, payment: calls.append(payment),
+    )
+    await drain_hooks()
+
+    [payment] = calls
+    assert payment.payment_intent_options == {"customer": "cus_1"}
+    assert payment.metadata == {"machine_payment": "true", "order": "o_1"}
+
+
+async def test_reports_the_zone_idempotency_key_of_a_failed_recording() -> None:
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+    calls: list[RecordErrorPayment] = []
+    issued = Challenge(
+        id="c_1", method="tempo", intent="charge", request={"amount": "500000"}, realm="api"
+    )
+    credential = Credential(
+        challenge=issued.to_echo(),
+        payload={"type": "zone", "hash": "0xtx123", "senderTag": "0xABCD", "zoneId": 3},
+    )
+
+    await record_crypto_payment(
+        client=client,
+        network="tempo",
+        metadata=None,
+        credential=credential,
+        request={"amount": "500000"},
+        receipt=Receipt.success("0xtx123", method="tempo"),
+        on_record_error=lambda _error, payment: calls.append(payment),
+    )
+    await drain_hooks()
+
+    [payment] = calls
+    assert payment.idempotency_key == "0xtx123:0xabcd"
+
+
+async def test_a_stalled_or_cancelled_on_record_error_does_not_hold_the_recording(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+    release = asyncio.Event()
+
+    async def stalled(_error: Exception, _payment: RecordErrorPayment) -> None:
+        await release.wait()
+
+    async def cancelled(_error: Exception, _payment: RecordErrorPayment) -> None:
+        raise asyncio.CancelledError
+
+    for hook in (stalled, cancelled):
+        await asyncio.wait_for(
+            record_crypto_payment(
+                client=client,
+                network="tempo",
+                metadata=None,
+                credential=None,
+                request={"amount": "500000"},
+                receipt=Receipt.success("0xtx123", method="tempo"),
+                on_record_error=hook,
+            ),
+            timeout=1,
+        )
+    release.set()
+    await drain_hooks()
+
+    assert "on_record_error was cancelled" in caplog.text
+
+
+async def test_logs_a_skipped_sub_cent_recording(caplog: pytest.LogCaptureFixture) -> None:
+    client = FakeStripeClient()
+
+    await record_crypto_payment(
+        client=client,
+        network="tempo",
+        metadata=None,
+        credential=None,
+        request={"amount": "9999"},
+        receipt=Receipt.success("0xtx123", method="tempo"),
+    )
+
+    assert client.payment_intents.calls == []
+    assert "floors to 0 cents" in caplog.text

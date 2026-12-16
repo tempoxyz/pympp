@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -343,6 +344,7 @@ async def test_base_charge_passes_a_failed_recording_to_on_record_error() -> Non
 
     from mpp.methods.evm import BASE_SEPOLIA_USDC
     from mpp.methods.evm import client as evm_client
+    from mpp.methods.stripe import crypto_payment_recorder
     from mpp.methods.stripe.crypto_payment_recorder import RecordErrorPayment
     from mpp.runtime import CredentialParams
 
@@ -365,6 +367,7 @@ async def test_base_charge_passes_a_failed_recording_to_on_record_error() -> Non
     authorization = await payer.create_credential(CredentialParams(challenge=issued))
 
     await handler(http_request(authorization))
+    await asyncio.gather(*crypto_payment_recorder._hook_tasks)
 
     [(error, payment)] = failures
     assert error is failure

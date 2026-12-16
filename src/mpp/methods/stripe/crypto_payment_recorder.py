@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeAlias
 
 from mpp import Credential, Receipt
@@ -25,13 +26,21 @@ class RecordErrorPayment:
     """A settled crypto payment that could not be recorded as a Stripe PaymentIntent.
 
     It carries what recording it again needs, such as from a queue (mppx ``RecordErrorPayment``).
+    ``metadata``, ``idempotency_key`` and ``payment_intent_options`` describe the last
+    PaymentIntent request that was attempted, so a retry sends the same request under the same
+    Stripe idempotency key.
 
     Attributes:
         amount: Amount in the token's raw units (6 decimals), as a decimal string.
         network: Network the payment settled on, such as ``"tempo"`` or ``"base"``.
         reference: Transaction hash of the settled payment.
-        metadata: PaymentIntent metadata sent with the recording.
+        metadata: PaymentIntent metadata of the last attempted recording.
         connect: Stripe Connect settings, when the payment belongs to a connected account.
+        idempotency_key: Stripe idempotency key of the last attempted recording. It tells apart
+            Zone withdrawals settled in one transaction (``<reference>:<sender tag>``) and ends
+            in ``_fallback`` when the recording was retried without the optional fields.
+        payment_intent_options: PaymentIntent fields other than metadata, such as ``customer``,
+            sent with the last attempted recording; empty for the fallback recording.
     """
 
     amount: str
@@ -39,10 +48,15 @@ class RecordErrorPayment:
     reference: str
     metadata: dict[str, str]
     connect: ConnectSettlement | None = None
+    idempotency_key: str | None = None
+    payment_intent_options: dict[str, Any] = field(default_factory=dict[str, Any])
 
 
 OnRecordError: TypeAlias = Callable[[Exception, RecordErrorPayment], Awaitable[None] | None]
 """Called with the error and the payment when a settled crypto payment could not be recorded."""
+
+# Strong references to running ``on_record_error`` tasks, which the event loop holds only weakly.
+_hook_tasks: set[asyncio.Task[None]] = set()
 
 
 def recorded_cents(network: str, request: dict[str, Any]) -> int:
@@ -65,15 +79,25 @@ async def record_crypto_payment(
 ) -> None:
     """Record a settled crypto transfer; failure cannot undo settlement.
 
-    Errors are logged and passed to ``on_record_error``, but never raised.
+    Errors are logged and passed to ``on_record_error``, but never raised. The hook runs in a
+    background task, so it neither delays the paid response nor ends it by raising or stalling.
     """
     reference = receipt.reference
     idempotency_key = _idempotency_key(reference, credential)
     options = payment_intent_options or {}
-    sent_metadata: dict[str, str] = {}
+    attempt_key = idempotency_key
+    attempt_metadata: dict[str, str] = {}
+    attempt_options: dict[str, Any] = {}
     try:
         cents = recorded_cents(network, request)
         if cents < 1:
+            logger.warning(
+                "[stripe] skipping PaymentIntent recording: %s raw units on %s floors to %d cents"
+                " (below Stripe minimum)",
+                request.get("amount"),
+                network,
+                cents,
+            )
             return
         analytics = build_analytics(credential) if credential else {"machine_payment": "true"}
         required = {
@@ -99,7 +123,8 @@ async def record_crypto_payment(
             "machine_payment": "true",
             **options.get("metadata", {}),
         }
-        sent_metadata = resolved_metadata
+        attempt_metadata = resolved_metadata
+        attempt_options = {key: value for key, value in options.items() if key != "metadata"}
         params = {**required, **options, "metadata": resolved_metadata}
         try:
             await _create(client, params, idempotency_key, connect)
@@ -110,7 +135,10 @@ async def record_crypto_payment(
                 "[stripe] optional PaymentIntent fields rejected for %r; retrying without them",
                 reference,
             )
-            await _create(client, required, f"{idempotency_key}_fallback", connect)
+            attempt_key = f"{idempotency_key}_fallback"
+            attempt_metadata = analytics
+            attempt_options = {}
+            await _create(client, required, attempt_key, connect)
     except Exception as error:
         logger.warning(
             "[stripe] failed to record crypto payment network=%r transaction_hash=%r: %s",
@@ -123,13 +151,22 @@ async def record_crypto_payment(
                 amount=str(request.get("amount", "")),
                 network=network,
                 reference=reference,
-                metadata=dict(sent_metadata),
+                metadata=dict(attempt_metadata),
                 connect=connect,
+                idempotency_key=attempt_key,
+                payment_intent_options=attempt_options,
             )
-            await _notify(on_record_error, error, payment)
+            _notify(on_record_error, error, payment)
 
 
-async def _notify(
+def _notify(on_record_error: OnRecordError, error: Exception, payment: RecordErrorPayment) -> None:
+    """Start ``on_record_error`` in a background task tracked until it finishes."""
+    task = asyncio.get_running_loop().create_task(_run_hook(on_record_error, error, payment))
+    _hook_tasks.add(task)
+    task.add_done_callback(_hook_done)
+
+
+async def _run_hook(
     on_record_error: OnRecordError, error: Exception, payment: RecordErrorPayment
 ) -> None:
     """Run ``on_record_error``, logging an error it raises instead of raising it."""
@@ -140,6 +177,12 @@ async def _notify(
     except Exception as hook_error:  # noqa: BLE001 - the recording never raises
         # Only the error's type: the hook may forward an upstream error carrying credentials.
         logger.error("[stripe] on_record_error raised: %s", type(hook_error).__name__)
+
+
+def _hook_done(task: asyncio.Task[None]) -> None:
+    _hook_tasks.discard(task)
+    if task.cancelled():
+        logger.error("[stripe] on_record_error was cancelled")
 
 
 def _idempotency_key(reference: str, credential: Credential | None) -> str:

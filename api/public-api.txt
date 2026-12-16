@@ -825,6 +825,8 @@ module mpp.methods.stripe.crypto_payment_recorder
         field reference: str
         field metadata: dict[str, str]
         field connect: ConnectSettlement | None = None
+        field idempotency_key: str | None = None
+        field payment_intent_options: dict[str, Any] = <factory dict>
     OnRecordError = collections.abc.Callable[[Exception, mpp.methods.stripe.crypto_payment_recorder.RecordErrorPayment], collections.abc.Awaitable[None] | None]
     def recorded_cents(network: str, request: dict[str, Any]) -> int
     async def record_crypto_payment(*, client: Any, network: str, metadata: dict[str, str] | None, credential: Credential | None, request: dict[str, Any], receipt: Receipt, payment_intent_options: dict[str, Any] | None = None, resolved_metadata: dict[str, str] | None = None, connect: ConnectSettlement | None = None, on_record_error: OnRecordError | None = None) -> None
