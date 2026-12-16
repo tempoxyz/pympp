@@ -303,6 +303,62 @@ def test_runs_on_record_error_in_a_trio_system_task(caplog: pytest.LogCaptureFix
     assert "on_record_error raised: ValueError" in caplog.text
 
 
+def test_a_base_exception_from_on_record_error_leaves_the_trio_run_alone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    trio = pytest.importorskip("trio")
+    trio_testing = pytest.importorskip("trio.testing")
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+
+    class HookExit(BaseException):
+        pass
+
+    def on_record_error(_error: Exception, _payment: RecordErrorPayment) -> None:
+        raise HookExit
+
+    async def main() -> str:
+        await record_crypto_payment(
+            client=client,
+            network="tempo",
+            metadata=None,
+            credential=None,
+            request={"amount": "500000"},
+            receipt=Receipt.success("0xtx123", method="tempo"),
+            on_record_error=on_record_error,
+        )
+        await trio_testing.wait_all_tasks_blocked()
+        return "served"
+
+    assert trio.run(main) == "served"
+    assert "on_record_error raised: HookExit" in caplog.text
+
+
+def test_a_trio_system_task_for_on_record_error_ends_with_the_run() -> None:
+    trio = pytest.importorskip("trio")
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+    finished: list[bool] = []
+
+    async def on_record_error(_error: Exception, _payment: RecordErrorPayment) -> None:
+        await trio.sleep_forever()
+        finished.append(True)
+
+    async def main() -> None:
+        await record_crypto_payment(
+            client=client,
+            network="tempo",
+            metadata=None,
+            credential=None,
+            request={"amount": "500000"},
+            receipt=Receipt.success("0xtx123", method="tempo"),
+            on_record_error=on_record_error,
+        )
+
+    trio.run(main)
+    assert finished == []
+
+
 def test_runs_on_record_error_inline_without_an_event_loop_to_hand_it_to(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

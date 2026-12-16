@@ -191,8 +191,20 @@ def _spawn_trio_task(
         lowlevel.current_trio_token()
     except RuntimeError:
         return False
+    cancelled: type[BaseException] = trio.Cancelled  # pyright: ignore[reportUnknownMemberType]
+
+    async def run() -> None:
+        try:
+            await _run_hook(on_record_error, error, payment)
+        except cancelled:
+            # The run is ending: a system task leaves on trio's own cancellation.
+            raise
+        except BaseException as hook_error:  # noqa: BLE001 - it would end the whole trio run
+            # Anything else escaping a system task ends the whole trio run, not just the hook.
+            logger.error("[stripe] on_record_error raised: %s", type(hook_error).__name__)
+
     # A system task outlives the request; trio cancels it only when the run ends.
-    lowlevel.spawn_system_task(_run_hook, on_record_error, error, payment)
+    lowlevel.spawn_system_task(run)
     return True
 
 
