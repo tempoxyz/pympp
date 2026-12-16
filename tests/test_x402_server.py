@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import threading
 import time
+import types
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -829,6 +830,44 @@ class TestFacilitatorNetworkCheck:
         await anyio.sleep(0.05)
         assert payment_required(await unpaid(server)) is not None
         assert facilitator.calls == 1
+
+    async def test_a_still_blocked_supported_starts_no_second_thread(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(evm_intents, "_SUPPORTED_TIMEOUT_SECONDS", 0.05)
+        now = [1000.0]
+        # Only the check's clock: the event loop's timeouts keep the real one.
+        clock = types.SimpleNamespace(monotonic=lambda: now[0], time=time.time)
+        monkeypatch.setattr(evm_intents, "time", clock)
+        released = threading.Event()
+        returned = threading.Event()
+
+        class Blocking(SupportedFacilitator):
+            def supported(self) -> Any:  # type: ignore[override]
+                self.calls += 1
+                released.wait(5)
+                returned.set()
+                return kinds("eip155:84532")
+
+        facilitator = Blocking()
+        server = Mpp(methods=facilitator_method(facilitator), realm=REALM, secret_key="k")
+        try:
+            assert payment_required(await unpaid(server)) is not None
+            # Past the cooldown, the first call's thread is still blocked: none is added.
+            now[0] += 61
+            assert payment_required(await unpaid(server)) is not None
+            assert facilitator.calls == 1
+        finally:
+            released.set()
+        assert await anyio.to_thread.run_sync(returned.wait, 5)
+        check = evm_intents._support_check(facilitator)  # pyright: ignore[reportPrivateUsage]
+        with anyio.fail_after(5):
+            while check._worker.is_set():  # pyright: ignore[reportPrivateUsage]
+                await anyio.sleep(0.01)
+        # Once it returned, the next check after the cooldown asks again.
+        now[0] += 61
+        assert payment_required(await unpaid(server)) is not None
+        assert facilitator.calls == 2
 
     @pytest.mark.parametrize(
         "answer",

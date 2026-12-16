@@ -781,6 +781,9 @@ class _SupportCheck:
         self._unsupported_until: dict[str, float] = {}
         self._unchecked_until: dict[str, float] = {}
         self._pending: dict[tuple[str, object], anyio.Event] = {}
+        # Set while a synchronous supported() runs in a worker thread, which a timeout
+        # abandons but can't stop: no second thread starts until it returns.
+        self._worker = threading.Event()
 
     async def supports(self, facilitator: Facilitator, network: str) -> bool:
         # Concurrent 402s share one request per event loop: an anyio.Event can only be
@@ -813,6 +816,33 @@ class _SupportCheck:
             event.set()
         return answer
 
+    async def _call(self, supported: Callable[[], Any]) -> Any:
+        """Call a facilitator's ``supported()`` so the check's timeout can bound it.
+
+        A coroutine function is awaited. Any other callable runs in a worker thread, so a
+        blocking client can't hold up the event loop, and its answer is dropped once the
+        timeout passes. While an earlier call's thread is still running, the check fails
+        (and offers x402) without starting another.
+        """
+        if inspect.iscoroutinefunction(supported):
+            return await supported()
+        worker = self._worker
+        with _support_checks_lock:
+            if worker.is_set():
+                raise RuntimeError("an earlier supported() call is still running")
+            worker.set()
+
+        def run() -> Any:
+            try:
+                return supported()
+            finally:
+                worker.clear()
+
+        result = await anyio.to_thread.run_sync(run, abandon_on_cancel=True)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
     async def _ask(self, facilitator: Facilitator, network: str) -> bool:
         supported: Any = getattr(facilitator, "supported", None)
         if not callable(supported):
@@ -821,7 +851,7 @@ class _SupportCheck:
         response: Any = None
         try:
             with anyio.move_on_after(_SUPPORTED_TIMEOUT_SECONDS):
-                response = parse_supported_response(await _call_supported(supported))
+                response = parse_supported_response(await self._call(supported))
         except Exception:
             response = None
         if response is None:
@@ -856,21 +886,6 @@ _LOGGED_NETWORKS = 20
 
 _support_checks: dict[int, _SupportCheck] = {}
 _support_checks_lock = threading.Lock()
-
-
-async def _call_supported(supported: Callable[[], Any]) -> Any:
-    """Call a facilitator's ``supported()`` so the check's timeout can bound it.
-
-    A coroutine function is awaited. Any other callable runs in a worker thread, so a
-    blocking client can't hold up the event loop, and its answer is dropped once the
-    timeout passes.
-    """
-    if inspect.iscoroutinefunction(supported):
-        return await supported()
-    result = await anyio.to_thread.run_sync(supported, abandon_on_cancel=True)
-    if inspect.isawaitable(result):
-        result = await result
-    return result
 
 
 def _support_check(facilitator: Facilitator) -> _SupportCheck:
