@@ -791,6 +791,7 @@ module mpp.methods.stripe.client
         field network_id: str
         field payment_method_types: list[str]
         field payment_method: str
+        field livemode: bool | None = None
     CreateTokenFn = collections.abc.Callable[[mpp.methods.stripe.client.OnChallengeParameters], collections.abc.Awaitable[str]]
     class SptTerms
         @dataclass(frozen=True, slots=False)
@@ -802,6 +803,7 @@ module mpp.methods.stripe.client
         field metadata: dict[str, str] | None
         field network_id: str
         field payment_method_types: list[str]
+        field livemode: bool | None = None
     SptFn = collections.abc.Callable[[mpp.methods.stripe.client.SptTerms], str | collections.abc.Awaitable[str]]
     class StripeMethod
         @dataclass(frozen=False, slots=False)
@@ -810,8 +812,9 @@ module mpp.methods.stripe.client
         field payment_method: str | None = None
         field external_id: str | None = None
         field spt: str | SptFn | None = None
+        field livemode: bool | None = None
         async def create_credential(self, challenge: Challenge) -> Credential
-    def charge(*, create_token: CreateTokenFn | None = None, payment_method: str | None = None, external_id: str | None = None, spt: str | SptFn | None = None) -> ClientMethod
+    def charge(*, create_token: CreateTokenFn | None = None, payment_method: str | None = None, external_id: str | None = None, spt: str | SptFn | None = None, livemode: bool | None = None) -> ClientMethod
 
 module mpp.methods.stripe.connect
     class TransferData
@@ -849,7 +852,7 @@ module mpp.methods.stripe.machine_payments
         base: str
         tempo: str
     class SptPayments
-        def __init__(self, network_id: str, client: StripeClient, metadata: dict[str, str] | None, connect: ConnectSettlement | None = None) -> None
+        def __init__(self, network_id: str, client: StripeClient, metadata: dict[str, str] | None, connect: ConnectSettlement | None = None, livemode: bool | None = None) -> None
         def charge(self) -> ServerMethod
     class TempoPayments
         def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None) -> None
@@ -892,6 +895,7 @@ module mpp.methods.stripe.payment_intent_options
 
 module mpp.methods.stripe.schemas
     class StripeMethodDetails(pydantic.main.BaseModel)
+        field livemode: bool | None = None
         field metadata: dict[str, str] | None = None
         field networkId: str
         field paymentMethodTypes: list[str]
@@ -915,6 +919,7 @@ module mpp.methods.stripe.schemas
         field network_id: str (alias 'networkId')
         field payment_method_types: list[str] (alias 'paymentMethodTypes')
         field metadata: dict[str, str] | None = None
+        field livemode: bool | None = None
         field recipient: str | None = None
         field external_id: str | None = None (alias 'externalId')
         field extra: dict[str, str] | None = None
@@ -923,7 +928,7 @@ module mpp.methods.stripe.schemas
     charge: mpp.methods.Method
 
 module mpp.methods.stripe.server
-    def charge(*, network_id: str, client: Any | None = None, secret_key: str | None = None, payment_method_types: list[str] | None = None, currency: str | None = None, decimals: int = 2, recipient: str | None = None, external_id: str | None = None, metadata: dict[str, str] | None = None, connect: ConnectInput = None, http_client: Any | None = None, timeout: float = 30.0, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None) -> ServerMethod
+    def charge(*, network_id: str, client: Any | None = None, secret_key: str | None = None, payment_method_types: list[str] | None = None, currency: str | None = None, decimals: int = 2, recipient: str | None = None, external_id: str | None = None, metadata: dict[str, str] | None = None, livemode: bool | None = None, connect: ConnectInput = None, http_client: Any | None = None, timeout: float = 30.0, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None) -> ServerMethod
 
 module mpp.methods.tempo
     CHAIN_ID = 4217

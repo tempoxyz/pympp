@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -1080,6 +1080,23 @@ class TestStripeLivemode:
         method = StripeMethod(create_token=create_token, payment_method="pm_card_visa")
         await method.create_credential(_livemode_challenge(False))
         assert seen == [False]
+
+    async def test_gives_challenge_livemode_to_spt_callback(self):
+        seen: list[bool | None] = []
+
+        def spt(terms: SptTerms) -> str:
+            seen.append(terms.livemode)
+            return "spt_held_123"
+
+        await StripeMethod(spt=spt).create_credential(_livemode_challenge(True))
+        assert seen == [True]
+
+    async def test_refuses_other_mode_before_calling_spt(self):
+        spt = MagicMock(return_value="spt_held_123")
+        method = StripeMethod(spt=spt, livemode=False)
+        with pytest.raises(ValueError, match="pays in test mode"):
+            await method.create_credential(_livemode_challenge(True))
+        spt.assert_not_called()
 
     @pytest.mark.parametrize("livemode", [False, None])
     async def test_pays_same_mode_or_unstated_mode(self, livemode: bool | None):
