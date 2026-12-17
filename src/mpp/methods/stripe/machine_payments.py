@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
     from mpp import Credential, Receipt
     from mpp._validation import Validation
+    from mpp.methods.stripe.crypto_payment_recorder import OnRecordError
     from mpp.methods.stripe.payment_intent_method import RecordPayment
     from mpp.server.method import ServerMethod, ValidateContext, VerifyContext
     from mpp.store import Store
@@ -86,6 +87,7 @@ class TempoPayments:
         metadata: dict[str, str] | None,
         store: Store,
         connect: ConnectSettlement | None = None,
+        on_record_error: OnRecordError | None = None,
     ) -> None:
         self._livemode = livemode
         self._client = client
@@ -93,6 +95,7 @@ class TempoPayments:
         self._metadata = metadata
         self._store = store
         self._connect = connect
+        self._on_record_error = on_record_error
 
     def charge(self) -> ServerMethod:
         if self._recipient is None:
@@ -111,7 +114,9 @@ class TempoPayments:
         )
         method = with_payment_intent_input(
             method,
-            _crypto_recorder(self._client, "tempo", self._metadata, self._connect),
+            _crypto_recorder(
+                self._client, "tempo", self._metadata, self._connect, self._on_record_error
+            ),
             configured_metadata=self._metadata,
         )
         return _validate_connect_first(method, self._connect) if self._connect else method
@@ -128,6 +133,7 @@ class BasePayments:
         metadata: dict[str, str] | None,
         store: Store,
         connect: ConnectSettlement | None = None,
+        on_record_error: OnRecordError | None = None,
     ) -> None:
         self._livemode = livemode
         self._client = client
@@ -135,6 +141,7 @@ class BasePayments:
         self._metadata = metadata
         self._store = store
         self._connect = connect
+        self._on_record_error = on_record_error
 
     def charge(self, *, metadata: Mapping[str, str] | None = None, **options: Any) -> ServerMethod:
         """Return an ``evm/charge`` method paying the Base deposit address.
@@ -184,7 +191,7 @@ class BasePayments:
         )
         return with_payment_intent_input(
             _require_minimum(method, minimum),
-            _crypto_recorder(self._client, "base", resolved, self._connect),
+            _crypto_recorder(self._client, "base", resolved, self._connect, self._on_record_error),
             configured_metadata=resolved,
         )
 
@@ -227,6 +234,7 @@ def _crypto_recorder(
     network: str,
     metadata: dict[str, str] | None,
     connect: ConnectSettlement | None,
+    on_record_error: OnRecordError | None = None,
 ) -> RecordPayment:
     async def record(
         credential: Credential,
@@ -248,6 +256,7 @@ def _crypto_recorder(
             payment_intent_options=payment_intent_options,
             resolved_metadata=resolved_metadata,
             connect=connect,
+            on_record_error=on_record_error,
         )
 
     return record
@@ -266,6 +275,7 @@ class MachinePayments:
         deposit_addresses: DepositAddresses | None = None,
         metadata: Mapping[str, str] | None = None,
         connect: ConnectSettlement | None = None,
+        on_record_error: OnRecordError | None = None,
     ) -> None:
         stripe_intents._resolve_payment_intents(client)
         if connect is not None and not isinstance(connect, ConnectSettlement):
@@ -279,11 +289,17 @@ class MachinePayments:
         self._tempo_address = tempo_address
         self.spt = SptPayments(network_id, client, resolved_metadata, connect, livemode)
         self.tempo = TempoPayments(
-            livemode, client, tempo_address, resolved_metadata, store, connect
+            livemode, client, tempo_address, resolved_metadata, store, connect, on_record_error
         )
         self._base_address = addresses.get("base")
         self.base = BasePayments(
-            livemode, client, self._base_address, resolved_metadata, store, connect
+            livemode,
+            client,
+            self._base_address,
+            resolved_metadata,
+            store,
+            connect,
+            on_record_error,
         )
 
     def default_methods(self, *, base: Mapping[str, Any] | None = None) -> list[ServerMethod]:
@@ -308,6 +324,7 @@ def create(
     deposit_addresses: DepositAddresses | None = None,
     metadata: Mapping[str, str] | None = None,
     connect: ConnectSettlement | None = None,
+    on_record_error: OnRecordError | None = None,
 ) -> MachinePayments:
     """Create machine payments from an initialized StripeClient.
 
@@ -315,6 +332,14 @@ def create(
     charges use it to reject replayed transaction hashes across replicas.
     ``connect`` is a static ``ConnectSettlement`` that routes SPT charges and
     recorded Tempo payments to a Stripe Connect account.
+
+    ``on_record_error`` is called with the error and a
+    :class:`~mpp.methods.stripe.crypto_payment_recorder.RecordErrorPayment` when a settled
+    Tempo or Base payment could not be recorded as a Stripe PaymentIntent. The hook runs in a
+    background task, which the paid response waits for at most 2 seconds, and the payment carries
+    what recording it later needs, such as from a queue. An error the hook raises is logged. A
+    synchronous hook runs on the event loop and holds it, past that bound, until it returns, so
+    keep it short or make it async.
     """
     return MachinePayments(
         network_id=network_id,
@@ -324,6 +349,7 @@ def create(
         deposit_addresses=deposit_addresses,
         metadata=metadata,
         connect=connect,
+        on_record_error=on_record_error,
     )
 
 
