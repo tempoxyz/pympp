@@ -222,8 +222,9 @@ async def test_reports_the_zone_idempotency_key_of_a_failed_recording() -> None:
 
 
 async def test_a_stalled_or_cancelled_on_record_error_does_not_hold_the_recording(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(crypto_payment_recorder, "_HOOK_WAIT", 0.05)
     client = FakeStripeClient()
     client.payment_intents.error = RuntimeError("Connection reset")
     release = asyncio.Event()
@@ -269,8 +270,11 @@ async def test_logs_a_skipped_sub_cent_recording(caplog: pytest.LogCaptureFixtur
     assert "floors to 0 cents" in caplog.text
 
 
-def test_runs_on_record_error_in_a_trio_system_task(caplog: pytest.LogCaptureFixture) -> None:
+def test_runs_on_record_error_in_a_trio_system_task(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     trio = pytest.importorskip("trio")
+    monkeypatch.setattr(crypto_payment_recorder, "_HOOK_WAIT", 0.05)
     trio_testing = pytest.importorskip("trio.testing")
 
     client = FakeStripeClient()
@@ -336,8 +340,11 @@ def test_a_base_exception_from_on_record_error_leaves_the_trio_run_alone(
     assert "on_record_error raised: HookExit" in caplog.text
 
 
-def test_a_trio_system_task_for_on_record_error_ends_with_the_run() -> None:
+def test_a_trio_system_task_for_on_record_error_ends_with_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     trio = pytest.importorskip("trio")
+    monkeypatch.setattr(crypto_payment_recorder, "_HOOK_WAIT", 0.05)
     client = FakeStripeClient()
     client.payment_intents.error = RuntimeError("Connection reset")
     finished: list[bool] = []
@@ -359,6 +366,110 @@ def test_a_trio_system_task_for_on_record_error_ends_with_the_run() -> None:
 
     trio.run(main)
     assert finished == []
+
+
+async def test_waits_for_a_quick_on_record_error_before_returning() -> None:
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+    finished: list[str] = []
+
+    async def on_record_error(_error: Exception, payment: RecordErrorPayment) -> None:
+        await asyncio.sleep(0.01)
+        finished.append(payment.reference)
+
+    await record_crypto_payment(
+        client=client,
+        network="tempo",
+        metadata=None,
+        credential=None,
+        request={"amount": "500000"},
+        receipt=Receipt.success("0xtx123", method="tempo"),
+        on_record_error=on_record_error,
+    )
+
+    assert finished == ["0xtx123"]
+
+
+async def test_runs_a_synchronous_on_record_error_off_the_event_loop_thread() -> None:
+    import threading
+
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+    threads: list[int] = []
+
+    def on_record_error(_error: Exception, _payment: RecordErrorPayment) -> None:
+        threads.append(threading.get_ident())
+
+    await record_crypto_payment(
+        client=client,
+        network="tempo",
+        metadata=None,
+        credential=None,
+        request={"amount": "500000"},
+        receipt=Receipt.success("0xtx123", method="tempo"),
+        on_record_error=on_record_error,
+    )
+    await drain_hooks()
+
+    assert len(threads) == 1 and threads[0] != threading.get_ident()
+
+
+async def test_runs_an_async_callable_on_record_error_on_the_event_loop() -> None:
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+
+    class Queue:
+        def __init__(self) -> None:
+            self.items: list[str] = []
+
+        async def __call__(self, _error: Exception, payment: RecordErrorPayment) -> None:
+            self.items.append(payment.reference)
+
+    queue = Queue()
+    await record_crypto_payment(
+        client=client,
+        network="tempo",
+        metadata=None,
+        credential=None,
+        request={"amount": "500000"},
+        receipt=Receipt.success("0xtx123", method="tempo"),
+        on_record_error=queue,
+    )
+
+    assert queue.items == ["0xtx123"]
+
+
+async def test_an_interruption_still_carries_on_when_on_record_error_cannot_start(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail(*_args: Any) -> None:
+        raise RuntimeError("loop closing")
+
+    monkeypatch.setattr(crypto_payment_recorder, "_dispatch", fail)
+    client = FakeStripeClient()
+    started = asyncio.Event()
+
+    async def hang(params: dict[str, Any], *, options: dict[str, Any]) -> Any:
+        started.set()
+        await asyncio.Event().wait()
+
+    client.payment_intents.create_async = hang  # type: ignore[method-assign]
+    recording = asyncio.ensure_future(
+        record_crypto_payment(
+            client=client,
+            network="tempo",
+            metadata=None,
+            credential=None,
+            request={"amount": "500000"},
+            receipt=Receipt.success("0xtx123", method="tempo"),
+            on_record_error=lambda _error, _payment: None,
+        )
+    )
+    await started.wait()
+    recording.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await recording
+    assert "could not start on_record_error: RuntimeError" in caplog.text
 
 
 async def test_reports_a_recording_cancelled_while_stripe_answers() -> None:
@@ -454,7 +565,7 @@ def test_runs_on_record_error_inline_without_an_event_loop_to_hand_it_to(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     trio = pytest.importorskip("trio")
-    monkeypatch.setattr(crypto_payment_recorder, "_spawn_trio_task", lambda *_args: False)
+    monkeypatch.setattr(crypto_payment_recorder, "_spawn_trio_task", lambda *_args: None)
     client = FakeStripeClient()
     client.payment_intents.error = RuntimeError("Connection reset")
     calls: list[RecordErrorPayment] = []
@@ -486,6 +597,6 @@ def test_spawns_no_trio_task_when_trio_is_missing_or_not_running(
         raise AssertionError("not called")
 
     payment = RecordErrorPayment(amount="1", network="tempo", reference="0x", metadata={})
-    assert _spawn_trio_task(hook, RuntimeError(), payment) is False
+    assert _spawn_trio_task(hook, RuntimeError(), payment) is None
     monkeypatch.setitem(sys.modules, "trio", None)
-    assert _spawn_trio_task(hook, RuntimeError(), payment) is False
+    assert _spawn_trio_task(hook, RuntimeError(), payment) is None
