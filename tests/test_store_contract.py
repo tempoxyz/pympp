@@ -887,11 +887,15 @@ class TestTtl:
         assert await try_claim(store, "k", (ttl_backend.now() + 60) * 1000, "o") is True
         assert json.loads(await store.get("k"))["owner"] == "o"
 
-    async def test_update_writes_follow_the_store_ttl(self, ttl_backend: Backend) -> None:
+    async def test_update_writes_outlive_the_store_ttl(self, ttl_backend: Backend) -> None:
         store = await ttl_backend.make(ttl_seconds=TTL_SECONDS)
         assert await store.update("k", _increment) == 1
         await ttl_backend.advance(TTL_SECONDS + 0.5)
-        assert await store.get("k") is None
+        assert await store.get("k") == "1"
+        await store.put("p", "v")
+        await store.update("p", lambda _: Change.set("w"))
+        await ttl_backend.advance(TTL_SECONDS + 0.5)
+        assert await store.get("p") == "w"
 
     async def test_claims_keep_their_own_deadline(self, ttl_backend: Backend) -> None:
         store = await ttl_backend.make(ttl_seconds=TTL_SECONDS)

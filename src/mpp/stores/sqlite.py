@@ -43,8 +43,9 @@ class SQLiteStore:
     Implements :class:`~mpp.store.AtomicStore`, with ``try_claim`` and ``release_claim`` fast
     paths as mppx's SQL store; ``update`` gives up after ``max_attempts`` conflicting
     compare-and-swaps (32, as mppx). Keys are stored in a ``kv`` table with
-    ``expires_at`` in Unix seconds. Optional TTL applies to ``put`` and ``update``, and
-    replay markers expire at their own deadline; expired rows are pruned globally on writes.
+    ``expires_at`` in Unix seconds. Optional TTL applies to ``put`` only (an ``update`` write
+    never expires, as in mppx), and replay markers expire at their own deadline; expired rows
+    are pruned globally on writes.
     Rows written by earlier releases keep their stored expiry.
 
     A value put with ``ttl_ms`` is stored as mppx stores it, in its expiring record
@@ -82,7 +83,7 @@ class SQLiteStore:
         Args:
             path: Filesystem path for the database file.
                 Use ``":memory:"`` for an ephemeral in-memory database.
-            ttl_seconds: Optional TTL in seconds for ``put`` writes.
+            ttl_seconds: Optional TTL in seconds for ``put`` writes (not ``update``).
                 Defaults to no expiry; replay markers expire at their own deadline.
             max_attempts: Compare-and-swap attempts before ``update`` raises
                 :class:`~mpp.store.UpdateConflictError`.
@@ -122,7 +123,8 @@ class SQLiteStore:
     async def _write(self, sql: str, params: tuple[Any, ...], *, prune: bool = False) -> int:
         """Run one write statement in its own transaction; return the rows it changed."""
         async with self._lock:
-            if not self._db.in_transaction:
+            began = not self._db.in_transaction
+            if began:
                 # Take the write lock up front, waiting for it: a deferred transaction that
                 # reads first fails at once when another connection is writing.
                 await self._db.execute("BEGIN IMMEDIATE")
@@ -130,9 +132,18 @@ class SQLiteStore:
                 if prune:
                     await self._prune_expired(time.time())
                 cursor = await self._db.execute(sql, params)
-                await self._db.commit()
+                # End the transaction this opened with SQL: ``commit()`` and ``rollback()``
+                # do nothing on a connection opened with ``autocommit=True``.
+                if began:
+                    await self._db.execute("COMMIT")
+                else:
+                    await self._db.commit()
             except BaseException:
-                await self._db.rollback()
+                if began:
+                    if self._db.in_transaction:
+                        await self._db.execute("ROLLBACK")
+                else:
+                    await self._db.rollback()
                 raise
             return cursor.rowcount
 
@@ -172,8 +183,8 @@ class SQLiteStore:
     async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
         """Atomic read-modify-write: a conditional SQL statement, retried on conflict.
 
-        A write replaces the row's expiry with the default TTL, as ``put`` does; a replay
-        marker from :func:`~mpp.store.try_claim` expires at its own deadline.
+        A write replaces the row's expiry: none, as mppx's ``update`` (the store-wide TTL
+        applies only to ``put``), or a replay marker's own deadline.
 
         Raises:
             UpdateConflictError: When the write conflicted on every attempt.
@@ -228,9 +239,9 @@ class SQLiteStore:
             )
         return changed > 0
 
-    def _update_expires_at(self, value: Any, ttl_ms: float | None = None) -> float:
-        expires_ms = _put_expires_ms(value, ttl_ms)
-        return self._expires_at() if expires_ms is None else expires_ms / 1000
+    def _update_expires_at(self, value: Any) -> float:
+        expires_ms = _put_expires_ms(value, None)
+        return NO_TTL_EXPIRES_AT if expires_ms is None else expires_ms / 1000
 
     async def delete(self, key: str) -> None:
         await self._write("DELETE FROM kv WHERE key = ?", (key,))

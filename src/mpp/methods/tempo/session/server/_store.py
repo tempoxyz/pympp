@@ -31,9 +31,14 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Generic, Literal, Protocol, TypeVar, cast
 
-from mpp.errors import InsufficientBalanceError, PaymentError, VerificationFailedError
+from mpp.errors import (
+    InsufficientBalanceError,
+    InternalPaymentError,
+    PaymentError,
+    VerificationFailedError,
+)
 from mpp.methods.tempo.session._protocol import ChannelDescriptor, SignedVoucher, uint96
-from mpp.store import AtomicStore, Store
+from mpp.store import AtomicStore, Store, UpdateConflictError
 from mpp.store import Change as KeyValueChange
 
 _R = TypeVar("_R")
@@ -1109,6 +1114,8 @@ class StoreChannelStore:
             return await store.update(key, apply)
         except NotImplementedError as error:
             raise NotImplementedError(_CAS_REFUSED) from error
+        except UpdateConflictError as error:
+            raise InternalPaymentError() from error
 
 
 # Adapters by store identity, held weakly: the adapter references its store, so a weak-key

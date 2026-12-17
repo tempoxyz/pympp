@@ -3073,6 +3073,11 @@ class ChargeIntent:
             claim_until = (
                 _replay_expires_ms(expires) if replay_expires_ms is None else replay_expires_ms
             )
+            # A co-signed transaction stays includable until its ``valid_before``, which can be
+            # later than the challenge expiry: keep its claims until then.
+            tx_valid_before = _transaction_valid_before(raw_tx)
+            if tx_valid_before is not None:
+                claim_until = max(claim_until, (tx_valid_before + VALID_BEFORE_GRACE) * 1000)
             try:
                 for key in keys:
                     with _payment_stage.run("tryClaim"):

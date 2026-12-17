@@ -561,3 +561,15 @@ async def test_settled_broadcast_is_released_once_its_owner_outlived_the_lease()
     await reserve(store, budget, "0x02", wait_ms=1_000, is_settled=settled)
     assert looked_up == ["0x01"]
     assert set(await reservations(store)) == {"0x02"}
+
+
+@pytest.mark.asyncio
+async def test_update_conflict_raises_internal_payment_error() -> None:
+    from unittest.mock import AsyncMock
+
+    from mpp.store import UpdateConflictError
+
+    store = MemoryStore()
+    store.update = AsyncMock(side_effect=UpdateConflictError("conflicted 32 times."))
+    with pytest.raises(InternalPaymentError):
+        await budget_module._update(store, KEY, lambda _: (None, None))

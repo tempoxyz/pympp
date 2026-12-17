@@ -1106,3 +1106,16 @@ def test_pending_close_valid_before_round_trips_through_json() -> None:
     assert encoded["pendingCloseValidBefore"] == "1100"
     assert store.channel_state_from_json(encoded) == state
     assert "pendingCloseValidBefore" not in store.channel_state_to_json(make_channel())
+
+
+@pytest.mark.asyncio
+async def test_update_conflict_raises_internal_payment_error() -> None:
+    from unittest.mock import AsyncMock
+
+    from mpp.errors import InternalPaymentError
+    from mpp.store import UpdateConflictError
+
+    backing = MemoryStore()
+    backing.update = AsyncMock(side_effect=UpdateConflictError("conflicted 32 times."))
+    with pytest.raises(InternalPaymentError):
+        await StoreChannelStore(backing).update_channel("0x" + "11" * 32, lambda current: current)

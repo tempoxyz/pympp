@@ -158,7 +158,8 @@ class AtomicStore(Store, Protocol):
         *fn* receives the current value (``None`` when missing or expired) and returns a
         :class:`Change`. Stores that use compare-and-swap call *fn* again after a conflict,
         so it must be synchronous and free of side effects. A ``set`` replaces the value
-        and its expiry, as ``put`` without ``ttl_ms`` does. A store must keep a replay marker
+        and clears its expiry, as mppx's ``update`` does: a store-wide TTL applies only to
+        ``put``. A store must keep a replay marker
         written by :func:`try_claim` at least until the marker's own ``expires``, even when it
         gives other writes a shorter default TTL; the built-in stores expire it at exactly
         that deadline.

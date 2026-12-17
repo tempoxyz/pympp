@@ -5040,6 +5040,35 @@ class TestCosignAsFeePayer:
         assert await store.get(marker) is None
 
     @pytest.mark.asyncio
+    async def test_claims_last_until_valid_before_when_the_challenge_expires_first(self):
+        intent, store, raw, signed, credential, request, receipt = self._recovery_case()
+        credential = replace(
+            credential,
+            challenge=replace(
+                credential.challenge,
+                expires=(datetime.now(UTC) + timedelta(seconds=60)).isoformat(),
+            ),
+        )
+        assert credential.challenge.expires is not None
+        expires_at = datetime.fromisoformat(credential.challenge.expires).timestamp()
+        valid_before = _transaction_valid_before(signed)
+        assert valid_before is not None and valid_before > expires_at
+        intent._http_client = AsyncMock(
+            post=AsyncMock(return_value=mock_response(200, {"result": receipt}))
+        )
+        with patch.object(intent, "_simulate_before_broadcast", AsyncMock()):
+            await intent.verify(credential, request)
+        key = f"mpp:charge:{receipt['transactionHash']}"
+        stored = await store.get(key)
+        assert stored is not None
+        claim = json.loads(stored)
+        assert claim["expires"] == (valid_before + VALID_BEFORE_GRACE) * 1000
+        with patch("time.time", return_value=expires_at + 1):
+            assert await store.get(key) is not None
+        with patch("time.time", return_value=valid_before + VALID_BEFORE_GRACE + 1):
+            assert await store.get(key) is None
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("path", ["direct", "rpc_error", "timeout", "reconcile"])
     @pytest.mark.parametrize("deleted", [False, True])
     async def test_cleanup_cancellation_preserves_settled_reservation(self, path, deleted):

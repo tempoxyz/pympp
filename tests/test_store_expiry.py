@@ -81,7 +81,6 @@ async def test_redis_claim_uses_atomic_absolute_deadline_over_default_ttl(existi
         "1",
         _encode_marker(1_100_000.1, None),
         "1100001",
-        "",
     )
 
 
@@ -175,7 +174,18 @@ async def test_redis_update_compares_bytes_read_back_on_the_server():
     client.eval.return_value = 1
     # The value read back is the script's expected value as is, so Redis compares the bytes.
     assert await RedisStore(client).update("k", lambda current: Change.set("b", current)) == b"a"
-    client.eval.assert_awaited_once_with(_SWAP, 1, "mpp:k", "1", b"a", "1", "b", "", "")
+    client.eval.assert_awaited_once_with(_SWAP, 1, "mpp:k", "1", b"a", "1", "b", "")
+
+
+async def test_redis_update_ignores_the_store_ttl():
+    from mpp.stores.redis import _SWAP
+
+    client = AsyncMock()
+    client.get.return_value = None
+    client.eval.return_value = 1
+    # As mppx's update, the write has no expiry: ttl_seconds applies only to put.
+    await RedisStore(client, ttl_seconds=1).update("k", lambda _: Change.set("v"))
+    client.eval.assert_awaited_once_with(_SWAP, 1, "mpp:k", "0", "", "1", "v", "")
 
 
 async def test_redis_update_replaces_an_expired_record():
@@ -187,4 +197,4 @@ async def test_redis_update_replaces_an_expired_record():
     client.get.return_value = expired
     client.eval.return_value = 1
     assert await RedisStore(client).update("k", lambda current: Change.set("v", current)) is None
-    client.eval.assert_awaited_once_with(_SWAP, 1, "mpp:k", "1", expired, "1", "v", "", "")
+    client.eval.assert_awaited_once_with(_SWAP, 1, "mpp:k", "1", expired, "1", "v", "")

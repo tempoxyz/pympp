@@ -30,8 +30,8 @@ from mpp.store import (
 
 _T = TypeVar("_T")
 
-# KEYS[1]; ARGV: has_expected, expected, has_value, value, pxat ('' for none), ex ('' for none).
-# A write replaces the key's expiry, as put does.
+# KEYS[1]; ARGV: has_expected, expected, has_value, value, pxat ('' for none).
+# A write replaces the key's expiry: a replay marker's deadline, else none.
 _SWAP = """
 local current = redis.call('GET', KEYS[1])
 if ARGV[1] == '0' then
@@ -43,8 +43,6 @@ if ARGV[3] == '0' then
   redis.call('DEL', KEYS[1])
 elseif ARGV[5] ~= '' then
   redis.call('SET', KEYS[1], ARGV[4], 'PXAT', ARGV[5])
-elseif ARGV[6] ~= '' then
-  redis.call('SET', KEYS[1], ARGV[4], 'EX', ARGV[6])
 else
   redis.call('SET', KEYS[1], ARGV[4])
 end
@@ -73,7 +71,8 @@ class RedisStore:
 
     Each key is prefixed with ``key_prefix`` (default ``"mpp:"``).
     Implements :class:`~mpp.store.AtomicStore`. Keys written by ``put`` and ``update`` do
-    not expire by default; set ``ttl_seconds`` to opt into expiry for those writes, or pass
+    not expire by default; set ``ttl_seconds`` to opt into expiry for ``put`` writes (an
+    ``update`` write never takes it, as mppx's ``update`` writes no expiry), or pass
     ``put(..., ttl_ms=...)`` for one write. A replay marker expires at its own deadline
     (``SET PXAT``).
 
@@ -134,8 +133,9 @@ class RedisStore:
     async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
         """Atomic read-modify-write: compare-and-swap in a Lua script, retried on conflict.
 
-        A write replaces the key's expiry with the default TTL, as ``put`` does; a replay
-        marker from :func:`~mpp.store.try_claim` expires at its own deadline (``SET PXAT``).
+        A write clears the key's expiry, as mppx's ``update`` (the store-wide TTL applies only
+        to ``put``); a replay marker from :func:`~mpp.store.try_claim` expires at its own
+        deadline (``SET PXAT``).
         Requires Redis server >= 6.2 and EVAL.
 
         Raises:
@@ -155,13 +155,10 @@ class RedisStore:
 
     async def _swap(self, key: str, expected: Any | None, value: Any | None) -> bool:
         pxat = ""
-        ex = ""
         if value is not None:
             expires_ms = _put_expires_ms(value, None)
             if expires_ms is not None:
                 pxat = str(max(1, math.ceil(expires_ms)))
-            elif self._ttl is not None:
-                ex = str(self._ttl)
         return await self._eval(
             _SWAP,
             key,
@@ -170,7 +167,6 @@ class RedisStore:
             "0" if value is None else "1",
             "" if value is None else value,
             pxat,
-            ex,
         )
 
     async def _eval(self, script: str, key: str, *args: Any) -> bool:

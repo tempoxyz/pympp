@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 from unittest.mock import patch
 
@@ -10,6 +11,29 @@ import pytest
 
 from mpp.store import Change, _encode_marker, try_claim
 from mpp.stores.sqlite import SQLiteStore
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="sqlite3 autocommit needs Python 3.12")
+async def test_writes_commit_on_an_autocommit_connection(tmp_path) -> None:
+    import aiosqlite
+
+    path = str(tmp_path / "autocommit.db")
+    async with await SQLiteStore.create(path):
+        pass
+    db = await aiosqlite.connect(path, autocommit=True)
+    try:
+        store = SQLiteStore(db)
+        await store.put("k", "v")
+        assert await store.update("n", lambda current: Change.set("1", current)) is None
+        assert await try_claim(store, "c", (time.time() + 60) * 1000, "o") is True
+        assert not db.in_transaction
+        async with await SQLiteStore.create(path) as other:
+            assert await other.get("k") == "v"
+            assert await other.get("n") == "1"
+            await other.put("w", "x")
+    finally:
+        await db.close()
 
 
 @pytest.mark.asyncio

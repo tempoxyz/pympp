@@ -23,7 +23,7 @@ from typing import Any, Final, Literal, TypeVar
 from mpp._typing import is_dict
 from mpp.errors import InternalPaymentError, VerificationError
 from mpp.methods.tempo.fee_payer_policy import DEFAULT_POLICY
-from mpp.store import AtomicStore, Change, MemoryStore
+from mpp.store import AtomicStore, Change, MemoryStore, UpdateConflictError
 
 _INITIAL_POLL_INTERVAL_MS: Final = 10
 _MAX_POLL_INTERVAL_MS: Final = 250
@@ -147,7 +147,10 @@ async def _update(
             json.dumps({"reservations": reservations, "version": 1}, sort_keys=True), result
         )
 
-    return await store.update(key, apply)
+    try:
+        return await store.update(key, apply)
+    except UpdateConflictError as error:
+        raise InternalPaymentError() from error
 
 
 async def _mutate_owned(
