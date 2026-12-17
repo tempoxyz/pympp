@@ -232,9 +232,13 @@ class ChargeIntent:
                 challenge, err, credential=credential, request=request
             ) from err
 
-        if pi["replayed"] and pi["status"] == "succeeded":
+        # A replayed response is the PaymentIntent an earlier request with this
+        # Challenge and SPT created, whatever its status, so the Credential was
+        # already used. As in mppx, that is a replayed Credential (invalid-challenge),
+        # which tells a client to stop rather than pay the fresh Challenge.
+        if pi["replayed"]:
             raise CredentialReplayedError("Payment has already been processed")
-        if (pi["replayed"] and pi["status"] == "requires_action") or pi["status"] not in {
+        if pi["status"] not in {
             "succeeded",
             "requires_action",
             "requires_payment_method",
