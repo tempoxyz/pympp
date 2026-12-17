@@ -28,7 +28,7 @@ from mpp._units import normalize_amount
 from mpp.methods.tempo import _settled
 from mpp.methods.tempo._fee_payer import resolve_fee_payer
 from mpp.methods.tempo.client import _CHAIN_ID_UNSET, _tempo_method
-from mpp.methods.tempo.intents import ChargeIntent, ValidateSender
+from mpp.methods.tempo.intents import ChargeIntent, PrepareBroadcast, ValidateSender
 from mpp.methods.tempo.schemas import charge as definition
 from mpp.methods.tempo.session.server._session import session
 from mpp.server import _payment_replay
@@ -76,6 +76,7 @@ def charge(
     zones: Sequence[int] | Literal[True] | None = None,
     zone_credential_grace_ms: float | None = None,
     credential_grace_ms: float | None = None,
+    prepare_broadcast: PrepareBroadcast | None = None,
 ) -> list[ServerMethod]:
     """Create Tempo charge server methods, one per accepted currency in offer order.
 
@@ -141,10 +142,14 @@ def charge(
             settled on Tempo before the expiry (default: 0, at most 300000). A client
             whose payment settled late in the challenge's lifetime can then still redeem
             it instead of paying again. No other credential gets a grace.
+        prepare_broadcast: Async callback that receives a ``transaction`` credential's
+            exact final bytes before they are broadcast, beside the final pre-broadcast
+            simulation; it must not broadcast, and if it raises, nothing is broadcast. See
+            :class:`~mpp.methods.tempo.intents.ChargeIntent`.
 
     Raises:
         ValueError: If ``credential_grace_ms`` is not a finite number from 0 to
-            300000, or is set together with ``relay``.
+            300000, or it or ``prepare_broadcast`` is set together with ``relay``.
     """
     from mpp.methods.tempo._zone import REDEMPTION_GRACE
 
@@ -164,6 +169,9 @@ def charge(
         # The relay verifies credentials itself, without the local check that a late
         # credential settled before its challenge expired, so it can't honor the grace (mppx).
         raise ValueError("credential_grace_ms is not supported with relay.")
+    if relay is not None and prepare_broadcast is not None:
+        # A relay broadcasts credentials itself, so the local broadcast that runs it never does.
+        raise ValueError("prepare_broadcast is not supported with relay.")
     if supported_modes is not None:
         if isinstance(supported_modes, str) or not supported_modes:
             raise ValueError("supported_modes must be a non-empty sequence of modes")
@@ -202,6 +210,7 @@ def charge(
         allowed_fee_tokens=config.allowed_fee_tokens,
         sponsor_budget=sponsor_budget,
         credential_grace=credential_grace_ms / 1000,
+        prepare_broadcast=prepare_broadcast,
     )
     verifier: Any = intent if relay is None else relay.configure(intent)
 

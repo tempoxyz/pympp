@@ -32,6 +32,7 @@ from mpp.methods.tempo.client import (
 )
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._protocol import (
+    OpenPayload,
     SessionReceipt,
     definition,
     deserialize_session_receipt,
@@ -61,6 +62,8 @@ from mpp.methods.tempo.session.client._store import (
     entry_key,
     maybe_await,
     persist_channel,
+    persist_opening,
+    run_opening_hook,
     store_get,
     store_lock,
     with_funding_lock,
@@ -77,6 +80,16 @@ Send = Callable[[httpx.Request], Awaitable[httpx.Response]]
 
 MANAGEMENT_TIMEOUT = 30.0
 """Seconds a management request may take before its outcome is treated as unknown."""
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelOpening:
+    """A channel open whose credential is signed but not yet sent (mppx ``ChannelOpening``)."""
+
+    entry: ChannelEntry
+    """The channel entry the open commits: channel ID, descriptor, deposit, escrow and chain."""
+    transaction: str
+    """The signed open transaction carried by the credential."""
 
 
 def http_origin(url: str | httpx.URL) -> str | None:
@@ -331,6 +344,7 @@ class SessionMethod:
         max_amount_decimals: int | None = None,
         origin: str | None = None,
         voucher_signer: ConfigurableAccount | None = None,
+        on_channel_opening: Callable[[ChannelOpening], Awaitable[None] | None] | None = None,
     ) -> None:
         self.origin = None if origin is None else _configured_origin(origin)
         self._policy = _SpendingPolicy.resolve(
@@ -359,6 +373,7 @@ class SessionMethod:
             channel_store if channel_store is not None else create_channel_store()
         )
         self.on_channel_update = on_channel_update
+        self.on_channel_opening = on_channel_opening
         self.rpc_url = rpc_url
         self.http_client = http_client
         self.sink = ChannelSink(store=self.store, notify_update=self._notify)
@@ -491,9 +506,12 @@ class SessionMethod:
                     plan = self._plan(resolved, context, next_entry)
                     self._check_snapshot_recovery(plan, context, origin)
             attempt = params.attempt
+            defer = attempt is not None and self._defer_opens
             pending: list[ChannelEntry] = []
             sink = ChannelSink(store=self.store, notify_update=self._notify, origin=origin)
-            if attempt is not None and self._defer_opens and plan.type == "open":
+            # Defer opens when the transport owns the response lifecycle, or until
+            # ``on_channel_opening`` accepts them, so an aborted open is never stored or reported.
+            if (defer or self.on_channel_opening is not None) and plan.type == "open":
                 sink = ChannelSink(
                     store=_PendingOpenStore(self.store, pending),
                     notify_update=_ignore,
@@ -512,8 +530,19 @@ class SessionMethod:
                 trusted_currencies=self._policy.swap_currencies(auto_swap),
             )
             credential = serialize_credential(challenge, payload, resolved.chain_id, plan.account)
+            if (
+                self.on_channel_opening is not None
+                and pending
+                and isinstance(payload, OpenPayload)
+                and payload.channel_id.lower() == pending[0].channel_id.lower()
+            ):
+                await self._accept_opening(resolved.key, pending[0], payload.transaction)
+            if not defer and pending and await persist_opening(self.store, pending[0]):
+                # Without a deferring transport, the accepted open is stored once it is returned,
+                # unless the channel is already stored as opened.
+                self._notify(pending[0])
             if attempt is not None:
-                if pending:
+                if defer and pending:
                     # Only open plans defer, and they always hold the scope lock.
                     assert lock is not None
                     attempt.settle = self._settle_open(challenge, resolved.key, pending[0], lock)
@@ -524,6 +553,18 @@ class SessionMethod:
         finally:
             if held and lock is not None:
                 lock.release()
+
+    async def _accept_opening(self, key: str, opening: ChannelEntry, transaction: str) -> None:
+        """Run ``on_channel_opening`` for a signed open; if it raises, undo an entry it stored
+        for the open in the channel store and re-raise, so the credential is never sent."""
+        hook = self.on_channel_opening
+        assert hook is not None
+
+        async def run() -> None:
+            # The hook gets its own copy, so it cannot change the entry the session stores.
+            await maybe_await(hook(ChannelOpening(entry=opening.copy(), transaction=transaction)))
+
+        await run_opening_hook(self.store, key, opening.channel_id, run)
 
     def _settle_open(
         self, challenge: Challenge, key: str, opened: ChannelEntry, lock: asyncio.Lock
@@ -925,6 +966,7 @@ def session(
     max_amount_decimals: int | None = None,
     origin: str | None = None,
     voucher_signer: ConfigurableAccount | None = None,
+    on_channel_opening: Callable[[ChannelOpening], Awaitable[None] | None] | None = None,
 ) -> ClientMethod:
     """Create the client method that pays Tempo session (TIP-1034) challenges.
 
@@ -987,6 +1029,16 @@ def session(
             signing. A top-up after the account's configuration changed raises
             :class:`~mpp.methods.tempo.session.client.SignerConfigChangedError`: close the
             channel and open a new one.
+        on_channel_opening: Called (sync or async) with a new channel's
+            :class:`ChannelOpening` (entry and signed open transaction) after the open credential
+            is signed and before it is returned to be sent. Persist the entry here, in a recovery
+            record of your own rather than ``channel_store`` (whose entries the session treats
+            as opened), to recover the channel if the response is lost: the open may still land
+            on chain until its ``valid_before`` (bound it with ``SessionContext.valid_before``).
+            Raising aborts the credential, so it is never sent, and undoes an entry the hook
+            stored for it in ``channel_store``.
+            The session's writes to the channel wait while it runs, so it must not pay the
+            same channel.
 
     The spending options never block an explicit close (``SessionContext(action="close")``,
     :meth:`SessionManager.close`), which settles what the channel already spent.
@@ -1020,4 +1072,5 @@ def session(
         max_amount_decimals=max_amount_decimals,
         origin=origin,
         voucher_signer=voucher_signer,
+        on_channel_opening=on_channel_opening,
     ).client_method()

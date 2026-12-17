@@ -20,6 +20,7 @@ from mpp.methods import Method
 class StripeMethodDetails(BaseModel):
     """Method-specific details for Stripe charge requests."""
 
+    livemode: bool | None = None
     metadata: dict[str, str] | None = None
     networkId: str
     paymentMethodTypes: list[str] = Field(min_length=1)
@@ -57,8 +58,8 @@ class ChargeInput(BaseModel):
     """Route input for a Stripe charge, serialized to its wire :class:`ChargeRequest`.
 
     ``amount`` is a decimal string converted to the smallest currency unit with
-    ``decimals``. ``network_id``, ``payment_method_types`` and ``metadata``
-    serialize under ``methodDetails``. ``payment_intent_options`` is private,
+    ``decimals``. ``network_id``, ``payment_method_types``, ``metadata`` and
+    ``livemode`` serialize under ``methodDetails``. ``payment_intent_options`` is private,
     request-scoped PaymentIntent input that never enters the challenge.
     """
 
@@ -70,6 +71,7 @@ class ChargeInput(BaseModel):
     network_id: str = Field(alias="networkId")
     payment_method_types: list[str] = Field(alias="paymentMethodTypes", min_length=1)
     metadata: dict[str, str] | None = None
+    livemode: bool | None = None
     recipient: str | None = None
     external_id: str | None = Field(default=None, alias="externalId")
     extra: dict[str, str] | None = None
@@ -88,6 +90,8 @@ class ChargeInput(BaseModel):
         }
         if self.metadata is not None:
             details["metadata"] = dict(self.metadata)
+        if self.livemode is not None:
+            details["livemode"] = self.livemode
         wire: dict[str, Any] = {
             "amount": str(parse_units(self.amount, self.decimals)),
             "currency": self.currency,

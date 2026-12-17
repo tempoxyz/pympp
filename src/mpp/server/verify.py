@@ -21,6 +21,7 @@ from mpp import (
     _challenge_mac,
     _constant_time_equal,
     _credential_expiry,
+    _payment_stage,
 )
 from mpp._canonical import canonical_b64url
 from mpp._parsing import (
@@ -340,6 +341,7 @@ async def _verify_or_challenge(
                     "intent": intent.name,
                     "method": method_name,
                     "request": event_request,
+                    **_payment_stage.failure_fields(error),
                 },
             )
 
@@ -558,21 +560,24 @@ async def _verify_or_challenge(
         # fresh challenge would only invite the client to pay again.
         if error.status != 403:
             retry_request = getattr(error, "retry_request", None)
-            error.retry_challenge = (
-                # Errors signaling refreshed route hints (such as sponsorship exhaustion)
-                # offer a fresh challenge with the hints they change.
-                await new_challenge(
-                    cast("dict[str, Any]", retry_request(request))
-                    if callable(retry_request)
-                    else None
-                )
-                # A spent challenge cannot be paid again.
-                if isinstance(
-                    error, (InvalidPayloadError, PaymentExpiredError, CredentialReplayedError)
-                )
-                or getattr(error, "_refresh_challenge", False)
-                else submitted_challenge
-            )
+            retry_challenge: Challenge = submitted_challenge
+            # A spent challenge cannot be paid again.
+            if isinstance(
+                error, (InvalidPayloadError, PaymentExpiredError, CredentialReplayedError)
+            ) or getattr(error, "_refresh_challenge", False):
+                try:
+                    # Errors signaling refreshed route hints (such as sponsorship exhaustion)
+                    # offer a fresh challenge with the hints they change.
+                    retry_challenge = await new_challenge(
+                        cast("dict[str, Any]", retry_request(request))
+                        if callable(retry_request)
+                        else None
+                    )
+                except ValueError:
+                    # The route's expiry leaves too little time to issue a payable one (a
+                    # sponsored charge needs 15 seconds): the failure keeps its own response.
+                    pass
+            error.retry_challenge = retry_challenge
         await emit_failure(error, submitted_challenge, credential)
         raise
     except Exception as error:

@@ -7,6 +7,7 @@ credentials bound to the payer.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -219,6 +220,22 @@ def create_close_payload(
     )
 
 
+def resolve_open_valid_before(deadline: int | None) -> int | None:
+    """Bound an open transaction's ``valid_before`` by a caller deadline in Unix seconds.
+
+    Keeps the default expiring-nonce window when it ends sooner, and raises when the deadline
+    has already passed (mppx ``resolveOpenValidBefore``).
+    """
+    if deadline is None:
+        return None
+    if isinstance(deadline, bool) or not isinstance(deadline, int):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueError("valid_before must be whole Unix seconds.")
+    now = int(time.time())
+    if deadline <= now:
+        raise ValueError("Channel open valid_before has already passed.")
+    return min(deadline, now + chain.EXPIRING_NONCE_VALID_BEFORE_SECS)
+
+
 async def create_open_payload(
     account: TempoAccount,
     *,
@@ -236,8 +253,12 @@ async def create_open_payload(
     client: httpx.AsyncClient | None = None,
     voucher_signer: Any = None,
     configurable_vouchers: bool | None = None,
+    valid_before: int | None = None,
 ) -> OpenPayload:
     """Sign an expiring-nonce ``open`` transaction and the initial voucher.
+
+    ``valid_before`` is the latest time, in Unix seconds, at which the open may land; it
+    defaults to the expiring-nonce window, and a later value keeps the default.
 
     The descriptor binds the signed transaction's expiring nonce hash, as TIP-1034 requires.
     A TIP-1166 ``ConfigurableAccount`` ``voucher_signer`` becomes the channel's authorized
@@ -245,6 +266,7 @@ async def create_open_payload(
     advertise ``configurable_vouchers``, else this raises
     ``ConfigurableVouchersUnsupportedError`` before signing anything.
     """
+    open_valid_before = resolve_open_valid_before(valid_before)
     assert_configurable_vouchers_supported(voucher_signer, configurable_vouchers)
     raw_tx, descriptor, channel_id = await chain.build_open_transaction(
         account,
@@ -259,6 +281,7 @@ async def create_open_payload(
         fee_payer=bool(fee_payer),
         fee_token=fee_token,
         prefix_calls=prefix_calls,
+        valid_before=open_valid_before,
         client=client,
         voucher_signer=voucher_signer,
     )
