@@ -8,6 +8,7 @@ source branch no other test reaches.
 from __future__ import annotations
 
 import sys
+import time
 from dataclasses import replace
 from typing import Any, cast
 
@@ -29,7 +30,7 @@ from mpp.server import (
     ServerMethod,
 )
 from mpp.server.method import resolve
-from mpp.store import MemoryStore
+from mpp.store import MemoryStore, try_claim
 from tests import challenge, challenges, http_request, server_method
 
 REALM = "api.example.com"
@@ -957,7 +958,7 @@ class TestReviewFixesRound2:
 
         async def broadcast(context: Any) -> Receipt:
             tx_hash = context.credential.payload.model_dump()["hash"]
-            if not await store.put_if_absent(f"tempo:charge:{tx_hash}", True):
+            if not await try_claim(store, f"tempo:charge:{tx_hash}", (time.time() + 300) * 1000):
                 raise VerificationFailedError("transaction hash already used")
             seen.append(tx_hash)
             return Receipt.success(tx_hash)
@@ -1214,7 +1215,7 @@ class TestOutOfBandSelection:
                     await settle(credential)
             receipt = await server.broadcast_credential(credential, request=options)
             assert receipt.reference == tx_hash
-            assert await store.get(f"tempo:charge:{tx_hash}") is True
+            assert await store.get(f"tempo:charge:{tx_hash}") is not None
             assert await other.get(f"tempo:charge:{tx_hash}") is None
             # The issuing route's store already holds the hash: no second payment.
             assert isinstance(await route(http_request(credential)), PaymentRequired)
@@ -1239,7 +1240,7 @@ class TestOutOfBandSelection:
             await server.broadcast_credential(credential, request={"amount": "1", "currency": USDC})
         assert seen == []
         await server.broadcast_credential(credential, request={"amount": "1"})
-        assert await second_store.get("tempo:charge:0x45") is True
+        assert await second_store.get("tempo:charge:0x45") is not None
         assert await first_store.get("tempo:charge:0x45") is None
 
     async def test_route_overriding_into_another_group(self) -> None:
@@ -1270,7 +1271,7 @@ class TestOutOfBandSelection:
                 assert seen == []
                 continue
             await server.broadcast_credential(credential, request=options)
-            assert await second_store.get("tempo:charge:0x56") is True
+            assert await second_store.get("tempo:charge:0x56") is not None
             assert await first_store.get("tempo:charge:0x56") is None
             assert isinstance(await route(http_request(credential)), PaymentRequired)
             assert seen == ["0x56"]
@@ -1298,7 +1299,7 @@ class TestOutOfBandSelection:
                 with pytest.raises(InvalidChallengeError, match="cannot be told apart"):
                     await server.validate_credential(credential, request=request)
             assert isinstance(await route(http_request(credential)), PaymentVerified)
-            assert await store.get(f"tempo:charge:{tx_hash}") is True
+            assert await store.get(f"tempo:charge:{tx_hash}") is not None
             assert await other.get(f"tempo:charge:{tx_hash}") is None
         assert seen == ["0x81", "0x82"]
 
@@ -1351,7 +1352,7 @@ class TestOutOfBandSelection:
             credential = authorization(issued, {"type": "hash", "hash": tx_hash})
             receipt = await settling.broadcast_credential(credential, request=options)
             assert receipt.reference == tx_hash
-            assert await store.get(f"tempo:charge:{tx_hash}") is True
+            assert await store.get(f"tempo:charge:{tx_hash}") is not None
             assert await other.get(f"tempo:charge:{tx_hash}") is None
         assert seen == ["0x91", "0x92"]
 
@@ -1557,7 +1558,8 @@ class TestOutOfBandSelection:
             async def broadcast(context: Any) -> Receipt:
                 # Claims the hash in this method's own replay store.
                 tx_hash = context.credential.payload["hash"]
-                if not await stores[recipient].put_if_absent(f"charge:{tx_hash}", True):
+                claim = f"charge:{tx_hash}"
+                if not await try_claim(stores[recipient], claim, (time.time() + 300) * 1000):
                     raise VerificationFailedError("transaction hash already used")
                 seen[recipient].append(tx_hash)
                 return Receipt.success(tx_hash)

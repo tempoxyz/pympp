@@ -29,7 +29,7 @@ from mpp.server import PaymentRequired, PaymentVerified, Request
 from mpp.store import MemoryStore
 from tests.session_helpers import Lifecycle, authorize, challenge_for
 from tests.test_session_chain import CHAIN_ID, SPONSOR, opened_log
-from tests.test_session_server import URL, BytesCasStore, DictStore, make_server
+from tests.test_session_server import URL, BytesAtomicStore, DictStore, make_server
 
 PAYER_KEY = "0x" + "ab" * 32
 PAYER = Account.from_key(PAYER_KEY)
@@ -372,24 +372,23 @@ class TestReserve:
         }
 
     async def test_bytes_stores_and_unreadable_records(self) -> None:
-        store = BytesCasStore()
+        store = BytesAtomicStore()
         key = f"mppx:session:sponsorship:4217:{VICTIM}"
         await store.put(key, "not json")
         assert await limits.reserve(store, action="open", chain_id=4217, payer=VICTIM, now=NOW)
         assert await limits.reserve(store, action="open", chain_id=4217, payer=VICTIM, now=NOW)
         assert json.loads(await read(store, key))["open"] == 2
 
-    async def test_retries_a_lost_compare_and_set(self) -> None:
+    async def test_counts_a_reservation_another_instance_made_first(self) -> None:
         class ContendedStore(MemoryStore):
             lost = False
 
-            async def compare_and_set(self, key: str, expected: Any, value: Any) -> bool:
+            async def update(self, key: str, fn: Any) -> Any:
                 if not self.lost:
                     # Another instance reserved first.
                     self.lost = True
                     await self.put(key, json.dumps({"day": "2026-10-20", "open": 1, "topUp": 0}))
-                    return False
-                return await super().compare_and_set(key, expected, value)
+                return await super().update(key, fn)
 
         store = ContendedStore()
         assert await limits.reserve(
@@ -498,7 +497,7 @@ class TestLimitFeePayer:
         for per_day in (-1, 1.5, True):
             with pytest.raises(ValueError, match="per_day"):
                 SponsorshipLimit(store=MemoryStore(), per_day=per_day)  # pyright: ignore[reportArgumentType]
-        with pytest.raises(TypeError, match="compare_and_set"):
+        with pytest.raises(TypeError, match="atomic store"):
             SponsorshipLimit(store=cast(Any, DictStore()))
 
 
