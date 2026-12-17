@@ -44,6 +44,7 @@ from mpp.errors import (
     PaymentExpiredError,
     ZoneSettlementPendingError,
     ZoneWithdrawalBouncedError,
+    _printable,  # pyright: ignore[reportPrivateUsage]
 )
 from mpp.errors import PaymentOutcomeUnknownError as PaymentOutcomeUnknownError
 from mpp.extensions.mcp.constants import (
@@ -521,7 +522,8 @@ class McpClient:
                 continue
             return challenge, candidate.method
 
-        available = ", ".join(f"{c.method}.{c.intent}" for c in challenges)
+        # Server-supplied values, made safe to print as NoMethodFoundError does.
+        available = ", ".join(_printable(f"{c.method}.{c.intent}") for c in challenges)
         installed = ", ".join(f"{m.name}.{m.intent}" for m in self._runtime.methods)
         message = (
             f"No compatible payment method. Server offers: {available}. Client has: {installed}"

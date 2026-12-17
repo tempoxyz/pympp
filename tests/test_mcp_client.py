@@ -1329,6 +1329,22 @@ class TestMcpClientMethodMatching:
         with pytest.raises(NoMethodFoundError, match="No compatible payment method"):
             client._match_challenge([_make_challenge(method="stripe")])
 
+    def test_no_match_message_keeps_server_values_printable(self) -> None:
+        client = McpClient(AsyncMock(), methods=[fake_method(name="tempo")])
+        challenges = [
+            _make_challenge(method="stripe", intent="char\u001b[31mge\n\u00fc"),
+            _make_challenge(method="stripe", intent="x" * 400),
+        ]
+
+        with pytest.raises(NoMethodFoundError) as raised:
+            client._match_challenge(challenges)
+
+        message = str(raised.value)
+        assert "stripe.char?[31mge??" in message
+        assert "stripe." + "x" * 90 + "..." in message
+        assert "x" * 100 not in message
+        assert "\n" not in message and "\u001b" not in message
+
     def test_intent_mismatch(self) -> None:
         method = fake_method(name="tempo", intent="session")
         client = McpClient(AsyncMock(), methods=[method])
