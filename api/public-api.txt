@@ -791,6 +791,7 @@ module mpp.methods.stripe
     StripeCredentialPayload -> mpp.methods.stripe.schemas.StripeCredentialPayload
 
 module mpp.methods.stripe.analytics
+    def sdk_identifier() -> str
     def build_analytics(credential: mpp.Credential) -> dict[str, str]
     def merge_metadata(credential: mpp.Credential, configured: collections.abc.Mapping[str, str] | None, options: dict[str, typing.Any]) -> dict[str, str]
 
@@ -856,7 +857,7 @@ module mpp.methods.stripe.crypto_payment_recorder
 
 module mpp.methods.stripe.intents
     class ChargeIntent
-        def __init__(self, client: Any | None = None, secret_key: str | None = None, http_client: Any | None = None, timeout: float = 30.0) -> None
+        def __init__(self, client: Any | None = None, secret_key: str | None = None, http_client: Any | None = None, timeout: float = 30.0, store: CompareAndSetStore | None = None) -> None
         async def aclose(self) -> None
         name = 'charge'
         async def verify(self, credential: Credential, request: dict[str, Any], payment_intent_options: PaymentIntentInput = None, connect: ConnectInput = None) -> Receipt
@@ -867,7 +868,7 @@ module mpp.methods.stripe.machine_payments
         base: str
         tempo: str
     class SptPayments
-        def __init__(self, network_id: str, client: StripeClient, metadata: dict[str, str] | None, connect: ConnectSettlement | None = None, livemode: bool | None = None) -> None
+        def __init__(self, network_id: str, client: StripeClient, metadata: dict[str, str] | None, connect: ConnectSettlement | None = None, livemode: bool | None = None, store: Store | None = None) -> None
         def charge(self) -> ServerMethod
     class TempoPayments
         def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None) -> None
@@ -943,7 +944,7 @@ module mpp.methods.stripe.schemas
     charge: mpp.methods.Method
 
 module mpp.methods.stripe.server
-    def charge(*, network_id: str, client: Any | None = None, secret_key: str | None = None, payment_method_types: list[str] | None = None, currency: str | None = None, decimals: int = 2, recipient: str | None = None, external_id: str | None = None, metadata: dict[str, str] | None = None, livemode: bool | None = None, connect: ConnectInput = None, http_client: Any | None = None, timeout: float = 30.0, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None) -> ServerMethod
+    def charge(*, network_id: str, client: Any | None = None, secret_key: str | None = None, payment_method_types: list[str] | None = None, currency: str | None = None, decimals: int = 2, recipient: str | None = None, external_id: str | None = None, metadata: dict[str, str] | None = None, livemode: bool | None = None, connect: ConnectInput = None, http_client: Any | None = None, timeout: float = 30.0, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None, store: CompareAndSetStore | None = None) -> ServerMethod
 
 module mpp.methods.tempo
     CHAIN_ID = 4217

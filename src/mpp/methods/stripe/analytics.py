@@ -8,11 +8,16 @@ from mpp import Credential
 from mpp.methods.stripe.payment_intent_options import validate_metadata
 
 
+def sdk_identifier() -> str:
+    """This build's ``mpp_sdk`` metadata value."""
+    return f"pympp/{version('pympp')}"
+
+
 def build_analytics(credential: Credential) -> dict[str, str]:
     challenge = credential.challenge
     metadata = {
         "machine_payment": "true",
-        "mpp_sdk": f"pympp/{version('pympp')}",
+        "mpp_sdk": sdk_identifier(),
         "mpp_challenge_id": challenge.id,
         "mpp_intent": challenge.intent,
     }

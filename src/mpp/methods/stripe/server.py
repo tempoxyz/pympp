@@ -24,6 +24,7 @@ from mpp.server.method import RequestContext, ServerMethod, VerifyContext
 if TYPE_CHECKING:
     from mpp import Receipt
     from mpp.methods import CanOfferFn, PaymentSuccessHandler
+    from mpp.store import CompareAndSetStore
 
 __all__ = ["charge"]
 
@@ -45,6 +46,7 @@ def charge(
     timeout: float = DEFAULT_TIMEOUT,
     can_offer: CanOfferFn | None = None,
     on_payment_success: PaymentSuccessHandler | None = None,
+    store: CompareAndSetStore | None = None,
 ) -> ServerMethod:
     """Create the Stripe charge server method, verified with Shared Payment Tokens.
 
@@ -77,9 +79,19 @@ def charge(
         timeout: Stripe request timeout in seconds.
         can_offer: Decides whether to advertise an offer for a wire request.
         on_payment_success: Called with each successful Stripe charge event.
+        store: Atomic store (with ``compare_and_set``) recording each credential's charge. A
+            charge whose outcome is unknown (no response from Stripe, a Stripe 5xx, or a
+            PaymentIntent still ``processing``) is answered with a 500 and ``Retry-After``, and
+            the same credential sent again recovers Stripe's result for the first request and
+            pays for that request once. Share one store across instances so a retry can land on
+            any of them. Defaults to an in-memory store for this method.
     """
     intent = ChargeIntent(
-        client=client, secret_key=secret_key, http_client=http_client, timeout=timeout
+        client=client,
+        secret_key=secret_key,
+        http_client=http_client,
+        timeout=timeout,
+        store=store,
     )
     fixed: dict[str, Any] = {
         "network_id": network_id,
