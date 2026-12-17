@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
@@ -79,8 +81,11 @@ async def record_crypto_payment(
 ) -> None:
     """Record a settled crypto transfer; failure cannot undo settlement.
 
-    Errors are logged and passed to ``on_record_error``, but never raised. The hook runs in a
-    background task, so it neither delays the paid response nor ends it by raising or stalling.
+    Errors are logged and passed to ``on_record_error``, but never raised. A recording cancelled
+    before it finished, such as by a request deadline, reaches the hook as a ``RuntimeError``
+    before the cancellation carries on. The hook runs in a background task, so it neither delays
+    the paid response nor ends it by raising or stalling; a synchronous hook still runs on the
+    event loop, so keep it short or make it async.
     """
     reference = receipt.reference
     idempotency_key = _idempotency_key(reference, credential)
@@ -88,6 +93,18 @@ async def record_crypto_payment(
     attempt_key = idempotency_key
     attempt_metadata: dict[str, str] = {}
     attempt_options: dict[str, Any] = {}
+
+    def failed() -> RecordErrorPayment:
+        return RecordErrorPayment(
+            amount=str(request.get("amount", "")),
+            network=network,
+            reference=reference,
+            metadata=dict(attempt_metadata),
+            connect=connect,
+            idempotency_key=attempt_key,
+            payment_intent_options=attempt_options,
+        )
+
     try:
         cents = recorded_cents(network, request)
         if cents < 1:
@@ -147,16 +164,20 @@ async def record_crypto_payment(
             error,
         )
         if on_record_error is not None:
-            payment = RecordErrorPayment(
-                amount=str(request.get("amount", "")),
-                network=network,
-                reference=reference,
-                metadata=dict(attempt_metadata),
-                connect=connect,
-                idempotency_key=attempt_key,
-                payment_intent_options=attempt_options,
-            )
-            await _notify(on_record_error, error, payment)
+            await _notify(on_record_error, error, failed())
+    except BaseException:
+        # Cancelled while Stripe was recording, such as by a request deadline: the payment
+        # settled and may or may not be recorded, so the hook still hears of it, from a
+        # background task, before the cancellation carries on.
+        logger.warning(
+            "[stripe] recording of crypto payment network=%r transaction_hash=%r was cancelled",
+            network,
+            reference,
+        )
+        if on_record_error is not None:
+            cancelled = RuntimeError("Stripe PaymentIntent recording was cancelled")
+            _dispatch(on_record_error, cancelled, failed())
+        raise
 
 
 async def _notify(
@@ -164,18 +185,30 @@ async def _notify(
 ) -> None:
     """Start ``on_record_error`` in a background task tracked until it finishes.
 
-    Under trio it runs as a trio system task. Only without either event loop does it run inline,
-    and an error it raises is still only logged.
+    Only without an asyncio or trio loop to hand it to does it run inline, and an error it
+    raises is still only logged.
+    """
+    if not _dispatch(on_record_error, error, payment):
+        await _run_hook(on_record_error, error, payment, cancelled=None)
+
+
+def _dispatch(
+    on_record_error: OnRecordError, error: Exception, payment: RecordErrorPayment
+) -> bool:
+    """Start ``on_record_error`` in an asyncio task, or a trio system task under trio.
+
+    ``False`` when neither loop is running, so nothing was started.
     """
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        if not _spawn_trio_task(on_record_error, error, payment):
-            await _run_hook(on_record_error, error, payment)
-        return
-    task = loop.create_task(_run_hook(on_record_error, error, payment))
+        return _spawn_trio_task(on_record_error, error, payment)
+    task = loop.create_task(
+        _run_hook(on_record_error, error, payment, cancelled=(asyncio.CancelledError,))
+    )
     _hook_tasks.add(task)
     task.add_done_callback(_hook_done)
+    return True
 
 
 def _spawn_trio_task(
@@ -192,32 +225,36 @@ def _spawn_trio_task(
     except RuntimeError:
         return False
     cancelled: type[BaseException] = trio.Cancelled  # pyright: ignore[reportUnknownMemberType]
-
-    async def run() -> None:
-        try:
-            await _run_hook(on_record_error, error, payment)
-        except cancelled:
-            # The run is ending: a system task leaves on trio's own cancellation.
-            raise
-        except BaseException as hook_error:  # noqa: BLE001 - it would end the whole trio run
-            # Anything else escaping a system task ends the whole trio run, not just the hook.
-            logger.error("[stripe] on_record_error raised: %s", type(hook_error).__name__)
-
-    # A system task outlives the request; trio cancels it only when the run ends.
-    lowlevel.spawn_system_task(run)
+    hook = functools.partial(_run_hook, on_record_error, error, payment, cancelled=(cancelled,))
+    # A system task outlives the request; trio cancels it only when the run ends. It keeps the
+    # request's context variables, as an asyncio task does.
+    lowlevel.spawn_system_task(hook, context=contextvars.copy_context())
     return True
 
 
 async def _run_hook(
-    on_record_error: OnRecordError, error: Exception, payment: RecordErrorPayment
+    on_record_error: OnRecordError,
+    error: Exception,
+    payment: RecordErrorPayment,
+    *,
+    cancelled: tuple[type[BaseException], ...] | None,
 ) -> None:
-    """Run ``on_record_error``, logging an error it raises instead of raising it."""
+    """Run ``on_record_error``, logging what it raises instead of raising it.
+
+    In a background task, anything other than the loop's own cancellation (``cancelled``) is
+    logged, since escaping the task could stop the loop or end a trio run. Inline
+    (``cancelled=None``), only an ``Exception`` is.
+    """
     try:
         result = on_record_error(error, payment)
         if inspect.isawaitable(result):
             await result
     except Exception as hook_error:  # noqa: BLE001 - the recording never raises
         # Only the error's type: the hook may forward an upstream error carrying credentials.
+        logger.error("[stripe] on_record_error raised: %s", type(hook_error).__name__)
+    except BaseException as hook_error:
+        if cancelled is None or isinstance(hook_error, cancelled):
+            raise
         logger.error("[stripe] on_record_error raised: %s", type(hook_error).__name__)
 
 

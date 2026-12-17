@@ -17,6 +17,8 @@ async def drain_hooks() -> None:
     """Wait for the ``on_record_error`` tasks the recorder started."""
     while crypto_payment_recorder._hook_tasks:
         await asyncio.gather(*crypto_payment_recorder._hook_tasks, return_exceptions=True)
+        # Let the tasks' done callbacks, which drop them from the set, run.
+        await asyncio.sleep(0)
 
 
 @pytest.mark.parametrize("network", ["tempo", "base", "solana"])
@@ -357,6 +359,95 @@ def test_a_trio_system_task_for_on_record_error_ends_with_the_run() -> None:
 
     trio.run(main)
     assert finished == []
+
+
+async def test_reports_a_recording_cancelled_while_stripe_answers() -> None:
+    client = FakeStripeClient()
+    started = asyncio.Event()
+
+    async def hang(params: dict[str, Any], *, options: dict[str, Any]) -> Any:
+        started.set()
+        await asyncio.Event().wait()
+
+    client.payment_intents.create_async = hang  # type: ignore[method-assign]
+    reported: list[tuple[Exception, RecordErrorPayment]] = []
+
+    def on_record_error(error: Exception, payment: RecordErrorPayment) -> None:
+        reported.append((error, payment))
+
+    recording = asyncio.ensure_future(
+        record_crypto_payment(
+            client=client,
+            network="tempo",
+            metadata=None,
+            credential=None,
+            request={"amount": "500000"},
+            receipt=Receipt.success("0xtx123", method="tempo"),
+            on_record_error=on_record_error,
+        )
+    )
+    await started.wait()
+    recording.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await recording
+    await drain_hooks()
+
+    assert [(type(error), payment.idempotency_key) for error, payment in reported] == [
+        (RuntimeError, "0xtx123")
+    ]
+
+
+async def test_logs_a_base_exception_from_an_on_record_error_task(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+
+    def on_record_error(_error: Exception, _payment: RecordErrorPayment) -> None:
+        raise SystemExit(1)
+
+    await record_crypto_payment(
+        client=client,
+        network="tempo",
+        metadata=None,
+        credential=None,
+        request={"amount": "500000"},
+        receipt=Receipt.success("0xtx123", method="tempo"),
+        on_record_error=on_record_error,
+    )
+    await drain_hooks()
+
+    assert "on_record_error raised: SystemExit" in caplog.text
+
+
+def test_a_trio_on_record_error_task_keeps_the_request_context() -> None:
+    trio = pytest.importorskip("trio")
+    trio_testing = pytest.importorskip("trio.testing")
+    import contextvars
+
+    request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id")
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+    seen: list[str] = []
+
+    def on_record_error(_error: Exception, _payment: RecordErrorPayment) -> None:
+        seen.append(request_id.get("missing"))
+
+    async def main() -> None:
+        request_id.set("req_1")
+        await record_crypto_payment(
+            client=client,
+            network="tempo",
+            metadata=None,
+            credential=None,
+            request={"amount": "500000"},
+            receipt=Receipt.success("0xtx123", method="tempo"),
+            on_record_error=on_record_error,
+        )
+        await trio_testing.wait_all_tasks_blocked()
+
+    trio.run(main)
+    assert seen == ["req_1"]
 
 
 def test_runs_on_record_error_inline_without_an_event_loop_to_hand_it_to(
