@@ -13,13 +13,18 @@ import inspect
 import json
 import logging
 import re
+import threading
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 from urllib.parse import urlsplit, urlunsplit
 
+import anyio
+import anyio.lowlevel
+import anyio.to_thread
 import rfc8785
 from eth_utils.address import to_checksum_address
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
@@ -55,6 +60,7 @@ from mpp.x402._types import (
     X402FormatError,
     failure_reason,
     parse_eip3009_payload,
+    parse_supported_response,
 )
 from mpp.x402.facilitator import Facilitator, FacilitatorError
 from mpp.x402.siwx import EXTENSION_KEY as SIWX_EXTENSION
@@ -425,6 +431,7 @@ class ChargeIntent:
         self.domain_name = name
         self.domain_version = version
         self.facilitator = facilitator
+        self._support_check: tuple[Facilitator, _SupportCheck] | None = None
         self.settle = settle
         self.max_timeout_seconds = max_timeout_seconds
         self._store = store
@@ -523,6 +530,25 @@ class ChargeIntent:
                 "version": self.domain_version,
             },
         }
+
+    async def x402_offers_network(self, request: dict[str, Any]) -> bool:
+        """Whether to offer x402 for a charge request on its network.
+
+        Before offering x402, a charge settled by its facilitator checks that the
+        facilitator lists ``exact`` x402 v2 payments on the network in ``GET /supported``.
+        Otherwise a misconfigured server, such as a Base mainnet charge on a testnet
+        facilitator, would offer a payment that fails only after the buyer signed it.
+        A custom ``settle`` hook, a facilitator without ``supported()`` and a route with
+        SIWX (whose sign-in challenge rides on the x402 offer) skip the check.
+        """
+        if self.settle is not None or self.siwx is not None or self.facilitator is None:
+            return True
+        facilitator = self.facilitator
+        checked = self._support_check
+        # Follow a facilitator swapped in after construction.
+        if checked is None or checked[0] is not facilitator:
+            checked = self._support_check = (facilitator, _support_check(facilitator))
+        return await checked[1].supports(facilitator, network_of(self._chain_id(request)))
 
     def x402_credential_payload(
         self, payment: PaymentPayload, request: dict[str, Any]
@@ -790,6 +816,170 @@ class ChargeIntent:
                 "facilitator reported success without a transaction"
             )
         return settled["transaction"], settled.get("extensions")
+
+
+_SUPPORT_CHECK_TTL_SECONDS = 60.0
+"""How long an answer that omits a network, or a failed check, is remembered."""
+
+_SUPPORTED_TIMEOUT_SECONDS = 5.0
+"""How long to wait for ``GET /supported`` before offering without the check."""
+
+
+class _SupportCheck:
+    """A facilitator's ``GET /supported`` check, shared by every offer that uses it.
+
+    A supported network is remembered for the process. An unsupported one, and a
+    check that fails, times out or returns something unreadable, are remembered for
+    a minute, so a facilitator outage costs at most one wait a minute rather than
+    one on every 402. Failed checks never withhold the offer. The check holds no
+    reference to its facilitator, so the registry below can drop it with the client.
+    """
+
+    def __init__(self) -> None:
+        self._supported: set[str] = set()
+        self._unsupported_until: dict[str, float] = {}
+        self._unchecked_until: dict[str, float] = {}
+        self._pending: dict[tuple[str, object], anyio.Event] = {}
+        # Networks whose synchronous supported() runs in a worker thread, which a timeout
+        # abandons but can't stop: no second thread starts for one until it returns.
+        self._workers: set[str] = set()
+
+    async def supports(self, facilitator: Facilitator, network: str) -> bool:
+        # Concurrent 402s share one request per event loop: an anyio.Event can only be
+        # awaited on the loop that created it.
+        key = (network, anyio.lowlevel.current_token())
+        while True:
+            if network in self._supported:
+                return True
+            now = time.monotonic()
+            if self._unsupported_until.get(network, 0.0) > now:
+                return False
+            if self._unchecked_until.get(network, 0.0) > now:
+                return True
+            pending = self._pending.get(key)
+            if pending is None:
+                break
+            # Read the in-flight request's answer once it lands.
+            await pending.wait()
+        # A request already cancelled starts no new check: only one under way finishes.
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        event = self._pending[key] = anyio.Event()
+        answer = True
+        try:
+            # Finish the check (bounded by its timeout) even if this request is cancelled,
+            # so its answer is remembered for the 402s that follow.
+            with anyio.CancelScope(shield=True):
+                answer = await self._ask(facilitator, network)
+        finally:
+            del self._pending[key]
+            event.set()
+        return answer
+
+    async def _call(self, supported: Callable[[], Any], network: str) -> Any:
+        """Call a facilitator's ``supported()`` so the check's timeout can bound it.
+
+        A coroutine function is awaited. Any other callable runs in a worker thread, so a
+        blocking client can't hold up the event loop, and its answer is dropped once the
+        timeout passes. While an earlier call's thread for the network is still running, the
+        check fails (and offers x402) without starting another.
+        """
+        if inspect.iscoroutinefunction(supported):
+            return await supported()
+        workers = self._workers
+        with _support_checks_lock:
+            if network in workers:
+                raise RuntimeError("an earlier supported() call is still running")
+            workers.add(network)
+        # "started" once the thread runs; "dropped" when the wait ended before it did, so a
+        # thread starting later does nothing and the network can be checked again.
+        state = {"started": False, "dropped": False}
+
+        def run() -> Any:
+            with _support_checks_lock:
+                if state["dropped"]:
+                    return None
+                state["started"] = True
+            try:
+                return supported()
+            finally:
+                with _support_checks_lock:
+                    workers.discard(network)
+
+        try:
+            result = await anyio.to_thread.run_sync(run, abandon_on_cancel=True)
+        finally:
+            with _support_checks_lock:
+                if not state["started"]:
+                    state["dropped"] = True
+                    workers.discard(network)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    async def _ask(self, facilitator: Facilitator, network: str) -> bool:
+        supported: Any = getattr(facilitator, "supported", None)
+        if not callable(supported):
+            self._supported.add(network)
+            return True
+        response: Any = None
+        try:
+            with anyio.move_on_after(_SUPPORTED_TIMEOUT_SECONDS):
+                response = parse_supported_response(await self._call(supported, network))
+        except Exception:
+            response = None
+        if response is None:
+            # A failed, late or unreadable answer offers x402 rather than withholding it.
+            self._unchecked_until[network] = time.monotonic() + _SUPPORT_CHECK_TTL_SECONDS
+            return True
+        networks = [
+            kind["network"]
+            for kind in response["kinds"]
+            if kind["scheme"] == EXACT_SCHEME and kind["x402Version"] == X402_VERSION
+        ]
+        if network in networks:
+            self._supported.add(network)
+            return True
+        self._unsupported_until[network] = time.monotonic() + _SUPPORT_CHECK_TTL_SECONDS
+        # Log only network ids, a bounded number of them, never other facilitator text.
+        listed = [item for item in networks if isinstance(item, str) and _NETWORK.fullmatch(item)]
+        logger.warning(
+            "the x402 facilitator does not support exact payments on %s, so routes on it "
+            "offer no x402 payment. It supports: %s.",
+            network,
+            ", ".join(dict.fromkeys(listed[:_LOGGED_NETWORKS])) or "none",
+        )
+        return False
+
+
+_NETWORK = re.compile(r"[-a-z0-9]{3,8}:[-_a-zA-Z0-9]{1,32}")
+"""A CAIP-2 network id, such as ``eip155:8453``."""
+
+_LOGGED_NETWORKS = 20
+"""How many supported networks the unsupported-network warning lists at most."""
+
+_support_checks: dict[int, _SupportCheck] = {}
+_support_checks_lock = threading.Lock()
+
+
+def _support_check(facilitator: Facilitator) -> _SupportCheck:
+    """The ``GET /supported`` check of a facilitator client, shared by every offer using it.
+
+    Checks are keyed by the client object itself (not by equality), as mppx keys them,
+    and dropped once the client is collected. A client that can't be weakly referenced
+    gets a check of its own.
+    """
+    key = id(facilitator)
+    # Servers on several threads share the registry: one check per client, never two.
+    with _support_checks_lock:
+        check = _support_checks.get(key)
+        if check is None:
+            check = _SupportCheck()
+            try:
+                weakref.finalize(facilitator, _support_checks.pop, key, None)
+            except TypeError:
+                return check
+            _support_checks[key] = check
+        return check
 
 
 def _facilitator_resource(resource: Mapping[str, Any]) -> ResourceInfo | None:
