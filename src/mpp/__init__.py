@@ -623,6 +623,10 @@ class Credential:
     challenge: ChallengeEcho
     payload: dict[str, Any]
     source: str | None = None
+    # The x402 payment payload a server converted this credential from, with the route's
+    # resource when the payload left it out. Methods that settle through an x402 facilitator
+    # forward its extensions and resource. Never serialized.
+    _x402_payment: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_authorization(cls, header: str) -> Credential:
