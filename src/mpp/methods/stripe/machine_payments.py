@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 
 _SPT_MINIMUM, _RAW_UNITS_PER_CENT = 50, 10_000
 
+_TESTNET_FACILITATOR = "https://x402.org/facilitator"
+"""x402.org's public facilitator, which settles on testnets such as Base Sepolia."""
+
 
 class DepositAddresses(TypedDict, total=False):
     """Static deposit addresses understood by Stripe machine payments."""
@@ -137,7 +140,10 @@ class BasePayments:
         """Return an ``evm/charge`` method paying the Base deposit address.
 
         ``options`` are passed to :func:`mpp.methods.evm.server.charge` (such as
-        ``facilitator``). The asset, recipient and shared store are pinned, and a
+        ``facilitator``). In test mode the facilitator defaults to x402.org's public testnet
+        facilitator (``https://x402.org/facilitator``); live mode needs one, such as Coinbase
+        CDP's from :func:`mpp.x402.cdp.facilitator`, unless a custom ``settle`` replaces it.
+        The asset, recipient and shared store are pinned, and a
         ``can_offer`` applies on top of the one-cent minimum, which is also enforced
         before settlement. ``metadata`` is merged over the configured metadata for
         this method's PaymentIntents.
@@ -153,6 +159,15 @@ class BasePayments:
                 raise ValueError(f"Stripe Base charges cannot override `{key}`")
         if options.pop("store", self._store) is not self._store:
             raise ValueError("Stripe Base charges must use the factory-level shared atomic `store`")
+        # A custom `settle` replaces the facilitator, so only default one without it.
+        if options.get("facilitator") is None and options.get("settle") is None:
+            if self._livemode:
+                raise ValueError(
+                    "Stripe Base charges need a `facilitator` in live mode, such as Coinbase "
+                    "CDP's from mpp.x402.cdp.facilitator(). Test mode defaults to x402.org's "
+                    "testnet facilitator."
+                )
+            options["facilitator"] = _TESTNET_FACILITATOR
         minimum = _minimum_amount(_RAW_UNITS_PER_CENT)
         extra: CanOfferFn | None = options.pop("can_offer", None)
 
