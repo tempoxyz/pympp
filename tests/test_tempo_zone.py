@@ -728,6 +728,15 @@ class TestClientZoneSelection:
         assert calls == []
 
     @pytest.mark.asyncio
+    async def test_refuses_a_withdrawal_whose_credential_would_be_too_large(self) -> None:
+        calls: list[str] = []
+        method = payer_method(used_zone(calls=calls))
+        issued = replace(await zone_challenge([3]), description="x" * (70 * 1024))
+        with pytest.raises(ValueError, match="would be too large to send, so it was not paid"):
+            await method.create_credential(issued)
+        assert calls == []
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("expires_in", [30, 65])
     async def test_pays_on_tempo_when_the_withdrawal_could_not_settle_before_expiry(
         self, expires_in: int
