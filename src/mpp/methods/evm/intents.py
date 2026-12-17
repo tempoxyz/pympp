@@ -18,18 +18,11 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
+from urllib.parse import urlsplit, urlunsplit
 
 import rfc8785
 from eth_utils.address import to_checksum_address
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    StrictInt,
-    StrictStr,
-    field_validator,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
 
 from mpp import Credential, Receipt
 from mpp._did import parse_pkh_source
@@ -51,19 +44,20 @@ from mpp.methods.evm._eip3009 import (
     to_source,
 )
 from mpp.store import MemoryStore
-from mpp.x402._server import RouteBinding, is_x402_credential
-from mpp.x402._tempo_settlement import SALT_KEY as TEMPO_SETTLEMENT_SALT
-from mpp.x402._tempo_settlement import recipient_of as tempo_settlement_recipient
+from mpp.x402._server import ROUTE_BINDING_EXTENSION, RouteBinding, is_x402_credential
 from mpp.x402._types import (
     EIP3009,
     EXACT_SCHEME,
     X402_VERSION,
     PaymentPayload,
     PaymentRequirements,
+    ResourceInfo,
     X402FormatError,
+    failure_reason,
     parse_eip3009_payload,
 )
 from mpp.x402.facilitator import Facilitator, FacilitatorError
+from mpp.x402.siwx import EXTENSION_KEY as SIWX_EXTENSION
 from mpp.x402.siwx import SiwxOptions
 
 if TYPE_CHECKING:
@@ -158,6 +152,7 @@ _SIGNATURE_RE = re.compile(r"0x[0-9a-fA-F]{130}")
 # uint256 values have at most 78 digits; longer strings could not be parsed safely.
 _ATOMIC_RE = re.compile(r"[0-9]{1,78}")
 _MAX_X402_EXTRA_BYTES = 8 * 1024
+_MAX_X402_EXTENSIONS_BYTES = 16 * 1024
 
 _MAX_SAFE_INTEGER = 2**53 - 1
 # Nesting past this would exhaust the recursion limit when the terms are deep-copied.
@@ -290,9 +285,6 @@ def _parse_authorization_payload(payload: Any) -> dict[str, Any]:
         value = payload.get(key)
         if not isinstance(value, str) or not pattern.fullmatch(value):
             raise InvalidPayloadError(f"EVM charge payload {key} is malformed")
-    salt = payload.get(TEMPO_SETTLEMENT_SALT)
-    if salt is not None and (not isinstance(salt, str) or not _HASH_RE.fullmatch(salt)):
-        raise InvalidPayloadError(f"EVM charge payload {TEMPO_SETTLEMENT_SALT} is malformed")
     for key in ("value", "validAfter", "validBefore"):
         if int(payload[key]) > _UINT256_MAX:
             raise InvalidPayloadError(f"EVM charge payload {key} is out of range")
@@ -312,22 +304,11 @@ class AuthorizationPayload(BaseModel):
     valid_before: str = Field(alias="validBefore")
     nonce: str
     signature: str
-    tempo_settlement_salt: str | None = Field(default=None, alias="tempoSettlementSalt")
-    """Salt of the Tempo facilitator's ``nonce-v1`` recipient binding, set only on
-    credentials converted from an x402 payment and forwarded to the facilitator."""
 
     @model_validator(mode="before")
     @classmethod
     def _check(cls, data: Any) -> dict[str, Any]:
         return _parse_authorization_payload(data)
-
-    @field_validator("tempo_settlement_salt")
-    @classmethod
-    def _check_salt(cls, salt: str | None) -> str | None:
-        # Checked here too, since the field also fills from its Python name.
-        if salt is not None and not _HASH_RE.fullmatch(salt):
-            raise InvalidPayloadError(f"EVM charge payload {TEMPO_SETTLEMENT_SALT} is malformed")
-        return salt
 
 
 class MethodDetails(BaseModel):
@@ -403,6 +384,9 @@ class ChargeIntent:
             settlement so concurrent requests can't settle it twice.
         siwx: Optional x402 ``sign-in-with-x`` options: wallets that prove their
             address and that ``grant`` approves get the resource without paying.
+        x402_extensions: x402 extensions declared in every ``PAYMENT-REQUIRED``, such
+            as a Bazaar discovery declaration (``bazaar``). They can't override the
+            ``mppx`` route binding or ``sign-in-with-x``, which are left out.
     """
 
     name = "charge"
@@ -420,6 +404,7 @@ class ChargeIntent:
         max_validity_seconds: int = 3600,
         siwx: SiwxOptions | None = None,
         x402_extra: Mapping[str, Any] | None = None,
+        x402_extensions: Mapping[str, Any] | None = None,
     ) -> None:
         if facilitator is None and settle is None:
             raise ValueError("EVM charge requires a facilitator or a settle hook")
@@ -467,11 +452,41 @@ class ChargeIntent:
                 raise ValueError(
                     f"x402_extra must be at most {_MAX_X402_EXTRA_BYTES} bytes of JSON"
                 )
-            # Check a requested Tempo recipient binding once, so payments never hit a bad one.
+        if x402_extensions is not None and not is_mapping(x402_extensions):
+            raise ValueError("x402_extensions must be an object")
+        # Normalize to the JSON the challenge carries, which clients echo in the payment payload.
+        self.x402_extensions: dict[str, Any] = {}
+        if x402_extensions:
             try:
-                tempo_settlement_recipient({"extra": self.x402_extra})
-            except ValueError as error:
-                raise ValueError(f"x402_extra: {error}") from error
+                text = json.dumps(dict(x402_extensions), allow_nan=False)
+                _check_x402_extra(x402_extensions, "x402_extensions")
+                declared = json.loads(text)
+                encoded = rfc8785.dumps(declared)
+            except _X402ExtraError:
+                raise
+            except (TypeError, ValueError, RecursionError, rfc8785.CanonicalizationError) as error:
+                raise ValueError("x402_extensions must be canonical JSON (RFC 8785)") from error
+            # PAYMENT-REQUIRED carries it, and the client echoes it in PAYMENT-SIGNATURE, both of
+            # which decoders cap at 64 KiB alongside the offers and the signed authorization.
+            if len(encoded) > _MAX_X402_EXTENSIONS_BYTES:
+                raise ValueError(
+                    f"x402_extensions must be at most {_MAX_X402_EXTENSIONS_BYTES} bytes of JSON"
+                )
+            self.x402_extensions = {
+                key: value
+                for key, value in declared.items()
+                if key not in (ROUTE_BINDING_EXTENSION, SIWX_EXTENSION)
+            }
+            # PAYMENT-REQUIRED decoders require each extension to hold info and schema objects.
+            for key, value in self.x402_extensions.items():
+                if not (
+                    is_mapping(value)
+                    and is_mapping(value.get("info"))
+                    and is_mapping(value.get("schema"))
+                ):
+                    raise ValueError(
+                        f"x402_extensions.{key} must be an object with info and schema objects"
+                    )
 
     # -- request helpers -------------------------------------------------
 
@@ -533,35 +548,48 @@ class ChargeIntent:
             "nonce": authorization["nonce"],
             "signature": parsed["signature"],
         }
-        # The Tempo facilitator recomputes the buyer's recipient commitment from this salt.
-        if parsed.get(TEMPO_SETTLEMENT_SALT) is not None:
-            payload[TEMPO_SETTLEMENT_SALT] = parsed[TEMPO_SETTLEMENT_SALT]
         return payload, to_source(address=authorization["from"], chain_id=self._chain_id(request))
 
     def _facilitator_payment(
         self, credential: Credential, payload: Mapping[str, Any], request: dict[str, Any]
     ) -> tuple[PaymentPayload, PaymentRequirements]:
         requirements = self.x402_requirements(request)
-        body: dict[str, Any] = {
-            "authorization": {
-                "from": payload["from"],
-                "to": payload["to"],
-                "value": payload["value"],
-                "validAfter": payload["validAfter"],
-                "validBefore": payload["validBefore"],
-                "nonce": payload["nonce"],
-            },
-            "signature": payload["signature"],
-        }
-        # Forward the x402 client's Tempo recipient-binding salt, as mppx does.
-        salt = payload.get(TEMPO_SETTLEMENT_SALT)
-        if is_x402_credential(credential) and isinstance(salt, str):
-            body[TEMPO_SETTLEMENT_SALT] = salt
         payment: PaymentPayload = {
             "x402Version": X402_VERSION,
             "accepted": requirements,
-            "payload": body,
+            "payload": {
+                "authorization": {
+                    "from": payload["from"],
+                    "to": payload["to"],
+                    "value": payload["value"],
+                    "validAfter": payload["validAfter"],
+                    "validBefore": payload["validBefore"],
+                    "nonce": payload["nonce"],
+                },
+                "signature": payload["signature"],
+            },
         }
+        # Facilitators read the client's ``extensions`` and ``resource`` (Bazaar catalogs
+        # resources from them), so forward them as x402 servers do. A SIWX proof and the route
+        # binding are checked here, not by the facilitator, and both carry the request query
+        # string (the SIWX ``uri``, the binding's scope), so they stay here. Copies, so a
+        # facilitator editing what verify got can't change what settle sends.
+        echoed = credential._x402_payment if is_x402_credential(credential) else None
+        if echoed is not None:
+            extensions = echoed.get("extensions")
+            if is_mapping(extensions):
+                forwarded = {
+                    k: copy.deepcopy(v)
+                    for k, v in extensions.items()
+                    if k not in (SIWX_EXTENSION, ROUTE_BINDING_EXTENSION)
+                }
+                if forwarded:
+                    payment["extensions"] = forwarded
+            resource = echoed.get("resource")
+            if is_mapping(resource) and isinstance(resource.get("url"), str):
+                forwarded_resource = _facilitator_resource(resource)
+                if forwarded_resource is not None:
+                    payment["resource"] = forwarded_resource
         return payment, requirements
 
     # -- verification ----------------------------------------------------
@@ -641,12 +669,9 @@ class ChargeIntent:
             except FacilitatorError as error:
                 raise InternalPaymentError() from error
             if not verified["isValid"]:
-                reason = (
-                    verified.get("invalidMessage")
-                    or verified.get("invalidReason")
-                    or "EVM facilitator verify failed"
+                raise VerificationFailedError(
+                    failure_reason(verified.get("invalidReason"), "EVM facilitator verify failed")
                 )
-                raise VerificationFailedError(reason)
 
         return Validation(
             credential=credential,
@@ -726,9 +751,6 @@ class ChargeIntent:
         self, credential: Credential, payload: dict[str, Any], request: dict[str, Any]
     ) -> tuple[str, Any]:
         if self.settle is not None:
-            if not is_x402_credential(credential):
-                # Only an x402 payment carries the Tempo recipient-binding salt.
-                payload = {k: v for k, v in payload.items() if k != TEMPO_SETTLEMENT_SALT}
             authorization = Authorization(
                 credential=credential,
                 payload=payload,
@@ -760,12 +782,9 @@ class ChargeIntent:
                 raise InternalPaymentError() from FacilitatorError(
                     "facilitator settlement is pending"
                 )
-            reason = (
-                settled.get("errorMessage")
-                or settled.get("errorReason")
-                or "EVM facilitator settlement failed"
+            raise VerificationFailedError(
+                failure_reason(settled.get("errorReason"), "EVM facilitator settlement failed")
             )
-            raise VerificationFailedError(reason)
         if not settled["transaction"]:
             raise InternalPaymentError() from ValueError(
                 "facilitator reported success without a transaction"
@@ -773,11 +792,30 @@ class ChargeIntent:
         return settled["transaction"], settled.get("extensions")
 
 
+def _facilitator_resource(resource: Mapping[str, Any]) -> ResourceInfo | None:
+    """The resource as forwarded to the facilitator: the request URL without its query
+    string or fragment, which identify one request rather than the resource and stay on
+    this server. None for a URL that can't be parsed, which is not forwarded."""
+    url: str = resource["url"]
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    path = parts.path or ("/" if parts.netloc else "")
+    return cast(
+        "ResourceInfo",
+        {
+            **copy.deepcopy(dict(resource)),
+            "url": urlunsplit((parts.scheme, parts.netloc, path, "", "")),
+        },
+    )
+
+
 class _X402ExtraError(ValueError):
     """``x402_extra`` holds a value a credential could not echo back unchanged."""
 
 
-def _check_x402_extra(value: Any) -> None:
+def _check_x402_extra(value: Any, name: str = "x402_extra") -> None:
     """Refuse non-string keys, which JSON would merge or rename, floats beyond
     2**53, which a JavaScript client echoes as integers the header decoder refuses,
     and nesting deeper than _MAX_X402_EXTRA_DEPTH, which deepcopy cannot copy."""
@@ -787,16 +825,14 @@ def _check_x402_extra(value: Any) -> None:
         children: list[Any]
         if is_mapping(item):
             if not all(isinstance(key, str) for key in item):
-                raise _X402ExtraError("x402_extra object keys must be strings")
+                raise _X402ExtraError(f"{name} object keys must be strings")
             children = list(item.values())
         elif isinstance(item, list | tuple):
             children = list(cast("list[Any] | tuple[Any, ...]", item))
         else:
             if isinstance(item, float) and abs(item) > _MAX_SAFE_INTEGER:
-                raise _X402ExtraError("x402_extra numbers must be at most 2**53 - 1 in magnitude")
+                raise _X402ExtraError(f"{name} numbers must be at most 2**53 - 1 in magnitude")
             continue
         if depth >= _MAX_X402_EXTRA_DEPTH:
-            raise _X402ExtraError(
-                f"x402_extra must nest at most {_MAX_X402_EXTRA_DEPTH} levels deep"
-            )
+            raise _X402ExtraError(f"{name} must nest at most {_MAX_X402_EXTRA_DEPTH} levels deep")
         stack.extend((child, depth + 1) for child in children)

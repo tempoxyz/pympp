@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -11,27 +12,26 @@ import pytest
 from eth_account import Account
 
 from mpp import Challenge, ChallengeEcho, Credential, Receipt
-from mpp.errors import InvalidPayloadError, VerificationFailedError
+from mpp.errors import VerificationFailedError
 from mpp.events import PAYMENT_FAILED, EventDispatcher
-from mpp.methods.evm import BASE_SEPOLIA_USDC, evm
-from mpp.methods.evm import client as evm_client
-from mpp.methods.evm.intents import AuthorizationPayload
+from mpp.methods.evm import BASE_SEPOLIA_USDC, BASE_USDC, evm
+from mpp.methods.evm.intents import ChargeIntent
 from mpp.methods.evm.server import charge as evm_charge
 from mpp.methods.evm.server import facilitator_pay_to
 from mpp.methods.tempo import ChargeIntent as TempoChargeIntent
 from mpp.methods.tempo import server as tempo_server
-from mpp.runtime import CredentialParams
 from mpp.server import Mpp, PaymentRequired, PaymentVerified
-from mpp.server.method import RequestContext
+from mpp.server.method import RequestContext, ServerMethod
 from mpp.server.verify import verify_or_challenge
+from mpp.store import MemoryStore
 from mpp.x402 import (
     X402Input,
     decode_payment_required,
     decode_payment_response,
-    decode_payment_signature,
     payment_response_header,
-    x402_challenges,
 )
+from mpp.x402._header import decode_payment_signature, encode_payment_signature
+from mpp.x402.siwx import SiwxOptions
 from tests import MockRequest, challenge, challenges, http_request
 from tests.x402_harness import sign_x402_payment
 
@@ -39,7 +39,6 @@ PAYER = Account.from_key("0x" + "11" * 32)
 RECIPIENT = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
 URL = "https://api.example.com/paid"
 REALM = "api.example.com"
-TEMPO_PAYOUT = "0x" + "55" * 20
 
 
 def evm_method(**kwargs: Any):
@@ -423,123 +422,6 @@ class TestX402Extra:
         assert settled[0]["extra"]["tempoSettlement"] == "0x" + "55" * 20
 
     @staticmethod
-    def _tempo_bound_server(calls: list[tuple[str, dict[str, Any]]]) -> Mpp:
-        class RecordingFacilitator:
-            async def verify(self, payment_payload: Any, payment_requirements: Any) -> Any:
-                calls.append(("verify", dict(payment_payload["payload"])))
-                return {"isValid": True, "payer": PAYER.address}
-
-            async def settle(self, payment_payload: Any, payment_requirements: Any) -> Any:
-                calls.append(("settle", dict(payment_payload["payload"])))
-                return {
-                    "success": True,
-                    "transaction": "0x" + "cd" * 32,
-                    "network": "eip155:84532",
-                    "payer": PAYER.address,
-                }
-
-        return Mpp(
-            methods=evm_charge(
-                currency=BASE_SEPOLIA_USDC,
-                recipient=RECIPIENT,
-                facilitator=RecordingFacilitator(),  # type: ignore[arg-type]
-                x402_extra={"tempoSettlement": TEMPO_PAYOUT, "tempoSettlementBinding": "nonce-v1"},
-            ),
-            realm=REALM,
-            secret_key="k",
-        )
-
-    async def test_route_bound_tempo_commitment_is_accepted_and_its_salt_forwarded(
-        self,
-    ) -> None:
-        calls: list[tuple[str, dict[str, Any]]] = []
-        server = self._tempo_bound_server(calls)
-        handler = server.charge(amount="0.01")
-        header = payment_required(await handler(x402_request()))
-        assert header is not None
-        client = evm_client.charge(currency=BASE_SEPOLIA_USDC, account=PAYER)
-        signature = await client.create_credential(
-            CredentialParams(challenge=x402_challenges(header)[0])
-        )
-        salt = decode_payment_signature(signature)["payload"]["tempoSettlementSalt"]
-
-        result = await handler(x402_request(signature))
-
-        assert isinstance(result, PaymentVerified), result
-        assert [name for name, _ in calls] == ["verify", "settle"]
-        assert all(payload["tempoSettlementSalt"] == salt for _, payload in calls)
-
-    async def test_route_bound_nonce_without_the_tempo_commitment_is_rejected(self) -> None:
-        calls: list[tuple[str, dict[str, Any]]] = []
-        server = self._tempo_bound_server(calls)
-        result = await server.charge(amount="0.01")(x402_request(await signed(server)))
-        assert isinstance(result, PaymentRequired)
-        assert "does not match route binding" in (result.challenge.body or b"").decode()
-        assert calls == []
-
-    async def test_native_credentials_do_not_forward_a_salt(self) -> None:
-        calls: list[tuple[str, dict[str, Any]]] = []
-        server = self._tempo_bound_server(calls)
-        issued = await server.charge(amount="0.01")(x402_request())
-        assert isinstance(issued, PaymentRequired)
-        client = evm_client.charge(currency=BASE_SEPOLIA_USDC, account=PAYER)
-        native = challenge(issued)
-        authorization = await client.create_credential(CredentialParams(challenge=native))
-        credential = Credential.from_authorization(authorization)
-        payload = {**credential.payload, "tempoSettlementSalt": "0x" + "ab" * 32}
-        salted = Credential(
-            challenge=credential.challenge, payload=payload, source=credential.source
-        )
-        result = await server.charge(amount="0.01")(
-            http_request(salted.to_authorization(), url=URL)
-        )
-        assert isinstance(result, PaymentVerified), result
-        assert calls and all("tempoSettlementSalt" not in payload for _, payload in calls)
-
-    async def test_a_settle_hook_never_sees_a_native_credentials_salt(self) -> None:
-        seen: list[dict[str, Any]] = []
-
-        def settle(authorization: Any) -> str:
-            seen.append(authorization.payload)
-            return "0x" + "cd" * 32
-
-        server = Mpp(methods=evm_method(settle=settle), realm=REALM, secret_key="k")
-        issued = await server.charge(amount="0.01")(http_request(url=URL))
-        client = evm_client.charge(currency=BASE_SEPOLIA_USDC, account=PAYER)
-        authorization = await client.create_credential(
-            CredentialParams(challenge=challenge(issued))
-        )
-        credential = Credential.from_authorization(authorization)
-        salted = Credential(
-            challenge=credential.challenge,
-            payload={**credential.payload, "tempoSettlementSalt": "0x" + "ab" * 32},
-            source=credential.source,
-        )
-
-        result = await server.charge(amount="0.01")(
-            http_request(salted.to_authorization(), url=URL)
-        )
-
-        assert isinstance(result, PaymentVerified), result
-        assert len(seen) == 1 and "tempoSettlementSalt" not in seen[0]
-
-    @pytest.mark.parametrize("key", ["tempoSettlementSalt", "tempo_settlement_salt"])
-    def test_a_malformed_salt_is_refused_under_either_name(self, key: str) -> None:
-        payload = {
-            "type": "authorization",
-            "from": PAYER.address,
-            "to": RECIPIENT,
-            "value": "1",
-            "validAfter": "0",
-            "validBefore": "1",
-            "nonce": "0x" + "00" * 32,
-            "signature": "0x" + "00" * 65,
-            key: "not a salt",
-        }
-        with pytest.raises(InvalidPayloadError, match="tempoSettlementSalt is malformed"):
-            AuthorizationPayload.model_validate(payload)
-
-    @staticmethod
     def _extensions_facilitator(extensions: dict[str, Any] | None) -> Any:
         class Facilitator:
             async def verify(self, payment_payload: Any, payment_requirements: Any) -> Any:
@@ -695,7 +577,9 @@ async def test_x402_settlement_failure_rebuilds_the_retry_challenge() -> None:
 class TestComposedDigestSettings:
     """x402 offers advertised in one PAYMENT-REQUIRED share one route binding (mppx#1398)."""
 
-    async def test_rejects_x402_offers_with_different_digest_settings(self) -> None:
+    async def test_keeps_native_challenges_when_digest_settings_cannot_share_a_header(
+        self,
+    ) -> None:
         method = evm_method()
         server = Mpp(methods=method, realm=REALM, secret_key="k")
         handler = server.compose(
@@ -711,8 +595,15 @@ class TestComposedDigestSettings:
             "20000",
         ]
 
-        with pytest.raises(TypeError, match="must use the same `digest` setting"):
-            await handler(http_request(url=URL, method="POST", body=b'{"a":1}'))
+        # With a body, only the first offer's binding fits the header; every Payment
+        # challenge stays.
+        result = await handler(http_request(url=URL, method="POST", body=b'{"a":1}'))
+        assert {c.request["amount"] for c in challenges(result)} == {"10000", "20000"}
+        header = payment_required(result)
+        assert header is not None
+        required = decode_payment_required(header)
+        assert [a["amount"] for a in required["accepts"]] == ["10000"]
+        assert "different digest settings" in required.get("error", "")
 
     async def test_serves_same_terms_offers_with_different_digest_settings(self) -> None:
         method = evm_method()
@@ -762,10 +653,330 @@ class TestComposedDigestSettings:
         assert payment_required(result) is None
 
 
-@pytest.mark.parametrize("payout", [None, "0x1234", 5])
-def test_rejects_a_tempo_binding_without_a_payout_address(payout: Any) -> None:
-    extra: dict[str, Any] = {"tempoSettlementBinding": "nonce-v1"}
-    if payout is not None:
-        extra["tempoSettlement"] = payout
-    with pytest.raises(ValueError, match="x402_extra: x402 nonce-v1 binding requires"):
-        evm_method(x402_extra=extra)
+BAZAAR: dict[str, Any] = {
+    "info": {"input": {"method": "GET", "type": "http"}, "output": {"type": "json"}},
+    "schema": {"type": "object"},
+}
+
+
+class RecordingFacilitator:
+    """Records the payment payloads it was asked to verify and settle."""
+
+    def __init__(self) -> None:
+        self.verified: list[dict[str, Any]] = []
+        self.settled: list[dict[str, Any]] = []
+
+    async def verify(self, payment_payload: Any, payment_requirements: Any) -> Any:
+        self.verified.append(dict(payment_payload))
+        return {"isValid": True, "payer": PAYER.address}
+
+    async def settle(self, payment_payload: Any, payment_requirements: Any) -> Any:
+        self.settled.append(dict(payment_payload))
+        return {
+            "success": True,
+            "transaction": "0x" + "cd" * 32,
+            "network": payment_requirements["network"],
+        }
+
+    def payloads(self) -> list[dict[str, Any]]:
+        assert len(self.verified) == 1 and len(self.settled) == 1
+        return [self.verified[0], self.settled[0]]
+
+
+def with_resource(signature: str, resource: dict[str, Any] | None) -> str:
+    """Replace a payment payload's resource, which the authorization does not sign."""
+    payment = dict(decode_payment_signature(signature))
+    if resource is None:
+        payment.pop("resource", None)
+    else:
+        payment["resource"] = resource
+    return encode_payment_signature(payment)  # type: ignore[arg-type]
+
+
+async def required_for(server: Mpp, url: str = URL) -> dict[str, Any]:
+    header = payment_required(await server.charge(amount="0.01")(x402_request(url=url)))
+    assert header is not None
+    return dict(decode_payment_required(header))
+
+
+def facilitator_method(facilitator: Any, **kwargs: Any) -> ServerMethod:
+    return evm_charge(
+        currency=BASE_SEPOLIA_USDC,
+        recipient=RECIPIENT,
+        facilitator=facilitator,
+        **kwargs,
+    )
+
+
+async def verify_unscoped(
+    method: ServerMethod, sign: Any, url: str = URL
+) -> tuple[Credential, Receipt]:
+    """Pay a route without scope, body or metadata, which third-party x402 clients can pay."""
+    assert method.resolve_request is not None and method.x402 is not None
+    request = method.resolve_request(RequestContext(request={"amount": "0.01"}))
+    assert isinstance(request, dict)
+    result = await verify_or_challenge(
+        authorization=None,
+        intent=method.x402,
+        request=request,
+        realm=REALM,
+        secret_key="k",
+        method="evm",
+        x402=X402Input(
+            resource_url=url, payment_signature=sign(method.x402.x402_requirements(request))
+        ),
+    )
+    assert isinstance(result, tuple), result
+    return result
+
+
+class TestX402Extensions:
+    async def test_declared_extensions_sit_beside_the_route_binding_and_reach_the_facilitator(
+        self,
+    ) -> None:
+        facilitator = RecordingFacilitator()
+        server = Mpp(
+            methods=evm_charge(
+                currency=BASE_SEPOLIA_USDC,
+                recipient=RECIPIENT,
+                facilitator=facilitator,  # type: ignore[arg-type]
+                # A declared `mppx` extension can't replace the route binding.
+                x402_extensions={"bazaar": BAZAAR, "mppx": BAZAAR},
+            ),
+            realm=REALM,
+            secret_key="k",
+        )
+        required = await required_for(server)
+        assert required["extensions"]["bazaar"] == BAZAAR
+        assert required["extensions"]["mppx"]["info"]["method"] == "GET"
+
+        signature = sign_x402_payment(
+            PAYER, dict(required["accepts"][0]), URL, extensions=dict(required["extensions"])
+        )
+        result = await server.charge(amount="0.01")(x402_request(signature))
+
+        assert isinstance(result, PaymentVerified), result
+        echoed = decode_payment_signature(signature)["extensions"]  # type: ignore[typeddict-item]
+        assert "mppx" in echoed
+        for payload in facilitator.payloads():
+            # The route binding is checked here and stays here.
+            assert payload["extensions"] == {"bazaar": echoed["bazaar"]}
+            assert payload["resource"] == {"url": URL}
+
+    async def test_facilitator_gets_a_third_party_clients_extensions_and_resource(self) -> None:
+        facilitator = RecordingFacilitator()
+        resource = {"description": "A paid route.", "url": URL}
+
+        await verify_unscoped(
+            facilitator_method(facilitator),
+            lambda offer: with_resource(
+                sign_x402_payment(PAYER, dict(offer), URL, extensions={"bazaar": BAZAAR}),
+                resource,
+            ),
+        )
+
+        for payload in facilitator.payloads():
+            assert payload["extensions"] == {"bazaar": BAZAAR}
+            assert payload["resource"] == resource
+
+    async def test_payload_without_a_resource_reaches_the_facilitator_with_the_route_resource(
+        self,
+    ) -> None:
+        facilitator = RecordingFacilitator()
+
+        await verify_unscoped(
+            facilitator_method(facilitator),
+            lambda offer: sign_x402_payment(
+                PAYER, dict(offer), None, extensions={"bazaar": BAZAAR}
+            ),
+        )
+
+        for payload in facilitator.payloads():
+            assert payload["extensions"] == {"bazaar": BAZAAR}
+            assert payload["resource"] == {"url": URL}
+
+    async def test_facilitator_does_not_get_an_echoed_siwx_extension(self) -> None:
+        facilitator = RecordingFacilitator()
+        server = Mpp(
+            methods=evm_charge(
+                currency=BASE_SEPOLIA_USDC,
+                recipient=RECIPIENT,
+                facilitator=facilitator,  # type: ignore[arg-type]
+                x402_extensions={"bazaar": BAZAAR},
+                siwx=SiwxOptions(
+                    origin="https://api.example.com",
+                    store=MemoryStore(),
+                    grant=lambda *_: False,
+                ),
+            ),
+            realm=REALM,
+            secret_key="k",
+        )
+        queried = URL + "?q=private&token=abc"
+        required = await required_for(server, queried)
+        assert "token=abc" in required["extensions"]["sign-in-with-x"]["info"]["uri"]
+        # A spec-compliant client echoes every extension the challenge declared.
+        signature = sign_x402_payment(
+            PAYER, dict(required["accepts"][0]), queried, extensions=dict(required["extensions"])
+        )
+
+        result = await server.charge(amount="0.01")(x402_request(signature, url=queried))
+
+        assert isinstance(result, PaymentVerified), result
+        for payload in facilitator.payloads():
+            # Neither the SIWX proof nor the route binding, whose scope holds the query.
+            assert sorted(payload["extensions"]) == ["bazaar"]
+            assert "token=abc" not in json.dumps(payload)
+            assert "_mppx_scope" not in json.dumps(payload)
+
+    async def test_facilitator_edits_to_verify_do_not_reach_settle(self) -> None:
+        class Editing(RecordingFacilitator):
+            async def verify(self, payment_payload: Any, payment_requirements: Any) -> Any:
+                payment_payload["extensions"]["bazaar"]["info"]["edited"] = True
+                payment_payload["resource"]["description"] = "edited"
+                return await super().verify(payment_payload, payment_requirements)
+
+        facilitator = Editing()
+        resource = {"description": "A paid route.", "url": URL}
+
+        await verify_unscoped(
+            facilitator_method(facilitator),
+            lambda offer: with_resource(
+                sign_x402_payment(PAYER, dict(offer), URL, extensions={"bazaar": BAZAAR}),
+                resource,
+            ),
+        )
+
+        settled = facilitator.payloads()[-1]
+        assert settled["extensions"] == {"bazaar": BAZAAR}
+        assert settled["resource"] == resource
+
+    async def test_facilitator_gets_no_resource_whose_url_cannot_be_parsed(self) -> None:
+        facilitator = RecordingFacilitator()
+
+        await verify_unscoped(
+            facilitator_method(facilitator),
+            lambda offer: with_resource(
+                sign_x402_payment(PAYER, dict(offer), URL), {"url": "http://[::1"}
+            ),
+            "http://[::1",
+        )
+
+        for payload in facilitator.payloads():
+            assert "resource" not in payload
+
+    def test_refuses_oversized_extensions(self) -> None:
+        big = {"info": {"blob": "a" * (16 * 1024)}, "schema": {}}
+        with pytest.raises(ValueError, match="at most 16384 bytes"):
+            facilitator_method(RecordingFacilitator(), x402_extensions={"bazaar": big})
+
+    async def test_facilitator_gets_the_resource_without_the_query_string(self) -> None:
+        facilitator = RecordingFacilitator()
+        queried = URL + "?q=private&token=abc#section"
+        resource = {"description": "A paid route.", "url": queried}
+
+        await verify_unscoped(
+            facilitator_method(facilitator),
+            lambda offer: with_resource(
+                sign_x402_payment(PAYER, dict(offer), queried, extensions={"bazaar": BAZAAR}),
+                resource,
+            ),
+            queried,
+        )
+
+        for payload in facilitator.payloads():
+            assert payload["resource"] == {"description": "A paid route.", "url": URL}
+
+    async def test_native_credentials_forward_no_extensions(self) -> None:
+        facilitator = RecordingFacilitator()
+        intent = ChargeIntent(
+            name="USDC",
+            version="2",
+            facilitator=facilitator,  # type: ignore[arg-type]
+            x402_extensions={"bazaar": BAZAAR},
+        )
+        echo = ChallengeEcho(id="c", realm=REALM, method="evm", intent="charge", request="e30")
+        credential = Credential(challenge=echo, payload={}, _x402_payment={"extensions": {}})
+        payload = {
+            "from": PAYER.address,
+            "to": RECIPIENT,
+            "value": "1",
+            "validAfter": "0",
+            "validBefore": "1",
+            "nonce": "0x" + "00" * 32,
+            "signature": "0x" + "00" * 65,
+        }
+        request = {"amount": "1", "currency": RECIPIENT, "recipient": RECIPIENT}
+        request["methodDetails"] = {"chainId": 84532}  # type: ignore[assignment]
+        payment, _ = intent._facilitator_payment(credential, payload, request)
+        assert "extensions" not in payment
+        assert "resource" not in payment
+
+    async def test_composed_offers_keep_every_offer_when_one_declares_extensions(self) -> None:
+        facilitator = RecordingFacilitator()
+        server = Mpp(
+            methods=[
+                evm_charge(
+                    currency=BASE_SEPOLIA_USDC,
+                    recipient=RECIPIENT,
+                    facilitator=facilitator,  # type: ignore[arg-type]
+                    x402_extensions={"bazaar": BAZAAR},
+                ),
+                evm_charge(
+                    currency=BASE_USDC,
+                    recipient=RECIPIENT,
+                    facilitator=facilitator,  # type: ignore[arg-type]
+                ),
+            ],
+            realm=REALM,
+            secret_key="k",
+        )
+        required = await required_for(server)
+        assert "Cannot merge" not in required.get("error", "")
+        assert [offer["network"] for offer in required["accepts"]] == [
+            "eip155:84532",
+            "eip155:8453",
+        ]
+        assert required["extensions"]["bazaar"] == BAZAAR
+
+    async def test_composed_offers_declaring_one_extension_differently_are_not_merged(
+        self,
+    ) -> None:
+        facilitator = RecordingFacilitator()
+        server = Mpp(
+            methods=[
+                evm_charge(
+                    currency=BASE_SEPOLIA_USDC,
+                    recipient=RECIPIENT,
+                    facilitator=facilitator,  # type: ignore[arg-type]
+                    x402_extensions={"bazaar": BAZAAR},
+                ),
+                evm_charge(
+                    currency=BASE_USDC,
+                    recipient=RECIPIENT,
+                    facilitator=facilitator,  # type: ignore[arg-type]
+                    x402_extensions={"bazaar": {**BAZAAR, "schema": {}}},
+                ),
+            ],
+            realm=REALM,
+            secret_key="k",
+        )
+        required = await required_for(server)
+        assert "Cannot merge" in required["error"]
+        assert len(required["accepts"]) == 1
+
+    def test_rejects_a_non_object_extensions(self) -> None:
+        with pytest.raises(ValueError, match="x402_extensions must be an object"):
+            evm_method(x402_extensions=["bazaar"])
+
+    def test_rejects_non_json_extensions(self) -> None:
+        with pytest.raises(ValueError, match="x402_extensions must be canonical JSON"):
+            evm_method(x402_extensions={"bazaar": object()})
+
+    @pytest.mark.parametrize(
+        "declared",
+        [{"bazaar": "on"}, {"bazaar": {"info": {}}}, {"bazaar": {"info": [], "schema": {}}}],
+    )
+    def test_rejects_extensions_without_info_and_schema(self, declared: dict[str, Any]) -> None:
+        with pytest.raises(ValueError, match="x402_extensions.bazaar must be an object"):
+            evm_method(x402_extensions=declared)
