@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -19,6 +19,7 @@ from mpp import Challenge, ChallengeEcho, Credential
 from mpp.errors import (
     CredentialReplayedError,
     InvalidChallengeError,
+    NoMethodFoundError,
     PaymentActionRequiredError,
     PaymentExpiredError,
     PaymentOutcomeUnknownError,
@@ -1048,6 +1049,103 @@ class TestStripeFactory:
         assert request["methodDetails"]["networkId"] == "bn_custom"
         assert request["methodDetails"]["paymentMethodTypes"] == ["card", "sepa_debit"]
         assert request["recipient"] == "acct_123"
+
+    async def test_livemode_in_challenge(self):
+        method = stripe_server.charge(network_id="bn_test", secret_key="sk_test", livemode=False)
+        request = await _wire(method, amount="1.50", currency="usd")
+        assert request["methodDetails"]["livemode"] is False
+
+        without = await _wire(
+            stripe_server.charge(network_id="bn_test", secret_key="sk_test"),
+            amount="1.50",
+            currency="usd",
+        )
+        assert "livemode" not in without["methodDetails"]
+
+
+def _livemode_challenge(livemode: bool | None) -> Challenge:
+    details: dict[str, Any] = {"networkId": "profile_123", "paymentMethodTypes": ["card"]}
+    if livemode is not None:
+        details["livemode"] = livemode
+    return _make_challenge(request={"amount": "100", "currency": "usd", "methodDetails": details})
+
+
+class TestStripeLivemode:
+    async def test_gives_challenge_livemode_to_create_token(self):
+        seen: list[bool | None] = []
+
+        async def create_token(params: OnChallengeParameters) -> str:
+            seen.append(params.livemode)
+            return "spt_test_123"
+
+        method = StripeMethod(create_token=create_token, payment_method="pm_card_visa")
+        await method.create_credential(_livemode_challenge(False))
+        assert seen == [False]
+
+    async def test_gives_challenge_livemode_to_spt_callback(self):
+        seen: list[bool | None] = []
+
+        def spt(terms: SptTerms) -> str:
+            seen.append(terms.livemode)
+            return "spt_held_123"
+
+        await StripeMethod(spt=spt).create_credential(_livemode_challenge(True))
+        assert seen == [True]
+
+    async def test_refuses_other_mode_before_calling_spt(self):
+        spt = MagicMock(return_value="spt_held_123")
+        method = StripeMethod(spt=spt, livemode=False)
+        with pytest.raises(ValueError, match="pays in test mode"):
+            await method.create_credential(_livemode_challenge(True))
+        spt.assert_not_called()
+
+    @pytest.mark.parametrize("livemode", [False, None])
+    async def test_pays_same_mode_or_unstated_mode(self, livemode: bool | None):
+        method = StripeMethod(
+            create_token=AsyncMock(return_value="spt_test_123"),
+            payment_method="pm_card_visa",
+            livemode=False,
+        )
+        cred = await method.create_credential(_livemode_challenge(livemode))
+        assert cred.payload["spt"] == "spt_test_123"
+
+    async def test_refuses_other_mode_before_creating_token(self):
+        create_token = AsyncMock(return_value="spt_123")
+        method = StripeMethod(
+            create_token=create_token, payment_method="pm_card_visa", livemode=True
+        )
+        with pytest.raises(
+            ValueError, match="This client pays in live mode, but the challenge is for test mode."
+        ):
+            await method.create_credential(_livemode_challenge(False))
+        create_token.assert_not_called()
+
+    def test_charge_skips_an_offer_for_the_other_mode(self):
+        from mpp.runtime import PaymentRuntime
+
+        method = stripe_client.charge(spt="spt_live_123", livemode=True)
+        test_offer, live_offer, unstated = (
+            _livemode_challenge(False),
+            _livemode_challenge(True),
+            _livemode_challenge(None),
+        )
+        runtime = PaymentRuntime([method])
+        candidates = runtime.challenge_candidates([test_offer, live_offer, unstated])
+        assert [candidate.challenge for candidate in candidates] == [live_offer, unstated]
+
+    def test_charge_explains_a_skipped_offer_for_the_other_mode(self):
+        method = stripe_client.charge(spt="spt_live_123", livemode=True)
+        error = NoMethodFoundError([_livemode_challenge(False)], [method])
+        assert error.reasons == (
+            "stripe.charge: This client pays in live mode, but the challenge is for test mode",
+        )
+        assert method.rejection_reason is not None
+        assert method.rejection_reason(_livemode_challenge(True)) is None
+
+    def test_charge_without_livemode_selects_every_offer(self):
+        method = stripe_client.charge(spt="spt_123")
+        assert method.can_handle_challenge is None
+        assert method.rejection_reason is None
 
 
 @pytest.mark.parametrize("backend", ["sdk", "http"])

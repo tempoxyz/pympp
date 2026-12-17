@@ -50,8 +50,10 @@ class SptPayments:
         client: StripeClient,
         metadata: dict[str, str] | None,
         connect: ConnectSettlement | None = None,
+        livemode: bool | None = None,
     ) -> None:
         self._network_id = network_id
+        self._livemode = livemode
         self._client = client
         self._metadata = metadata
         self._connect = connect
@@ -65,6 +67,7 @@ class SptPayments:
             payment_method_types=["card", "link"],
             can_offer=_minimum_amount(_SPT_MINIMUM),
             metadata=self._metadata,
+            livemode=self._livemode,
             connect=self._connect,
         )
 
@@ -259,7 +262,7 @@ class MachinePayments:
 
         resolved_metadata = dict(metadata) if metadata is not None else None
         self._tempo_address = tempo_address
-        self.spt = SptPayments(network_id, client, resolved_metadata, connect)
+        self.spt = SptPayments(network_id, client, resolved_metadata, connect, livemode)
         self.tempo = TempoPayments(
             livemode, client, tempo_address, resolved_metadata, store, connect
         )
