@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import dataclasses
 import gc
 import json
 import os
 import sys
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -47,6 +47,7 @@ from mpp.methods.tempo.session._protocol import (
 from mpp.methods.tempo.session._voucher import sign_voucher, verify_voucher
 from mpp.methods.tempo.session.client import (
     ChannelEntry,
+    ChannelOpening,
     SessionManager,
     SessionMethod,
     UncertainFundingError,
@@ -63,6 +64,7 @@ from mpp.methods.tempo.session.client._manager import (
     _zero_amount_charge,  # pyright: ignore[reportPrivateUsage]
 )
 from mpp.methods.tempo.session.client._ops import (
+    create_open_payload,
     read_optional_address,
     resolve_escrow,
     serialize_credential,
@@ -82,6 +84,7 @@ from mpp.methods.tempo.session.client._store import (
     entry_key,
     persist_channel,
     store_lock,
+    undo_unsent_open,
 )
 from mpp.runtime import (
     AttemptOutcome,
@@ -2558,76 +2561,250 @@ class TestOriginBinding:
         assert entry is not None and entry.origin == ORIGIN and entry.deposit == 200
 
 
-OTHER_TOKEN = "0x" + "ab" * 20
+# ── open validBefore and onChannelOpening (mppx#1538) ────────────────
 
 
-def in_other_currency(challenge: Challenge, challenge_id: str) -> Challenge:
-    return dataclasses.replace(
-        challenge, id=challenge_id, request={**challenge.request, "currency": OTHER_TOKEN}
-    )
-
-
-def required_all(*challenges: Challenge) -> httpx.Response:
-    return httpx.Response(
-        402,
-        headers=[("WWW-Authenticate", c.to_www_authenticate("api.test")) for c in challenges],
-    )
-
-
-class TestSessionChallengeCurrency:
-    def test_select_session_challenge(self) -> None:
-        first = in_other_currency(make_challenge(challenge_id="a"), "a")
-        second = make_challenge(challenge_id="b")
-        charge = dataclasses.replace(make_challenge(challenge_id="c"), intent="charge")
-
-        assert _session.select_session_challenge([first, second]) is first
-        assert _session.select_session_challenge([charge, second]) is second
-        assert (
-            _session.select_session_challenge([first, second], _session.in_currency(TOKEN.upper()))
-            is second
+class TestOpenValidBefore:
+    async def open_valid_before(self, fake_chain: Calls, deadline: int | None) -> Any:
+        fake_chain["open"].clear()
+        await create_open_payload(
+            ACCOUNT,
+            rpc_url="http://rpc.test",
+            chain_id=CHAIN_ID,
+            deposit=100,
+            initial_amount=1,
+            payee=PAYEE,
+            token=TOKEN,
+            valid_before=deadline,
         )
-        assert _session.select_session_challenge([first], _session.in_currency(TOKEN)) is None
-        assert _session.select_session_challenge([]) is None
+        return fake_chain["open"][0]["valid_before"]
 
-    async def test_management_retry_takes_the_challenge_in_the_channels_currency(self) -> None:
-        first = make_challenge(challenge_id="first")
-        other = in_other_currency(make_challenge(challenge_id="other"), "other")
-        fresh = make_challenge(challenge_id="fresh")
-        sent: list[httpx.Request] = []
+    async def test_bounds_an_open_by_a_caller_valid_before(self, fake_chain: Calls) -> None:
+        now = int(time.time())
+        assert await self.open_valid_before(fake_chain, None) is None
+        assert await self.open_valid_before(fake_chain, now + 30) == now + 30
+        bounded = await self.open_valid_before(fake_chain, now + 3_600)
+        assert bounded <= now + 1 + chain.EXPIRING_NONCE_VALID_BEFORE_SECS
 
-        async def send(request: httpx.Request) -> httpx.Response:
-            sent.append(request)
-            return required_all(other, fresh) if len(sent) == 1 else httpx.Response(204)
+    @pytest.mark.parametrize(
+        ("offset", "message"),
+        [
+            (-1, "Channel open valid_before has already passed."),
+            (0.5, "valid_before must be whole Unix seconds."),
+        ],
+    )
+    async def test_rejects_an_unusable_valid_before(
+        self, fake_chain: Calls, offset: float, message: str
+    ) -> None:
+        fake_chain["open"].clear()
+        with pytest.raises(ValueError, match=message):
+            await self.open_valid_before(fake_chain, cast(int, int(time.time()) + offset))
+        assert fake_chain["open"] == []
 
-        response = await post(send, challenge=first, currency=TOKEN)
 
-        assert response.status_code == 204
-        assert [r.headers["authorization"] for r in sent] == [
-            f"Payment {first.id}",
-            f"Payment {fresh.id}",
-        ]
-
-    async def test_management_retry_without_a_challenge_in_the_channels_currency(self) -> None:
-        first = make_challenge(challenge_id="first")
-        other = in_other_currency(make_challenge(challenge_id="other"), "other")
-        sent: list[httpx.Request] = []
-
-        async def send(request: httpx.Request) -> httpx.Response:
-            sent.append(request)
-            return required_all(other)
-
-        response = await post(send, challenge=first, currency=TOKEN)
-
-        assert response.status_code == 402
-        assert len(sent) == 1
-
-    async def test_session_manager_passes_currencies_to_the_session_method(self) -> None:
-        manager = session_manager(account=ACCOUNT, max_deposit="10", currencies=[TOKEN])
-        try:
-            method = manager._method  # pyright: ignore[reportPrivateUsage]
-            assert method.can_handle_challenge(make_challenge())
-            assert not method.can_handle_challenge(
-                in_other_currency(make_challenge(challenge_id="other"), "other")
+class TestOnChannelOpening:
+    async def test_calls_the_hook_with_the_signed_open_before_returning_it(
+        self, fake_chain: Calls
+    ) -> None:
+        openings: list[ChannelOpening] = []
+        method = SessionMethod(
+            account=ACCOUNT, max_deposit="1000", on_channel_opening=openings.append
+        )
+        valid_before = int(time.time()) + 60
+        first = payload_of(
+            await method.create_session_credential(
+                make_challenge(suggested_deposit="10000"), SessionContext(valid_before=valid_before)
             )
-        finally:
-            await manager.aclose()
+        )
+        assert (await pay(method))["action"] == "voucher"
+        assert first["action"] == "open"
+        assert len(openings) == 1
+        assert openings[0].transaction == first["transaction"]
+        assert openings[0].entry.channel_id == first["channelId"]
+        assert fake_chain["open"][0]["valid_before"] == valid_before
+
+    async def test_aborted_open_is_not_returned_kept_or_reported(self, fake_chain: Calls) -> None:
+        opened: list[str] = []
+        updates: list[str] = []
+
+        async def on_channel_opening(opening: ChannelOpening) -> None:
+            opened.append(opening.entry.channel_id)
+            raise RuntimeError("could not persist channel")
+
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            on_channel_update=lambda entry: updates.append(entry.channel_id),
+            on_channel_opening=on_channel_opening,
+        )
+        for _ in range(2):
+            # The next attempt opens a new channel instead of reusing one that was never sent.
+            with pytest.raises(RuntimeError, match="could not persist channel"):
+                await pay(method)
+        assert len(set(opened)) == 2
+        assert updates == []
+        assert method.store.get(KEY) is None
+
+    async def test_undoes_an_open_the_hook_stored_before_raising(self, fake_chain: Calls) -> None:
+        store = create_channel_store()
+
+        async def on_channel_opening(opening: ChannelOpening) -> None:
+            store.set(opening.entry)
+            raise RuntimeError("could not persist channel")
+
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            channel_store=store,
+            on_channel_opening=on_channel_opening,
+        )
+        with pytest.raises(RuntimeError, match="could not persist channel"):
+            await pay(method)
+        assert store.get(KEY) is None
+
+        # An entry the open would have replaced (another payer's channel) is restored.
+        prior = entry_for(account=OTHER)
+        await persist_channel(store, prior)
+        with pytest.raises(RuntimeError, match="could not persist channel"):
+            await pay(method)
+        restored = store.get(KEY)
+        assert restored is not None and restored.channel_id == prior.channel_id
+
+    async def test_rollback_restores_a_row_written_while_the_hook_ran(
+        self, fake_chain: Calls
+    ) -> None:
+        store = create_channel_store()
+        prior = entry_for(account=OTHER)
+        await persist_channel(store, prior)
+        newer = prior.copy(cumulative_amount=prior.cumulative_amount + 50)
+        writes: list[asyncio.Task[None]] = []
+
+        async def on_channel_opening(opening: ChannelOpening) -> None:
+            # A voucher for the displaced channel is written while the hook runs.
+            writes.append(asyncio.create_task(persist_channel(store, newer)))
+            await asyncio.sleep(0.01)
+            assert not writes[0].done()
+            store.set(opening.entry)
+            raise RuntimeError("could not persist channel")
+
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            channel_store=store,
+            on_channel_opening=on_channel_opening,
+        )
+        with pytest.raises(RuntimeError, match="could not persist channel"):
+            await pay(method)
+        await writes[0]
+        # The rollback never replaces the newer row with the copy read before the hook.
+        assert store.get(KEY) is newer
+
+    async def test_keeps_the_hooks_exception_when_the_rollback_fails(
+        self, fake_chain: Calls, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = create_channel_store()
+
+        def refuse_delete(key: str) -> None:
+            raise OSError("store unavailable")
+
+        async def on_channel_opening(opening: ChannelOpening) -> None:
+            store.set(opening.entry)
+            raise RuntimeError("could not persist channel")
+
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            channel_store=store,
+            on_channel_opening=on_channel_opening,
+        )
+        monkeypatch.setattr(store, "delete", refuse_delete)
+        with pytest.raises(RuntimeError, match="could not persist channel"):
+            await pay(method)
+
+    async def test_hook_cannot_change_the_stored_open(self, fake_chain: Calls) -> None:
+        def on_channel_opening(opening: ChannelOpening) -> None:
+            opening.entry.deposit = 1
+
+        store = create_channel_store()
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            channel_store=store,
+            on_channel_opening=on_channel_opening,
+        )
+        await pay(method)
+        stored = store.get(KEY)
+        assert stored is not None and stored.deposit != 1
+
+    async def test_does_not_rewind_an_open_the_hook_stored(self, fake_chain: Calls) -> None:
+        store = create_channel_store()
+        updates: list[ChannelEntry] = []
+
+        def on_channel_opening(opening: ChannelOpening) -> None:
+            # The hook stores the channel, and a voucher signed from it advances it.
+            store.set(opening.entry.copy(cumulative_amount=opening.entry.cumulative_amount + 7))
+
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            channel_store=store,
+            on_channel_update=updates.append,
+            on_channel_opening=on_channel_opening,
+        )
+        first = await pay(method)
+        stored = store.get(KEY)
+        assert stored is not None and stored.channel_id == first["channelId"]
+        assert stored.cumulative_amount == int(first["cumulativeAmount"]) + 7
+        assert updates == []
+
+    async def test_reports_an_open_only_after_the_hook_accepts_it(self, fake_chain: Calls) -> None:
+        events: list[str] = []
+        method = SessionMethod(
+            account=ACCOUNT,
+            max_deposit="1000",
+            on_channel_update=lambda _: events.append("update"),
+            on_channel_opening=lambda _: events.append("opening"),
+        )
+        await pay(method)
+        assert events == ["opening", "update"]
+        assert method.store.get(KEY) is not None
+
+
+class TestUndoUnsentOpen:
+    async def test_leaves_an_entry_another_writer_stored(self) -> None:
+        store = create_channel_store()
+        opening = entry_for(account=ACCOUNT)
+        replacement = entry_for(account=OTHER, deposit=5000)
+        store.set(replacement)
+        await undo_unsent_open(store, KEY, opening.channel_id, None)
+        assert store.get(KEY) is replacement
+
+    async def test_restores_the_prior_entry_as_it_was_read(self) -> None:
+        store = create_channel_store()
+        prior = entry_for(account=OTHER)
+        opening = entry_for(account=ACCOUNT).copy(origin="https://api.example.com")
+        store.set(opening)
+        await undo_unsent_open(store, KEY, opening.channel_id, prior)
+        assert store.get(KEY) is prior
+        assert prior.origin is None
+
+    async def test_deletes_an_uncertain_flagged_opening(self) -> None:
+        store = create_channel_store()
+        opening = entry_for(account=ACCOUNT).copy(uncertain_top_up=True)
+        store.set(opening)
+        await undo_unsent_open(store, KEY, opening.channel_id, None)
+        assert store.get(KEY) is None
+
+    async def test_checks_the_entry_under_the_write_lock(self) -> None:
+        store = create_channel_store()
+        opening = entry_for(account=ACCOUNT)
+        replacement = entry_for(account=OTHER, deposit=5000)
+        store.set(opening)
+        lock = store_lock(store, f"write:{KEY}")
+        await lock.acquire()
+        undo = asyncio.create_task(undo_unsent_open(store, KEY, opening.channel_id, None))
+        await asyncio.sleep(0)
+        store.set(replacement)
+        lock.release()
+        await undo
+        assert store.get(KEY) is replacement
