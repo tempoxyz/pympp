@@ -49,6 +49,7 @@ from mpp.x402._server import (
 )
 from mpp.x402._types import (
     X402FormatError,
+    failure_reason,
     parse_eip3009_payload,
     parse_settle_response,
     parse_verify_response,
@@ -223,6 +224,18 @@ class TestHeaders:
         body["signature"] = "0xzz"
         with pytest.raises(X402FormatError):
             parse_eip3009_payload(body)
+
+
+class TestFailureReason:
+    def test_short_reason_code(self) -> None:
+        assert failure_reason("insufficient_funds", "fallback") == "insufficient_funds"
+
+    @pytest.mark.parametrize(
+        "reason",
+        [None, "", "a" * 129, "reverted:\nContract Call", "line\rbreak", 1001, {"code": 1}],
+    )
+    def test_missing_long_or_multiline_reason_falls_back(self, reason: object) -> None:
+        assert failure_reason(reason, "fallback") == "fallback"
 
 
 class TestRequirementsMatch:
@@ -694,13 +707,16 @@ class TestRouteBinding:
         )
         plain = Challenge(id="b", method="evm", intent="charge", request={})
         offers: dict[str, Any] = {"a": requirements(), "b": requirements(amount="20000")}
-        with pytest.raises(TypeError, match="same `digest` setting"):
-            challenges_payment_required_header(
-                [digested, plain],
-                lambda c: offers[c.id],
-                "https://api.example.com/paid",
-                "POST",
-            )
+        value = challenges_payment_required_header(
+            [digested, plain],
+            lambda c: offers[c.id],
+            "https://api.example.com/paid",
+            "POST",
+        )
+        assert value is not None
+        decoded = decode_payment_required(value)
+        assert [a["amount"] for a in decoded["accepts"]] == ["10000"]
+        assert "different digest settings" in decoded.get("error", "")
 
 
 class TestFacilitatorSupported:

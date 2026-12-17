@@ -410,13 +410,16 @@ class TestProofVerification:
         expires = datetime.fromisoformat(credential.challenge.expires.replace("Z", "+00:00"))
         assert deadline == expires.timestamp() + _PROOF_CLAIM_GRACE
 
-    async def test_without_store_proof_stays_reusable(self) -> None:
-        # As mppx: replay protection for proofs needs an explicitly configured store.
+    async def test_without_store_rejects_replayed_proof(self) -> None:
+        # As mppx: proofs are claimed in the fallback store when none is configured.
         intent = _intent()
         _keychain_rpc(intent, expiry=0)
         credential = _proof_credential(VIEM_SIGNATURE)
         await intent.broadcast(credential, _request())
-        await intent.broadcast(credential, _request())
+        with pytest.raises(CredentialReplayedError, match="already been used"):
+            await intent.validate(credential, _request())
+        with pytest.raises(CredentialReplayedError, match="already been used"):
+            await intent.broadcast(credential, _request())
 
     async def test_mpp_round_trip_with_shared_store(self) -> None:
         server = Mpp(
@@ -935,6 +938,28 @@ class TestPushSafety:
         ):
             await method.create_credential(offer)
         build.assert_not_called()
+        send.assert_not_called()
+
+    async def test_refuses_to_push_a_payment_whose_credential_would_be_too_large(self) -> None:
+        method = _tempo_method(account=ROOT, chain_id=CHAIN, mode="push")
+        offer = _challenge("1000")
+        offer = Challenge(
+            id=offer.id,
+            method=offer.method,
+            intent=offer.intent,
+            realm=offer.realm,
+            request=offer.request,
+            expires=offer.expires,
+            description="x" * (70 * 1024),
+        )
+        with (
+            patch.object(
+                method, "_build_tempo_transfer", new=AsyncMock(return_value=("0xraw", CHAIN))
+            ),
+            patch("mpp.methods.tempo.client._send_raw_transaction_sync", new=AsyncMock()) as send,
+            pytest.raises(ValueError, match="would be too large to send, so it was not paid"),
+        ):
+            await method.create_credential(offer)
         send.assert_not_called()
 
 

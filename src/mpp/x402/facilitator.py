@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import anyio
 import httpx
 
+from mpp._proxy import async_client
 from mpp.x402._types import (
     _ADDRESS_RE,
     X402_VERSION,
@@ -167,7 +168,7 @@ class HttpFacilitator:
                     f"{self.url}{path}", json=body, headers=headers, timeout=self._timeout
                 )
             else:
-                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                async with async_client(timeout=self._timeout) as client:
                     response = await client.post(f"{self.url}{path}", json=body, headers=headers)
         except httpx.HTTPError as error:
             raise FacilitatorError(f"facilitator {path} request failed: {error}") from error
@@ -254,7 +255,7 @@ class HttpFacilitator:
         # Cleartext is allowed only to a loopback host: don't let a proxy from the
         # environment carry it off the machine.
         trust_env = urlsplit(self.url).scheme == "https"
-        async with httpx.AsyncClient(timeout=self._timeout, trust_env=trust_env) as client:
+        async with async_client(timeout=self._timeout, trust_env=trust_env) as client:
             return await _read_capped(client, url, headers, self._timeout)
 
 

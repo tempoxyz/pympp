@@ -21,7 +21,7 @@ from mpp.methods.tempo.session.client._manager import (
     SessionManager,
     session_manager,
 )
-from mpp.methods.tempo.session.client._session import SessionMethod, session
+from mpp.methods.tempo.session.client._session import ChannelOpening, SessionMethod, session
 from mpp.methods.tempo.session.client._state import SessionContext
 from mpp.methods.tempo.session.client._store import (
     ChannelEntry,
@@ -36,6 +36,7 @@ from mpp.methods.tempo.session.client._store import (
 
 __all__ = [
     "ChannelEntry",
+    "ChannelOpening",
     "ChannelStore",
     "ConfigurableAccount",
     "ConfigurableAccountConfig",

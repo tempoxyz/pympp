@@ -39,7 +39,12 @@ from mpp.server._defaults import detect_realm
 from mpp.server.http import PaymentVerified, Request, Response, make_headers
 from mpp.server.mpp import Mpp, _validated_realm
 from mpp.store import Store
-from mpp.x402._types import EIP3009, PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER
+from mpp.x402._types import (
+    EIP3009,
+    PAYMENT_REQUIRED_HEADER,
+    PAYMENT_SIGNATURE_HEADER,
+    failure_reason,
+)
 
 LEGACY_PAYMENT_SIGNATURE_HEADER = "X-PAYMENT"
 
@@ -315,9 +320,7 @@ async def _settle(
         raise VerificationFailedError("x402 verification failed") from error
     if not verified.is_valid:
         raise VerificationFailedError(
-            verified.verify.invalid_message
-            or verified.verify.invalid_reason
-            or "x402 verification failed"
+            failure_reason(verified.verify.invalid_reason, "x402 verification failed")
         )
     settled = await server.settle_payment(
         payment,
@@ -331,7 +334,7 @@ async def _settle(
             # answer without a retry challenge so the payer isn't charged twice.
             raise InternalPaymentError() from RuntimeError("x402 settlement is pending")
         raise VerificationFailedError(
-            settled.error_message or settled.error_reason or "x402 settlement failed"
+            failure_reason(settled.error_reason, "x402 settlement failed")
         )
     return settled.transaction, verified.skip_handler
 

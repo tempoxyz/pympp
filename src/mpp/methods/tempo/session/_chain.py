@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import os
 import random
 import time
@@ -798,7 +799,7 @@ def _cosign(
     return _fee_payer.cosign_fee_payer_envelope(
         parsed.raw,
         fee_payer=fee_payer,
-        policy=lambda chain: get_policy(chain, fee_payer_policy),
+        policy=functools.partial(get_policy, overrides=fee_payer_policy),
         fee_token=allowed_fee_tokens[0] if allowed_fee_tokens else None,
         validate_calls=validate_calls,
         require_remaining_validity=require_remaining_validity,
@@ -1029,13 +1030,12 @@ async def send_credential_transaction(
     `SPONSORED_SIMULATION_GAS_BUFFER` more gas, within the sponsor policy) and
     checked for remaining validity before broadcast.
     """
-    import httpx
-
+    from mpp._proxy import async_client
     from mpp.methods.tempo import _fee_payer
     from mpp.methods.tempo.fee_payer_policy import get_policy
 
     owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=DEFAULT_TIMEOUT)
+    http = client or async_client(timeout=DEFAULT_TIMEOUT)
     try:
         raw = transaction.raw
         if fee_payer is not None:
@@ -1065,7 +1065,14 @@ async def send_credential_transaction(
                 challenge_expires=challenge_expires,
             )
             sponsored = _fee_payer.local_sponsored_simulation_request(
-                cosigned, sender, fee_payer, get_policy(chain_id, fee_payer_policy)
+                cosigned,
+                sender,
+                fee_payer,
+                get_policy(
+                    chain_id,
+                    fee_payer_policy,
+                    has_key_authorization=key_authorization is not None,
+                ),
             )
             if before_sponsor_exposure is not None:
                 await before_sponsor_exposure()
