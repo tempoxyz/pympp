@@ -458,6 +458,103 @@ class TestKeyAuthorizationRoundtrip:
         assert sponsored["keyAuthorization"]["keyId"] == access.address.lower()
         assert sponsored["keyAuthorization"]["signature"]["type"] == "secp256k1"
 
+    def test_allows_more_gas_for_inline_key_authorization(self) -> None:
+        """Like mppx, an inline key authorization raises the default gas cap to 8 million."""
+        from pytempo.keychain import KeyAuthorization
+
+        from mpp.methods.tempo import TempoAccount
+        from mpp.methods.tempo._fee_payer import SPONSORED_SIMULATION_GAS_BUFFER
+        from mpp.methods.tempo.fee_payer_policy import get_policy
+        from mpp.methods.tempo.intents import ChargeIntent
+
+        root = TempoAccount.from_key(TEST_PRIVATE_KEY)
+        access = TempoAccount.from_key("0x" + "cd" * 32)
+        auth = KeyAuthorization(key_id=access.address, chain_id=42431).sign(TEST_PRIVATE_KEY)
+        intent = ChargeIntent(
+            rpc_url="https://rpc.test", fee_payer=TempoAccount.from_key("0x" + "ab" * 32)
+        )
+
+        def envelope(gas_limit: int, key_authorization: Any = auth) -> str:
+            tx = attrs.evolve(
+                _make_signed_tx(valid_before=int(time.time()) + 300),
+                gas_limit=gas_limit,
+                key_authorization=key_authorization,
+            )
+            return "0x" + encode_fee_payer_envelope(tx.sign(root.private_key)).hex()
+
+        _, simulate_payload = intent._cosign_as_fee_payer(envelope(4_922_387), CURRENCY)
+        build_sponsored = simulate_payload[1]
+        assert callable(build_sponsored)
+        sponsored = build_sponsored()
+        assert int(sponsored["gas"], 16) == 4_922_387 + SPONSORED_SIMULATION_GAS_BUFFER
+
+        intent._cosign_as_fee_payer(envelope(8_000_000), CURRENCY)
+        with pytest.raises(VerificationError, match="gas limit exceeds sponsor policy"):
+            intent._cosign_as_fee_payer(envelope(8_000_001), CURRENCY)
+        with pytest.raises(VerificationError, match="gas limit exceeds sponsor policy"):
+            intent._cosign_as_fee_payer(envelope(4_922_387, None), CURRENCY)
+
+        # An explicit max_gas override still applies.
+        assert get_policy(42431, has_key_authorization=True).max_gas == 8_000_000
+        assert get_policy(42431, {"max_gas": 2_000_000}, has_key_authorization=True).max_gas == (
+            2_000_000
+        )
+        assert get_policy(42431).max_gas == 2_000_000
+
+    def test_custom_chain_gas_ceiling_binds_key_authorization(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A per-chain policy's own gas ceiling is not raised for a key authorization."""
+        from mpp.methods.tempo import fee_payer_policy
+        from mpp.methods.tempo.fee_payer_policy import DEFAULT_POLICY, Policy, get_policy
+
+        custom = Policy(
+            max_gas=1_000_000,
+            max_fee_per_gas=DEFAULT_POLICY.max_fee_per_gas,
+            max_priority_fee_per_gas=DEFAULT_POLICY.max_priority_fee_per_gas,
+            max_total_fee=DEFAULT_POLICY.max_total_fee,
+            max_validity_window_seconds=DEFAULT_POLICY.max_validity_window_seconds,
+        )
+        monkeypatch.setitem(fee_payer_policy.POLICY_BY_CHAIN_ID, 7, custom)
+        assert get_policy(7, has_key_authorization=True).max_gas == 1_000_000
+        assert get_policy(7, {"max_gas": 3_000_000}, has_key_authorization=True).max_gas == (
+            3_000_000
+        )
+
+    def test_key_authorization_gas_is_still_capped_by_the_total_fee(self) -> None:
+        """As in mppx, the raised gas cap keeps the default total fee budget."""
+        import functools
+
+        from pytempo.keychain import KeyAuthorization
+
+        from mpp.methods.tempo import TempoAccount
+        from mpp.methods.tempo._fee_payer import cosign_fee_payer_envelope
+        from mpp.methods.tempo.fee_payer_policy import get_policy
+
+        root = TempoAccount.from_key(TEST_PRIVATE_KEY)
+        access = TempoAccount.from_key("0x" + "cd" * 32)
+        auth = KeyAuthorization(key_id=access.address, chain_id=42431).sign(TEST_PRIVATE_KEY)
+        fee_payer = TempoAccount.from_key("0x" + "ab" * 32)
+        tx = attrs.evolve(
+            _make_signed_tx(valid_before=int(time.time()) + 300),
+            gas_limit=4_922_387,
+            max_fee_per_gas=20_000_000_000,
+            max_priority_fee_per_gas=1,
+            key_authorization=auth,
+        )
+        raw = "0x" + encode_fee_payer_envelope(tx.sign(root.private_key)).hex()
+
+        with pytest.raises(VerificationError, match="total fee budget exceeds sponsor policy"):
+            cosign_fee_payer_envelope(raw, fee_payer=fee_payer, policy=get_policy)
+        # A max_total_fee override covers the larger transaction.
+        cosign_fee_payer_envelope(
+            raw,
+            fee_payer=fee_payer,
+            policy=functools.partial(
+                get_policy, overrides={"max_total_fee": 8_000_000 * 20_000_000_000}
+            ),
+        )
+
     def test_decode_preserves_payload(self) -> None:
         """The decode wrapper re-encodes the original keyAuthorization verbatim."""
         signed = _sign_tx_with_key_auth(_T6_KEY_AUTH_PAYLOAD)
@@ -967,7 +1064,7 @@ class TestSponsoredSimulationGas:
             rpc_url="https://rpc.test", fee_payer=TempoAccount.from_key("0x" + "ab" * 32)
         )
         policy = self._policy(max_gas=101_000) if clamped else self._policy()
-        with patch.object(intents, "get_policy", lambda *_: policy):
+        with patch.object(intents, "get_policy", lambda *_, **__: policy):
             _, payload = intent._cosign_as_fee_payer(envelope_hex, CURRENCY)
             build_sponsored = payload[1]
             assert callable(build_sponsored)

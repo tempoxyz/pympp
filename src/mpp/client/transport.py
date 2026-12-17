@@ -269,6 +269,11 @@ class _PrefixedStream(httpx.AsyncByteStream):
     async def aclose(self) -> None:
         await self._original.aclose()
 
+    @property
+    def prefix(self) -> bytes:
+        """The bytes read before the rest of the stream."""
+        return self._prefix
+
 
 async def _peek_problem_body(response: httpx.Response) -> bytes | None:
     """Read a 402's raw body up to 64 KiB without consuming it for the caller.

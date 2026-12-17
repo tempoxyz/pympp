@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -19,6 +20,8 @@ from typing import Any, Literal, Protocol, TypeVar, cast
 from mpp.methods.tempo.session._protocol import ChannelDescriptor
 
 T = TypeVar("T")
+
+logger = logging.getLogger(__name__)
 
 _CHANNEL_PREFIX = "chan:"
 
@@ -351,19 +354,45 @@ async def persist_channel(store: ChannelStore, entry: ChannelEntry) -> None:
     """
     key = entry_key(entry)
     async with store_lock(store, f"write:{key}"):
+        await _persist_locked(store, entry, await store_get(store, key))
+
+
+async def persist_opening(store: ChannelStore, entry: ChannelEntry) -> bool:
+    """Store an accepted open unless its key already holds that channel as opened.
+
+    The check and the write share the key's write lock, so an entry already stored for the
+    channel (and any voucher signed from it) is kept rather than rewound to the open's
+    initial state. Returns whether ``entry`` was written.
+    """
+    key = entry_key(entry)
+    async with store_lock(store, f"write:{key}"):
         current = await store_get(store, key)
-        if current is not None and current.origin is not None:
-            if entry.origin is not None and entry.origin != current.origin:
-                raise ValueError("SessionManager: stored channel origin mismatch")
-            entry.origin = current.origin
-        if current is not None and current.uncertain_top_up:
-            if current.channel_id != entry.channel_id:
-                raise UncertainFundingError(
-                    "Session funding outcome is unknown; reconcile the pending payment before "
-                    "replacing the channel."
-                )
-            entry.uncertain_top_up = True
-        await store_set(store, entry)
+        if (
+            current is not None
+            and current.opened
+            and current.channel_id.lower() == entry.channel_id.lower()
+        ):
+            return False
+        await _persist_locked(store, entry, current)
+        return True
+
+
+async def _persist_locked(
+    store: ChannelStore, entry: ChannelEntry, current: ChannelEntry | None
+) -> None:
+    """Write ``entry`` over ``current``; the caller holds the key's write lock."""
+    if current is not None and current.origin is not None:
+        if entry.origin is not None and entry.origin != current.origin:
+            raise ValueError("SessionManager: stored channel origin mismatch")
+        entry.origin = current.origin
+    if current is not None and current.uncertain_top_up:
+        if current.channel_id != entry.channel_id:
+            raise UncertainFundingError(
+                "Session funding outcome is unknown; reconcile the pending payment before "
+                "replacing the channel."
+            )
+        entry.uncertain_top_up = True
+    await store_set(store, entry)
 
 
 async def delete_channel(store: ChannelStore, key: str) -> None:
@@ -373,3 +402,51 @@ async def delete_channel(store: ChannelStore, key: str) -> None:
         if current is not None and current.uncertain_top_up:
             return
         await store_delete(store, key)
+
+
+async def undo_unsent_open(
+    store: ChannelStore, key: str, channel_id: str, prior: ChannelEntry | None
+) -> None:
+    """Undo an entry stored for an open that is never sent.
+
+    Under the key's write lock, and only while ``key`` still holds ``channel_id``, put
+    ``prior`` back exactly as it was read, or delete the key when there was no other entry.
+    An entry another writer stored for the key in the meantime is left alone.
+    """
+    async with store_lock(store, f"write:{key}"):
+        await _undo_unsent_open_locked(store, key, channel_id, prior)
+
+
+async def _undo_unsent_open_locked(
+    store: ChannelStore, key: str, channel_id: str, prior: ChannelEntry | None
+) -> None:
+    """:func:`undo_unsent_open` for a caller that holds the key's write lock."""
+    current = await store_get(store, key)
+    if current is None or current.channel_id.lower() != channel_id.lower():
+        return
+    if prior is not None and prior.channel_id.lower() != channel_id.lower():
+        await store_set(store, prior)
+    else:
+        await store_delete(store, key)
+
+
+async def run_opening_hook(
+    store: ChannelStore, key: str, channel_id: str, hook: Callable[[], Awaitable[None]]
+) -> None:
+    """Run ``hook`` for an unsent open while holding ``key``'s write lock.
+
+    No session write to the key lands while the hook runs, so the entry read before it is
+    still current when an aborted open is undone: if ``hook`` raises, an entry it stored for
+    ``channel_id`` is undone with :func:`undo_unsent_open`'s rules and the hook's exception
+    propagates, even when undoing fails.
+    """
+    async with store_lock(store, f"write:{key}"):
+        prior = await store_get(store, key)
+        try:
+            await hook()
+        except BaseException:
+            try:
+                await _undo_unsent_open_locked(store, key, channel_id, prior)
+            except Exception:
+                logger.exception("Undoing an unsent channel open failed")
+            raise
