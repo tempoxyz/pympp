@@ -82,6 +82,7 @@ def charge(
     store: Store | None = None,
     siwx: SiwxOptions | None = None,
     x402_extra: Mapping[str, Any] | None = None,
+    x402_extensions: Mapping[str, Any] | None = None,
     can_offer: CanOfferFn | None = None,
     on_payment_success: PaymentSuccessHandler | None = None,
 ) -> ServerMethod:
@@ -122,6 +123,10 @@ def charge(
         x402_extra: Extra fields added to every x402 payment requirement's
             ``extra``, for facilitators that read their own keys there. They can't
             override ``assetTransferMethod``, ``name`` or ``version``.
+        x402_extensions: x402 extensions to declare in every ``PAYMENT-REQUIRED``, such
+            as a Bazaar discovery declaration (``bazaar``). Clients echo them in the
+            payment payload, which reaches the facilitator. They can't override the
+            ``mppx`` route binding or ``sign-in-with-x``.
         can_offer: Optional callback deciding whether to offer a request.
         on_payment_success: Optional callback for this method's payments.
     """
@@ -143,6 +148,7 @@ def charge(
         max_validity_seconds=max_validity_seconds,
         siwx=siwx,
         x402_extra=x402_extra,
+        x402_extensions=x402_extensions,
     )
 
     def use_store(store: Store) -> None:

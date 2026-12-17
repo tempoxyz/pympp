@@ -6,7 +6,8 @@ back in the ``SIGN-IN-WITH-X`` header; when the server's ``grant`` approves the 
 it serves the resource without settling a payment. Ported from mppx ``x402/Siwx``.
 
 Servers enable it with the ``siwx`` option of :func:`mpp.methods.evm.server.charge`;
-clients wrap their transport with :class:`SiwxTransport`.
+clients pass :func:`prover` to a payment transport's ``identity``, or wrap their transport
+with :class:`SiwxTransport`.
 
 See https://github.com/coinbase/x402/blob/main/specs/extensions/sign-in-with-x.md
 """
@@ -28,6 +29,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from mpp._proxy import async_transport
+from mpp.identity import ProveContext, Prover, ProverScope, RetryContext
 from mpp.store import ExpiringStore
 from mpp.x402._header import MAX_HEADER_SIZE, decode_payment_required
 from mpp.x402._types import PAYMENT_REQUIRED_HEADER
@@ -55,6 +58,7 @@ __all__ = [
     "encode",
     "from_payment_required",
     "to_message",
+    "prover",
     "verify",
 ]
 
@@ -767,13 +771,25 @@ class SiwxTransport(httpx.AsyncBaseTransport):
     Args:
         account: An eth-account ``LocalAccount`` (anything with ``address`` and
             ``sign_message``) that signs SIWX challenges.
-        inner: The transport that sends requests (a new ``httpx.AsyncHTTPTransport``
-            by default).
+        inner: The transport that sends requests (by default a new
+            ``httpx.AsyncHTTPTransport``, or one that honors the environment's proxy settings
+            when ``trust_env`` is true).
+        trust_env: Whether the default ``inner`` transport reads proxy settings from the
+            environment, like httpx's ``trust_env``. Off by default, so an enclosing client's
+            ``trust_env=False`` keeps requests direct. Ignored when ``inner`` is given.
     """
 
-    def __init__(self, *, account: Any, inner: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        account: Any,
+        inner: httpx.AsyncBaseTransport | None = None,
+        trust_env: bool = False,
+    ) -> None:
         self._account = account
-        self._inner = inner if inner is not None else httpx.AsyncHTTPTransport()
+        if inner is None:
+            inner = async_transport() if trust_env else httpx.AsyncHTTPTransport()
+        self._inner = inner
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         # As PaymentTransport: an async streaming body passes through unbuffered and
@@ -786,56 +802,17 @@ class SiwxTransport(httpx.AsyncBaseTransport):
         # Keep a replayable body so it can be sent again with the proof.
         body = await request.aread() if replayable else b""
         response = await self._inner.handle_async_request(request)
-        if (
-            not replayable
-            or response.status_code != 402
-            or HEADER in request.headers
-            or not callable(getattr(self._account, "sign_message", None))
-        ):
+        if not replayable or response.status_code != 402 or HEADER in request.headers:
             return response
-        extension = _offered(response)
-        if extension is None:
-            return response
-        chain = next(
-            (
-                entry
-                for entry in extension["supportedChains"]
-                if entry["chainId"].startswith("eip155:") and entry["type"] == "eip191"
-            ),
-            None,
-        )
-        if chain is None:
-            return response
-
         # As PaymentTransport: httpx carries a request's extensions across redirects, so
         # a hop to another origin than the first request's is never signed for.
         if request.extensions.get(_SIWX_ORIGIN_EXTENSION) != _origin_of(str(request.url)):
             return response
-        payment_origin = request.extensions.get(_PAYMENT_ORIGIN_EXTENSION)
-        if payment_origin is not None and payment_origin != _transport_origin(request.url):
+        proof = _answer(response, request, self._account)
+        if proof is None:
             return response
-
-        # A challenge naming another site must never get this wallet's signature.
-        target = _url(str(request.url))
-        info = extension["info"]
-        if target is None or info["domain"] != target[0] or _origin_of(info["uri"]) != target[1]:
-            return response
-
-        unsigned: dict[str, Any] = {
-            **info,
-            "address": self._account.address,
-            "chainId": chain["chainId"],
-            "type": chain["type"],
-        }
-        if scheme := chain.get("signatureScheme"):
-            unsigned["signatureScheme"] = scheme
-        try:
-            message = to_message(unsigned)
-        except (InvalidProofError, ValueError):
-            return response
-        signature = _sign(self._account, message)
         headers = httpx.Headers(request.headers)
-        headers[HEADER] = encode({**unsigned, "signature": signature})
+        headers[HEADER] = proof
         retry = httpx.Request(
             request.method,
             request.url,
@@ -848,6 +825,108 @@ class SiwxTransport(httpx.AsyncBaseTransport):
 
     async def aclose(self) -> None:
         await self._inner.aclose()
+
+
+def prover(*, account: Any, scope: ProverScope) -> Prover:
+    """Create an identity prover that answers a 402 offering SIWX before any payment.
+
+    The equivalent of mppx ``Siwx.prover``: on a 402 to an unpaid request whose
+    ``PAYMENT-REQUIRED`` offers ``sign-in-with-x`` for an ``eip155`` chain with ``eip191``
+    signatures, it signs the challenge with ``account``, and the client resends the request
+    once with the :data:`HEADER`. When the server still answers 402 because it doesn't grant
+    this wallet, the client pays that 402 as usual, without the proof.
+
+    It signs only when the challenge's ``domain`` and ``uri`` origin match the URL that
+    returned the 402, and never after a redirect to another origin. As an identity prover it
+    runs with the client's other provers, which prove the resend again, so single-use proofs
+    such as HTTP message signatures stay valid.
+
+    Example::
+
+        from mpp.client import PaymentTransport
+        from mpp.methods.evm import BASE_USDC
+        from mpp.methods.evm import client as evm
+        from mpp.x402 import siwx
+
+        transport = PaymentTransport(
+            [evm.charge(currency=BASE_USDC, account=account)],
+            identity=[siwx.prover(account=account, scope=("https://api.example.com",))],
+        )
+
+    Args:
+        account: An eth-account ``LocalAccount`` (anything with ``address`` and
+            ``sign_message``) that signs SIWX challenges.
+        scope: The origins the prover may sign for, such as ``("https://api.example.com",)``,
+            or ``"*"`` for any.
+    """
+
+    async def prove(request: httpx.Request, _context: ProveContext) -> httpx.Request:
+        return request
+
+    async def payment_required(
+        response: httpx.Response, context: RetryContext
+    ) -> Mapping[str, str] | None:
+        request = context.request
+        if HEADER in request.headers:
+            return None
+        proof = _answer(response, request, account)
+        return {HEADER: proof} if proof is not None else None
+
+    return Prover(
+        scope=scope,
+        prove=prove,
+        headers=(HEADER,),
+        payment_required=payment_required,
+    )
+
+
+def _answer(response: httpx.Response, request: httpx.Request, account: Any) -> str | None:
+    """Sign the SIWX challenge of a 402 that ``request`` got, as an encoded proof header value.
+
+    None when the 402 offers no SIWX challenge ``account`` can answer: one without an
+    ``eip155`` EIP-191 chain, one reached from another origin, or one naming another site.
+    """
+    if not callable(getattr(account, "sign_message", None)):
+        return None
+    extension = _offered(response)
+    if extension is None:
+        return None
+    chain = next(
+        (
+            entry
+            for entry in extension["supportedChains"]
+            if entry["chainId"].startswith("eip155:") and entry["type"] == "eip191"
+        ),
+        None,
+    )
+    if chain is None:
+        return None
+
+    # A hop to another origin than the one PaymentTransport first sent to is never signed for.
+    payment_origin = request.extensions.get(_PAYMENT_ORIGIN_EXTENSION)
+    if payment_origin is not None and payment_origin != _transport_origin(request.url):
+        return None
+
+    # A challenge naming another site must never get this wallet's signature.
+    target = _url(str(request.url))
+    info = extension["info"]
+    if target is None or info["domain"] != target[0] or _origin_of(info["uri"]) != target[1]:
+        return None
+
+    unsigned: dict[str, Any] = {
+        **info,
+        "address": account.address,
+        "chainId": chain["chainId"],
+        "type": chain["type"],
+    }
+    if scheme := chain.get("signatureScheme"):
+        unsigned["signatureScheme"] = scheme
+    try:
+        message = to_message(unsigned)
+    except (InvalidProofError, ValueError):
+        return None
+    signature = _sign(account, message)
+    return encode({**unsigned, "signature": signature})
 
 
 def _offered(response: httpx.Response) -> Extension | None:

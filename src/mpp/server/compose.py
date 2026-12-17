@@ -17,7 +17,12 @@ import anyio
 from pydantic import ValidationError
 
 from mpp import PAYMENT_AUTHORIZATION_HEADER, Challenge, Credential, Receipt, _body_digest, _https
-from mpp._parsing import ParseError, _b64_decode, _validate_expires
+from mpp._parsing import (
+    ParseError,
+    _b64_decode,
+    _validate_expires,
+    parse_received_authorization,
+)
 from mpp._typing import is_dict, is_mapping
 from mpp._validation import Validation
 from mpp.errors import (
@@ -26,6 +31,7 @@ from mpp.errors import (
     InvalidPayloadError,
     MalformedCredentialError,
     MultipleCredentialsError,
+    OfferUnavailableError,
     PaymentError,
     PaymentRequiredError,
     VerificationFailedError,
@@ -42,6 +48,7 @@ from mpp.server._identity import (
     IdentityContext,
     IdentityRejectedError,
 )
+from mpp.server._problem import problem_details
 from mpp.server.http import PaymentRequired, PaymentResult, PaymentVerified, Request, Response
 from mpp.server.method import (
     SETTLING_METHOD,
@@ -257,6 +264,11 @@ class _X402MethodIntent(_MethodIntent):
     ) -> tuple[dict[str, Any], str | None]:
         assert self._method.x402 is not None
         return self._method.x402.x402_credential_payload(payment, request)
+
+    @property
+    def extensions(self) -> Mapping[str, Any] | None:
+        """The x402 extensions the method declares in ``PAYMENT-REQUIRED``, if any."""
+        return getattr(self._method.x402, "x402_extensions", None) or None
 
     @property
     def siwx(self) -> SiwxOptions | None:
@@ -490,7 +502,7 @@ def _parse_credential(authorization: str | None) -> Credential | None:
     """Parse a Payment authorization header for offer routing."""
     payment_scheme = _extract_payment_scheme(authorization) if authorization else None
     try:
-        return Credential.from_authorization(payment_scheme) if payment_scheme else None
+        return parse_received_authorization(payment_scheme) if payment_scheme else None
     except ParseError:
         return None
 
@@ -543,6 +555,34 @@ async def _prepare_offer(
         http_body=None if mcp else request.body,
     )
     call.prepared.append(prepared)
+    return prepared
+
+
+async def _prepare_offers(
+    offers: Sequence[_Offer],
+    request: Request,
+    credential: Credential | None,
+    call: _Call,
+    *,
+    allow_empty: bool = False,
+) -> list[_PreparedOffer]:
+    """Prepare ``offers`` for this call, dropping any that can't be made for it.
+
+    Like mppx's compose, an offer whose method raises :class:`~mpp.errors.OfferUnavailableError`
+    is dropped and the others still go out. The error is raised only when no offer is left,
+    unless ``allow_empty`` is set.
+    """
+    prepared: list[_PreparedOffer] = []
+    # Keep only the message: the caught error's traceback references this call's frames,
+    # including the request body.
+    unavailable: str | None = None
+    for offer in offers:
+        try:
+            prepared.append(await _prepare_offer(offer, request, credential, call))
+        except OfferUnavailableError as error:
+            unavailable = str(error)
+    if unavailable is not None and not prepared and not allow_empty:
+        raise OfferUnavailableError(unavailable)
     return prepared
 
 
@@ -768,7 +808,7 @@ class ComposedHandler:
         except PaymentError as error:
             if isinstance(error.retry_challenge, Challenge):
                 return PaymentRequired(
-                    self._challenge_response(request, (error.retry_challenge,), error, call)
+                    await self._challenge_response(request, (error.retry_challenge,), error, call)
                 )
             if error.status == 403:
                 headers = {
@@ -787,7 +827,7 @@ class ComposedHandler:
             raise
         if isinstance(result, ComposedChallenges):
             return PaymentRequired(
-                self._challenge_response(
+                await self._challenge_response(
                     request, result.challenges, result.error, call, result.x402
                 )
             )
@@ -829,8 +869,8 @@ class ComposedHandler:
             # Like mppx's compose, only offers can_offer and select_offers keep run their
             # preflight hook.
             call = _Call()
-            prepared = [await _prepare_offer(offer, request, None, call) for offer in self._offers]
             try:
+                prepared = await _prepare_offers(self._offers, request, None, call)
                 kept = {
                     id(offer.offer) for offer in await self._advertised(prepared, request, call)
                 }
@@ -864,7 +904,7 @@ class ComposedHandler:
                 return response
         return None
 
-    def _challenge_response(
+    async def _challenge_response(
         self,
         request: Request,
         challenges: Sequence[Challenge],
@@ -889,14 +929,27 @@ class ComposedHandler:
             headers.append(("Retry-After", str(problem.retry_after)))
         # Matched by terms, not request: a retained session Challenge may carry an older
         # request, and offers with the same terms share their payment check.
+        issuers = _issuers(call, challenges, same_request=False)
         requirements = identity_requirements.merge(
-            offer.offer.identity.requirements
-            for offer in _issuers(call, challenges, same_request=False)
+            offer.offer.identity.requirements for offer in issuers
         )
         if requirements:
             headers.append(
                 (identity_requirements.HEADER, identity_requirements.serialize(requirements))
             )
+        # The payment check's own 402 headers cover every Challenge of the 402, not one offer's,
+        # even when it lists no identity requirements (composed offers share one check). Offers
+        # that issued a Challenge with its request decide, so one filtered out of this 402 (by
+        # its identity verifiers or can_offer) with the same method and realm does not.
+        check = next(
+            (
+                offer.offer.identity.payment
+                for offer in (_issuers(call, challenges) or issuers)
+                if offer.offer.identity.payment is not None
+                and offer.offer.identity.payment.challenge is not None
+            ),
+            None,
+        )
         if request.url.startswith(("http://", "https://")):
             x402 = challenges_payment_required_header(
                 challenges if x402_challenges is None else x402_challenges,
@@ -905,15 +958,27 @@ class ComposedHandler:
                 request.method,
                 str(error) if error is not None else None,
                 lambda challenge: _x402_siwx(call, challenge, request.url),
+                lambda challenge: _x402_extensions(call, challenge),
             )
             if x402 is not None:
                 headers.append((PAYMENT_REQUIRED_HEADER, x402))
+        if check is not None and check.challenge is not None and challenges:
+            # Copies, once the 402's own headers are built: the hook can't change their terms.
+            headers = _with_payment_check_headers(
+                headers, check, await check.challenge(tuple(deepcopy(c) for c in challenges))
+            )
         # A channel that is gone (session channel-not-found or channel-finalized) answers 410
         # as mppx's HTTP transport does; every other rejection stays a retryable 402.
+        # Over HTTP the hint quotes every offer and says how to recover, as mppx's does.
+        details = (
+            problem_details(problem, challenges)
+            if request.url.startswith(("http://", "https://"))
+            else problem.to_problem_details(challenges[0].id)
+        )
         return Response(
             status=410 if problem.status == 410 else 402,
             headers=headers,
-            body=json.dumps(problem.to_problem_details(challenges[0].id)),
+            body=json.dumps(details),
         )
 
     async def _available(self, offer: _PreparedOffer) -> bool:
@@ -937,12 +1002,20 @@ class ComposedHandler:
             # Offers whose identity verifiers reject were never advertised to this caller, so
             # they cannot make the credential's offer ambiguous.
             prepared_offers = await self._identified(
-                [
-                    await _prepare_offer(offer, request, credential, call)
-                    for offer in self._offers
-                    if offer.method.name == credential.challenge.method
-                    and offer.method.intent == credential.challenge.intent
-                ],
+                await _prepare_offers(
+                    [
+                        offer
+                        for offer in self._offers
+                        if offer.method.name == credential.challenge.method
+                        and offer.method.intent == credential.challenge.intent
+                    ],
+                    request,
+                    credential,
+                    call,
+                    # An unavailable offer matches no credential; the full offer list below
+                    # still serves the others.
+                    allow_empty=True,
+                ),
                 call,
             )
             try:
@@ -972,7 +1045,7 @@ class ComposedHandler:
                 return result
 
         prepared = await self._identified(
-            [await _prepare_offer(offer, request, None, call) for offer in self._offers], call
+            await _prepare_offers(self._offers, request, None, call), call
         )
         advertised = await self._advertised(prepared, request, call)
         siwx_error: Exception | None = None
@@ -1150,7 +1223,7 @@ class ComposedHandler:
     ) -> ComposedResult | None:
         """Pay the offer an x402 payload addresses, or return every challenge."""
         prepared = await self._identified(
-            [await _prepare_offer(offer, request, None, call) for offer in self._offers], call
+            await _prepare_offers(self._offers, request, None, call), call
         )
         x402_offers = [offer for offer in prepared if isinstance(offer.intent, _X402MethodIntent)]
         if not x402_offers:
@@ -1364,6 +1437,14 @@ def _x402_accepts(call: _Call, challenge: Challenge) -> PaymentRequirements | No
     return None
 
 
+def _x402_extensions(call: _Call, challenge: Challenge) -> Mapping[str, Any] | None:
+    """Return the x402 extensions the offer that issued a challenge declares."""
+    for prepared in _issuers(call, (challenge,)):
+        if isinstance(prepared.intent, _X402MethodIntent):
+            return prepared.intent.extensions
+    return None
+
+
 def _siwx_reads_body(method: Any) -> bool:
     """Whether a method's x402 ``sign-in-with-x`` grant reads the request body."""
     options = getattr(getattr(method, "x402", None), "siwx", None)
@@ -1394,6 +1475,30 @@ def _x402_siwx(call: _Call, challenge: Challenge, url: str) -> siwx.Extension | 
             options, chain_id = accepted
             return siwx.create_extension(chain_id=chain_id, origin=options.origin, url=url)
     return None
+
+
+def _with_payment_check_headers(
+    headers: list[tuple[str, str]],
+    check: PaymentCheck[Any],
+    extra: Mapping[str, str] | None,
+) -> list[tuple[str, str]]:
+    """Set a payment check's 402 headers, each of which it must list in ``response_headers``.
+
+    Raises:
+        TypeError: For a header the check does not list.
+    """
+    if not extra:
+        return headers
+    allowed = {name.lower() for name in check.response_headers}
+    names = {name.lower() for name in extra}
+    for name in names:
+        if name not in allowed:
+            raise TypeError(
+                f'Payment check header "{name}" must be listed in its response_headers.'
+            )
+    return [(name, value) for name, value in headers if name.lower() not in names] + [
+        (name, value) for name, value in extra.items()
+    ]
 
 
 def _issuers(

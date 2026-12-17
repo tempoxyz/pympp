@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import string
 from collections.abc import Callable
@@ -25,6 +26,8 @@ from mpp._typing import is_dict
 
 if TYPE_CHECKING:
     from mpp import Challenge, Credential, Receipt
+
+logger = logging.getLogger(__name__)
 
 
 MAX_HEADER_PAYLOAD_SIZE = 16 * 1024
@@ -111,7 +114,7 @@ def _b64_encode(data: dict[str, Any], *, sort_keys: bool = True) -> str:
     return encoded.rstrip("=")
 
 
-# base64url (RFC 4648 §5). Trailing padding is still accepted, as mppx does. The
+# base64url (RFC 4648 §5). Allow padding only where callers accept legacy values. The
 # possessive quantifier keeps rejection linear: no backtracking on a bad suffix.
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]++={0,2}")
 _UNPADDED_BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
@@ -663,15 +666,35 @@ def parse_authorization(header: str) -> Credential:
     """Parse an Authorization header into a Credential.
 
     Expected format:
-        Payment <base64-credential>
+        Payment <base64url-credential>
 
-    Values longer than 64 KiB are rejected before decoding.
+    Values longer than 64 KiB are rejected before decoding. The credential must
+    be unpadded base64url, as mppx's Credential.deserialize requires. Servers read
+    credentials from older clients with ``parse_received_authorization``.
 
     The credential payload is a base64-encoded JSON object with:
         - challenge: ChallengeEcho object containing id, realm, method, intent, request
         - payload: Method-specific credential data
         - source: Optional payer DID
     """
+    return _parse_authorization(header, allow_legacy=False)
+
+
+_warned_legacy_credential = False
+
+
+def parse_received_authorization(header: str) -> Credential:
+    """Read a Credential from a legacy client or a custom payment method.
+
+    Like ``parse_authorization``, but also accepts a padded base64url credential,
+    which older clients may send, and logs a warning the first time it does, as
+    mppx's server ingestion does.
+    """
+    return _parse_authorization(header, allow_legacy=True)
+
+
+def _parse_authorization(header: str, *, allow_legacy: bool) -> Credential:
+    global _warned_legacy_credential
     from mpp import ChallengeEcho, Credential
 
     if len(header) > MAX_AUTHORIZATION_SIZE:
@@ -683,6 +706,9 @@ def parse_authorization(header: str) -> Credential:
         raise ParseError("Expected 'Payment' authentication scheme")
 
     credential_b64 = header[8:].strip()
+    padded = credential_b64.endswith("=")
+    if padded and not allow_legacy:
+        raise ParseError("Invalid base64 or JSON encoding")
     data = _b64_decode(credential_b64, max_size=MAX_AUTHORIZATION_SIZE)
 
     if "challenge" not in data:
@@ -738,6 +764,13 @@ def parse_authorization(header: str) -> Credential:
         header=credential_header,
         description=description,
     )
+
+    if padded and not _warned_legacy_credential:
+        _warned_legacy_credential = True
+        logger.warning(
+            "Received a nonstandard Payment Credential. "
+            "Use spaces, unpadded base64url and a lowercase method name."
+        )
 
     return Credential(
         challenge=echo,
@@ -817,7 +850,9 @@ def parse_payment_receipt(header: str) -> Receipt:
     """Parse a Payment-Receipt header into a Receipt.
 
     Expected format:
-        <base64-receipt>
+        <base64url-receipt>
+
+    The receipt must be unpadded base64url, as mppx's Receipt.deserialize requires.
 
     The receipt payload is a base64-encoded JSON object with:
         - status: "success" or "failed"
@@ -827,6 +862,8 @@ def parse_payment_receipt(header: str) -> Receipt:
     from mpp import Receipt
 
     header = header.strip()
+    if header.endswith("="):
+        raise ParseError("Invalid base64 or JSON encoding")
     data = _b64_decode(header)
 
     required = {"status", "timestamp", "reference", "method"}

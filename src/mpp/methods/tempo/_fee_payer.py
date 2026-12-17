@@ -12,12 +12,23 @@ import math
 import re
 import time
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from mpp._typing import is_dict, is_list
 from mpp.errors import InternalPaymentError, VerificationError
 from mpp.methods.tempo._defaults import PATH_USD
 from mpp.methods.tempo.fee_payer_policy import MIN_REMAINING_VALIDITY_SECONDS, Policy
+
+
+class PolicyResolver(Protocol):
+    """Maps a chain ID to its sponsor policy, as `get_policy` does.
+
+    `has_key_authorization` says whether the transaction carries an inline key
+    authorization, which raises the default gas cap.
+    """
+
+    def __call__(self, chain_id: int, /, *, has_key_authorization: bool = False) -> Policy: ...
+
 
 try:
     import attrs
@@ -509,11 +520,12 @@ def _int(b: bytes) -> int:
 def assert_envelope_policy(
     decoded: list[Any],
     *,
-    policy: Callable[[int], Policy],
+    policy: PolicyResolver,
     allowed_fee_tokens: Sequence[str] | None = None,
     require_remaining_validity: bool = True,
     allow_expired: bool = False,
     max_valid_before: int | None = None,
+    has_key_authorization: bool = False,
 ) -> None:
     """Enforce the sponsor policy on a decoded 0x78 envelope before anyone co-signs it.
 
@@ -549,7 +561,7 @@ def assert_envelope_policy(
         assert_not_expired(valid_before)
 
     chain_id = _int(decoded[0])
-    sponsor_policy = policy(chain_id)
+    sponsor_policy = policy(chain_id, has_key_authorization=has_key_authorization)
 
     gas_limit = _int(decoded[3])
     if gas_limit > sponsor_policy.max_gas:
@@ -805,7 +817,7 @@ def cosign_fee_payer_envelope(
     raw_tx: str,
     *,
     fee_payer: TempoAccount,
-    policy: Callable[[int], Policy],
+    policy: PolicyResolver,
     fee_token: str | None = None,
     validate_calls: Callable[[tuple[Any, ...]], None] | None = None,
     require_remaining_validity: bool = True,
@@ -844,6 +856,7 @@ def cosign_fee_payer_envelope(
         require_remaining_validity=require_remaining_validity,
         allow_expired=allow_expired,
         max_valid_before=max_valid_before,
+        has_key_authorization=key_auth is not None,
     )
     envelope_fee_token: bytes | None = decoded[10] or None
 
