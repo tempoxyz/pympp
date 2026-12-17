@@ -94,13 +94,15 @@ def _assert_not_expired(echo: ChallengeEcho) -> None:
 
 
 async def _claim_proof(store: Store, challenge_id: str, expires: str) -> bool:
-    from mpp.store import ExpiringStore
+    """Claim the challenge's proof until it expires (mppx ``Store.tryClaim``).
 
-    key = PROOF_CLAIM_PREFIX + challenge_id
-    if isinstance(store, ExpiringStore):
-        until = datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp()
-        return await store.put_if_absent_until(key, "1", until)
-    return await store.put_if_absent(key, "1")
+    A proof an earlier release claimed (the value ``"1"``) still counts as claimed.
+    """
+    from mpp.store import _require_atomic, try_claim
+
+    until = datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp()
+    atomic = _require_atomic(store, "Session bootstrap proof claims")
+    return await try_claim(atomic, PROOF_CLAIM_PREFIX + challenge_id, until * 1000)
 
 
 async def _verify_proof_credential(

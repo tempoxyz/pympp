@@ -13,7 +13,7 @@ import pytest
 from mpp.errors import InternalPaymentError, VerificationError
 from mpp.methods.tempo import SponsorBudget
 from mpp.methods.tempo import sponsor_budget as budget_module
-from mpp.store import CompareAndSetStore, MemoryStore
+from mpp.store import AtomicStore, Change, MemoryStore
 
 SPONSOR = "0x00000000000000000000000000000000000000Aa"
 CHAIN_ID = 42431
@@ -35,7 +35,7 @@ async def never_settled(_tx_hash: str) -> bool:
 
 
 async def reserve(
-    store: CompareAndSetStore,
+    store: AtomicStore,
     budget: SponsorBudget,
     tx_hash: str,
     *,
@@ -79,21 +79,18 @@ def test_rejects_invalid_config(kwargs: dict) -> None:
         SponsorBudget(**kwargs)
 
 
-def test_rejects_a_store_without_compare_and_set() -> None:
+def test_rejects_a_store_without_update() -> None:
     class PlainStore:
         async def get(self, key):
             return None
 
-        async def put(self, key, value):
+        async def put(self, key, value, *, ttl_ms=None):
             pass
 
         async def delete(self, key):
             pass
 
-        async def put_if_absent(self, key, value):
-            return True
-
-    with pytest.raises(TypeError, match="compare_and_set"):
+    with pytest.raises(TypeError, match="AtomicStore"):
         SponsorBudget(store=PlainStore())  # type: ignore[arg-type]
 
 
@@ -103,31 +100,40 @@ def test_defaults_to_ten_times_the_policy_fee_cap() -> None:
     assert budget.max_in_flight_total_fee == 500_000_000_000_000_000
 
 
-@pytest.mark.asyncio
-async def test_memory_store_compare_and_set() -> None:
-    store = MemoryStore()
-    assert isinstance(store, CompareAndSetStore)
-    assert await store.compare_and_set("k", None, "a")
-    assert not await store.compare_and_set("k", None, "b")
-    assert not await store.compare_and_set("k", "b", "c")
-    assert await store.compare_and_set("k", "a", "c")
-    assert await store.compare_and_set("k", "c", None)
+async def _swap_through_update(store: AtomicStore) -> None:
+    def swap(expected: object, value: str | None):
+        def apply(current: object) -> Change[bool]:
+            if isinstance(current, bytes):
+                current = current.decode()
+            if current != expected:
+                return Change.noop(False)
+            return Change.delete(True) if value is None else Change.set(value, True)
+
+        return apply
+
+    assert await store.update("k", swap(None, "a"))
+    assert not await store.update("k", swap(None, "b"))
+    assert not await store.update("k", swap("b", "c"))
+    assert await store.update("k", swap("a", "c"))
+    assert await store.update("k", swap("c", None))
     assert await store.get("k") is None
 
 
 @pytest.mark.asyncio
-async def test_sqlite_store_compare_and_set() -> None:
+async def test_memory_store_update() -> None:
+    store = MemoryStore()
+    assert isinstance(store, AtomicStore)
+    await _swap_through_update(store)
+
+
+@pytest.mark.asyncio
+async def test_sqlite_store_update() -> None:
     pytest.importorskip("aiosqlite")
     from mpp.stores.sqlite import SQLiteStore
 
     async with await SQLiteStore.create(":memory:") as store:
-        assert isinstance(store, CompareAndSetStore)
-        assert await store.compare_and_set("k", None, "a")
-        assert not await store.compare_and_set("k", None, "b")
-        assert not await store.compare_and_set("k", "b", "c")
-        assert await store.compare_and_set("k", "a", "c")
-        assert await store.compare_and_set("k", "c", None)
-        assert await store.get("k") is None
+        assert isinstance(store, AtomicStore)
+        await _swap_through_update(store)
 
 
 @pytest.mark.asyncio
@@ -243,7 +249,7 @@ async def test_incompatible_state_is_refused() -> None:
 
 
 class BytesStore:
-    """A conforming store that returns bytes and compares the expected value literally."""
+    """A conforming atomic store that returns bytes."""
 
     def __init__(self) -> None:
         self.data: dict[str, bytes] = {}
@@ -252,26 +258,20 @@ class BytesStore:
         await asyncio.sleep(0)
         return self.data.get(key)
 
-    async def put(self, key: str, value: str | bytes) -> None:
+    async def put(self, key: str, value: str | bytes, *, ttl_ms: float | None = None) -> None:
         self.data[key] = value.encode() if isinstance(value, str) else value
 
     async def delete(self, key: str) -> None:
         self.data.pop(key, None)
 
-    async def put_if_absent(self, key: str, value: str | bytes) -> bool:
-        if key in self.data:
-            return False
-        await self.put(key, value)
-        return True
-
-    async def compare_and_set(self, key: str, expected: object, value: str | None) -> bool:
-        if self.data.get(key) != expected:
-            return False
-        if value is None:
-            self.data.pop(key, None)
-        else:
-            self.data[key] = value.encode()
-        return True
+    async def update(self, key, fn):
+        await asyncio.sleep(0)
+        change = fn(self.data.get(key))
+        if change.op == "set":
+            await self.put(key, change.value)
+        elif change.op == "delete":
+            await self.delete(key)
+        return change.result
 
 
 @pytest.mark.asyncio
@@ -286,7 +286,7 @@ async def test_byte_returning_store_updates_existing_state() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sqlite_noop_compare_and_set_commits_pruning() -> None:
+async def test_sqlite_update_deleting_a_missing_key_leaves_no_transaction() -> None:
     pytest.importorskip("aiosqlite")
     from mpp.stores.sqlite import SQLiteStore
 
@@ -295,7 +295,7 @@ async def test_sqlite_noop_compare_and_set_commits_pruning() -> None:
             "INSERT INTO kv (key, value, expires_at) VALUES ('old', 'x', ?)", (time.time() - 1,)
         )
         await store._db.commit()
-        assert await store.compare_and_set("k", None, None)
+        assert await store.update("k", lambda _: Change.delete(True))
         assert not store._db.in_transaction
 
 
@@ -421,6 +421,7 @@ async def test_redis_transient_errors_are_not_reported_as_unsupported() -> None:
     from mpp.stores.redis import RedisStore
 
     client = AsyncMock()
+    client.get.return_value = None
     for error in (
         ReadOnlyError("You can't write against a read only replica."),
         OutOfMemoryError("command not allowed when used memory > 'maxmemory'."),
@@ -428,14 +429,14 @@ async def test_redis_transient_errors_are_not_reported_as_unsupported() -> None:
     ):
         client.eval.side_effect = error
         with pytest.raises(type(error)):
-            await RedisStore(client).compare_and_set("k", None, "v")
+            await RedisStore(client).update("k", lambda _: Change.set("v"))
     client.eval.side_effect = ResponseError("unknown command 'eval', with args beginning with: ")
     with pytest.raises(NotImplementedError):
-        await RedisStore(client).compare_and_set("k", None, "v")
+        await RedisStore(client).update("k", lambda _: Change.set("v"))
 
 
 @pytest.mark.asyncio
-async def test_redis_without_eval_reports_compare_and_set_unsupported() -> None:
+async def test_redis_without_eval_reports_update_unsupported() -> None:
     pytest.importorskip("redis")
     from unittest.mock import AsyncMock
 
@@ -444,9 +445,10 @@ async def test_redis_without_eval_reports_compare_and_set_unsupported() -> None:
     from mpp.stores.redis import RedisStore
 
     client = AsyncMock()
+    client.get.return_value = None
     client.eval.side_effect = NoPermissionError("no permissions to run the 'eval' command")
     with pytest.raises(NotImplementedError):
-        await RedisStore(client).compare_and_set("k", None, "v")
+        await RedisStore(client).update("k", lambda _: Change.set("v"))
 
 
 @pytest.mark.asyncio

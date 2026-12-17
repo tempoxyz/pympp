@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
@@ -12,6 +13,7 @@ from mpp import Credential, _payment_stage
 from mpp.errors import InternalPaymentError, VerificationError
 from mpp.methods.tempo.intents import ChargeIntent
 from mpp.server import Mpp, PaymentRequired
+from mpp.store import MemoryStore
 from tests import challenge, http_request, make_credential, server_method
 from tests.test_tempo import mock_response
 
@@ -128,9 +130,18 @@ class TestTempoChargeStages:
 
     async def test_a_failing_store_claim_reports_try_claim(self) -> None:
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        intent._store = AsyncMock(put_if_absent=AsyncMock(side_effect=ConnectionError("down")))
+
+        class DownStore(MemoryStore):
+            def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool:
+                raise ConnectionError("down")
+
+        intent._store = DownStore()
 
         with pytest.raises(ConnectionError) as raised:
-            await intent._reserve_hash("0x" + "ab" * 32)
+            await intent._claim_replay(
+                "mpp:charge:0x" + "ab" * 32,
+                time.time() * 1000 + 60_000,
+                replayed="Transaction hash already used",
+            )
 
         assert _payment_stage.of(raised.value) == "tryClaim"

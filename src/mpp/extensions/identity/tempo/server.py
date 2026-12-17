@@ -41,10 +41,11 @@ from mpp.identity import (
     missing,
     unavailable,
 )
+from mpp.store import try_claim
 
 if TYPE_CHECKING:
     from mpp.server.http import Request
-    from mpp.store import ExpiringStore
+    from mpp.store import AtomicStore
 
 Allow = Callable[[Caller], bool | Awaitable[bool]]
 """Decides whether a verified user may call the API; on the paid retry it gets a :class:`Payer`."""
@@ -70,7 +71,7 @@ class TempoId:
 def create(
     *,
     client_id: str | Sequence[str] | None = None,
-    store: ExpiringStore | None = None,
+    store: AtomicStore | None = None,
     chain_id: int = DEFAULT_CHAIN_ID,
     audience: str | None = None,
     issuer: str = ISSUER,
@@ -92,7 +93,7 @@ def create(
     Args:
         client_id: The app or apps whose tokens the API accepts; None (the default) accepts
             any app's, and ``allow`` can still decide by ``Caller.client_id``.
-        store: Accepts each DPoP proof once.
+        store: Accepts each DPoP proof once, with :func:`~mpp.store.try_claim`.
         chain_id: The chain payments settle on.
         audience: The audience tokens must name; defaults to the issuer's origin.
         issuer: Tempo ID's origin.
@@ -186,7 +187,7 @@ class _Rules:
     audience: str
     client_ids: frozenset[str] | None
     chain_id: int
-    store: ExpiringStore | None
+    store: AtomicStore | None
     keys: jwt.KeySet
 
     async def verify(self, request: Request) -> Verification[Caller]:
@@ -379,7 +380,7 @@ class _Rules:
             # `expires` begins: the replay claim must last at least that long.
             until = math.floor(expires) + 1
             try:
-                fresh = await self.store.put_if_absent_until(key_id, "1", until)
+                fresh = await try_claim(self.store, key_id, until * 1000)
             except Exception:
                 # A replay store that fails rejects, so a proof cannot be spent twice.
                 return unavailable("The DPoP replay store is unavailable.")
