@@ -269,6 +269,12 @@ def to_framework_response(response: Response) -> Any:
 
 async def _run_payment(handler: ComposedHandler, request: Any) -> PaymentResult:
     """Read only a body the offer needs and never ignore a failed bound-body read."""
+    if any(offer.after_handler for offer in getattr(handler, "_offers", ())):
+        # These integrations inject the receipt into the endpoint, before anything settles.
+        raise TypeError(
+            "pay() and the FastAPI integration don't support settle='after-handler'. Call the "
+            "route handler and await result.with_receipt() with the endpoint's response instead."
+        )
     read_body = getattr(handler, "needs_request_body", True)
     if (
         read_body

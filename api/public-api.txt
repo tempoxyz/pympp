@@ -21,6 +21,7 @@ module mpp
         @classmethod def create(cls, *, secret_key: str, realm: str, method: str, intent: str, request: dict[str, Any], expires: str | None = None, digest: str | None = None, description: str | None = None, meta: dict[str, str] | None = None, header: str | None = None) -> Challenge
         property credential_header: str
         @classmethod def from_www_authenticate(cls, header: str) -> Challenge
+        def is_same_payment(self, other: Challenge) -> bool
         def to_echo(self) -> ChallengeEcho
         def to_www_authenticate(self, realm: str) -> str
         def verify(self, secret_key: str, realm: str) -> bool
@@ -58,6 +59,7 @@ module mpp
     MalformedCredentialError -> mpp.errors.MalformedCredentialError
     MultipleCredentialsError -> mpp.errors.MultipleCredentialsError
     MemoryStore -> mpp.store.MemoryStore
+    MppError -> mpp.errors.MppError
     Method -> mpp.methods.Method
     NoMethodFoundError -> mpp.errors.NoMethodFoundError
     PAYMENT_AUTHORIZATION_HEADER = 'Payment-Authorization'
@@ -210,13 +212,18 @@ module mpp.errors
         malformed_credential = 'Use a supported wallet to construct valid credentials for one of the supported payment methods returned in the WWW-Authenticate header. See https://mpp.dev/tools/wallet.md'
         method_unsupported = 'Use a supported wallet to pay for this resource using one of the supported payment methods returned in the WWW-Authenticate header. See https://mpp.dev/tools/wallet.md'
         payment_required = 'Use a supported wallet to pay for this resource using one of the supported payment methods returned in the WWW-Authenticate header. See https://mpp.dev/tools/wallet.md'
-    class PaymentError(Exception)
+    class MppError(Exception)
+        property code: str
+    def find(error: object, error_type: type[_E]) -> _E | None
+    def code(error: object) -> str | None
+    class PaymentError(mpp.errors.MppError)
         status: int = 402
         title: str = 'Payment Error'
         hint: str | None = None
         details: dict[str, Any] | None = None
         retry_challenge: Any | None = None
         type: str = 'https://paymentauth.org/problems/payment-error'
+        property code: str
         property retry_after: int | None
         def to_problem_details(self, challenge_id: str | None = None) -> dict[str, Any]
     class PaymentOutcomeUnknownError(mpp.errors.PaymentError, RuntimeError)
@@ -310,6 +317,7 @@ module mpp.errors
         status = 402
         title = 'Insufficient Balance'
         type = 'https://paymentauth.org/problems/session/insufficient-balance'
+    class OfferUnavailableError(ValueError)
     class PaymentLimitExceededError(Exception)
         reason: str
         limit: str
@@ -389,6 +397,7 @@ module mpp.events
         request: dict[str, Any]
         credential: Credential | None
         error: Exception
+        stage: NotRequired[str]
     class ServerPaymentSuccessPayload(mpp.events.ServerChallengeCreatedPayload)
         challenge: Challenge
         intent: str
@@ -596,6 +605,8 @@ module mpp.identity
         field authorization: bool = False
         field payer: Callable[[T], str | None] | None = None
         field body: bool = False
+        field response_headers: tuple[str, ...] = ()
+        field challenge: Callable[[tuple[Challenge, ...]], Awaitable[Mapping[str, str] | None]] | None = None
     class PaymentCheckInput
         @dataclass(frozen=True, slots=True)
         field request: Request
@@ -619,6 +630,7 @@ module mpp.identity
         field headers: tuple[str, ...] = ()
         field prepare: Callable[[httpx.Response, PrepareContext], Awaitable[None]] | None = None
         field retry: Callable[[httpx.Response, RetryContext], Awaitable[Mapping[str, str] | None]] | None = None
+        field payment_required: Callable[[httpx.Response, RetryContext], Awaitable[Mapping[str, str] | None]] | None = None
         def covers(self, url: httpx.URL | str) -> bool
     class Rejected
         @dataclass(frozen=True, slots=True)
@@ -766,7 +778,7 @@ module mpp.methods.evm.intents
         model_config = {'populate_by_name': True, 'extra': 'forbid'}
     charge: mpp.methods.Method
     class ChargeIntent
-        def __init__(self, *, name: str, version: str, facilitator: Facilitator | None = None, settle: SettleFn | None = None, max_timeout_seconds: int = 300, route_binding: RouteBinding = 'required', store: Store | None = None, max_validity_seconds: int = 3600, siwx: SiwxOptions | None = None, x402_extra: Mapping[str, Any] | None = None) -> None
+        def __init__(self, *, name: str, version: str, facilitator: Facilitator | None = None, settle: SettleFn | None = None, max_timeout_seconds: int = 300, route_binding: RouteBinding = 'required', store: Store | None = None, max_validity_seconds: int = 3600, siwx: SiwxOptions | None = None, x402_extra: Mapping[str, Any] | None = None, x402_extensions: Mapping[str, Any] | None = None) -> None
         async def broadcast(self, credential: Credential, request: dict[str, Any]) -> Receipt
         name = 'charge'
         async def validate(self, credential: Credential, request: dict[str, Any]) -> Validation
@@ -774,7 +786,7 @@ module mpp.methods.evm.intents
         def x402_requirements(self, request: dict[str, Any]) -> PaymentRequirements
 
 module mpp.methods.evm.server
-    def charge(*, currency: EvmAsset | str, recipient: str, chain_id: int | None = None, decimals: int | None = None, authorization: AuthorizationConfig | None = None, facilitator: str | Facilitator | None = None, settle: SettleFn | None = None, max_timeout_seconds: int = 300, route_binding: RouteBinding = 'required', max_validity_seconds: int = 3600, store: Store | None = None, siwx: SiwxOptions | None = None, x402_extra: Mapping[str, Any] | None = None, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None) -> ServerMethod
+    def charge(*, currency: EvmAsset | str, recipient: str, chain_id: int | None = None, decimals: int | None = None, authorization: AuthorizationConfig | None = None, facilitator: str | Facilitator | None = None, settle: SettleFn | None = None, max_timeout_seconds: int = 300, route_binding: RouteBinding = 'required', max_validity_seconds: int = 3600, store: Store | None = None, siwx: SiwxOptions | None = None, x402_extra: Mapping[str, Any] | None = None, x402_extensions: Mapping[str, Any] | None = None, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None) -> ServerMethod
     async def facilitator_pay_to(facilitator: str | Facilitator, *, network: str, scheme: str = 'exact') -> str
 
 module mpp.methods.stripe
@@ -808,15 +820,30 @@ module mpp.methods.stripe.client
         field network_id: str
         field payment_method_types: list[str]
         field payment_method: str
+        field livemode: bool | None = None
     CreateTokenFn = collections.abc.Callable[[mpp.methods.stripe.client.OnChallengeParameters], collections.abc.Awaitable[str]]
+    class SptTerms
+        @dataclass(frozen=True, slots=False)
+        field amount: str
+        field challenge: Challenge
+        field currency: str
+        field external_id: str | None
+        field expires_at: int
+        field metadata: dict[str, str] | None
+        field network_id: str
+        field payment_method_types: list[str]
+        field livemode: bool | None = None
+    SptFn = collections.abc.Callable[[mpp.methods.stripe.client.SptTerms], str | collections.abc.Awaitable[str]]
     class StripeMethod
         @dataclass(frozen=False, slots=False)
         field name: str = 'stripe'
         field create_token: CreateTokenFn | None = None
         field payment_method: str | None = None
         field external_id: str | None = None
+        field spt: str | SptFn | None = None
+        field livemode: bool | None = None
         async def create_credential(self, challenge: Challenge) -> Credential
-    def charge(*, create_token: CreateTokenFn, payment_method: str, external_id: str | None = None) -> ClientMethod
+    def charge(*, create_token: CreateTokenFn | None = None, payment_method: str | None = None, external_id: str | None = None, spt: str | SptFn | None = None, livemode: bool | None = None) -> ClientMethod
 
 module mpp.methods.stripe.connect
     class TransferData
@@ -854,7 +881,7 @@ module mpp.methods.stripe.machine_payments
         base: str
         tempo: str
     class SptPayments
-        def __init__(self, network_id: str, client: StripeClient, metadata: dict[str, str] | None, connect: ConnectSettlement | None = None) -> None
+        def __init__(self, network_id: str, client: StripeClient, metadata: dict[str, str] | None, connect: ConnectSettlement | None = None, livemode: bool | None = None) -> None
         def charge(self) -> ServerMethod
     class TempoPayments
         def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None) -> None
@@ -897,6 +924,7 @@ module mpp.methods.stripe.payment_intent_options
 
 module mpp.methods.stripe.schemas
     class StripeMethodDetails(pydantic.main.BaseModel)
+        field livemode: bool | None = None
         field metadata: dict[str, str] | None = None
         field networkId: str
         field paymentMethodTypes: list[str]
@@ -920,6 +948,7 @@ module mpp.methods.stripe.schemas
         field network_id: str (alias 'networkId')
         field payment_method_types: list[str] (alias 'paymentMethodTypes')
         field metadata: dict[str, str] | None = None
+        field livemode: bool | None = None
         field recipient: str | None = None
         field external_id: str | None = None (alias 'externalId')
         field extra: dict[str, str] | None = None
@@ -928,7 +957,7 @@ module mpp.methods.stripe.schemas
     charge: mpp.methods.Method
 
 module mpp.methods.stripe.server
-    def charge(*, network_id: str, client: Any | None = None, secret_key: str | None = None, payment_method_types: list[str] | None = None, currency: str | None = None, decimals: int = 2, recipient: str | None = None, external_id: str | None = None, metadata: dict[str, str] | None = None, connect: ConnectInput = None, http_client: Any | None = None, timeout: float = 30.0, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None) -> ServerMethod
+    def charge(*, network_id: str, client: Any | None = None, secret_key: str | None = None, payment_method_types: list[str] | None = None, currency: str | None = None, decimals: int = 2, recipient: str | None = None, external_id: str | None = None, metadata: dict[str, str] | None = None, livemode: bool | None = None, connect: ConnectInput = None, http_client: Any | None = None, timeout: float = 30.0, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None) -> ServerMethod
 
 module mpp.methods.tempo
     CHAIN_ID = 4217
@@ -1045,7 +1074,8 @@ module mpp.methods.tempo.fee_payer_policy
     MIN_REMAINING_VALIDITY_SECONDS = 15
     DEFAULT_POLICY: mpp.methods.tempo.fee_payer_policy.Policy
     POLICY_BY_CHAIN_ID: dict
-    def get_policy(chain_id: int, overrides: Mapping[str, int] | None = None) -> Policy
+    DEFAULT_KEY_AUTHORIZATION_MAX_GAS = 8000000
+    def get_policy(chain_id: int, overrides: Mapping[str, int] | None = None, *, has_key_authorization: bool = False) -> Policy
 
 module mpp.methods.tempo.intents
     logger: logging.Logger
@@ -1088,8 +1118,9 @@ module mpp.methods.tempo.intents
         field sender: str
         field source: str | None
     ValidateSender = collections.abc.Callable[[mpp.methods.tempo.intents.SenderValidation], bool]
+    PrepareBroadcast = collections.abc.Callable[[str], collections.abc.Awaitable[None]]
     class ChargeIntent
-        def __init__(self, chain_id: int | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, timeout: float = 30.0, store: Store | None = None, validate_sender: ValidateSender | None = None, confirmation_timeout: float = 30.0, fee_payer: TempoAccount | RemoteFeePayer | Mapping[str, Any] | str | None = None, fee_token: str | None = None, allowed_fee_tokens: Sequence[str] | None = None, sponsor_budget: _sponsor_budget.SponsorBudget | Literal[False] | None = None, zone_credential_grace: float | None = None, credential_grace: float | None = None) -> None
+        def __init__(self, chain_id: int | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, timeout: float = 30.0, store: Store | None = None, validate_sender: ValidateSender | None = None, confirmation_timeout: float = 30.0, fee_payer: TempoAccount | RemoteFeePayer | Mapping[str, Any] | str | None = None, fee_token: str | None = None, allowed_fee_tokens: Sequence[str] | None = None, sponsor_budget: _sponsor_budget.SponsorBudget | Literal[False] | None = None, zone_credential_grace: float | None = None, credential_grace: float | None = None, prepare_broadcast: PrepareBroadcast | None = None) -> None
         async def aclose(self) -> None
         async def broadcast(self, credential: Credential, request: dict[str, Any]) -> Receipt
         name = 'charge'
@@ -1187,7 +1218,7 @@ module mpp.methods.tempo.schemas
     charge: mpp.methods.Method
 
 module mpp.methods.tempo.server
-    def charge(*, recipient: str | None = None, chain_id: int | None | object = <object object>, rpc_url: str | None = None, currency: str | None = None, currencies: Sequence[str] | None = None, decimals: int = 6, fee_payer: TempoAccount | RemoteFeePayer | Mapping[str, Any] | str | None = None, fee_token: str | None = None, allowed_fee_tokens: Sequence[str] | None = None, sponsor_budget: SponsorBudget | Literal[False] | None = None, store: Store | None = None, validate_sender: ValidateSender | None = None, http_client: httpx.AsyncClient | None = None, timeout: float = 30.0, confirmation_timeout: float = 30.0, relay: Relay | None = None, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None, supported_modes: Sequence[ChargeMode] | None = None, machine_token_enabled: bool = False, zones: Sequence[int] | Literal[True] | None = None, zone_credential_grace_ms: float | None = None, credential_grace_ms: float | None = None) -> list[ServerMethod]
+    def charge(*, recipient: str | None = None, chain_id: int | None | object = <object object>, rpc_url: str | None = None, currency: str | None = None, currencies: Sequence[str] | None = None, decimals: int = 6, fee_payer: TempoAccount | RemoteFeePayer | Mapping[str, Any] | str | None = None, fee_token: str | None = None, allowed_fee_tokens: Sequence[str] | None = None, sponsor_budget: SponsorBudget | Literal[False] | None = None, store: Store | None = None, validate_sender: ValidateSender | None = None, http_client: httpx.AsyncClient | None = None, timeout: float = 30.0, confirmation_timeout: float = 30.0, relay: Relay | None = None, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None, supported_modes: Sequence[ChargeMode] | None = None, machine_token_enabled: bool = False, zones: Sequence[int] | Literal[True] | None = None, zone_credential_grace_ms: float | None = None, credential_grace_ms: float | None = None, prepare_broadcast: PrepareBroadcast | None = None) -> list[ServerMethod]
     def session(*, account: TempoAccount | None = None, recipient: str | None = None, currency: str | None = None, decimals: int = 6, chain_id: int | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, escrow_contract: str | None = None, store: Store | None = None, fee_payer: TempoAccount | Literal[True] | None = None, fee_payer_policy: Mapping[str, int] | None = None, top_up_sponsorship_limit: SessionSponsorshipLimit | None = None, fee_token: str | None = None, min_voucher_delta: str | None = None, settlement_schedule: SettlementSchedule | None = None, on_session_settlement: OnSessionSettlement | None = None, on_session_settlement_failure: OnSessionSettlementFailure | None = None, channel_state_ttl: int = 5000, reusable_challenges: bool = False, voucher_state_max_age: int = 0, charge_on_acceptance: bool = False, sponsorship_limit: SponsorshipLimit | None = None, amount: str | None = None, unit_type: str | None = None, suggested_deposit: str | None = None, operator: str | None = None, can_offer: CanOfferFn | None = None, on_payment_success: PaymentSuccessHandler | None = None, resolve_channel_id: ResolveSessionChannelId | None = None, bootstrap: bool = False, configurable_vouchers: bool = False) -> ServerMethod
 
 module mpp.methods.tempo.session
@@ -1205,6 +1236,10 @@ module mpp.methods.tempo.session.client
         field kw_only uncertain_top_up: bool = False
         field kw_only origin: str | None = None
         def copy(self, **changes: Any) -> ChannelEntry
+    class ChannelOpening
+        @dataclass(frozen=True, slots=True)
+        field entry: ChannelEntry
+        field transaction: str
     class ChannelStore(typing.Protocol)
         def __init__(self, *args, **kwargs)
         def delete(self, key: str) -> None | Awaitable[None]
@@ -1270,8 +1305,9 @@ module mpp.methods.tempo.session.client
         field kw_only additional_deposit_raw: str | None = None
         field kw_only deposit_raw: str | None = None
         field kw_only auto_swap: bool | AutoSwap | None = None
+        field kw_only valid_before: int | None = None
     class SessionManager
-        def __init__(self, *, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, transport: httpx.AsyncBaseTransport | None = None, bootstrap: bool = False, trusted_tempo_realms: Mapping[str, str] | None = None, voucher_signer: ConfigurableAccount | None = None, require_https: bool | None = None, trust_env: bool = True) -> None
+        def __init__(self, *, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, transport: httpx.AsyncBaseTransport | None = None, bootstrap: bool = False, trusted_tempo_realms: Mapping[str, str] | None = None, voucher_signer: ConfigurableAccount | None = None, require_https: bool | None = None, trust_env: bool = True, currencies: Sequence[str] | None = None) -> None
         async def aclose(self) -> None
         property channel: ChannelEntry | None
         property channel_id: str | None
@@ -1284,7 +1320,7 @@ module mpp.methods.tempo.session.client
         property spent: int
         async def top_up(self, amount: str | int) -> SessionReceipt | None
     class SessionMethod
-        def __init__(self, *, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, on_channel_update: Callable[[ChannelEntry], None] | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, currencies: Sequence[str] | None = None, expected_recipients: Sequence[str] | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | None = None, max_amount_decimals: int | None = None, origin: str | None = None, voucher_signer: ConfigurableAccount | None = None) -> None
+        def __init__(self, *, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, on_channel_update: Callable[[ChannelEntry], None] | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, currencies: Sequence[str] | None = None, expected_recipients: Sequence[str] | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | None = None, max_amount_decimals: int | None = None, origin: str | None = None, voucher_signer: ConfigurableAccount | None = None, on_channel_opening: Callable[[ChannelOpening], Awaitable[None] | None] | None = None) -> None
         def can_handle_challenge(self, challenge: Challenge) -> bool
         def client_method(self) -> ClientMethod
         async def create_credential(self, params: CredentialParams) -> str
@@ -1315,8 +1351,8 @@ module mpp.methods.tempo.session.client
     def create_json_channel_store(kv: JsonChannelKv) -> JsonChannelStore
     def deserialize_snapshot(value: str) -> SessionSnapshot
     def serialize_snapshot(snapshot: SessionSnapshot) -> str
-    def session(*, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, on_channel_update: Callable[[ChannelEntry], None] | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, currencies: Sequence[str] | None = None, expected_recipients: Sequence[str] | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | None = None, max_amount_decimals: int | None = None, origin: str | None = None, voucher_signer: ConfigurableAccount | None = None) -> ClientMethod
-    def session_manager(*, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, transport: httpx.AsyncBaseTransport | None = None, bootstrap: bool = False, trusted_tempo_realms: Mapping[str, str] | None = None, voucher_signer: ConfigurableAccount | None = None, require_https: bool | None = None, trust_env: bool = True) -> SessionManager
+    def session(*, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, on_channel_update: Callable[[ChannelEntry], None] | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, currencies: Sequence[str] | None = None, expected_recipients: Sequence[str] | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | None = None, max_amount_decimals: int | None = None, origin: str | None = None, voucher_signer: ConfigurableAccount | None = None, on_channel_opening: Callable[[ChannelOpening], Awaitable[None] | None] | None = None) -> ClientMethod
+    def session_manager(*, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, transport: httpx.AsyncBaseTransport | None = None, bootstrap: bool = False, trusted_tempo_realms: Mapping[str, str] | None = None, voucher_signer: ConfigurableAccount | None = None, require_https: bool | None = None, trust_env: bool = True, currencies: Sequence[str] | None = None) -> SessionManager
 
 module mpp.methods.tempo.session.server
     class ChannelState
@@ -2025,4 +2061,5 @@ module mpp.x402.siwx
     def encode(payload: Mapping[str, Any]) -> str
     def from_payment_required(payment_required: Mapping[str, Any]) -> Extension | None
     def to_message(payload: Mapping[str, Any]) -> str
+    def prover(*, account: Any, scope: ProverScope) -> Prover
     async def verify(*, chain_id: int, origin: str, store: Store, payload: Payload, verifier: SignatureVerifier | None = None, claim_nonce: bool = True) -> VerifiedProof

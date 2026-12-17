@@ -8,7 +8,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, overload
 
 from mpp._typing import is_dict
 
@@ -105,6 +105,11 @@ class ServerChallengeCreatedPayload(TypedDict):
 class ServerPaymentFailedPayload(ServerChallengeCreatedPayload):
     credential: Credential | None
     error: Exception
+    stage: NotRequired[str]
+    """The verification step that raised the failure, when the method names it, such as
+    Tempo charge's ``tryClaim``, ``preflightSponsorship``, ``prepareSponsoredTransaction``,
+    ``fillHostedFeePayerTransaction``, ``assertTransactionPolicy`` or ``sendRawTransaction``.
+    Read the original failure from ``error`` and its ``__cause__`` chain."""
 
 
 class ServerPaymentSuccessPayload(ServerChallengeCreatedPayload):

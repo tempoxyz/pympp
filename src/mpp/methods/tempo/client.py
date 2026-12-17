@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, cast
 import rfc8785
 
 from mpp import Challenge, Credential, _body_digest
-from mpp._parsing import assert_not_legacy_unicode_escaped
+from mpp._parsing import MAX_AUTHORIZATION_SIZE, assert_not_legacy_unicode_escaped
 from mpp._spend_fee import fee_limit
 from mpp._typing import is_dict, is_list
 from mpp.errors import (
@@ -1156,6 +1156,13 @@ class TempoMethod:
             # broadcast now would pay with no one left to receive the hash.
             if not wanted():
                 raise asyncio.CancelledError("Push payment cancelled before broadcast")
+            _assert_credential_fits(
+                Credential(
+                    challenge=challenge.to_echo(),
+                    payload={"type": "hash", "hash": _PLACEHOLDER_HASH},
+                    source=f"did:pkh:eip155:{chain_id}:{source_address}",
+                )
+            )
             if on_submission is not None:
                 on_submission(raw_tx)
             tx_hash = await _send_raw_transaction_sync(rpc_url, raw_tx, challenge, **self._rpc)
@@ -2224,6 +2231,17 @@ class TempoMethod:
         assert self.zone is not None
         key = self._find_zone_withdrawal(challenge, zone_id, origin=origin)
         if key is None:
+            _assert_credential_fits(
+                Credential(
+                    challenge=challenge.to_echo(),
+                    payload={
+                        "hash": _PLACEHOLDER_HASH,
+                        "senderTag": _PLACEHOLDER_HASH,
+                        "type": "zone",
+                        "zoneId": zone_id,
+                    },
+                )
+            )
             key = _zone_withdrawal_key(challenge)
             state = _ZoneSend(
                 wanted=wanted,
@@ -3090,6 +3108,24 @@ def _zone_withdrawal_from_receipt(
 async def _zone_withdrawal_read(withdrawal: _ZoneWithdrawal) -> _ZoneWithdrawal:
     """Return a withdrawal read after its send, so it is kept like one just sent."""
     return withdrawal
+
+
+# A 32-byte value standing in for a transaction hash or sender tag not known yet.
+_PLACEHOLDER_HASH = "0x" + "00" * 32
+
+
+def _assert_credential_fits(credential: Credential) -> None:
+    """Refuse a payment the client sends itself when the credential naming it would be too
+    large for a server to read (mppx tempo/client/Charge.ts).
+
+    Its server could not redeem it, and a 402 for it could not be told apart from one for an
+    unpaid request, so paying would only move funds no server accepts.
+    """
+    if len(credential.to_authorization()) > MAX_AUTHORIZATION_SIZE:
+        raise ValueError(
+            f"Credential for challenge {credential.challenge.id} would be too large to send, "
+            "so it was not paid."
+        )
 
 
 def _zone_withdrawal_key(challenge: Challenge) -> str:
