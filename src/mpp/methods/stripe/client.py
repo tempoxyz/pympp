@@ -34,6 +34,8 @@ class OnChallengeParameters:
         network_id: Stripe Business Network profile ID.
         payment_method_types: Stripe payment method types allowed by the challenge.
         payment_method: Stripe payment method ID (e.g. ``"pm_card_visa"``).
+        livemode: Whether the seller's Stripe account is in live mode, when the
+            challenge says (``methodDetails.livemode``).
     """
 
     amount: str
@@ -45,6 +47,7 @@ class OnChallengeParameters:
     network_id: str
     payment_method_types: list[str]
     payment_method: str
+    livemode: bool | None = None
 
 
 CreateTokenFn = Callable[[OnChallengeParameters], Awaitable[str]]
@@ -65,6 +68,7 @@ class SptTerms:
     metadata: dict[str, str] | None
     network_id: str
     payment_method_types: list[str]
+    livemode: bool | None = None
 
 
 SptFn = Callable[[SptTerms], str | Awaitable[str]]
@@ -79,6 +83,7 @@ class StripeMethod:
     payment_method: str | None = None
     external_id: str | None = None
     spt: str | SptFn | None = field(default=None, repr=False)
+    livemode: bool | None = None
 
     async def create_credential(self, challenge: Challenge) -> Credential:
         """Create a credential to satisfy the given challenge.
@@ -95,7 +100,8 @@ class StripeMethod:
 
         Raises:
             ValueError: If neither ``spt`` nor a ``create_token`` callback with a
-                ``payment_method`` is configured, or the SPT is empty.
+                ``payment_method`` is configured, the SPT is empty, or the challenge
+                is for the other Stripe mode.
         """
         assert_not_legacy_unicode_escaped(challenge)
         if self.spt is None and self.create_token is None:
@@ -103,6 +109,10 @@ class StripeMethod:
 
         request = challenge.request
         method_details = request.get("methodDetails", {})
+        challenge_livemode = _challenge_livemode(challenge)
+        mismatch = _mode_mismatch(self.livemode, challenge)
+        if mismatch is not None:
+            raise ValueError(mismatch)
 
         amount = str(request.get("amount", ""))
         currency = str(request.get("currency", ""))
@@ -146,6 +156,7 @@ class StripeMethod:
                         metadata=metadata,
                         network_id=network_id,
                         payment_method_types=payment_method_types,
+                        livemode=challenge_livemode,
                     )
                 )
                 if inspect.isawaitable(spt):
@@ -168,6 +179,7 @@ class StripeMethod:
                     network_id=network_id,
                     payment_method_types=payment_method_types,
                     payment_method=payment_method,
+                    livemode=challenge_livemode,
                 )
             )
         if not isinstance(spt, str) or not spt:
@@ -179,6 +191,29 @@ class StripeMethod:
         if payload_external_id is not None:
             payload["externalId"] = payload_external_id
         return Credential(challenge=challenge.to_echo(), payload=payload)
+
+
+def _mode(livemode: bool) -> str:
+    """Name a Stripe mode in errors."""
+    return "live" if livemode else "test"
+
+
+def _challenge_livemode(challenge: Challenge) -> bool | None:
+    """The Stripe mode a challenge says it is for (``methodDetails.livemode``), if any."""
+    method_details = challenge.request.get("methodDetails")
+    raw = method_details.get("livemode") if is_dict(method_details) else None
+    return raw if isinstance(raw, bool) else None
+
+
+def _mode_mismatch(livemode: bool | None, challenge: Challenge) -> str | None:
+    """Why a client in ``livemode`` does not pay ``challenge``, or ``None`` when it does."""
+    challenge_livemode = _challenge_livemode(challenge)
+    if livemode is None or challenge_livemode is None or livemode == challenge_livemode:
+        return None
+    return (
+        f"This client pays in {_mode(livemode)} mode, "
+        f"but the challenge is for {_mode(challenge_livemode)} mode."
+    )
 
 
 def _parse_iso_timestamp(iso_str: str) -> float:
@@ -195,6 +230,7 @@ def charge(
     payment_method: str | None = None,
     external_id: str | None = None,
     spt: str | SptFn | None = None,
+    livemode: bool | None = None,
 ) -> ClientMethod:
     """Create the client method that pays Stripe charge challenges.
 
@@ -210,6 +246,11 @@ def charge(
         spt: The SPT to pay with, or a callback (sync or async) that returns it
             for the challenge's terms (:class:`SptTerms`). Can't be combined
             with ``create_token`` or ``payment_method``.
+        livemode: Whether this client pays with live (``True``) or test
+            (``False``) SPTs. A challenge whose ``methodDetails.livemode`` says
+            it is for the other mode is skipped, so another offer in the same
+            ``402`` can be paid, and never reaches ``create_token`` or ``spt``; a
+            challenge that does not say is paid as before.
 
     Raises:
         ValueError: If neither ``create_token`` nor ``spt`` is given, or
@@ -241,9 +282,23 @@ def charge(
         payment_method=payment_method,
         external_id=external_id,
         spt=spt,
+        livemode=livemode,
     )
 
     async def create_credential(params: CredentialParams) -> str:
         return (await method.create_credential(params.challenge)).to_authorization()
 
-    return ClientMethod(method=definition, create_credential=create_credential)
+    if livemode is None:
+        return ClientMethod(method=definition, create_credential=create_credential)
+
+    def rejection_reason(challenge: Challenge) -> str | None:
+        return _mode_mismatch(livemode, challenge)
+
+    # A challenge for the other mode is skipped like any offer this client can't pay, so
+    # another offer in the same 402 can still be paid.
+    return ClientMethod(
+        method=definition,
+        create_credential=create_credential,
+        can_handle_challenge=lambda challenge: rejection_reason(challenge) is None,
+        rejection_reason=rejection_reason,
+    )

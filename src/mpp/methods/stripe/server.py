@@ -39,6 +39,7 @@ def charge(
     recipient: str | None = None,
     external_id: str | None = None,
     metadata: dict[str, str] | None = None,
+    livemode: bool | None = None,
     connect: ConnectInput = None,
     http_client: Any | None = None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -65,6 +66,9 @@ def charge(
         external_id: Default authenticated external reference, sent as
             ``externalId``; clients echo it in their credential.
         metadata: Stripe metadata sent in the challenge and on the PaymentIntent.
+        livemode: Whether the Stripe account is in live (``True``) or test
+            (``False``) mode, sent as ``methodDetails.livemode`` so clients can
+            refuse a challenge for the other mode. Omitted when ``None``.
         connect: Stripe Connect settlement for the PaymentIntent, or a sync or
             async callable receiving a
             :class:`~mpp.methods.stripe.PaymentIntentContext` that returns it.
@@ -81,6 +85,8 @@ def charge(
         "network_id": network_id,
         "payment_method_types": list(payment_method_types or ["card"]),
     }
+    if livemode is not None:
+        fixed["livemode"] = livemode
     defaults = {
         "decimals": decimals,
         "recipient": recipient,
