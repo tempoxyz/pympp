@@ -1206,3 +1206,298 @@ def test_a_prover_scope_keeps_ipv6_hosts_apart(url: str, covered: bool) -> None:
         return request
 
     assert Prover(scope=("http://[2001:db8::1]:8080",), prove=prove).covers(url) is covered
+
+
+# --- Answering a 402 with proof -----------------------------------------------------------------
+
+
+def unlock_prover(calls: list[int], headers: Mapping[str, str] | None = None) -> Prover:
+    async def prove(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return request
+
+    async def payment_required(
+        response: httpx.Response, context: RetryContext
+    ) -> Mapping[str, str] | None:
+        calls.append(response.status_code)
+        return headers
+
+    return Prover(scope="*", prove=prove, payment_required=payment_required)
+
+
+async def test_payment_required_resends_an_unpaid_402_once_without_carrying_its_headers() -> None:
+    calls: list[int] = []
+    client = IdentityClient([unlock_prover(calls, {"X-Proof": "signed"})])
+    send = Script(httpx.Response(402), httpx.Response(402))
+    response, carried = await client.send(send, httpx.Request("GET", API))
+    assert response.status_code == 402
+    assert [request.headers.get("X-Proof") for request in send.sent] == [None, "signed"]
+    assert calls == [402]
+    assert carried == ()
+
+
+async def test_payment_required_never_runs_for_a_paid_attempt_or_a_non_402() -> None:
+    calls: list[int] = []
+    client = IdentityClient([unlock_prover(calls, {"X-Proof": "signed"})])
+    send = Script(httpx.Response(402), httpx.Response(402), httpx.Response(403))
+    await client.send(send, httpx.Request("GET", API), challenge=challenge())
+    await client.send(send, httpx.Request("GET", API, headers={"Authorization": "Payment abc"}))
+    await client.send(send, httpx.Request("GET", API))
+    assert len(send.sent) == 3
+    assert calls == []
+
+
+async def test_payment_required_returning_nothing_leaves_the_402_to_payment() -> None:
+    calls: list[int] = []
+    client = IdentityClient([unlock_prover(calls)])
+    send = Script(httpx.Response(402))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert response.status_code == 402
+    assert len(send.sent) == 1 and calls == [402]
+
+
+async def test_payment_required_never_runs_for_a_streamed_body() -> None:
+    calls: list[int] = []
+    client = IdentityClient([unlock_prover(calls, {"X-Proof": "signed"})])
+    send = Script(httpx.Response(402))
+    response, _ = await client.send(send, httpx.Request("POST", API), replayable=False)
+    assert response.status_code == 402
+    assert len(send.sent) == 1 and calls == []
+
+
+async def test_payment_required_answers_a_402_that_follows_a_retried_401() -> None:
+    calls: list[int] = []
+    client = IdentityClient(
+        [
+            header_prover("X-Id", lambda _: "id", retry=resend_with({"X-Attest": "fresh"})),
+            unlock_prover(calls, {"X-Proof": "signed"}),
+        ]
+    )
+    send = Script(httpx.Response(401), httpx.Response(402), httpx.Response(200))
+    response, carried = await client.send(send, httpx.Request("POST", API, content=b"hello"))
+    assert response.status_code == 200
+    assert [request.headers.get("X-Attest") for request in send.sent] == [None, "fresh", "fresh"]
+    assert [request.headers.get("X-Proof") for request in send.sent] == [None, None, "signed"]
+    assert send.sent[2].read() == b"hello"
+    assert calls == [402]
+    assert carried == (("X-Attest", "fresh"),)
+
+
+def test_payment_required_keeps_an_unpaid_body_readable() -> None:
+    client = IdentityClient([unlock_prover([], {"X-Proof": "signed"})])
+    assert client.may_resend(httpx.Request("POST", API, content=b"x"))
+    assert not client.may_resend(httpx.Request("POST", API), challenge())
+
+
+async def test_an_unpaid_402_is_released_before_payment_required_hooks_run() -> None:
+    stream = TrackedStream(b"pay up")
+    released: list[bool] = []
+
+    async def prove(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return request
+
+    async def payment_required(
+        response: httpx.Response, context: RetryContext
+    ) -> Mapping[str, str] | None:
+        # A hook signing through the same pool needs the connection free.
+        released.append(stream.closed)
+        assert await response.aread() == b"pay up"
+        return None
+
+    client = IdentityClient([Prover(scope=(API,), prove=prove, payment_required=payment_required)])
+    send = Script(httpx.Response(402, stream=stream))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert released == [True]
+    assert len(send.sent) == 1
+    assert response.status_code == 402
+    assert await response.aread() == b"pay up"
+
+
+async def test_a_declined_payment_required_hook_returns_the_whole_402() -> None:
+    body = b"x" * (60 * 1024)
+    client = IdentityClient([unlock_prover([])])
+    send = Script(httpx.Response(402, stream=TrackedStream(body)))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert response.status_code == 402
+    assert "mpp.body_truncated" not in response.extensions
+    assert await response.aread() == body
+
+
+async def test_a_declined_payment_required_hook_returns_a_large_402_cut_and_released() -> None:
+    stream = TrackedStream(b"x" * (200 * 1024))
+    client = IdentityClient([unlock_prover([])])
+    send = Script(httpx.Response(402, stream=stream))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert stream.closed
+    assert response.extensions.get("mpp.body_truncated") is True
+    assert await response.aread() == b"x" * (64 * 1024)
+
+
+async def test_payment_required_hooks_read_an_encoded_402_decoded_within_a_bound() -> None:
+    seen: list[tuple[int, str | None, str | None]] = []
+
+    async def prove(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return request
+
+    async def payment_required(
+        response: httpx.Response, context: RetryContext
+    ) -> Mapping[str, str] | None:
+        body = await response.aread()
+        seen.append(
+            (
+                len(body),
+                response.headers.get("Content-Encoding"),
+                response.headers.get("Mppx-Body-Truncated"),
+            )
+        )
+        return None
+
+    inflated = b"\0" * (1024 * 1024)
+    body = gzip.compress(inflated)
+    client = IdentityClient([Prover(scope="*", prove=prove, payment_required=payment_required)])
+    headers = {"Content-Encoding": "gzip"}
+    send = Script(httpx.Response(402, headers=headers, stream=TrackedStream(body)))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert seen == [(64 * 1024, None, "true")]
+    assert await response.aread() == inflated
+
+
+class DripStream(httpx.AsyncByteStream):
+    """A response body that sends one chunk and then never finishes."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"partial"
+        await asyncio.sleep(3600)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_payment_required_hooks_read_a_bounded_copy_of_a_large_402() -> None:
+    body = b"x" * (200 * 1024)
+    stream = TrackedStream(body)
+    seen: list[tuple[int, str | None]] = []
+
+    async def prove(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return request
+
+    async def payment_required(
+        response: httpx.Response, context: RetryContext
+    ) -> Mapping[str, str] | None:
+        seen.append((len(await response.aread()), response.headers.get("Mppx-Body-Truncated")))
+        return {"X-Proof": "signed"}
+
+    client = IdentityClient([Prover(scope="*", prove=prove, payment_required=payment_required)])
+    send = Script(httpx.Response(402, stream=stream), httpx.Response(200))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert response.status_code == 200
+    assert len(seen) == 1 and seen[0][0] <= 64 * 1024 and seen[0][1] == "true"
+    assert stream.closed
+
+
+async def test_payment_required_hooks_never_wait_on_a_402_body_that_never_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mpp.client import transport
+
+    monkeypatch.setattr(transport, "_ERROR_BODY_TIMEOUT", 0.05)
+    stream = DripStream()
+    calls: list[int] = []
+    client = IdentityClient([unlock_prover(calls)])
+    send = Script(httpx.Response(402, stream=stream))
+    response, _ = await asyncio.wait_for(client.send(send, httpx.Request("GET", API)), timeout=5)
+    assert calls == [402]
+    assert stream.closed
+    assert await response.aread() == b"partial"
+    assert response.extensions.get("mpp.body_truncated") is True
+
+
+async def test_each_payment_required_hook_reads_its_own_copy_of_the_402() -> None:
+    async def prove(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return request
+
+    async def payment_required(
+        response: httpx.Response, context: RetryContext
+    ) -> Mapping[str, str] | None:
+        # Iterating without caching would leave a shared response unreadable.
+        assert b"".join([chunk async for chunk in response.aiter_bytes()]) == b"pay up"
+        return None
+
+    prover = Prover(scope="*", prove=prove, payment_required=payment_required)
+    client = IdentityClient([prover, prover])
+    send = Script(httpx.Response(402, stream=TrackedStream(b"pay up")))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert await response.aread() == b"pay up"
+
+
+async def test_a_header_that_only_starts_with_payment_leaves_an_attempt_unpaid() -> None:
+    calls: list[int] = []
+    client = IdentityClient([unlock_prover(calls, {"X-Proof": "signed"})])
+    send = Script(httpx.Response(402), httpx.Response(200))
+    request = httpx.Request("GET", API, headers={"User-Agent": "Payment Bot/1.0"})
+    response, _ = await client.send(send, request)
+    assert response.status_code == 200
+    assert calls == [402]
+    assert [sent.headers.get("X-Proof") for sent in send.sent] == [None, "signed"]
+
+
+def test_a_credential_in_another_header_makes_an_attempt_paid() -> None:
+    credential = Credential(challenge=challenge().to_echo(), payload={}).to_authorization()
+    assert is_paid(httpx.Request("GET", API, headers={"X-Credential": credential}))
+    assert is_paid(httpx.Request("GET", API, headers={"X-Credential": "Payment " + "a" * 70_000}))
+    assert not is_paid(httpx.Request("GET", API, headers={"User-Agent": "Payment Bot/1.0"}))
+    assert not is_paid(httpx.Request("GET", API, headers={"User-Agent": "Mozilla, Payment Bot"}))
+
+
+async def test_a_failing_payment_required_hook_releases_the_402() -> None:
+    stream = TrackedStream(b"x" * (200 * 1024))
+
+    async def prove(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return request
+
+    async def payment_required(
+        response: httpx.Response, context: RetryContext
+    ) -> Mapping[str, str] | None:
+        raise RuntimeError("signer down")
+
+    client = IdentityClient([Prover(scope="*", prove=prove, payment_required=payment_required)])
+    send = Script(httpx.Response(402, stream=stream))
+    with pytest.raises(RuntimeError, match="signer down"):
+        await client.send(send, httpx.Request("GET", API))
+    assert stream.closed
+
+
+async def test_payment_required_hooks_get_no_part_of_a_large_encoded_402() -> None:
+    seen: list[tuple[bytes, str | None]] = []
+
+    async def prove(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return request
+
+    async def payment_required(
+        response: httpx.Response, context: RetryContext
+    ) -> Mapping[str, str] | None:
+        seen.append((await response.aread(), response.headers.get("Mppx-Body-Truncated")))
+        return None
+
+    body = gzip.compress(bytes(range(256)) * 1024, compresslevel=0)
+    client = IdentityClient([Prover(scope="*", prove=prove, payment_required=payment_required)])
+    headers = {"Content-Encoding": "gzip"}
+    send = Script(httpx.Response(402, headers=headers, stream=TrackedStream(body)))
+    response, _ = await client.send(send, httpx.Request("GET", API))
+    assert seen == [(b"", "true")]
+    assert response.extensions.get("mpp.body_truncated") is True
+    assert await response.aread() == b""
+
+
+async def test_a_prover_cannot_drop_the_first_origin_the_transport_recorded() -> None:
+    async def rebuild(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return httpx.Request(request.method, request.url, headers=request.headers)
+
+    client = IdentityClient([Prover(scope="*", prove=rebuild)])
+    send = Script(httpx.Response(200))
+    origin = ("https", "first.example", None)
+    request = httpx.Request("GET", API, extensions={"mpp.original_origin": origin})
+    await client.send(send, request)
+    assert send.sent[0].extensions["mpp.original_origin"] == origin

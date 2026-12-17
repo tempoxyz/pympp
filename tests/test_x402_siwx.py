@@ -20,7 +20,7 @@ from mpp import Receipt
 from mpp.client import PaymentTransport
 from mpp.errors import PaymentError
 from mpp.events import PAYMENT_FAILED
-from mpp.identity import Prover, with_headers
+from mpp.identity import Prover, RetryContext, with_headers
 from mpp.methods.evm import BASE_SEPOLIA_USDC, BASE_USDC, evm
 from mpp.methods.evm import client as evm_client
 from mpp.server import Mpp, PaymentRequired, PaymentVerified
@@ -985,6 +985,87 @@ class TestReviewFixes:
         )
         async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
             # PaymentTransport then refuses to pay across the redirect too.
+            with pytest.raises(PaymentError):
+                await client.get("https://start.example/go")
+        assert not any(siwx.HEADER in request.headers for request in server.requests)
+
+
+class TestSiwxProver:
+    def transport(self, route: Route, scope: Any = (ORIGIN,)) -> tuple[Any, ServerTransport]:
+        server = ServerTransport(route)
+        transport = PaymentTransport(
+            [evm_client.charge(currency=BASE_SEPOLIA_USDC, account=ACCOUNT)],
+            identity=[siwx.prover(account=ACCOUNT, scope=scope)],
+            inner=server,
+        )
+        return transport, server
+
+    async def test_signs_in_through_identity_and_skips_payment_for_a_granted_wallet(self) -> None:
+        route = Route()
+        transport, server = self.transport(route)
+        async with httpx.AsyncClient(transport=transport) as client:
+            response = await client.get(URL)
+        assert response.status_code == 200
+        assert [siwx.HEADER in request.headers for request in server.requests] == [False, True]
+        assert route.settled == []
+
+    async def test_pays_the_next_402_without_the_used_proof_when_not_granted(self) -> None:
+        route = Route(granted=[])
+        transport, server = self.transport(route)
+        async with httpx.AsyncClient(transport=transport) as client:
+            response = await client.get(URL)
+        assert response.status_code == 200
+        assert route.settled == ["settle"]
+        assert len(server.requests) == 3
+        paid = server.requests[2]
+        assert paid.headers["authorization"].startswith("Payment ")
+        assert siwx.HEADER not in paid.headers
+
+    async def test_resends_a_request_body_with_the_proof(self) -> None:
+        transport, server = self.transport(Route())
+        async with httpx.AsyncClient(transport=transport) as client:
+            response = await client.post(URL, content=b'{"task":1}')
+        assert response.status_code == 200
+        assert server.bodies == [b'{"task":1}', b'{"task":1}']
+
+    async def test_does_not_sign_for_an_origin_outside_its_scope(self) -> None:
+        route = Route()
+        transport, server = self.transport(route, scope=("https://other.example",))
+        async with httpx.AsyncClient(transport=transport) as client:
+            response = await client.get(URL)
+        assert response.status_code == 200
+        assert not any(siwx.HEADER in request.headers for request in server.requests)
+        assert route.settled == ["settle"]
+
+    async def test_does_not_sign_a_challenge_naming_another_site(self) -> None:
+        route = Route()
+        response = await route(Request("GET", URL))
+        challenge_response = httpx.Response(
+            response.status, headers=list(response.headers.multi_items())
+        )
+        prover = siwx.prover(account=ACCOUNT, scope="*")
+        assert prover.payment_required is not None
+        context = RetryContext(request=httpx.Request("GET", "https://evil.example/credits"))
+        assert await prover.payment_required(challenge_response, context) is None
+        own = RetryContext(request=httpx.Request("GET", URL))
+        headers = await prover.payment_required(challenge_response, own)
+        assert headers is not None and siwx.HEADER in headers
+
+    async def test_never_signs_after_a_cross_origin_redirect(self) -> None:
+        server = ServerTransport(Route())
+
+        class Redirecting(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                if request.url.host == "start.example":
+                    return httpx.Response(302, headers={"location": URL})
+                return await server.handle_async_request(request)
+
+        transport = PaymentTransport(
+            [evm_client.charge(currency=BASE_SEPOLIA_USDC, account=ACCOUNT)],
+            identity=[siwx.prover(account=ACCOUNT, scope="*")],
+            inner=Redirecting(),
+        )
+        async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
             with pytest.raises(PaymentError):
                 await client.get("https://start.example/go")
         assert not any(siwx.HEADER in request.headers for request in server.requests)

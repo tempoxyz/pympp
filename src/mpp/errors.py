@@ -384,20 +384,37 @@ class NoMethodFoundError(PaymentError, ValueError):
         self.challenges = tuple(challenges)
         self.methods = tuple(methods)
         self.reasons: tuple[str, ...] = _rejection_reasons(self.challenges, self.methods)
-        offered = ", ".join(f"{c.method}.{c.intent}" for c in self.challenges)
-        available = ", ".join(f"{m.name}.{m.intent}" for m in self.methods)
         if message is None:
+            offered = ", ".join(_printable(f"{c.method}.{c.intent}") for c in self.challenges)
+            available = ", ".join(f"{m.name}.{m.intent}" for m in self.methods)
             message = f"No method found for challenges: {offered}. Available: {available}"
             if self.reasons:
                 message += ". Rejected: " + "; ".join(self.reasons)
         super().__init__(message)
 
 
+_NON_PRINTABLE_RE = re.compile(r"[^\x20-\x7e]")
+
+
+def _printable(value: object, max_length: int = 100) -> str:
+    """Make a server-supplied value safe to show in an error message, as mppx does: replace
+    control and non-ASCII characters with ``?`` and truncate it to ``max_length`` characters.
+
+    Only the part that can be shown is scanned, so a long value costs no more than a short one.
+    """
+    text = _NON_PRINTABLE_RE.sub("?", str(value)[: max_length + 1])
+    return f"{text[: max_length - 3]}..." if len(text) > max_length else text
+
+
 def _rejection_reasons(challenges: Sequence[Any], methods: Sequence[Any]) -> tuple[str, ...]:
-    """Why each challenge a configured method and intent could pay was not selected."""
+    """Why each challenge a configured method and intent could pay was not selected.
+
+    Challenge values and reasons, which can quote server-supplied values, are limited to
+    printable ASCII and truncated.
+    """
     reasons: list[str] = []
     for challenge in challenges:
-        key = f"{getattr(challenge, 'method', '?')}.{getattr(challenge, 'intent', '?')}"
+        key = _printable(f"{getattr(challenge, 'method', '?')}.{getattr(challenge, 'intent', '?')}")
         for method in methods:
             if (getattr(method, "name", None), getattr(method, "intent", None)) != (
                 getattr(challenge, "method", None),
@@ -410,7 +427,11 @@ def _rejection_reasons(challenges: Sequence[Any], methods: Sequence[Any]) -> tup
             except Exception:
                 # Describing the failure must not replace it.
                 reason = None
-            reason = str(reason).rstrip(".") if reason else "the configured method declined it"
+            reason = (
+                _printable(str(reason).rstrip("."), 300)
+                if reason
+                else "the configured method declined it"
+            )
             reasons.append(f"{key}: {reason}")
     return tuple(reasons)
 
