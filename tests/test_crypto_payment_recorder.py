@@ -448,6 +448,29 @@ async def test_an_interruption_still_carries_on_when_on_record_error_cannot_star
     assert "could not start on_record_error: RuntimeError" in caplog.text
 
 
+async def test_a_failed_recording_returns_when_on_record_error_cannot_start(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail(*_args: Any) -> None:
+        raise RuntimeError("loop closing")
+
+    monkeypatch.setattr(crypto_payment_recorder, "_dispatch", fail)
+    client = FakeStripeClient()
+    client.payment_intents.error = RuntimeError("Connection reset")
+
+    await record_crypto_payment(
+        client=client,
+        network="tempo",
+        metadata=None,
+        credential=None,
+        request={"amount": "500000"},
+        receipt=Receipt.success("0xtx123", method="tempo"),
+        on_record_error=lambda _error, _payment: None,
+    )
+
+    assert "could not start on_record_error: RuntimeError" in caplog.text
+
+
 async def test_reports_a_recording_cancelled_while_stripe_answers() -> None:
     client = FakeStripeClient()
     started = asyncio.Event()

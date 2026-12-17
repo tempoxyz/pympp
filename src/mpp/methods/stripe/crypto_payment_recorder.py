@@ -198,7 +198,11 @@ async def _notify(
     what the hook raises away from it. Only without an asyncio or trio loop to hand it to does
     the hook run inline, and an error it raises is still only logged.
     """
-    wait = _dispatch(on_record_error, error, payment)
+    try:
+        wait = _dispatch(on_record_error, error, payment)
+    except Exception as dispatch_error:  # noqa: BLE001 - the recording never raises
+        logger.error("[stripe] could not start on_record_error: %s", type(dispatch_error).__name__)
+        return
     if wait is None:
         await _run_hook(on_record_error, error, payment, cancelled=None)
         return
