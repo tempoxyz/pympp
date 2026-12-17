@@ -68,23 +68,6 @@ class Store(Protocol):
         """Remove *key*; deleting a missing key does nothing."""
         ...
 
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        """Store *value* under *key* only if *key* does not already exist.
-
-        Returns ``True`` if the key was new and the write succeeded,
-        ``False`` if the key already existed (duplicate).
-
-        Replay claims must not expire according to a general key-value TTL.
-        A successful claim must remain protected until explicitly deleted.
-
-        Maps to ``SETNX`` in Redis, conditional put in DynamoDB, etc.
-
-        .. deprecated::
-            New code should use :func:`try_claim` or :meth:`AtomicStore.update`. The SDK's
-            replay protection still calls it, so custom stores keep implementing it.
-        """
-        ...
-
 
 @dataclass(frozen=True, slots=True)
 class Change(Generic[_R]):
@@ -186,67 +169,6 @@ class AtomicStore(Store, Protocol):
         ...
 
 
-@runtime_checkable
-class ExpiringStore(Store, Protocol):
-    """Optional atomic absolute-expiry support for temporary recovery records.
-
-    .. deprecated::
-        Use :func:`try_claim` for expiring replay claims, or :meth:`AtomicStore.update`.
-    """
-
-    async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
-        """Insert without replacing a live key, expiring at this Unix timestamp.
-
-        An existing key's value and expiry must remain unchanged. This deadline
-        overrides a store-wide TTL and must be finite and in the future.
-
-        .. deprecated::
-            Use :func:`try_claim` for expiring replay claims, or :meth:`AtomicStore.update`.
-        """
-        ...
-
-
-@runtime_checkable
-class ExpiringPutStore(Store, Protocol):
-    """Optional expiring writes, as mppx's ``Store.put`` with ``ttlMs``.
-
-    .. deprecated::
-        Use ``put(key, value, ttl_ms=...)`` (see :meth:`AtomicStore.put`).
-    """
-
-    async def put_until(self, key: str, value: Any, expires_at: float) -> None:
-        """Write *value* under *key*, replacing any value, until this Unix timestamp.
-
-        Once *expires_at* passes, ``get`` returns ``None`` and atomic inserts see the key
-        as absent. A later ``put`` or ``put_until`` replaces the value and its expiry. This
-        deadline overrides a store-wide TTL and must be finite and in the future.
-
-        .. deprecated::
-            Use ``put(key, value, ttl_ms=...)``.
-        """
-        ...
-
-
-@runtime_checkable
-class CompareAndSetStore(Store, Protocol):
-    """Optional atomic compare-and-set support for state shared across processes.
-
-    .. deprecated::
-        Use :class:`AtomicStore` and :meth:`AtomicStore.update`.
-    """
-
-    async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        """Write *value* under *key* only while its current value equals *expected*.
-
-        ``expected=None`` requires *key* to be absent and ``value=None`` deletes it.
-        Returns whether the write happened. An existing key keeps its expiry.
-
-        .. deprecated::
-            Use :meth:`AtomicStore.update`.
-        """
-        ...
-
-
 async def try_claim(store: AtomicStore, key: str, expires: float, owner: str | None = None) -> bool:
     """Atomically record first use of a replay *key* until *expires*, as mppx's ``tryClaim``.
 
@@ -292,10 +214,8 @@ async def try_claim(store: AtomicStore, key: str, expires: float, owner: str | N
     def claim(current: Any | None) -> Change[bool]:
         if not _future_ms(expires):
             return Change.noop(False)
-        if current is not None:
-            existing = _replay_marker_expires(current)
-            if existing is None or existing > _now_ms():
-                return Change.noop(False)
+        if _is_claimed(current):
+            return Change.noop(False)
         return Change.set(marker, True)
 
     claimed = await store.update(key, claim)
@@ -407,6 +327,28 @@ def _replay_marker_expires(value: Any) -> float | None:
     """When the replay marker *value* holds expires, in Unix milliseconds, or ``None``."""
     marker = _decode_marker(value)
     return None if marker is None else float(marker["expires"])
+
+
+def _is_claimed(value: Any | None) -> bool:
+    """Whether *value*, stored at a replay key, blocks a claim, as :func:`try_claim` decides.
+
+    Any value but an expired replay marker does, as mppx's ``tryClaim`` and ``isHashUsed``
+    read it: a value an earlier release wrote at a replay key (such as a transaction hash its
+    ``put_if_absent`` stored) stays claimed for as long as the store keeps it.
+    """
+    if value is None:
+        return False
+    expires = _replay_marker_expires(value)
+    return expires is None or expires > _now_ms()
+
+
+def _require_atomic(  # pyright: ignore[reportUnusedFunction]  # used by the SDK
+    store: Store, what: str
+) -> AtomicStore:
+    """*store* as an :class:`AtomicStore`, or ``TypeError`` naming *what* needs it."""
+    if not isinstance(store, AtomicStore):
+        raise TypeError(f"{what} requires an atomic store (mpp.store.AtomicStore) with update()")
+    return store
 
 
 def _replay_marker_owner(value: Any) -> str | None:
@@ -557,25 +499,6 @@ def _encode_stored(value: Any, expires_ms: float | None = None) -> Any:
     return record.encode() if isinstance(value, bytes | bytearray) else record
 
 
-def _stored_record_expires(raw: Any) -> float | None:
-    """When the expiring record stored as *raw* expires (Unix ms), or ``None`` when *raw* is
-    not one or never expires."""
-    record = _parse_expiring(raw)
-    if record is None or record["expires"] == _NEVER_EXPIRES_MS:
-        return None
-    return float(record["expires"])
-
-
-def _rewrap_stored(raw: Any, value: Any) -> Any:  # pyright: ignore[reportUnusedFunction]
-    """What ``compare_and_set`` writes for *value* over the stored *raw*: an expiring record
-    with *raw*'s expiry when *raw* is a live one, so the key keeps its expiry, else as
-    :func:`_encode_stored` writes it without one."""
-    expires = None if raw is None else _stored_record_expires(raw)
-    if expires is not None and _finite(expires) and expires > _now_ms():
-        return _encode_stored(value, expires)
-    return _encode_stored(value)
-
-
 def _parse_expiring(raw: Any) -> dict[str, Any] | None:
     """The expiring record stored as *raw*, parsed, or ``None`` when *raw* is not one."""
     if isinstance(raw, bytes | bytearray):
@@ -681,17 +604,6 @@ async def _compare_and_swap(  # pyright: ignore[reportUnusedFunction]  # used by
     raise UpdateConflictError(f'{label} update of "{key}" conflicted {max_attempts} times.')
 
 
-def _validate_expiry(expires_at: float) -> None:
-    if not math.isfinite(expires_at) or expires_at <= time.time():
-        raise ValueError("expires_at must be a finite future Unix timestamp")
-
-
-def _ttl_ms_until(expires_at: float) -> float:
-    """The ``ttl_ms`` that ends at the Unix timestamp *expires_at*, for the deprecated
-    ``put_until`` wrappers; at least 1 ms, since *expires_at* was validated in the future."""
-    return max(1.0, (expires_at - time.time()) * 1000)
-
-
 class MemoryStore:
     """In-memory store for development/testing.
 
@@ -779,11 +691,8 @@ class MemoryStore:
         if not _future_ms(expires):
             return False
         self._prune_expired()
-        current = self._data.get(key)
-        if current is not None:
-            existing = _replay_marker_expires(current)
-            if existing is None or existing > _now_ms():
-                return False
+        if _is_claimed(self._data.get(key)):
+            return False
         self._write(key, _encode_marker(expires, owner), expires)
         return True
 
@@ -796,59 +705,9 @@ class MemoryStore:
         if _claim_owned_by(self._data.get(key), owner):
             self._remove(key)
 
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        """Insert *value* unless *key* holds a live value.
-
-        .. deprecated::
-            Use :func:`try_claim` or :meth:`update`.
-        """
-        self._prune_expired()
-        if key in self._data:
-            return False
-        self._check_capacity(key)
-        self._data[key] = value
-        return True
-
-    async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
-        """Insert *value* until *expires_at* unless *key* holds a live value.
-
-        .. deprecated::
-            Use :func:`try_claim` or :meth:`update`.
-        """
-        _validate_expiry(expires_at)
-        if not await self.put_if_absent(key, value):
-            return False
-        self._set_deadline(key, expires_at)
-        return True
-
-    async def put_until(self, key: str, value: Any, expires_at: float) -> None:
-        """Write *value* under *key* until *expires_at*, replacing any value and expiry.
-
-        .. deprecated::
-            Use ``put(key, value, ttl_ms=...)``; this is a thin wrapper around it.
-        """
-        _validate_expiry(expires_at)
-        await self.put(key, value, ttl_ms=_ttl_ms_until(expires_at))
-
     def _set_deadline(self, key: str, expires_at: float) -> None:
         self._expiry_deadlines[key] = expires_at
         heapq.heappush(self._expiry_heap, (expires_at, key))
         if len(self._expiry_heap) > 2 * len(self._expiry_deadlines) + 1024:
             self._expiry_heap = [(when, name) for name, when in self._expiry_deadlines.items()]
             heapq.heapify(self._expiry_heap)
-
-    async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        """Write *value* only while *key* holds *expected*, keeping its expiry.
-
-        .. deprecated::
-            Use :meth:`update`.
-        """
-        self._prune_expired()
-        if self._data.get(key) != expected:
-            return False
-        if value is None:
-            await self.delete(key)
-        else:
-            self._check_capacity(key)
-            self._data[key] = value
-        return True

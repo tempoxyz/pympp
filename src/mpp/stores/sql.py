@@ -42,9 +42,6 @@ from mpp.store import (
     _future_ms,
     _put_expires_ms,
     _put_stored,
-    _rewrap_stored,
-    _ttl_ms_until,
-    _validate_expiry,
 )
 
 _T = TypeVar("_T")
@@ -125,12 +122,10 @@ class SQLStore:
     """Atomic key-value store on a SQL database, shared by every process using the table.
 
     Implements :class:`~mpp.store.AtomicStore` with mppx's SQL store's ``try_claim`` and
-    ``release_claim`` fast paths, and the older
-    :class:`~mpp.store.ExpiringStore`, :class:`~mpp.store.ExpiringPutStore` and
-    :class:`~mpp.store.CompareAndSetStore`.
-    Keys written by ``put``, ``update``, ``put_if_absent`` and ``compare_and_set`` never
-    expire; ``put(..., ttl_ms=...)`` values, replay markers (from :func:`~mpp.store.try_claim`
-    or written directly) and ``put_if_absent_until`` claims expire at their deadline, after
+    ``release_claim`` fast paths.
+    Keys written by ``put`` and ``update`` never expire; ``put(..., ttl_ms=...)`` values and
+    replay markers (from :func:`~mpp.store.try_claim` or written directly) expire at their
+    deadline, as rows earlier releases wrote with an expiry do, after
     which ``get`` reports them missing and the next claim replaces them in the same statement.
     Expiring writes also purge expired rows, at most once a minute per store, so the table
     stays bounded although replay keys are rarely written twice; :meth:`purge_expired` purges
@@ -342,15 +337,6 @@ class SQLStore:
             await self._purge_periodically()
         return claimed
 
-    async def put_until(self, key: str, value: Any, expires_at: float) -> None:
-        """Write expiring at *expires_at*, replacing any value and expiry, in one statement.
-
-        .. deprecated::
-            Use ``put(key, value, ttl_ms=...)``; this is a thin wrapper around it.
-        """
-        _validate_expiry(expires_at)
-        await self.put(key, value, ttl_ms=_ttl_ms_until(expires_at))
-
     async def _upsert(self, key: str, value: Any, expires: float | None) -> None:
         await self._query(
             f"INSERT INTO {self._quoted} (key, value, expires) VALUES (?, ?, ?) "
@@ -360,26 +346,6 @@ class SQLStore:
 
     async def delete(self, key: str) -> None:
         await self._query(f"DELETE FROM {self._quoted} WHERE key = ?", [key])
-
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        """Atomic insert of a claim that never expires, replacing only an expired row.
-
-        .. deprecated::
-            Use :func:`~mpp.store.try_claim` or :meth:`update`.
-        """
-        return await self._claim(key, _encode_stored(value), None)
-
-    async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
-        """Atomic insert expiring at *expires_at*, replacing only an expired row.
-
-        .. deprecated::
-            Use :func:`~mpp.store.try_claim` or :meth:`update`.
-        """
-        _validate_expiry(expires_at)
-        # The claim's own deadline may have passed while the statement ran.
-        claimed = await self._claim(key, _encode_stored(value), expires_at * 1000)
-        await self._purge_periodically()
-        return claimed and expires_at > time.time()
 
     async def _purge_periodically(self) -> None:
         # Replay keys (one per challenge or transaction) are never claimed again, so
@@ -394,44 +360,6 @@ class SQLStore:
             # The claim already succeeded or failed on its own; a purge error must not
             # change its result, and the next interval retries.
             pass
-
-    async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        """Atomic conditional write: one statement keyed on the current stored value.
-
-        *expected* is compared with the value ``get`` returns, so a value put with
-        ``ttl_ms`` matches; a write keeps its expiry.
-
-        .. deprecated::
-            Use :meth:`update`.
-        """
-        raw = await self._read(key)
-        current = None if raw is None else _decode_stored(raw)
-        if current != expected:
-            return False
-        if current is None:
-            # Absent, or an expiring record that has expired: write without an expiry.
-            if value is None:
-                return True
-            if raw is None:
-                return await self._claim(key, _encode_stored(value), None)
-            rows = await self._query(
-                f"UPDATE {self._quoted} SET value = ?, expires = NULL WHERE key = ? AND value = ? "
-                "RETURNING key",
-                [_encode_stored(value), key, raw],
-            )
-        elif value is None:
-            rows = await self._query(
-                f"DELETE FROM {self._quoted} WHERE key = ? AND value = ? "
-                "AND (expires IS NULL OR expires > ?) RETURNING key",
-                [key, raw, _now_ms()],
-            )
-        else:
-            rows = await self._query(
-                f"UPDATE {self._quoted} SET value = ? WHERE key = ? AND value = ? "
-                "AND (expires IS NULL OR expires > ?) RETURNING key",
-                [_rewrap_stored(raw, value), key, raw, _now_ms()],
-            )
-        return len(rows) > 0
 
     async def _claim(self, key: str, value: Any, expires_at: float | None) -> bool:
         # One statement: insert the row, or replace one whose expiry has passed.

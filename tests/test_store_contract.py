@@ -26,7 +26,6 @@ import mpp.store
 from mpp.store import (
     AtomicStore,
     Change,
-    ExpiringStore,
     MemoryStore,
     Store,
     UpdateConflictError,
@@ -185,10 +184,17 @@ def ttl_backend(backend: Backend) -> Backend:
     return backend
 
 
+_REMOVED_METHODS = ("put_if_absent", "put_if_absent_until", "put_until", "compare_and_set")
+
+
 class TestProtocol:
-    async def test_implements_store_and_expiring_store(self, store: Any) -> None:
+    async def test_implements_store_only_as_mppx(self, store: Any) -> None:
         typed: Store = store
-        assert isinstance(typed, ExpiringStore)
+        for method in ("get", "put", "delete", "update"):
+            assert callable(getattr(typed, method))
+        # Only mppx's Store API: the pre-mppx conditional writes are gone.
+        for method in _REMOVED_METHODS:
+            assert not hasattr(typed, method)
 
     async def test_implements_atomic_store(self, store: Any) -> None:
         typed: AtomicStore = store
@@ -348,38 +354,26 @@ class TestPutTtl:
 class TestStoredForm:
     """Values read back as written, whatever form the backend stores them in."""
 
-    async def test_compare_and_set_matches_a_value_put_with_ttl(
-        self, backend: Backend, store: Any
-    ) -> None:
-        await store.put("k", "v", ttl_ms=LIVE_SECONDS * 1000)
-        current = await store.get("k")
-        assert current == "v"
-        assert await store.compare_and_set("k", current, "w") is True
-        assert await store.get("k") == "w"
-        assert await store.compare_and_set("k", "v", "x") is False
-        # The write kept the key's expiry.
-        await backend.advance(EXPIRE_AFTER)
-        assert await store.get("k") is None
-
-    async def test_compare_and_set_deletes_a_value_put_with_ttl(self, store: Any) -> None:
+    async def test_update_reads_a_value_put_with_ttl(self, store: Any) -> None:
         await store.put("k", "v", ttl_ms=60_000)
-        assert await store.compare_and_set("k", "v", None) is True
+        assert await store.update("k", lambda current: Change.set("w", current)) == "v"
+        assert await store.get("k") == "w"
+
+    async def test_update_deletes_a_value_put_with_ttl(self, store: Any) -> None:
+        await store.put("k", "v", ttl_ms=60_000)
+        assert await store.update("k", lambda current: Change.delete(current)) == "v"
         assert await store.get("k") is None
 
-    async def test_compare_and_set_reads_back_record_shaped_values(self, store: Any) -> None:
-        shaped = '{"expires":1,"type":"mppx:expiring","value":"x"}'
-        assert await store.compare_and_set("k", None, shaped) is True
-        assert await store.get("k") == shaped
-        assert await store.compare_and_set("k", shaped, "next") is True
-        assert await store.get("k") == "next"
-
-    async def test_put_if_absent_reads_back_record_shaped_values(self, store: Any) -> None:
-        shaped = '{"expires":1,"type":"mppx:expiring","value":"x"}'
-        assert await store.put_if_absent("k", shaped) is True
-        assert await store.get("k") == shaped
-        until = time.time() + 60
-        assert await store.put_if_absent_until("t", shaped, until) is True
-        assert await store.get("t") == shaped
+    async def test_reads_back_record_shaped_text_exactly(self, store: Any) -> None:
+        # Spaced, so it differs from the record's own JSON: the escape keeps the text.
+        shaped = '{"expires": 1, "type": "mppx:expiring", "value": "x"}'
+        await store.put("p", shaped)
+        await store.put("t", shaped, ttl_ms=60_000)
+        assert await store.update("u", lambda _: Change.set(shaped, True)) is True
+        for key in ("p", "t", "u"):
+            assert await store.get(key) == shaped
+        assert await store.update("u", lambda current: Change.set("next", current)) == shaped
+        assert await store.get("u") == "next"
 
     async def test_put_none_removes_the_key(self, store: Any) -> None:
         await store.put("k", "v")
@@ -416,6 +410,36 @@ class TestReplayClaims:
         assert await try_claim(store, "k", (backend.now() + LIVE_SECONDS) * 1000)
         await backend.advance(EXPIRE_AFTER)
         assert await try_claim(store, "k", (backend.now() + LIVE_SECONDS) * 1000) is True
+
+    async def test_refused_claim_keeps_value_and_deadline(
+        self, backend: Backend, store: Any
+    ) -> None:
+        first = int((backend.now() + LIVE_SECONDS) * 1000)
+        assert await try_claim(store, "k", first, "a")
+        marker = await store.get("k")
+        assert await try_claim(store, "k", (backend.now() + 3600) * 1000, "b") is False
+        assert await try_claim(_UpdateOnly(store), "k", (backend.now() + 3600) * 1000) is False
+        assert await store.get("k") == marker
+        await backend.advance(EXPIRE_AFTER)
+        assert await store.get("k") is None
+
+    async def test_claims_again_after_delete(self, backend: Backend, store: Any) -> None:
+        expires = (backend.now() + 60) * 1000
+        assert await try_claim(store, "k", expires, "first")
+        await store.delete("k")
+        assert await try_claim(store, "k", expires, "second") is True
+        assert json.loads(await store.get("k"))["owner"] == "second"
+
+    async def test_concurrent_claims_on_distinct_keys_all_win(
+        self, backend: Backend, store: Any
+    ) -> None:
+        expires = (backend.now() + 60) * 1000
+        keys = [f"k{index}" for index in range(10)]
+
+        results = await asyncio.gather(*(try_claim(store, key, expires, key) for key in keys))
+
+        assert results == [True] * len(keys)
+        assert [json.loads(await store.get(key))["owner"] for key in keys] == keys
 
     async def test_rejects_passed_or_invalid_expiry(self, backend: Backend, store: Any) -> None:
         now_ms = backend.now() * 1000
@@ -493,9 +517,6 @@ class _UpdateOnly:
 
     async def delete(self, key: str) -> None:
         await self._store.delete(key)
-
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        return await self._store.put_if_absent(key, value)
 
     async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
         return await self._store.update(key, fn)
@@ -704,6 +725,111 @@ class TestMppxExpiringRecords:
         assert await store.get("old") is None
 
 
+# Values released versions wrote at replay keys, before replay markers: `put_if_absent` stored
+# the value as given (a transaction hash, or "1") with no expiry, whatever the store's TTL;
+# `put_if_absent_until` stored it with the backend's own expiry (Redis PXAT, SQLite's
+# `kv.expires_at` in seconds, SQLStore's `expires` in ms, MemoryStore's deadline); SIWX
+# stored `json.dumps({"expires": ms, "type": "mppx:replay"})` that way.
+_LEGACY_VALUES = ["0x" + "ab" * 32, "1"]
+
+
+async def _write_legacy(
+    backend: Backend, store: Any, key: str, value: str, expires_ms: float | None = None
+) -> None:
+    """Store *value* at *key* as a released version's conditional writes left it."""
+    if backend.name == "memory":
+        if expires_ms is None:
+            store._data[key] = value
+            store._expiry_deadlines.pop(key, None)
+        else:
+            store._write(key, value, expires_ms)
+        return
+    await _Raw(backend, store).write(key, value, expires_ms)
+
+
+def _views(store: Any) -> list[Any]:
+    """The store with its claim fast paths, and through `update` only."""
+    return [store, _UpdateOnly(store)]
+
+
+async def _assert_blocks(backend: Backend, store: Any, key: str, value: str) -> None:
+    expires = (backend.now() + 3600) * 1000
+    for view in _views(store):
+        assert await try_claim(view, key, expires) is False
+        assert await try_claim(view, key, expires, "attacker") is False
+        for owner in ("attacker", "", "o"):
+            await release_claim(view, key, owner)
+    assert await store.get(key) == value
+
+
+class TestReleasedReplayData:
+    """Replay keys written by released versions still block replays."""
+
+    @pytest.mark.parametrize("value", _LEGACY_VALUES)
+    async def test_plain_value_blocks_forever(
+        self, backend: Backend, store: Any, value: str
+    ) -> None:
+        await _write_legacy(backend, store, "raw", value)
+        await store.put("put", value)
+        for key in ("raw", "put"):
+            await _assert_blocks(backend, store, key, value)
+        await backend.advance(0.05 if backend.name == "redis" else 10 * 365 * 86400)
+        for key in ("raw", "put"):
+            await _assert_blocks(backend, store, key, value)
+
+    @pytest.mark.parametrize("value", _LEGACY_VALUES)
+    async def test_plain_value_outlives_the_store_ttl(
+        self, ttl_backend: Backend, value: str
+    ) -> None:
+        store = await ttl_backend.make(ttl_seconds=TTL_SECONDS)
+        await _write_legacy(ttl_backend, store, "k", value)
+        await ttl_backend.advance(TTL_SECONDS + 0.5)
+        await _assert_blocks(ttl_backend, store, "k", value)
+
+    @pytest.mark.parametrize("via", ["fast", "update"])
+    @pytest.mark.parametrize("value", _LEGACY_VALUES)
+    async def test_plain_value_with_expiry_blocks_until_it_expires(
+        self, backend: Backend, store: Any, value: str, via: str
+    ) -> None:
+        deadline = math.floor(backend.now() * 1000) + int(LIVE_SECONDS * 1000)
+        await _write_legacy(backend, store, "k", value, deadline)
+        await _assert_blocks(backend, store, "k", value)
+        await backend.advance(EXPIRE_AFTER)
+        assert await store.get("k") is None
+        view = store if via == "fast" else _UpdateOnly(store)
+        assert await try_claim(view, "k", (backend.now() + 60) * 1000, "new") is True
+        assert json.loads(await store.get("k"))["owner"] == "new"
+
+    @pytest.mark.parametrize("via", ["fast", "update"])
+    async def test_siwx_marker_blocks_until_its_expires(
+        self, backend: Backend, store: Any, via: str
+    ) -> None:
+        expires = math.floor(backend.now() * 1000) + int(LIVE_SECONDS * 1000)
+        marker = json.dumps({"expires": expires, "type": "mppx:replay"})
+        assert marker == f'{{"expires": {expires}, "type": "mppx:replay"}}'
+        await _write_legacy(backend, store, "k", marker, expires)
+        await _assert_blocks(backend, store, "k", marker)
+        await backend.advance(EXPIRE_AFTER)
+        view = store if via == "fast" else _UpdateOnly(store)
+        assert await try_claim(view, "k", (backend.now() + 60) * 1000, "new") is True
+        assert json.loads(await store.get("k"))["owner"] == "new"
+
+    async def test_siwx_marker_without_backend_expiry_blocks_until_its_expires(
+        self, backend: Backend, store: Any
+    ) -> None:
+        # As SIWX's put_if_absent fallback wrote it on a custom store without expiry: the
+        # marker's own expires only. Such stores claim through update; the SQL stores' claim
+        # fast paths replace only rows whose own expiry passed, so they keep refusing it.
+        expires = math.floor(backend.now() * 1000) + int(LIVE_SECONDS * 1000)
+        marker = json.dumps({"expires": expires, "type": "mppx:replay"})
+        await _write_legacy(backend, store, "k", marker)
+        await _assert_blocks(backend, store, "k", marker)
+        await backend.advance(EXPIRE_AFTER)
+        claim = (backend.now() + 60) * 1000
+        assert await try_claim(_UpdateOnly(store), "k", claim, "new") is True
+        assert json.loads(await store.get("k"))["owner"] == "new"
+
+
 class TestKeyValue:
     async def test_missing_key_reads_none(self, store: Any) -> None:
         assert await store.get("missing") is None
@@ -739,45 +865,10 @@ class TestKeyValue:
 
     async def test_values_persist_without_ttl(self, backend: Backend, store: Any) -> None:
         await store.put("k", "v")
-        assert await store.put_if_absent("claim", "v")
+        await store.update("claim", lambda _: Change.set("v"))
         await backend.advance(0.05 if backend.name == "redis" else 10 * 365 * 86400)
         assert await store.get("k") == "v"
         assert await store.get("claim") == "v"
-
-
-class TestPutIfAbsent:
-    async def test_claims_new_key(self, store: Any) -> None:
-        assert await store.put_if_absent("k", "first") is True
-        assert await store.get("k") == "first"
-
-    @pytest.mark.parametrize("writer", ["put", "put_if_absent"])
-    async def test_rejects_existing_key_without_overwriting(self, store: Any, writer: str) -> None:
-        await getattr(store, writer)("k", "first")
-        assert await store.put_if_absent("k", "second") is False
-        assert await store.get("k") == "first"
-
-    async def test_claims_again_after_delete(self, store: Any) -> None:
-        assert await store.put_if_absent("k", "first")
-        await store.delete("k")
-        assert await store.put_if_absent("k", "second") is True
-        assert await store.get("k") == "second"
-
-    async def test_concurrent_claims_have_exactly_one_winner(self, store: Any) -> None:
-        values = [f"claimant-{index}" for index in range(25)]
-
-        results = await asyncio.gather(*(store.put_if_absent("k", value) for value in values))
-
-        winners = [value for value, won in zip(values, results, strict=True) if won]
-        assert len(winners) == 1
-        assert await store.get("k") == winners[0]
-
-    async def test_concurrent_claims_on_distinct_keys_all_win(self, store: Any) -> None:
-        keys = [f"k{index}" for index in range(10)]
-
-        results = await asyncio.gather(*(store.put_if_absent(key, key) for key in keys))
-
-        assert results == [True] * len(keys)
-        assert [await store.get(key) for key in keys] == keys
 
 
 class TestTtl:
@@ -791,9 +882,10 @@ class TestTtl:
     async def test_expired_put_can_be_claimed(self, ttl_backend: Backend) -> None:
         store = await ttl_backend.make(ttl_seconds=TTL_SECONDS)
         await store.put("k", "stale")
+        assert await try_claim(store, "k", (ttl_backend.now() + 60) * 1000) is False
         await ttl_backend.advance(TTL_SECONDS + 0.5)
-        assert await store.put_if_absent("k", "fresh") is True
-        assert await store.get("k") == "fresh"
+        assert await try_claim(store, "k", (ttl_backend.now() + 60) * 1000, "o") is True
+        assert json.loads(await store.get("k"))["owner"] == "o"
 
     async def test_update_writes_follow_the_store_ttl(self, ttl_backend: Backend) -> None:
         store = await ttl_backend.make(ttl_seconds=TTL_SECONDS)
@@ -808,52 +900,13 @@ class TestTtl:
         await ttl_backend.advance(TTL_SECONDS + 0.5)
         assert await try_claim(store, "k", expires) is False
 
-    async def test_replay_claims_ignore_ttl(self, ttl_backend: Backend) -> None:
+    async def test_update_claims_keep_their_own_deadline(self, ttl_backend: Backend) -> None:
         store = await ttl_backend.make(ttl_seconds=TTL_SECONDS)
-        assert await store.put_if_absent("paid", "receipt")
+        expires = (ttl_backend.now() + TTL_SECONDS + 3) * 1000
+        assert await try_claim(_UpdateOnly(store), "k", expires)
         await ttl_backend.advance(TTL_SECONDS + 0.5)
-        assert await store.get("paid") == "receipt"
-        assert await store.put_if_absent("paid", "replay") is False
-
-
-class TestAbsoluteExpiry:
-    async def test_expires_at_deadline_then_reclaims(self, backend: Backend, store: Any) -> None:
-        assert await store.put_if_absent_until("k", "first", backend.now() + LIVE_SECONDS) is True
-        assert await store.get("k") == "first"
-        await backend.advance(EXPIRE_AFTER)
-        assert await store.get("k") is None
-        assert await store.put_if_absent_until("k", "second", backend.now() + LIVE_SECONDS) is True
-        assert await store.get("k") == "second"
-
-    async def test_live_key_keeps_value_and_deadline(self, backend: Backend, store: Any) -> None:
-        assert await store.put_if_absent_until("k", "first", backend.now() + LIVE_SECONDS)
-        assert await store.put_if_absent_until("k", "second", backend.now() + 3600) is False
-        assert await store.put_if_absent("k", "third") is False
-        assert await store.get("k") == "first"
-        await backend.advance(EXPIRE_AFTER)
-        assert await store.get("k") is None
-
-    async def test_does_not_replace_a_persistent_key(self, backend: Backend, store: Any) -> None:
-        await store.put("k", "persistent")
-        assert await store.put_if_absent_until("k", "temp", backend.now() + LIVE_SECONDS) is False
-        await backend.advance(EXPIRE_AFTER)
-        assert await store.get("k") == "persistent"
-
-    async def test_put_clears_the_deadline(self, backend: Backend, store: Any) -> None:
-        assert await store.put_if_absent_until("k", "temp", backend.now() + LIVE_SECONDS)
-        await store.put("k", "kept")
-        await backend.advance(EXPIRE_AFTER)
-        assert await store.get("k") == "kept"
-
-    @pytest.mark.parametrize("deadline", ["now", "past", "nan", "inf"])
-    async def test_rejects_invalid_deadlines(
-        self, backend: Backend, store: Any, deadline: str
-    ) -> None:
-        now = backend.now()
-        value = {"now": now - 0.001, "past": now - 60, "nan": float("nan"), "inf": float("inf")}
-        with pytest.raises(ValueError, match="finite future"):
-            await store.put_if_absent_until("k", "v", value[deadline])
-        assert await store.get("k") is None
+        assert await try_claim(_UpdateOnly(store), "k", expires) is False
+        assert await try_claim(store, "k", expires) is False
 
 
 class TestScoping:
@@ -861,9 +914,14 @@ class TestScoping:
         if backend.name == "memory":
             pytest.skip("each MemoryStore owns its data")
         first, second = await backend.make(), await backend.make()
-        assert await first.put_if_absent("k", "v")
-        assert await second.put_if_absent("k", "other") is False
-        assert await second.get("k") == "v"
+        expires = int((backend.now() + 60) * 1000)
+        assert await try_claim(first, "k", expires, "first")
+        assert await try_claim(second, "k", expires, "second") is False
+        await release_claim(second, "k", "second")
+        assert json.loads(await second.get("k"))["owner"] == "first"
+        await first.put("v", "1")
+        assert await second.update("v", _increment) == 2
+        assert await first.get("v") == "2"
 
     async def test_memory_instances_are_isolated(self, backend: Backend) -> None:
         if backend.name != "memory":
@@ -881,10 +939,12 @@ class TestScoping:
         b = await backend.make(key_prefix=other)
         raw = await backend.make(key_prefix="")
 
+        expires = int((backend.now() + 60) * 1000)
         await a.put("k", "a")
-        assert await a.put_if_absent("claim", "a")
+        assert await try_claim(a, "claim", expires)
         assert await b.get("k") is None
-        assert await b.put_if_absent("claim", "b") is True
+        assert await try_claim(b, "claim", expires) is True
+        assert await b.update("k", lambda current: Change.noop(current)) is None
         assert await raw.get(f"{tenant}k") == "a"
         assert await raw.get("k") is None
 

@@ -2322,7 +2322,11 @@ class TestServerZoneCoverage:
         payload = ZoneCredentialPayload.model_validate(
             {"hash": SETTLEMENT_HASH, "senderTag": TAG_A, "type": "zone", "zoneId": ZONE_ID}
         )
-        assert await intent._reserve_zone_withdrawal(payload) is None  # pyright: ignore[reportPrivateUsage]
+        key = intent._zone_withdrawal_store_key(payload)  # pyright: ignore[reportPrivateUsage]
+        owner = await intent._claim_replay(  # pyright: ignore[reportPrivateUsage]
+            key, (time.time() + 300) * 1000, replayed="used"
+        )
+        assert owner is None
 
     @pytest.mark.asyncio
     async def test_fails_internally_when_the_settlement_transaction_cannot_be_read(

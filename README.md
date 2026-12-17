@@ -466,15 +466,14 @@ record for operator reconciliation rather than deleting an unknown payment.
 
 Recovery records created by `MemoryStore`, `SQLiteStore`, and `RedisStore` expire
 after both the authenticated challenge's expiry and the signed transaction's
-`valid_before` plus the inclusion grace period. Retries do not extend this deadline, and a store-wide TTL does not shorten it. Replay reservations retain
-their existing retention policy. Memory and SQLite reclaim abandoned expired
-records during subsequent store activity; Redis expires them automatically.
-Redis-backed sponsored recovery requires Redis 6.2 or later for atomic
-[`SET NX PXAT`](https://redis.io/docs/latest/commands/set/) absolute expiry.
-Custom stores can implement `mpp.store.ExpiringStore.put_if_absent_until(key,
-value, expires_at)` with an atomic insert and absolute Unix timestamp to support
-this cleanup. Stores without that method, and challenges without an expiry,
-retain durable recovery records. Existing records keep their original retention.
+`valid_before` plus the inclusion grace period. Retries do not extend this deadline, and a store-wide TTL does not shorten it. Replay claims
+last until the challenge's expiry plus any credential grace, as in mppx. Memory
+and SQLite reclaim abandoned expired records during subsequent store activity;
+Redis expires them automatically.
+Each record is written with `update` and then given its expiry with
+`put(key, value, ttl_ms=...)`, so a custom `mpp.store.AtomicStore` supports this
+cleanup by honoring `ttl_ms`. Challenges without an expiry retain durable recovery
+records. Existing records keep their original retention.
 
 ### Payment request context
 
@@ -557,10 +556,10 @@ resolves them. Wall-clock expiry alone does not release a claim; a later request
 for that payer performs reconciliation. Provision storage for retained records
 and apply capacity limits rather than evicting pending payments.
 
-Use an atomic `SponsorBudget(store=...)` backend or a replay store supporting
-`compare_and_set`. The Redis adapter requires permission to execute its CAS Lua
-script (`EVAL`). Admission probes the operation before creating payment claims or
-sending transactions; an adapter whose CAS operation is disabled is rejected.
+Use an atomic `SponsorBudget(store=...)` backend or a replay store implementing
+`mpp.store.AtomicStore` (`update`). The Redis adapter requires permission to
+execute its compare-and-swap Lua script (`EVAL`). Admission probes the operation
+before creating payment claims or sending transactions; an adapter whose CAS operation is disabled is rejected.
 Failed conditional cleanup retains the claim rather than deleting another
 request's reservation. Without a configured store these claims are process-local,
 so use a shared atomic store across server instances.

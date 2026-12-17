@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from mpp._typing import is_dict, is_list
 from mpp.errors import CredentialReplayedError, InternalPaymentError, VerificationError
-from mpp.store import CompareAndSetStore, ExpiringStore
+from mpp.store import AtomicStore, Change, UpdateConflictError
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +22,8 @@ class Claim:
     value: str
     created: bool
     attempt: str | None = None
+    expires_at: float | None = None
+    """When a challenge binding may be dropped (Unix seconds), or ``None`` to keep it."""
 
 
 def _text(value: str | bytes | None) -> str | None:
@@ -33,21 +35,21 @@ def _key(kind: str, *scope: object) -> str:
     return f"mpp:charge-admission:{kind}:{digest}"
 
 
-async def ensure_atomic_store(store: CompareAndSetStore) -> None:
+async def ensure_atomic_store(store: AtomicStore) -> None:
     """Verify that admission owners can be released before reserving any payment."""
     key = f"mpp:charge-admission:probe:{uuid4().hex}"
     try:
-        if not await store.put_if_absent(key, "probe"):
+        if not await _insert(store, key, "probe"):
             raise RuntimeError("Admission store probe could not be reserved")
         await release(store, Claim(key, "probe", True))
         if await store.get(key) is not None:
-            raise RuntimeError("Admission store requires working compare_and_set")
+            raise RuntimeError("Admission store requires a working update")
     finally:
         await store.delete(key)
 
 
 async def claim_challenge(
-    store: CompareAndSetStore,
+    store: AtomicStore,
     *,
     realm: str | None,
     chain_id: int,
@@ -58,7 +60,11 @@ async def claim_challenge(
     amount: str,
     expires_at: float | None,
 ) -> Claim:
-    """Bind a challenge permanently to one transaction until its acceptance window expires."""
+    """Bind a challenge permanently to one transaction until its acceptance window expires.
+
+    The binding is written with the store's ``update``, which can't set an expiry: the last
+    attempt to release it gives it one (see :func:`release`).
+    """
     if not challenge_id:
         raise InternalPaymentError() from ValueError("Sponsored charges require a challenge ID")
     key = _key("challenge", realm, chain_id, challenge_id, payer.lower())
@@ -70,17 +76,11 @@ async def claim_challenge(
     }
     attempt = uuid4().hex
     value = json.dumps({**binding, "attempts": [attempt], "retained": False}, sort_keys=True)
-    for _ in range(100):
-        if expires_at is not None and isinstance(store, ExpiringStore):
-            inserted = await store.put_if_absent_until(key, value, expires_at)
-        else:
-            inserted = await store.put_if_absent(key, value)
-        if inserted:
-            return Claim(key, value, True, attempt)
-        raw = await store.get(key)
+
+    def bind(raw: Any | None) -> Change[Claim]:
         current = _text(raw)
         if current is None:
-            continue
+            return Change.set(value, Claim(key, value, True, attempt, expires_at))
         try:
             parsed: object = json.loads(current)
         except ValueError as error:
@@ -96,15 +96,16 @@ async def claim_challenge(
         adopted = json.dumps(
             {**binding, "attempts": [*attempts, attempt], "retained": retained}, sort_keys=True
         )
-        if await store.compare_and_set(key, raw, adopted) or (
-            isinstance(raw, bytes) and await store.compare_and_set(key, current, adopted)
-        ):
-            return Claim(key, adopted, False, attempt)
-    raise InternalPaymentError() from RuntimeError("Challenge admission contention")
+        return Change.set(adopted, Claim(key, adopted, False, attempt, expires_at))
+
+    try:
+        return await store.update(key, bind)
+    except UpdateConflictError as error:
+        raise InternalPaymentError() from error
 
 
 async def claim_payer(
-    store: CompareAndSetStore,
+    store: AtomicStore,
     *,
     chain_id: int,
     payer: str,
@@ -159,8 +160,7 @@ async def claim_payer(
             )
         # Wall-clock expiry cannot prove that a lagging chain excluded the transaction.
         # Retain unknown attempts until a later admission checks receipt and chain time.
-        inserted = await store.put_if_absent(key, value)
-        if inserted:
+        if await _insert(store, key, value):
             return Claim(key, value, True)
     raise InternalPaymentError() from RuntimeError("Payer admission contention")
 
@@ -181,39 +181,56 @@ def _attempts(value: dict[str, Any]) -> list[str]:
 
 
 async def release(
-    store: CompareAndSetStore,
+    store: AtomicStore,
     claim: Claim,
     *,
     retain: bool = False,
     reset_retained: bool = False,
 ) -> None:
     """Release this attempt; keep shared bindings until all attempts safely finish."""
-    for _ in range(100):
-        raw = await store.get(claim.key)
+
+    # The result is the binding to give an expiry, once no attempt holds it, or "".
+    def drop(raw: Any | None) -> Change[str]:
         current = _text(raw)
-        value = None
         if claim.attempt is None:
-            if current != claim.value:
-                return
-        else:
-            if current is None:
-                return
-            bound = json.loads(current)
-            if not is_dict(bound) or _binding(bound) != _binding(json.loads(claim.value)):
-                return
-            attempts = _attempts(bound)
-            if claim.attempt not in attempts:
-                return
-            attempts = [item for item in attempts if item != claim.attempt]
-            retained = retain or (bound.get("retained", True) and not reset_retained)
-            if not reset_retained and (attempts or retained):
-                value = json.dumps(
-                    {**_binding(bound), "attempts": attempts, "retained": retained}, sort_keys=True
-                )
-        if await store.compare_and_set(claim.key, raw, value):
-            return
-        if isinstance(raw, bytes) and await store.compare_and_set(claim.key, current, value):
-            return
-        if claim.attempt is None:
-            return
-    raise InternalPaymentError() from RuntimeError("Admission cleanup contention")
+            return (
+                Change.delete("")
+                if current is not None and current == claim.value
+                else Change.noop("")
+            )
+        if current is None:
+            return Change.noop("")
+        bound = json.loads(current)
+        if not is_dict(bound) or _binding(bound) != _binding(json.loads(claim.value)):
+            return Change.noop("")
+        attempts = _attempts(bound)
+        if claim.attempt not in attempts:
+            return Change.noop("")
+        attempts = [item for item in attempts if item != claim.attempt]
+        retained = retain or (bound.get("retained", True) and not reset_retained)
+        if not reset_retained and (attempts or retained):
+            kept = json.dumps(
+                {**_binding(bound), "attempts": attempts, "retained": retained}, sort_keys=True
+            )
+            return Change.set(kept, "" if attempts else kept)
+        return Change.delete("")
+
+    try:
+        settled = await store.update(claim.key, drop)
+    except UpdateConflictError as error:
+        raise InternalPaymentError() from error
+    if not settled or claim.expires_at is None:
+        return
+    # The last attempt left the binding retained: give it the expiry the window needs, which
+    # ``update`` writes can't. An attempt that adopts it meanwhile loses its ownership, so its
+    # release keeps the binding rather than drop it: never less protection.
+    ttl_ms = (claim.expires_at - time.time()) * 1000
+    if ttl_ms > 0:
+        await store.put(claim.key, settled, ttl_ms=ttl_ms)
+
+
+async def _insert(store: AtomicStore, key: str, value: str) -> bool:
+    """Write ``value`` at ``key`` unless it holds a value; return whether it did."""
+    return await store.update(
+        key, lambda current: Change.noop(False) if current is not None else Change.set(value, True)
+    )

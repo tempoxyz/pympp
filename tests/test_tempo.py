@@ -2149,7 +2149,8 @@ class TestChargeIntent:
         future = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
         store = MemoryStore()
         tx_hash = "0xabc123"
-        await store.put_if_absent(f"mpp:charge:{tx_hash}", tx_hash)
+        # As an earlier release's put_if_absent stored the claim: still claimed after upgrade.
+        await store.put(f"mpp:charge:{tx_hash}", tx_hash)
         intent = ChargeIntent(rpc_url="https://rpc.test", store=store)
 
         mock_client = AsyncMock()
@@ -2720,9 +2721,9 @@ class TestChargeIntent:
         if not explicit_store:
             assert intent._store is not None
             for index in range(9_999):
-                assert await intent._store.put_if_absent(f"reserved:{index}", "hash")
+                await intent._store.put(f"reserved:{index}", "hash")
             with pytest.raises(RuntimeError, match="Replay store capacity reached"):
-                await intent._store.put_if_absent("overflow", "hash")
+                await intent._store.put("overflow", "hash")
             with pytest.raises(VerificationError, match="Transaction hash already used"):
                 await intent.verify(credential, request)
 
@@ -4563,9 +4564,11 @@ class TestCosignAsFeePayer:
         valid_before = _transaction_valid_before(signed)
         assert valid_before is not None
         deadline = max(expires_at, valid_before + VALID_BEFORE_GRACE)
-        with patch("time.time", return_value=deadline - 0.001):
+        # The marker is put with a ttl_ms counted from the write, so allow its few
+        # microseconds of drift around the deadline.
+        with patch("time.time", return_value=deadline - 0.5):
             assert await store.get(marker) == signed
-        with patch("time.time", return_value=deadline):
+        with patch("time.time", return_value=deadline + 0.5):
             assert await store.get(marker) is None
 
     @pytest.mark.asyncio
@@ -4636,14 +4639,14 @@ class TestCosignAsFeePayer:
         marker = f"mpp:charge-broadcast:{_raw_transaction_hash(raw)}"
         await store.put(marker, signed.encode() if as_bytes else signed)
         if not probe_capacity:
-            put_if_absent = store.put_if_absent
+            update = store.update
 
-            async def refuse_new_probe(key, value):
+            async def refuse_new_probe(key, fn):
                 if key.startswith("mpp:charge-admission:probe:"):
                     raise RuntimeError("store capacity exhausted")
-                return await put_if_absent(key, value)
+                return await update(key, fn)
 
-            store.put_if_absent = refuse_new_probe
+            store.update = refuse_new_probe
         intent.fee_payer = TempoAccount.from_key("0x" + "cd" * 32)
         lookups = []
 
@@ -4996,9 +4999,6 @@ class TestCosignAsFeePayer:
             async def delete(self, key):
                 pass
 
-            async def put_if_absent(self, key, value):
-                return True
-
         first = self._make_intent()
         second = ChargeIntent(
             rpc_url="https://rpc.test", fee_payer=first.fee_payer, fee_token=PATH_USD
@@ -5010,17 +5010,17 @@ class TestCosignAsFeePayer:
         assert second._sponsor_budget_store() is fallback
 
     @pytest.mark.asyncio
-    async def test_sponsored_admission_rejects_store_without_working_compare_and_set(self):
+    async def test_sponsored_admission_rejects_store_without_working_update(self):
         from mpp.methods.tempo import sponsor_budget
-        from mpp.store import CompareAndSetStore
+        from mpp.store import AtomicStore
 
         intent, store, raw, signed, credential, request, receipt = self._recovery_case()
 
-        async def no_eval(key, expected, value):
+        async def no_eval(key, fn):
             raise NotImplementedError("Redis server refused EVAL")
 
-        store.compare_and_set = no_eval  # type: ignore[method-assign]
-        assert isinstance(store, CompareAndSetStore)
+        store.update = no_eval  # type: ignore[method-assign]
+        assert isinstance(store, AtomicStore)
 
         async def post(url, *, json):
             return mock_response(200, {"result": receipt})
@@ -5046,12 +5046,12 @@ class TestCosignAsFeePayer:
         admission_store = MemoryStore()
         intent._sponsor_budget = SponsorBudget(store=admission_store)
         failure = RuntimeError("admission storage unavailable")
-        admission_store.put_if_absent_until = AsyncMock(side_effect=failure)
+        admission_store.update = AsyncMock(side_effect=failure)
         intent._http_client = AsyncMock()
         with pytest.raises(InternalPaymentError) as raised:
             await intent.verify(credential, request)
         assert raised.value.__cause__ is failure
-        admission_store.put_if_absent_until.assert_awaited()
+        admission_store.update.assert_awaited()
         intent._http_client.post.assert_not_awaited()
         assert not any(key.startswith("mpp:charge-admission:") for key in store._data)
 
@@ -5633,7 +5633,8 @@ class TestCosignAsFeePayer:
         )
         cosigned_raw, _ = intent._cosign_as_fee_payer(raw_tx, currency)
         tx_hash = _raw_transaction_hash(cosigned_raw)
-        await store.put_if_absent(f"mpp:charge:{tx_hash.lower()}", tx_hash)
+        # As an earlier release's put_if_absent stored the claim: still claimed after upgrade.
+        await store.put(f"mpp:charge:{tx_hash.lower()}", tx_hash)
         mock_client = AsyncMock()
         intent._http_client = mock_client
         credential = make_credential(
@@ -5673,7 +5674,8 @@ class TestCosignAsFeePayer:
             raw_tx, currency, require_remaining_validity=False
         )
         tx_hash = _raw_transaction_hash(cosigned_raw)
-        await store.put_if_absent(f"mpp:charge:{tx_hash.lower()}", tx_hash)
+        # As an earlier release's put_if_absent stored the claim: still claimed after upgrade.
+        await store.put(f"mpp:charge:{tx_hash.lower()}", tx_hash)
         mock_client = AsyncMock()
         intent._http_client = mock_client
         credential = make_credential(

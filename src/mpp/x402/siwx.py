@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from mpp._proxy import async_transport
-from mpp.store import ExpiringStore
+from mpp.store import _require_atomic, try_claim
 from mpp.x402._header import MAX_HEADER_SIZE, decode_payment_required
 from mpp.x402._types import PAYMENT_REQUIRED_HEADER
 
@@ -191,9 +191,9 @@ class SiwxOptions:
         origin: Public origin of the server as clients see it, such as
             ``https://api.example.com``. Proofs must name it. It is never taken from
             request headers such as ``Host``, which a caller controls.
-        store: Store that records used nonces, so each proof is accepted once. A store
-            with ``put_if_absent_until`` (:class:`~mpp.store.ExpiringStore`) lets the
-            claims expire once their proofs could no longer verify. In a composed route,
+        store: Atomic store (:class:`~mpp.store.AtomicStore`) that records used nonces with
+            :func:`~mpp.store.try_claim`, so each proof is accepted once; a claim expires
+            once its proof could no longer verify. In a composed route,
             give offers that share a backend the same store object: each store object
             records the nonce on its own, so two objects over one backend refuse a later
             offer.
@@ -583,16 +583,7 @@ def _recover(message: str, signature: str) -> str:
 
 async def _claim(store: Store, key: str, expires_at: float) -> bool:
     """Claim ``key`` once until ``expires_at`` (mppx ``Store.tryClaim``)."""
-    if expires_at <= time.time():
-        return False
-    # A string, as other replay claims store: Redis and SQL stores reject a dict.
-    marker = json.dumps({"expires": int(expires_at * 1000), "type": "mppx:replay"})
-    if isinstance(store, ExpiringStore):
-        claimed = await store.put_if_absent_until(key, marker, expires_at)
-    else:
-        # A store without expiry keeps the claim; nonces are random, so it never collides.
-        claimed = await store.put_if_absent(key, marker)
-    return claimed and expires_at > time.time()
+    return await try_claim(_require_atomic(store, "SIWX nonce claims"), key, int(expires_at * 1000))
 
 
 async def verify(

@@ -7,16 +7,17 @@ Mirrors mppx src/Store.test.ts (Store.sql) and src/Store.postgres.test.ts. Run P
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
 
-from mpp.store import CompareAndSetStore, ExpiringStore
+from mpp.store import AtomicStore, Change, _encode_marker, try_claim
 from mpp.stores.sql import SQLDialect, SQLStore
 
 POSTGRES_URL = os.environ.get("POSTGRES_URL")
@@ -93,9 +94,8 @@ def store(database) -> SQLStore:
 
 
 class TestKeyValue:
-    async def test_implements_atomic_protocols(self, store: SQLStore) -> None:
-        assert isinstance(store, ExpiringStore)
-        assert isinstance(store, CompareAndSetStore)
+    async def test_implements_atomic_store(self, store: SQLStore) -> None:
+        assert isinstance(store, AtomicStore)
 
     async def test_get_put_delete(self, store: SQLStore) -> None:
         assert await store.get("k") is None
@@ -106,69 +106,75 @@ class TestKeyValue:
         await store.delete("k")
         assert await store.get("k") is None
 
-    async def test_put_if_absent(self, store: SQLStore) -> None:
-        assert await store.put_if_absent("k", "first") is True
-        assert await store.put_if_absent("k", "second") is False
-        assert await store.get("k") == "first"
-
     async def test_instances_share_the_table(self, database) -> None:
         make, _ = database
         first, second = make(), make()
-        assert await first.put_if_absent("k", "v")
-        assert await second.get("k") == "v"
+        expires = _in_ms(60)
+        assert await try_claim(first, "k", expires, "first")
+        assert await second.get("k") == _encode_marker(expires, "first")
+        assert await try_claim(second, "k", expires, "second") is False
 
 
-class TestCompareAndSet:
+def _in_ms(seconds: float) -> int:
+    """Unix milliseconds *seconds* from now, as a claim's ``expires``."""
+    return int((time.time() + seconds) * 1000)
+
+
+class TestSwap:
+    """The conditional statement ``update`` commits each attempt with."""
+
     async def test_swaps_matching_value(self, store: SQLStore) -> None:
         await store.put("k", "a")
-        assert await store.compare_and_set("k", "a", "b") is True
+        assert await store._swap("k", "a", "b") is True
         assert await store.get("k") == "b"
 
     async def test_refuses_on_conflict(self, store: SQLStore) -> None:
         await store.put("k", "a")
-        assert await store.compare_and_set("k", "stale", "b") is False
+        assert await store._swap("k", "stale", "b") is False
         assert await store.get("k") == "a"
 
     async def test_inserts_absent_key(self, store: SQLStore) -> None:
-        assert await store.compare_and_set("k", None, "a") is True
-        assert await store.compare_and_set("k", None, "b") is False
+        assert await store._swap("k", None, "a") is True
+        assert await store._swap("k", None, "b") is False
         assert await store.get("k") == "a"
 
     async def test_refuses_when_expected_key_is_absent(self, store: SQLStore) -> None:
-        assert await store.compare_and_set("k", "a", "b") is False
+        assert await store._swap("k", "a", "b") is False
         assert await store.get("k") is None
 
     async def test_deletes_matching_value(self, store: SQLStore) -> None:
         await store.put("k", "a")
-        assert await store.compare_and_set("k", "stale", None) is False
+        assert await store._swap("k", "stale", None) is False
         assert await store.get("k") == "a"
-        assert await store.compare_and_set("k", "a", None) is True
+        assert await store._swap("k", "a", None) is True
         assert await store.get("k") is None
 
     async def test_absent_to_absent_reports_absence(self, store: SQLStore) -> None:
-        assert await store.compare_and_set("k", None, None) is True
+        assert await store._swap("k", None, None) is True
         await store.put("k", "a")
-        assert await store.compare_and_set("k", None, None) is False
+        assert await store._swap("k", None, None) is False
 
-    async def test_keeps_expiry_and_ignores_expired_rows(
+    async def test_replaces_expiry_and_ignores_expired_rows(
         self, store: SQLStore, clock: Clock
     ) -> None:
-        assert await store.put_if_absent_until("k", "a", time.time() + 10)
-        assert await store.compare_and_set("k", "a", "b") is True
+        # Rows with an expiry, as earlier releases' put_if_absent_until wrote them.
+        await store._upsert("live", "a", _in_ms(10))
+        await store._upsert("k", "a", _in_ms(10))
+        # A write replaces the expiry, as mppx's update does.
+        assert await store._swap("live", "a", "b") is True
         clock.advance(11)
+        assert await store.get("live") == "b"
         assert await store.get("k") is None
-        assert await store.compare_and_set("k", "b", "c") is False
-        assert await store.compare_and_set("k", "b", None) is False
-        assert await store.compare_and_set("k", None, None) is True
-        assert await store.compare_and_set("k", None, "fresh") is True
+        assert await store._swap("k", "a", "c") is False
+        assert await store._swap("k", "a", None) is False
+        assert await store._swap("k", None, None) is True
+        assert await store._swap("k", None, "fresh") is True
         clock.advance(3600)
         assert await store.get("k") == "fresh"
 
     async def test_concurrent_swaps_have_one_winner(self, store: SQLStore) -> None:
         await store.put("k", "start")
-        results = await asyncio.gather(
-            *(store.compare_and_set("k", "start", str(i)) for i in range(20))
-        )
+        results = await asyncio.gather(*(store._swap("k", "start", str(i)) for i in range(20)))
         assert results.count(True) == 1
         assert await store.get("k") == str(results.index(True))
 
@@ -176,11 +182,12 @@ class TestCompareAndSet:
         make, _ = database
         first, second = make(), make()
         await first.get("warm")
+
+        def write(value: str) -> Callable[[Any], Change[bool]]:
+            return lambda current: Change.set(value, current is None)
+
         results = await asyncio.gather(
-            *(
-                (first if i % 2 else second).compare_and_set(f"k{i}", None, str(i))
-                for i in range(50)
-            ),
+            *((first if i % 2 else second).update(f"k{i}", write(str(i))) for i in range(50)),
             *((first if i % 2 else second).put(f"p{i}", str(i)) for i in range(50)),
         )
         assert all(r in (True, None) for r in results)
@@ -192,81 +199,72 @@ class TestExpiringPut:
     async def test_expires_and_a_later_put_replaces_the_expiry(
         self, store: SQLStore, clock: Clock
     ) -> None:
-        await store.put_until("k", "value", time.time() + 10)
-        await store.put_until("replaced", "first", time.time() + 10)
+        await store.put("k", "value", ttl_ms=10_000)
+        await store.put("replaced", "first", ttl_ms=10_000)
         await store.put("replaced", "second")
         assert await store.get("k") == "value"
-        assert await store.put_if_absent("k", "other") is False
+        assert await try_claim(store, "k", _in_ms(60)) is False
         clock.advance(11)
         assert await store.get("k") is None
         assert await store.get("replaced") == "second"
-        assert await store.put_if_absent("k", "other") is True
-        assert await store.get("k") == "other"
-
-    async def test_rejects_invalid_deadlines(self, store: SQLStore) -> None:
-        for deadline in (time.time() - 1, float("nan"), float("inf")):
-            with pytest.raises(ValueError, match="finite future"):
-                await store.put_until("k", "v", deadline)
-        assert await store.get("k") is None
+        assert await try_claim(store, "k", _in_ms(60), "o") is True
+        assert json.loads(await store.get("k") or "")["owner"] == "o"
 
 
 class TestExpiringClaim:
     async def test_refused_before_expiry_reused_after(self, store: SQLStore, clock: Clock) -> None:
-        assert await store.put_if_absent_until("claim", "first", time.time() + 10) is True
-        assert await store.put_if_absent_until("claim", "second", time.time() + 10) is False
-        assert await store.put_if_absent("claim", "third") is False
-        assert await store.get("claim") == "first"
+        first = _in_ms(10)
+        assert await try_claim(store, "claim", first, "first") is True
+        assert await try_claim(store, "claim", _in_ms(10), "second") is False
+        assert await try_claim(store, "claim", _in_ms(3600)) is False
+        assert await store.get("claim") == _encode_marker(first, "first")
         clock.advance(11)
         assert await store.get("claim") is None
-        assert await store.put_if_absent_until("claim", "second", time.time() + 10) is True
-        assert await store.get("claim") == "second"
+        second = _in_ms(10)
+        assert await try_claim(store, "claim", second, "second") is True
+        assert await store.get("claim") == _encode_marker(second, "second")
 
     async def test_never_replaces_a_persistent_key(self, store: SQLStore, clock: Clock) -> None:
         await store.put("k", "persistent")
-        assert await store.put_if_absent_until("k", "temp", time.time() + 10) is False
+        assert await try_claim(store, "k", _in_ms(10)) is False
         clock.advance(3600)
-        assert await store.put_if_absent_until("k", "temp", time.time() + 10) is False
+        assert await try_claim(store, "k", _in_ms(10)) is False
         assert await store.get("k") == "persistent"
 
-    async def test_rejects_invalid_deadlines(self, store: SQLStore) -> None:
-        for deadline in (time.time() - 1, float("nan"), float("inf")):
-            with pytest.raises(ValueError, match="finite future"):
-                await store.put_if_absent_until("k", "v", deadline)
-        assert await store.get("k") is None
-
     async def test_concurrent_claims_have_one_winner(self, store: SQLStore) -> None:
-        deadline = time.time() + 60
+        expires = _in_ms(60)
         results = await asyncio.gather(
-            *(store.put_if_absent_until("claim", str(i), deadline) for i in range(20))
+            *(try_claim(store, "claim", expires, str(i)) for i in range(20))
         )
         assert results.count(True) == 1
-        assert await store.get("claim") == str(results.index(True))
+        assert await store.get("claim") == _encode_marker(expires, str(results.index(True)))
 
     async def test_concurrent_claims_of_an_expired_row_have_one_winner(
         self, store: SQLStore, clock: Clock
     ) -> None:
-        assert await store.put_if_absent_until("claim", "old", time.time() + 10)
+        assert await try_claim(store, "claim", _in_ms(10), "old")
         clock.advance(11)
-        deadline = time.time() + 60
+        expires = _in_ms(60)
         results = await asyncio.gather(
-            *(store.put_if_absent_until("claim", str(i), deadline) for i in range(20))
+            *(try_claim(store, "claim", expires, str(i)) for i in range(20))
         )
         assert results.count(True) == 1
-        assert await store.get("claim") == str(results.index(True))
+        assert await store.get("claim") == _encode_marker(expires, str(results.index(True)))
 
 
 class TestPurgeExpired:
     async def test_deletes_only_expired_claims(self, store: SQLStore, clock: Clock) -> None:
         await store.put("permanent", "1")
-        assert await store.put_if_absent("forever", "2")
-        assert await store.put_if_absent_until("short", "3", time.time() + 10)
-        assert await store.put_if_absent_until("live", "4", time.time() + 100)
+        await store.update("forever", lambda _: Change.set("2"))
+        assert await try_claim(store, "short", _in_ms(10))
+        live = _in_ms(100)
+        assert await try_claim(store, "live", live)
         assert await store.purge_expired() == 0
         clock.advance(11)
         assert await store.purge_expired() == 1
         assert await store.get("permanent") == "1"
         assert await store.get("forever") == "2"
-        assert await store.get("live") == "4"
+        assert await store.get("live") == _encode_marker(live, None)
         assert await store.purge_expired() == 0
 
     async def test_expiring_claims_purge_expired_rows_periodically(
@@ -276,18 +274,18 @@ class TestPurgeExpired:
 
         monotonic = [1000.0]
         monkeypatch.setattr(sql.time, "monotonic", lambda: monotonic[0])
-        assert await store.put_if_absent_until("old", "1", time.time() + 10)
+        assert await try_claim(store, "old", _in_ms(10))
         clock.advance(11)
         # Within the interval of the first claim's purge: the expired row stays.
-        assert await store.put_if_absent_until("new", "2", time.time() + 100)
+        assert await try_claim(store, "new", _in_ms(100))
         assert await store.purge_expired() == 1
-        assert await store.put_if_absent_until("old2", "3", time.time() + 10)
+        assert await try_claim(store, "old2", _in_ms(10))
         clock.advance(11)
         monotonic[0] += sql._PURGE_INTERVAL_SECONDS  # pyright: ignore[reportPrivateUsage]
-        assert await store.put_if_absent_until("newer", "4", time.time() + 100)
+        assert await try_claim(store, "newer", _in_ms(100))
         assert await store.purge_expired() == 0
-        assert await store.get("new") == "2"
-        assert await store.get("newer") == "4"
+        assert await store.get("new") is not None
+        assert await store.get("newer") is not None
 
     async def test_purge_errors_do_not_change_the_claim(self) -> None:
         class FailingPurge(FakeDriver):
@@ -298,18 +296,18 @@ class TestPurgeExpired:
                 return [("k",)]
 
         store = SQLStore(FailingPurge(), create_table=False)
-        assert await store.put_if_absent_until("k", "v", time.time() + 60) is True
+        assert await try_claim(store, "k", _in_ms(60)) is True
 
     async def test_stores_expiry_in_milliseconds(self, database) -> None:
         make, _ = database
         store = make()
-        deadline = time.time() + 60
-        assert await store.put_if_absent_until("claim", "v", deadline)
+        expires = _in_ms(60)
+        assert await try_claim(store, "claim", expires)
         rows = await store._query(  # pyright: ignore[reportPrivateUsage]
             f"SELECT expires FROM {store._table} WHERE key = ?",  # pyright: ignore[reportPrivateUsage]
             ["claim"],
         )
-        assert rows[0][0] == pytest.approx(deadline * 1000)
+        assert rows[0][0] == pytest.approx(expires)
 
 
 class TestTable:
@@ -325,7 +323,7 @@ class TestTable:
 
         async with aiosqlite.connect(str(tmp_path / "reserved.db")) as db:
             store = SQLStore.sqlite(db, table="select")
-            assert await store.put_if_absent("k", "v")
+            assert await store.update("k", lambda _: Change.set("v", True))
             assert await store.get("k") == "v"
             assert await store.purge_expired() == 0
 
@@ -349,7 +347,7 @@ class TestTable:
             f"CREATE TABLE {table} "
             "(key TEXT PRIMARY KEY, value TEXT NOT NULL, expires DOUBLE PRECISION)"
         )
-        assert await missing.put_if_absent("k", "v")
+        assert await missing.update("k", lambda _: Change.set("v", True))
         assert await missing.get("k") == "v"
 
 
@@ -363,8 +361,6 @@ class FakeDriver:
         self.fail_create = fail_create
         self.probe_ok = probe_ok
         self.statements: list[tuple[str, Sequence[Any]]] = []
-        self.values: list[tuple[Any, ...]] = []
-        """Rows a ``SELECT value`` returns."""
 
     async def query(self, sql: str, params: Sequence[Any]) -> Sequence[Sequence[Any]]:
         self.statements.append((sql, params))
@@ -372,8 +368,6 @@ class FakeDriver:
             raise RuntimeError("duplicate key value violates unique constraint")
         if sql.startswith("SELECT 1") and not self.probe_ok:
             raise RuntimeError("relation does not exist")
-        if sql.startswith("SELECT value"):
-            return self.values
         return []
 
 
@@ -405,14 +399,13 @@ class TestDriver:
 
     async def test_postgres_numbers_placeholders(self) -> None:
         driver = FakeDriver("postgres")
-        driver.values = [("a",)]
         store = SQLStore(driver, create_table=False)
-        await store.compare_and_set("k", "a", "b")
+        await store._swap("k", "a", "b")
         sql, params = driver.statements[-1]
         assert "?" not in sql
-        assert "value = $1 WHERE key = $2 AND value = $3" in sql
-        assert "expires > $4" in sql
-        assert params[:3] == ["b", "k", "a"]
+        assert "value = $1, expires = $2 WHERE key = $3 AND value = $4" in sql
+        assert "expires > $5" in sql
+        assert params[:4] == ["b", None, "k", "a"]
 
     async def test_postgres_adapter_calls_fetch(self) -> None:
         calls: list[tuple[Any, ...]] = []
@@ -423,12 +416,13 @@ class TestDriver:
                 return [("k",)]
 
         store = SQLStore.postgres(Client(), table="s.t", create_table=False)
-        assert await store.put_if_absent("k", "v") is True
+        expires = _in_ms(60)
+        assert await try_claim(store, "k", expires) is True
         sql, *args = calls[0]
         assert sql.startswith(
             'INSERT INTO "s"."t" AS existing (key, value, expires) VALUES ($1, $2, $3)'
         )
-        assert args[:3] == ["k", "v", None]
+        assert args[:3] == ["k", _encode_marker(expires, None), expires]
 
     async def test_sqlite_rolls_back_a_failed_statement(self) -> None:
         import aiosqlite
