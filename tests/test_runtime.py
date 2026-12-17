@@ -383,3 +383,34 @@ def test_runtime_refuses_method_names_outside_the_grammar(name: str) -> None:
     # in Accept-Payment on every request: refuse it when the client is configured.
     with pytest.raises(ValueError, match="Invalid payment method name"):
         PaymentRuntime([MockMethod(name=name).client])
+
+
+def test_no_method_found_message_keeps_server_values_printable() -> None:
+    def explain(offer: Challenge) -> str | None:
+        return f"currency {offer.request.get('currency')} is not usd."
+
+    method = MockMethod()
+    method.currency = "usd"
+    client = ClientMethod(
+        method=method.client.method,
+        create_credential=method.client.create_credential,
+        can_handle_challenge=method.client.can_handle_challenge,
+        rejection_reason=explain,
+    )
+    long_currency = "x" * 400
+    error = NoMethodFoundError(
+        [challenge(currency="e\u00fc\nr"), challenge(currency=long_currency)], [client]
+    )
+    assert error.reasons[0] == "tempo.charge: currency e??r is not usd"
+    assert len(error.reasons[1]) == len("tempo.charge: ") + 300
+    assert error.reasons[1].endswith("...")
+    assert "\n" not in str(error)
+
+
+def test_printable_scans_only_what_it_shows() -> None:
+    from mpp.errors import _printable  # pyright: ignore[reportPrivateUsage]
+
+    assert _printable("\u00e9" * 1_000_000) == "?" * 97 + "..."
+    assert _printable("a" * 100) == "a" * 100
+    assert _printable("a" * 101) == "a" * 97 + "..."
+    assert _printable("ab\n") == "ab?"
