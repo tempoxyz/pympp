@@ -1237,5 +1237,817 @@ class ComposedHandler:
         try:
             return await self._call(request, call)
         except IdentityRejectedError as rejected:
-            # Only a 403 body reads the credential 
-[stdout cut after its first 49152 bytes: the command printed 86212 bytes in all, stdout and stderr together, and /tmp/nanocode/bedee09a-cfd6-77f8-af6f-721b5973288d/tasks/bv3gt5y9i.output holds them]
+            # Only a 403 body reads the credential flag, so other codes skip the header scan.
+            if rejected.rejection.stage == "request" and rejected.rejected.code == 403:
+                rejected.credential = _carries_payment_credential(request.headers)
+            return PaymentRequired(rejected.response, rejection=rejected.rejection)
+
+    async def _call(self, request: Request, call: _Call) -> PaymentResult:
+        server = self._offers[0].server
+        refusal: BadRequestError | None = None
+        if (
+            # Any composed server's HTTPS-only mode covers the route, whatever the offer order.
+            any(offer.server.require_https for offer in self._offers)
+            and request.url.startswith(("http://", "https://"))
+            and not _https.allows_request(request.url, request.headers)
+        ):
+            # Challenges and Credentials don't cross plain HTTP in HTTPS-only mode (mppx).
+            refusal = BadRequestError("Payment requires HTTPS")
+        elif (
+            not request.url.startswith(MCP_URL_PREFIX)
+            and _payment_credential_count(request.headers) > 1
+        ):
+            # More than one Payment credential is a bad request: 400 and no challenge, before
+            # any preflight hook could answer with its own (mppx MultipleCredentialsError).
+            refusal = MultipleCredentialsError()
+        if refusal is not None:
+            return PaymentRequired(
+                Response(
+                    status=refusal.status,
+                    headers={
+                        "Cache-Control": "no-store",
+                        "Content-Type": "application/problem+json",
+                    },
+                    body=json.dumps(refusal.to_problem_details()),
+                )
+            )
+        authorization = request.headers.get(
+            PAYMENT_AUTHORIZATION_HEADER if server.requires_auth else "Authorization"
+        )
+        x402 = (
+            X402Input(
+                resource_url=request.url,
+                payment_signature=request.headers.get(PAYMENT_SIGNATURE_HEADER),
+                http_method=request.method,
+            )
+            if request.url.startswith(("http://", "https://"))
+            else None
+        )
+        handled = await self._preflight(request, authorization, call)
+        if handled is not None:
+            return PaymentRequired(handled)
+        try:
+            result = await self._verify(authorization, request, x402, call)
+        except PaymentError as error:
+            if isinstance(error.retry_challenge, Challenge):
+                return PaymentRequired(
+                    await self._challenge_response(request, (error.retry_challenge,), error, call)
+                )
+            if error.status == 403:
+                headers = {
+                    "Cache-Control": "no-store",
+                    "Content-Type": "application/problem+json",
+                }
+                if error.retry_after is not None:
+                    headers["Retry-After"] = str(error.retry_after)
+                return PaymentRequired(
+                    Response(
+                        status=error.status,
+                        headers=headers,
+                        body=json.dumps(error.to_problem_details()),
+                    )
+                )
+            raise
+        if isinstance(result, ComposedChallenges):
+            return PaymentRequired(
+                await self._challenge_response(
+                    request, result.challenges, result.error, call, result.x402
+                )
+            )
+        credential, receipt = result
+        identity = Results()
+        if call.settled is not None:
+            requested = await call.request_identity(call.settled.offer)
+            assert isinstance(requested, Results)
+            identity = Results({**requested.values, **call.checked})
+            deferred = call.settled.intent._after_handler_deferred
+            if deferred is not None:
+                # Nothing has settled: the result's with_receipt() settles after the handler.
+                return _DeferredPaymentVerified(
+                    credential=credential,
+                    receipt=None,  # pyright: ignore[reportArgumentType]
+                    identity=identity,
+                    settle=_AfterHandlerSettlement(self, request, call, call.settled, deferred),
+                )
+            if call.settled.offer.after_handler:
+                # A grant that charges nothing (SIGN-IN-WITH-X) keeps the route's awaitable
+                # with_receipt(), which only attaches the receipt.
+                granted = PaymentVerified(credential=credential, receipt=receipt, identity=identity)
+                return _DeferredPaymentVerified(
+                    credential=credential,
+                    receipt=receipt,
+                    identity=identity,
+                    settle=lambda response: _resolved(granted.with_receipt(response)),
+                )
+        verified = PaymentVerified(credential=credential, receipt=receipt, identity=identity)
+        response = next(
+            (offer.intent.response for offer in call.prepared if offer.intent.response is not None),
+            None,
+        )
+        if response is None:
+            return verified
+        # The management response carries the receipt headers the route's would.
+        return replace(verified, response=verified.with_receipt(response))
+
+    async def _preflight(
+        self, request: Request, authorization: str | None, call: _Call
+    ) -> Response | None:
+        """Run the offers' preflight hooks in order (mppx ``preflight``); the first response wins.
+
+        Like mppx, only HTTP requests are preflighted, not MCP tool calls.
+        """
+        hooks = [offer for offer in self._offers if offer.method.preflight is not None]
+        if not hooks or request.url.startswith(MCP_URL_PREFIX):
+            return None
+        # Like mppx, a route runs its identity verifiers before its preflight hook.
+        hooks = [
+            offer for offer in hooks if isinstance(await call.request_identity(offer), Results)
+        ]
+        credential = _parse_credential(authorization)
+        if self._composed and any(
+            offer.method.can_offer is not None or offer.selection is not None
+            for offer in self._offers
+        ):
+            # Like mppx's compose, only offers can_offer and select_offers keep run their
+            # preflight hook.
+            call = _Call()
+            try:
+                prepared = await _prepare_offers(self._offers, request, None, call)
+                kept = {
+                    id(offer.offer) for offer in await self._advertised(prepared, request, call)
+                }
+            except ValueError:
+                return None
+            hooks = [offer for offer in hooks if id(offer) in kept]
+        for offer in hooks:
+            assert offer.method.preflight is not None
+            options = {
+                key: value
+                for key, value in offer.options.items()
+                if key not in ROUTE_OPTION_KEYS and value is not None
+            }
+            response = await resolve(
+                offer.method.preflight(
+                    PreflightContext(
+                        input=request,
+                        request={**(offer.method.defaults or {}), **options},
+                        credential=credential,
+                        realm=offer.server.realm,
+                        secret_key=offer.server.secret_key,
+                        secret_keys=offer.server.secret_keys,
+                        expires=_offer_expires(offer),
+                        header=offer.server.credential_header,
+                    )
+                )
+            )
+            if response is not None:
+                if not isinstance(response, Response):
+                    raise TypeError("preflight must return a Response or None")
+                return response
+        return None
+
+    async def _challenge_response(
+        self,
+        request: Request,
+        challenges: Sequence[Challenge],
+        error: Exception | None,
+        call: _Call,
+        x402_challenges: Sequence[Challenge] | None = None,
+    ) -> Response:
+        """Build a 402 (or 410) challenge response with RFC 9457 problem details."""
+        realm = self._offers[0].server.realm
+        problem = (
+            error
+            if isinstance(error, PaymentError)
+            else PaymentRequiredError(realm=realm, description=challenges[0].description)
+        )
+        headers = [
+            ("WWW-Authenticate", challenge.to_www_authenticate(challenge.realm or realm))
+            for challenge in challenges
+        ]
+        headers += [("Cache-Control", "no-store"), ("Content-Type", "application/problem+json")]
+        # Tells the client when it may retry a temporary failure (core spec, Retry Behavior).
+        if problem.retry_after is not None:
+            headers.append(("Retry-After", str(problem.retry_after)))
+        # Matched by terms, not request: a retained session Challenge may carry an older
+        # request, and offers with the same terms share their payment check.
+        issuers = _issuers(call, challenges, same_request=False)
+        requirements = identity_requirements.merge(
+            offer.offer.identity.requirements for offer in issuers
+        )
+        if requirements:
+            headers.append(
+                (identity_requirements.HEADER, identity_requirements.serialize(requirements))
+            )
+        # The payment check's own 402 headers cover every Challenge of the 402, not one offer's,
+        # even when it lists no identity requirements (composed offers share one check). Offers
+        # that issued a Challenge with its request decide, so one filtered out of this 402 (by
+        # its identity verifiers or can_offer) with the same method and realm does not.
+        check = next(
+            (
+                offer.offer.identity.payment
+                for offer in (_issuers(call, challenges) or issuers)
+                if offer.offer.identity.payment is not None
+                and offer.offer.identity.payment.challenge is not None
+            ),
+            None,
+        )
+        if request.url.startswith(("http://", "https://")):
+            x402 = challenges_payment_required_header(
+                challenges if x402_challenges is None else x402_challenges,
+                lambda challenge: _x402_accepts(call, challenge),
+                request.url,
+                request.method,
+                str(error) if error is not None else None,
+                lambda challenge: _x402_siwx(call, challenge, request.url),
+                lambda challenge: _x402_extensions(call, challenge),
+            )
+            if x402 is not None:
+                headers.append((PAYMENT_REQUIRED_HEADER, x402))
+        if check is not None and check.challenge is not None and challenges:
+            # Copies, once the 402's own headers are built: the hook can't change their terms.
+            headers = _with_payment_check_headers(
+                headers, check, await check.challenge(tuple(deepcopy(c) for c in challenges))
+            )
+        # A channel that is gone (session channel-not-found or channel-finalized) answers 410
+        # as mppx's HTTP transport does; every other rejection stays a retryable 402.
+        # Over HTTP the hint quotes every offer and says how to recover, as mppx's does.
+        details = (
+            problem_details(problem, challenges)
+            if request.url.startswith(("http://", "https://"))
+            else problem.to_problem_details(challenges[0].id)
+        )
+        return Response(
+            status=410 if problem.status == 410 else 402,
+            headers=headers,
+            body=json.dumps(details),
+        )
+
+    async def _available(self, offer: _PreparedOffer) -> bool:
+        """Whether to advertise a prepared offer; a direct single-offer handler always does."""
+        return not self._composed or await offer.is_available()
+
+    async def _verify(
+        self, authorization: str | None, request: Request, x402: X402Input | None, call: _Call
+    ) -> ComposedResult:
+        """Verify a matching credential or issue every configured challenge.
+
+        Without a Payment credential, an x402 ``PAYMENT-SIGNATURE`` pays the offer
+        whose x402 requirements it echoes.
+        """
+        credential = _parse_credential(authorization)
+        if credential is None and x402 is not None and x402.payment_signature:
+            x402_result = await self._verify_x402(x402, request, call)
+            if x402_result is not None:
+                return x402_result
+        if credential is not None:
+            # Offers whose identity verifiers reject were never advertised to this caller, so
+            # they cannot make the credential's offer ambiguous.
+            prepared_offers = await self._identified(
+                await _prepare_offers(
+                    [
+                        offer
+                        for offer in self._offers
+                        if offer.method.name == credential.challenge.method
+                        and offer.method.intent == credential.challenge.intent
+                    ],
+                    request,
+                    credential,
+                    call,
+                    # An unavailable offer matches no credential; the full offer list below
+                    # still serves the others.
+                    allow_empty=True,
+                ),
+                call,
+            )
+            try:
+                selected_offer = self._select_offer(credential, prepared_offers)
+            except _AmbiguousOffersError as error:
+                challenges: list[Challenge] = []
+                for prepared_offer in error.offers:
+                    result = await prepared_offer.verify(None)
+                    if not isinstance(result, Challenge):
+                        raise RuntimeError(
+                            "offer without a credential returned a receipt"
+                        ) from error
+                    challenges.append(result)
+                return ComposedChallenges(tuple(challenges))
+            if selected_offer is not None:
+                try:
+                    result = await selected_offer.verify(authorization)
+                except PaymentError as error:
+                    await _rebuild_failed_retry_challenge(selected_offer, error, request, call)
+                    raise
+                if isinstance(result, Challenge):
+                    # Like mppx, the 402 names why the credential was rejected.
+                    return ComposedChallenges(
+                        (result,), error=_http_rejection(request, selected_offer)
+                    )
+                call.settled = selected_offer
+                return result
+
+        prepared = await self._identified(
+            await _prepare_offers(self._offers, request, None, call), call
+        )
+        advertised = await self._advertised(prepared, request, call)
+        siwx_error: Exception | None = None
+        if credential is None:
+            signed_in = await self._sign_in(request, advertised, call)
+            if isinstance(signed_in, Exception):
+                siwx_error = signed_in
+            elif signed_in is not None:
+                return signed_in
+        challenges: list[Challenge] = []
+        for prepared_offer in advertised:
+            result = await prepared_offer.verify(authorization)
+            if not isinstance(result, Challenge):
+                call.settled = prepared_offer
+                return result
+            challenges.append(result)
+        issued = tuple(challenges)
+        if self._composed:
+            # Like mppx's compose, offers follow the client's Accept-Payment preferences.
+            challenges = negotiate(
+                request.headers.get("Accept-Payment"),
+                challenges,
+                lambda challenge: (challenge.method, challenge.intent),
+            )
+        if siwx_error is not None and challenges:
+            # Report the rejected proof like a rejected Payment credential, as mppx does.
+            reporter = next(offer for offer in advertised if _siwx_offer(offer) is not None)
+            await reporter.offer.server._events.emit(
+                PAYMENT_FAILED,
+                {
+                    "challenge": issued[0],
+                    "credential": None,
+                    "error": siwx_error,
+                    "intent": reporter.intent.name,
+                    "method": reporter.offer.method.name,
+                    "request": reporter.request,
+                },
+            )
+        # A credential no offer accepted gets the problem type of the first rejection.
+        rejection = next(
+            (
+                rejected
+                for offer in advertised
+                if (rejected := _http_rejection(request, offer)) is not None
+            ),
+            None,
+        )
+        return ComposedChallenges(tuple(challenges), error=siwx_error or rejection, x402=issued)
+
+    @staticmethod
+    async def _sign_in(
+        request: Request, advertised: Sequence[_PreparedOffer], call: _Call
+    ) -> tuple[Credential, Receipt] | Exception | None:
+        """Grant a request with a valid x402 ``SIGN-IN-WITH-X`` proof (mppx ``authorize``).
+
+        Returns the credential and receipt of a granted wallet, nothing for a request
+        without a proof or one ``grant`` refuses (it gets the route's 402), and the error
+        for an invalid proof, whose 402 carries the spec's code.
+        """
+        header = request.headers.get(siwx.HEADER)
+        if not header or request.url.startswith(MCP_URL_PREFIX):
+            return None
+        offers = [
+            (offer, accepted)
+            for offer in advertised
+            if (accepted := _siwx_offer(offer)) is not None
+        ]
+        if not offers:
+            return None
+        try:
+            payload = siwx.decode(header)
+        except siwx.InvalidProofError as error:
+            return VerificationFailedError(error.code)
+        # Every offer on the proof's chain checks it with its own options, in order: its
+        # verifier and origin, then its nonce store, then its grant, so a later offer's
+        # policy can still grant the wallet. With none on that chain, the first offer
+        # rejects the proof as an unsupported chain.
+        candidates = [
+            entry for entry in offers if payload["chainId"] == f"eip155:{entry[1][1]}"
+        ] or offers[:1]
+        rejection: siwx.InvalidProofError | None = None
+        verified = False
+        granted_offer: tuple[_PreparedOffer, siwx.VerifiedProof] | None = None
+        # Stores this request already claimed the nonce in: offers sharing a store share the
+        # claim, so a later offer can still grant the wallet, and no claim is ever released.
+        claimed: list[object] = []
+        for candidate, (options, chain_id) in candidates:
+            try:
+                proof = await siwx.verify(
+                    chain_id=chain_id,
+                    origin=options.origin,
+                    store=options.store,
+                    payload=payload,
+                    verifier=options.verifier,
+                    claim_nonce=False,
+                )
+                verified = True
+                # Reserve the nonce before grant, so a replayed proof never reaches grant.
+                if not any(store is options.store for store in claimed):
+                    await siwx.claim(store=options.store, payload=payload)
+                    claimed.append(options.store)
+            except siwx.InvalidProofError as error:
+                if error.code == "invalid_siwx_nonce" and verified:
+                    return VerificationFailedError(error.code)
+                rejection = rejection or error
+                continue
+            result = options.grant(proof.address, proof.chain_id, request)
+            if inspect.isawaitable(result):
+                result = await result
+            granted = result is True
+            if granted:
+                granted_offer = (candidate, proof)
+                break
+        if granted_offer is None:
+            if not verified and rejection is not None:
+                return VerificationFailedError(rejection.code)
+            return None
+        offer, proof = granted_offer
+        challenge = await offer.verify(None)
+        if not isinstance(challenge, Challenge):
+            raise RuntimeError("offer without a credential returned a receipt")
+        call.settled = offer
+        receipt = Receipt.success(
+            reference=f"did:pkh:eip155:{proof.chain_id}:{proof.address}",
+            method=offer.offer.method.name,
+        )
+        return Credential(challenge=challenge.to_echo(), payload={}), receipt
+
+    @staticmethod
+    async def _identified(prepared: Sequence[_PreparedOffer], call: _Call) -> list[_PreparedOffer]:
+        """The prepared offers whose identity verifiers pass.
+
+        Raises:
+            IdentityRejectedError: The first offer's rejection, when every offer rejects.
+        """
+        kept: list[_PreparedOffer] = []
+        rejections: list[Rejected] = []
+        for offer in prepared:
+            outcome = await call.request_identity(offer.offer)
+            if isinstance(outcome, Rejected):
+                rejections.append(outcome)
+            else:
+                kept.append(offer)
+        if not kept and rejections:
+            raise IdentityRejectedError("request", rejections[0])
+        return kept
+
+    async def _advertised(
+        self, prepared: Sequence[_PreparedOffer], request: Request, call: _Call
+    ) -> list[_PreparedOffer]:
+        """The prepared offers to advertise: available ones, then server offer selection."""
+        eligible = [offer for offer in prepared if await self._available(offer)]
+        if not eligible:
+            raise ValueError("No payment offers are available for this request")
+        groups: dict[int, list[_PreparedOffer]] = {}
+        for offer in eligible:
+            if offer.offer.selection is not None:
+                groups.setdefault(id(offer.offer.selection), []).append(offer)
+        dropped: set[int] = set()
+        for group in groups.values():
+            kept = {id(offer) for offer in await _select_offers(group, request)}
+            dropped.update(id(offer) for offer in group if id(offer) not in kept)
+        advertised = [offer for offer in eligible if id(offer) not in dropped]
+        # x402 requirements are looked up by challenge: never from an offer selection dropped.
+        selected = {id(offer.offer) for offer in advertised}
+        unselected = {id(offer.offer) for offer in eligible if id(offer) in dropped} - selected
+        call.prepared = [offer for offer in call.prepared if id(offer.offer) not in unselected]
+        return advertised
+
+    async def _verify_x402(
+        self,
+        x402: X402Input,
+        request: Request,
+        call: _Call,
+    ) -> ComposedResult | None:
+        """Pay the offer an x402 payload addresses, or return every challenge."""
+        prepared = await self._identified(
+            await _prepare_offers(self._offers, request, None, call), call
+        )
+        x402_offers = [offer for offer in prepared if isinstance(offer.intent, _X402MethodIntent)]
+        if not x402_offers:
+            return None
+        assert x402.payment_signature is not None
+        advertised = await self._advertised(prepared, request, call)
+        error: Exception
+        try:
+            payment = decode_payment_signature(x402.payment_signature)
+        except InvalidHeaderError as decode_error:
+            error = MalformedCredentialError(
+                f"invalid {PAYMENT_SIGNATURE_HEADER} header: {decode_error}"
+            )
+        else:
+            for offer in x402_offers:
+                intent = offer.intent
+                assert isinstance(intent, _X402MethodIntent)
+                if not requirements_match(
+                    payment["accepted"], intent.x402_requirements(offer.request)
+                ):
+                    continue
+                # Like a native credential, an x402 payment can only pay an offer
+                # this request would have advertised.
+                if any(offer is candidate for candidate in advertised):
+                    if offer.offer.identity.payment is not None:
+                        # An x402 payment names no Challenge a proof could bind to.
+                        raise IdentityRejectedError("payment", X402_REJECTED)
+                    try:
+                        result = await offer.verify(None, x402)
+                    except PaymentError as error:
+                        await _rebuild_failed_retry_challenge(offer, error, request, call)
+                        raise
+                    if isinstance(result, Challenge):
+                        return ComposedChallenges((result,))
+                    call.settled = offer
+                    return result
+            error = VerificationFailedError(
+                "x402 payment payload does not match route requirements"
+            )
+        challenges: list[Challenge] = []
+        for offer in advertised:
+            result = await offer.verify(None)
+            if not isinstance(result, Challenge):
+                raise RuntimeError("offer without a credential returned a receipt")
+            challenges.append(result)
+        # Report the rejected payment like a rejected Payment credential.
+        reporter = x402_offers[0]
+        await reporter.offer.server._events.emit(
+            PAYMENT_FAILED,
+            {
+                "challenge": challenges[0],
+                "credential": None,
+                "error": error,
+                "intent": reporter.intent.name,
+                "method": reporter.offer.method.name,
+                "request": reporter.request,
+            },
+        )
+        return ComposedChallenges(tuple(challenges), error=error)
+
+    @staticmethod
+    def _select_offer(
+        credential: Credential,
+        offers: Sequence[_PreparedOffer],
+    ) -> _PreparedOffer | None:
+        """Choose the offer addressed by a credential."""
+        try:
+            echoed_request = (
+                _b64_decode(credential.challenge.request) if credential.challenge.request else {}
+            )
+            echoed_meta = (
+                _b64_decode(credential.challenge.opaque) if credential.challenge.opaque else None
+            )
+        except ParseError:
+            return None
+
+        if echoed_meta is not None and not isinstance(echoed_meta, dict):
+            return None
+        request_matches = [
+            offer
+            for offer in offers
+            if _requests_match(echoed_request, offer.request, offer.offer.method.stable_binding)
+        ]
+        digest = credential.challenge.digest
+        # Offers share the request's body, so hash each body at most once per credential.
+        digest_checks: dict[int, bool] = {}
+
+        def digest_matches(body: Any) -> bool:
+            if digest is None:
+                return False
+            key = id(body)
+            if key not in digest_checks:
+                digest_checks[key] = _body_digest.verify(digest, body)
+            return digest_checks[key]
+
+        meta_matches = [
+            offer
+            for offer in request_matches
+            if _application_meta(echoed_meta) == _application_meta(offer.offer.meta)
+        ]
+        # Authenticate the echo before hashing a body, so a forged echo costs no body scan.
+        owned = {id(offer) for offer in meta_matches if offer.offer.owns(credential)}
+        binding_matches = [
+            offer
+            for offer in meta_matches
+            if (
+                # An offer that binds no body takes a digest that matches the request's own body.
+                digest is None
+                or (
+                    id(offer) in owned
+                    and offer.http_body is not None
+                    and digest_matches(offer.http_body)
+                )
+                if offer.body is None
+                else digest_matches(offer.body)
+            )
+        ]
+        authenticated_matches = [offer for offer in binding_matches if id(offer) in owned]
+        if digest is not None:
+            # An offer that binds the digest's body outranks one that only matches the
+            # request's own body, so composing a method with and without digest=True stays
+            # unambiguous.
+            bound = [offer for offer in authenticated_matches if offer.body is not None]
+            authenticated_matches = bound or authenticated_matches
+        if len(authenticated_matches) > 1:
+            # Like mppx, offers matched by stable binding (reusable challenges) may differ only
+            # in unbound fields such as the quoted amount: the first configured one pays.
+            if all(
+                offer.offer.method.stable_binding is not None for offer in authenticated_matches
+            ):
+                # The offer whose request the client signed pays at that price; a reusable
+                # challenge quoting a since-changed price falls back to the first.
+                exact = [
+                    offer
+                    for offer in authenticated_matches
+                    if _requests_match(echoed_request, offer.request, None)
+                ]
+                return (exact or authenticated_matches)[0]
+            raise _AmbiguousOffersError(authenticated_matches)
+        if authenticated_matches:
+            return authenticated_matches[0]
+
+        for prepared_offer in (*binding_matches, *request_matches, *offers):
+            if prepared_offer.offer.owns(credential):
+                return prepared_offer
+        if binding_matches:
+            return binding_matches[0]
+        if request_matches:
+            return request_matches[0]
+        return offers[0] if offers else None
+
+
+async def _select_offers(group: Sequence[_PreparedOffer], request: Request) -> list[_PreparedOffer]:
+    """Apply the server's ``select_offers`` to offers of one selection group."""
+    select = group[0].offer.server.select_offers
+    assert select is not None
+    offers = tuple(
+        ServerOffer(
+            key=offer.offer.method.key, method=offer.offer.method, request=_freeze(offer.request)
+        )
+        for offer in group
+    )
+    selected = await resolve(select(offers, OfferSelectionContext(request)))
+    if not isinstance(selected, Sequence) or isinstance(selected, str | bytes):
+        raise TypeError("select_offers must return a sequence of offers")
+    if not selected:
+        raise ValueError("select_offers must select at least one offer")
+    kept: list[_PreparedOffer] = []
+    previous = -1
+    for offer in selected:
+        index = next((i for i, candidate in enumerate(offers) if candidate is offer), -1)
+        if index == -1:
+            raise ValueError("select_offers must return only offers from its input")
+        if index <= previous:
+            raise ValueError("select_offers must preserve offer order and not repeat offers")
+        previous = index
+        kept.append(group[index])
+    return kept
+
+
+def _freeze(value: Any) -> Any:
+    """Return a read-only deep copy of a JSON-like value."""
+    if is_mapping(value):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, list | tuple):
+        return tuple(_freeze(item) for item in cast("list[Any] | tuple[Any, ...]", value))
+    return value
+
+
+def _http_rejection(request: Request, offer: _PreparedOffer) -> Exception | None:
+    """Why an offer rejected an HTTP request's credential, for the 402's problem type.
+
+    MCP tool calls keep answering a rejected credential with a fresh -32042 challenge.
+    """
+    return None if request.url.startswith(MCP_URL_PREFIX) else offer.rejection
+
+
+def _x402_accepts(call: _Call, challenge: Challenge) -> PaymentRequirements | None:
+    """Return the x402 requirements of the prepared offer that issued a challenge.
+
+    Composed servers may share a realm with different tokens: the issuing offer's
+    method decides the EIP-712 domain.
+    """
+    for prepared in _issuers(call, (challenge,)):
+        # A route with a payment check does not accept x402, so it does not offer it.
+        if (
+            isinstance(prepared.intent, _X402MethodIntent)
+            and prepared.offer.identity.payment is None
+        ):
+            return prepared.intent.x402_requirements(challenge.request)
+    return None
+
+
+def _x402_extensions(call: _Call, challenge: Challenge) -> Mapping[str, Any] | None:
+    """Return the x402 extensions the offer that issued a challenge declares."""
+    for prepared in _issuers(call, (challenge,)):
+        if isinstance(prepared.intent, _X402MethodIntent):
+            return prepared.intent.extensions
+    return None
+
+
+def _siwx_reads_body(method: Any) -> bool:
+    """Whether a method's x402 ``sign-in-with-x`` grant reads the request body."""
+    options = getattr(getattr(method, "x402", None), "siwx", None)
+    return bool(getattr(options, "body", False))
+
+
+def _siwx_offer(offer: _PreparedOffer) -> tuple[SiwxOptions, int] | None:
+    """An offer's SIWX options and chain, when it accepts x402 ``sign-in-with-x``.
+
+    Like mppx, an offer whose route has a payment check doesn't: a proof carries no
+    Credential the check could vet.
+    """
+    intent = offer.intent
+    if not isinstance(intent, _X402MethodIntent) or offer.offer.identity.payment is not None:
+        return None
+    options = intent.siwx
+    chain_id = intent.siwx_chain_id(offer.request)
+    if options is None or chain_id is None:
+        return None
+    return options, chain_id
+
+
+def _x402_siwx(call: _Call, challenge: Challenge, url: str) -> siwx.Extension | None:
+    """Return the x402 ``sign-in-with-x`` extension of the offer that issued a challenge."""
+    for prepared in _issuers(call, (challenge,)):
+        accepted = _siwx_offer(prepared)
+        if accepted is not None:
+            options, chain_id = accepted
+            return siwx.create_extension(chain_id=chain_id, origin=options.origin, url=url)
+    return None
+
+
+def _with_payment_check_headers(
+    headers: list[tuple[str, str]],
+    check: PaymentCheck[Any],
+    extra: Mapping[str, str] | None,
+) -> list[tuple[str, str]]:
+    """Set a payment check's 402 headers, each of which it must list in ``response_headers``.
+
+    Raises:
+        TypeError: For a header the check does not list.
+    """
+    if not extra:
+        return headers
+    allowed = {name.lower() for name in check.response_headers}
+    names = {name.lower() for name in extra}
+    for name in names:
+        if name not in allowed:
+            raise TypeError(
+                f'Payment check header "{name}" must be listed in its response_headers.'
+            )
+    return [(name, value) for name, value in headers if name.lower() not in names] + [
+        (name, value) for name, value in extra.items()
+    ]
+
+
+def _issuers(
+    call: _Call, challenges: Sequence[Challenge], *, same_request: bool = True
+) -> list[_PreparedOffer]:
+    """The prepared offers that issued ``challenges`` (by method, intent and realm, and
+    unless ``same_request`` is False, request)."""
+    return [
+        prepared
+        for prepared in call.prepared
+        if any(
+            prepared.offer.method.name == challenge.method
+            and prepared.offer.method.intent == challenge.intent
+            and prepared.offer.server.realm == challenge.realm
+            and (not same_request or prepared.request == challenge.request)
+            for challenge in challenges
+        )
+    ]
+
+
+def _check_identity_composition(offers: Sequence[_Offer]) -> None:
+    """Refuse compositions where a Credential could skip a payment check.
+
+    A Credential names no offer, so it may reach any offer with the same terms: every offer
+    with a payment check must share it, and offers with the same terms must agree on having it.
+    """
+    checks = {id(offer.identity.payment) for offer in offers if offer.identity.payment is not None}
+    if len(checks) > 1:
+        raise TypeError("Offers in a composed route must use the same identity payment check.")
+    if not checks:
+        return
+    by_terms: dict[str, set[bool]] = {}
+    for offer in offers:
+        options = {k: v for k, v in offer.options.items() if k != "identity"}
+        terms = json.dumps(
+            [id(offer.server), offer.method.name, offer.method.intent, options],
+            sort_keys=True,
+            default=repr,
+        )
+        by_terms.setdefault(terms, set()).add(offer.identity.payment is not None)
+    if any(len(kinds) > 1 for kinds in by_terms.values()):
+        raise TypeError(
+            "A composed route cannot pair offers with the same payment terms where only one "
+            "has an identity payment check."
+        )
+
+
+def compose(*handlers: ComposedHandler) -> ComposedHandler:
+    """Combine configured handlers while preserving each handler's server."""
+    return ComposedHandler(*handlers)
