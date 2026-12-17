@@ -390,30 +390,6 @@ async def test_waits_for_a_quick_on_record_error_before_returning() -> None:
     assert finished == ["0xtx123"]
 
 
-async def test_runs_a_synchronous_on_record_error_off_the_event_loop_thread() -> None:
-    import threading
-
-    client = FakeStripeClient()
-    client.payment_intents.error = RuntimeError("Connection reset")
-    threads: list[int] = []
-
-    def on_record_error(_error: Exception, _payment: RecordErrorPayment) -> None:
-        threads.append(threading.get_ident())
-
-    await record_crypto_payment(
-        client=client,
-        network="tempo",
-        metadata=None,
-        credential=None,
-        request={"amount": "500000"},
-        receipt=Receipt.success("0xtx123", method="tempo"),
-        on_record_error=on_record_error,
-    )
-    await drain_hooks()
-
-    assert len(threads) == 1 and threads[0] != threading.get_ident()
-
-
 async def test_runs_an_async_callable_on_record_error_on_the_event_loop() -> None:
     client = FakeStripeClient()
     client.payment_intents.error = RuntimeError("Connection reset")

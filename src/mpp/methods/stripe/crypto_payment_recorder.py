@@ -85,9 +85,9 @@ async def record_crypto_payment(
 
     Errors are logged and passed to ``on_record_error``, but never raised. A recording
     interrupted before it finished, such as by a request deadline, reaches the hook as a
-    ``RuntimeError`` before the interruption carries on. The hook runs in a background task, a
-    synchronous one in a worker thread, and the paid response waits for it at most 2 seconds, so
-    it never ends that response by raising or stalling.
+    ``RuntimeError`` before the interruption carries on. The hook runs in a background task that
+    the paid response waits for at most 2 seconds, so it never ends that response by raising or
+    stalling; a synchronous hook runs on the event loop, so keep it short or make it async.
     """
     reference = receipt.reference
     idempotency_key = _idempotency_key(reference, credential)
@@ -199,7 +199,7 @@ async def _notify(
     """
     wait = _dispatch(on_record_error, error, payment)
     if wait is None:
-        await _run_hook(on_record_error, error, payment, cancelled=None, offload=None)
+        await _run_hook(on_record_error, error, payment, cancelled=None)
         return
     await wait()
 
@@ -222,7 +222,6 @@ def _dispatch(
             error,
             payment,
             cancelled=(asyncio.CancelledError,),
-            offload=asyncio.to_thread,
         )
     )
     _hook_tasks.add(task)
@@ -258,7 +257,6 @@ def _spawn_trio_task(
                 error,
                 payment,
                 cancelled=(trio_any.Cancelled,),
-                offload=trio_any.to_thread.run_sync,
             )
         finally:
             finished.set()
@@ -280,20 +278,15 @@ async def _run_hook(
     payment: RecordErrorPayment,
     *,
     cancelled: tuple[type[BaseException], ...] | None,
-    offload: Callable[..., Awaitable[Any]] | None,
 ) -> None:
     """Run ``on_record_error``, logging what it raises instead of raising it.
 
-    In a background task, a synchronous hook runs in a worker thread (``offload``), so it never
-    blocks the event loop, and anything other than the loop's own cancellation (``cancelled``)
-    is logged, since escaping the task could stop the loop or end a trio run. Inline
+    In a background task, anything other than the loop's own cancellation (``cancelled``) is
+    logged, since escaping the task could stop the loop or end a trio run. Inline
     (``cancelled=None``), only an ``Exception`` is.
     """
     try:
-        if offload is not None and not _is_async(on_record_error):
-            result = await offload(on_record_error, error, payment)
-        else:
-            result = on_record_error(error, payment)
+        result = on_record_error(error, payment)
         if inspect.isawaitable(result):
             await result
     except Exception as hook_error:  # noqa: BLE001 - the recording never raises
@@ -303,11 +296,6 @@ async def _run_hook(
         if cancelled is None or isinstance(hook_error, cancelled):
             raise
         logger.error("[stripe] on_record_error raised: %s", type(hook_error).__name__)
-
-
-def _is_async(fn: object) -> bool:
-    """Whether calling ``fn`` returns a coroutine, as for an ``async def`` function or method."""
-    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__)
 
 
 def _hook_done(task: asyncio.Task[None]) -> None:
