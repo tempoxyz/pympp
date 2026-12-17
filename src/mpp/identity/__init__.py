@@ -522,7 +522,8 @@ class PrepareContext:
 
 @dataclass(frozen=True, slots=True)
 class RetryContext:
-    """Passed to :attr:`Prover.retry` with a rejected response: the request, as proved and sent."""
+    """Passed to :attr:`Prover.retry` and :attr:`Prover.payment_required` with the response:
+    the request, as proved and sent."""
 
     request: httpx.Request
 
@@ -545,6 +546,13 @@ class Prover:
       resend it once with, or None. It also runs for a paid attempt's 401 that carries no
       receipt, which is resent once with the same Payment credential while its Challenge has
       not expired. Payment credential headers it returns are ignored.
+    - ``payment_required``: given a 402 to an unpaid request, returns headers to resend it once,
+      still unpaid, with proof that may let the server grant access without payment (such as an
+      x402 ``sign-in-with-x`` signature), or None to pay as usual. Every in-scope prover proves
+      the resend again, and payment credential headers it returns are ignored. The headers stay
+      on that one resend: when the server still answers 402, the client pays that new 402 without
+      them. Paid attempts never reach it, nor do requests whose body streams and can't be sent
+      again.
     """
 
     scope: ProverScope
@@ -554,6 +562,9 @@ class Prover:
     retry: Callable[[httpx.Response, RetryContext], Awaitable[Mapping[str, str] | None]] | None = (
         None
     )
+    payment_required: (
+        Callable[[httpx.Response, RetryContext], Awaitable[Mapping[str, str] | None]] | None
+    ) = None
 
     def __post_init__(self) -> None:
         scope: object = self.scope
