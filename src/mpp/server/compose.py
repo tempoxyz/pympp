@@ -644,7 +644,9 @@ class _AfterHandlerSettlement:
         challenge = await offer.verify(None)
         if not isinstance(challenge, Challenge):
             return None
-        return self._handler._challenge_response(self._request, (challenge,), error, self._call)
+        return await self._handler._challenge_response(
+            self._request, (challenge,), error, self._call
+        )
 
 
 @dataclass(slots=True)
