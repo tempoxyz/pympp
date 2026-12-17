@@ -2800,6 +2800,43 @@ class TestChargeIntent:
         assert raised.value.details == {"revertedTransaction": tx_hash}
 
     @pytest.mark.asyncio
+    async def test_reverted_sponsored_charge_near_route_expiry_keeps_its_402(self) -> None:
+        from mpp import Challenge, Credential
+        from mpp.methods.tempo.intents import _assert_not_reverted
+        from mpp.server.verify import verify_or_challenge
+
+        tx_hash = "0x" + "ab" * 32
+
+        class Reverted:
+            name = "charge"
+
+            async def verify(self, credential, request):
+                _assert_not_reverted({"transactionHash": tx_hash, "status": "0x0"}, tx_hash)
+
+        options = {
+            "intent": Reverted(),
+            "method": "tempo",
+            "request": {
+                "amount": "100",
+                "currency": PATH_USD,
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+                "methodDetails": {"feePayer": True, "chainId": TESTNET_CHAIN_ID},
+            },
+            "realm": "example.com",
+            "secret_key": "secret",
+            "expires": (datetime.now(UTC) + timedelta(seconds=16)).isoformat(),
+        }
+        issued = await verify_or_challenge(authorization=None, **options)
+        assert isinstance(issued, Challenge)
+        credential = Credential(challenge=issued.to_echo(), payload={})
+        # Less than the 15 seconds a sponsored Challenge needs is left of the route's expiry.
+        await asyncio.sleep(1.2)
+        with pytest.raises(VerificationError, match="transaction reverted") as raised:
+            await verify_or_challenge(authorization=credential.to_authorization(), **options)
+        assert isinstance(raised.value.retry_challenge, Challenge)
+        assert raised.value.details == {"revertedTransaction": tx_hash}
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("fail_prepare", [False, True])
     async def test_prepare_broadcast_receives_the_broadcast_bytes(self, fail_prepare: bool) -> None:
         from mpp.store import MemoryStore
