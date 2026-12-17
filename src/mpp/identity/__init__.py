@@ -291,9 +291,19 @@ class PaymentCheck(Generic[T]):
       broadcasts is compared on its ``Validation.payer``, before any funds move; one that only
       verifies, on its ``Receipt.payer`` after settlement, so a check that names a payer should
       refuse, in ``verify``, intents that cannot report one.
+    - ``response_headers``: response headers the check sends, as mppx's ``headers.response``.
+      Every header ``challenge`` returns must be listed here.
+    - ``challenge``: returns headers to add to every 402 of the route, such as a proof request
+      bound to its Challenges. Receives every Payment Challenge of the 402, including those of
+      composed offers, as copies it may change freely. A header not listed in
+      ``response_headers`` raises ``TypeError``, so a check overwrites only the headers it
+      lists, and it may list none of the headers the 402 itself carries (``WWW-Authenticate``,
+      ``PAYMENT-REQUIRED``, ``Identity-Required``, ``Cache-Control``, ``Content-Type``,
+      ``Retry-After``).
 
     Raises:
         ValueError: If a requirement cannot be serialized.
+        TypeError: If ``response_headers`` is a string or lists a header the 402 carries.
     """
 
     requires: tuple[Requirement, ...]
@@ -301,10 +311,33 @@ class PaymentCheck(Generic[T]):
     authorization: bool = False
     payer: Callable[[T], str | None] | None = None
     body: bool = False
+    response_headers: tuple[str, ...] = ()
+    challenge: Callable[[tuple[Challenge, ...]], Awaitable[Mapping[str, str] | None]] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "requires", tuple(self.requires))
+        if isinstance(cast("object", self.response_headers), str):
+            raise TypeError("PaymentCheck response_headers must be a sequence of header names")
+        object.__setattr__(self, "response_headers", tuple(self.response_headers))
+        for name in self.response_headers:
+            if name.lower() in _PAYMENT_RESPONSE_HEADERS:
+                raise TypeError(
+                    f'PaymentCheck response_headers cannot list "{name}", which the 402 carries.'
+                )
         _requirements.serialize(self.requires)
+
+
+_PAYMENT_RESPONSE_HEADERS = frozenset(
+    {
+        "cache-control",
+        "content-type",
+        "identity-required",
+        "payment-required",
+        "retry-after",
+        "www-authenticate",
+    }
+)
+"""Headers of a 402 that its payment check's ``challenge`` hook may not replace."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -689,3 +689,147 @@ def test_identity_requirements_follow_a_retained_challenge_with_an_older_request
     )
     assert _issuers(call, [retained]) == []
     assert _issuers(call, [retained], same_request=False) == [offer]
+
+
+# --- Payment check 402 headers --------------------------------------------------------------------
+
+
+def proof_check(
+    requires: tuple[Requirement, ...] = (), header: str = "Proof-Request"
+) -> PaymentCheck[Any]:
+    """Binds a Proof-Request header to every Challenge of the 402."""
+
+    async def verify(input: PaymentCheckInput) -> Verification[Any]:
+        return Valid("ok")
+
+    async def challenge(challenges: tuple[Challenge, ...]) -> dict[str, str]:
+        return {header: ",".join(c.id for c in challenges)}
+
+    return PaymentCheck(
+        requires=requires, verify=verify, response_headers=("proof-request",), challenge=challenge
+    )
+
+
+async def test_a_payment_check_adds_its_headers_to_every_402() -> None:
+    recorder = Recorder()
+    check = proof_check((Requirement("kyc"),))
+    handler = server(recorder).charge(identity=Route(payment=check))
+    result = await handler(http_request())
+    assert isinstance(result, PaymentRequired)
+    [challenge] = challenges(result)
+    assert result.challenge.headers["proof-request"] == challenge.id
+    assert result.challenge.headers[IDENTITY_REQUIRED_HEADER] == "kyc"
+
+
+async def test_a_payment_check_adds_its_headers_without_requirements() -> None:
+    recorder = Recorder()
+    handler = server(recorder).charge(identity=Route(payment=proof_check()))
+    result = await handler(http_request())
+    assert isinstance(result, PaymentRequired)
+    [challenge] = challenges(result)
+    assert result.challenge.headers["proof-request"] == challenge.id
+    assert IDENTITY_REQUIRED_HEADER not in result.challenge.headers
+
+
+async def test_a_payment_check_header_covers_every_composed_challenge() -> None:
+    recorder = Recorder()
+    check = proof_check()
+    mpp = server(recorder, recorder.method("a"), recorder.method("b"))
+    handler = mpp.compose(
+        ("a/charge", {"identity": Route(payment=check)}),
+        ("b/charge", {"identity": Route(payment=check), "amount": "2"}),
+    )
+    result = await handler(http_request())
+    assert isinstance(result, PaymentRequired)
+    ids = [c.id for c in challenges(result)]
+    assert len(ids) == 2
+    assert result.challenge.headers.get_list("proof-request") == [",".join(ids)]
+
+
+async def test_a_payment_check_header_it_does_not_list_is_refused() -> None:
+    recorder = Recorder()
+    handler = server(recorder).charge(
+        identity=Route(payment=proof_check(header="WWW-Authenticate"))
+    )
+    with pytest.raises(TypeError, match="must be listed"):
+        await handler(http_request())
+
+
+def test_a_payment_check_refuses_one_header_name_as_a_string() -> None:
+    async def verify(input: PaymentCheckInput) -> Verification[Any]:
+        return Valid("ok")
+
+    with pytest.raises(TypeError, match="sequence of header names"):
+        PaymentCheck(
+            requires=(Requirement("kyc"),),
+            verify=verify,
+            response_headers=cast("Any", "proof-request"),
+        )
+
+
+@pytest.mark.parametrize("name", ["WWW-Authenticate", "payment-required", "Identity-Required"])
+def test_a_payment_check_cannot_list_a_header_the_402_carries(name: str) -> None:
+    async def verify(input: PaymentCheckInput) -> Verification[Any]:
+        return Valid("ok")
+
+    with pytest.raises(TypeError, match="which the 402 carries"):
+        PaymentCheck(requires=(), verify=verify, response_headers=(name,))
+
+
+def x402_check(seen: list[tuple[Challenge, ...]] | None = None) -> PaymentCheck[Any]:
+    """A check whose hook edits the Challenges it gets."""
+
+    async def verify(input: PaymentCheckInput) -> Verification[Any]:
+        return Valid("ok")
+
+    async def challenge(challenges: tuple[Challenge, ...]) -> dict[str, str]:
+        if seen is not None:
+            seen.append(challenges)
+        for item in challenges:
+            item.request["amount"] = "1"
+        return {"proof-request": "bound"}
+
+    return PaymentCheck(
+        requires=(), verify=verify, response_headers=("proof-request",), challenge=challenge
+    )
+
+
+async def test_a_payment_check_hook_cannot_change_the_402_terms() -> None:
+    from mpp.x402 import decode_payment_required
+    from tests.test_x402_server import REALM, URL, evm_method
+
+    method = evm_method()
+    mpp = Mpp(methods=method, realm=REALM, secret_key="k")
+    handler = mpp.compose(
+        (method, {"amount": "0.01"}),
+        (method, {"amount": "0.02", "identity": Route(payment=x402_check())}),
+    )
+
+    result = await handler(http_request(url=URL))
+
+    assert isinstance(result, PaymentRequired)
+    assert result.challenge.headers["proof-request"] == "bound"
+    header = result.challenge.headers.get("PAYMENT-REQUIRED")
+    assert header is not None
+    assert [a["amount"] for a in decode_payment_required(header)["accepts"]] == ["10000"]
+    assert [c.request["amount"] for c in challenges(result)] == ["10000", "20000"]
+
+
+async def test_a_payment_check_of_an_offer_left_out_of_the_402_adds_nothing() -> None:
+    from tests.test_x402_server import REALM, URL, evm_method
+
+    seen: list[tuple[Challenge, ...]] = []
+    hidden = evm_method(can_offer=lambda request: False)
+    shown = evm_method()
+    mpp = Mpp(methods=[hidden, shown], realm=REALM, secret_key="k")
+    handler = mpp.compose(
+        (hidden, {"amount": "0.02", "identity": Route(payment=x402_check(seen))}),
+        (shown, {"amount": "0.01"}),
+    )
+
+    result = await handler(http_request(url=URL))
+
+    assert isinstance(result, PaymentRequired)
+    assert [c.request["amount"] for c in challenges(result)] == ["10000"]
+    assert "proof-request" not in result.challenge.headers
+    assert seen == []

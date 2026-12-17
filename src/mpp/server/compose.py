@@ -803,7 +803,7 @@ class ComposedHandler:
         except PaymentError as error:
             if isinstance(error.retry_challenge, Challenge):
                 return PaymentRequired(
-                    self._challenge_response(request, (error.retry_challenge,), error, call)
+                    await self._challenge_response(request, (error.retry_challenge,), error, call)
                 )
             if error.status == 403:
                 headers = {
@@ -822,7 +822,7 @@ class ComposedHandler:
             raise
         if isinstance(result, ComposedChallenges):
             return PaymentRequired(
-                self._challenge_response(
+                await self._challenge_response(
                     request, result.challenges, result.error, call, result.x402
                 )
             )
@@ -899,7 +899,7 @@ class ComposedHandler:
                 return response
         return None
 
-    def _challenge_response(
+    async def _challenge_response(
         self,
         request: Request,
         challenges: Sequence[Challenge],
@@ -924,14 +924,27 @@ class ComposedHandler:
             headers.append(("Retry-After", str(problem.retry_after)))
         # Matched by terms, not request: a retained session Challenge may carry an older
         # request, and offers with the same terms share their payment check.
+        issuers = _issuers(call, challenges, same_request=False)
         requirements = identity_requirements.merge(
-            offer.offer.identity.requirements
-            for offer in _issuers(call, challenges, same_request=False)
+            offer.offer.identity.requirements for offer in issuers
         )
         if requirements:
             headers.append(
                 (identity_requirements.HEADER, identity_requirements.serialize(requirements))
             )
+        # The payment check's own 402 headers cover every Challenge of the 402, not one offer's,
+        # even when it lists no identity requirements (composed offers share one check). Offers
+        # that issued a Challenge with its request decide, so one filtered out of this 402 (by
+        # its identity verifiers or can_offer) with the same method and realm does not.
+        check = next(
+            (
+                offer.offer.identity.payment
+                for offer in (_issuers(call, challenges) or issuers)
+                if offer.offer.identity.payment is not None
+                and offer.offer.identity.payment.challenge is not None
+            ),
+            None,
+        )
         if request.url.startswith(("http://", "https://")):
             x402 = challenges_payment_required_header(
                 challenges if x402_challenges is None else x402_challenges,
@@ -943,6 +956,11 @@ class ComposedHandler:
             )
             if x402 is not None:
                 headers.append((PAYMENT_REQUIRED_HEADER, x402))
+        if check is not None and check.challenge is not None and challenges:
+            # Copies, once the 402's own headers are built: the hook can't change their terms.
+            headers = _with_payment_check_headers(
+                headers, check, await check.challenge(tuple(deepcopy(c) for c in challenges))
+            )
         # A channel that is gone (session channel-not-found or channel-finalized) answers 410
         # as mppx's HTTP transport does; every other rejection stays a retryable 402.
         # Over HTTP the hint quotes every offer and says how to recover, as mppx's does.
@@ -1443,6 +1461,30 @@ def _x402_siwx(call: _Call, challenge: Challenge, url: str) -> siwx.Extension | 
             options, chain_id = accepted
             return siwx.create_extension(chain_id=chain_id, origin=options.origin, url=url)
     return None
+
+
+def _with_payment_check_headers(
+    headers: list[tuple[str, str]],
+    check: PaymentCheck[Any],
+    extra: Mapping[str, str] | None,
+) -> list[tuple[str, str]]:
+    """Set a payment check's 402 headers, each of which it must list in ``response_headers``.
+
+    Raises:
+        TypeError: For a header the check does not list.
+    """
+    if not extra:
+        return headers
+    allowed = {name.lower() for name in check.response_headers}
+    names = {name.lower() for name in extra}
+    for name in names:
+        if name not in allowed:
+            raise TypeError(
+                f'Payment check header "{name}" must be listed in its response_headers.'
+            )
+    return [(name, value) for name, value in headers if name.lower() not in names] + [
+        (name, value) for name, value in extra.items()
+    ]
 
 
 def _issuers(
