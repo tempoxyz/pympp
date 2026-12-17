@@ -22,7 +22,15 @@ from urllib.parse import urlsplit, urlunsplit
 
 import rfc8785
 from eth_utils.address import to_checksum_address
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 from mpp import Credential, Receipt
 from mpp._did import parse_pkh_source
@@ -45,6 +53,8 @@ from mpp.methods.evm._eip3009 import (
 )
 from mpp.store import MemoryStore
 from mpp.x402._server import ROUTE_BINDING_EXTENSION, RouteBinding, is_x402_credential
+from mpp.x402._tempo_settlement import SALT_KEY as TEMPO_SETTLEMENT_SALT
+from mpp.x402._tempo_settlement import recipient_of as tempo_settlement_recipient
 from mpp.x402._types import (
     EIP3009,
     EXACT_SCHEME,
@@ -285,6 +295,9 @@ def _parse_authorization_payload(payload: Any) -> dict[str, Any]:
         value = payload.get(key)
         if not isinstance(value, str) or not pattern.fullmatch(value):
             raise InvalidPayloadError(f"EVM charge payload {key} is malformed")
+    salt = payload.get(TEMPO_SETTLEMENT_SALT)
+    if salt is not None and (not isinstance(salt, str) or not _HASH_RE.fullmatch(salt)):
+        raise InvalidPayloadError(f"EVM charge payload {TEMPO_SETTLEMENT_SALT} is malformed")
     for key in ("value", "validAfter", "validBefore"):
         if int(payload[key]) > _UINT256_MAX:
             raise InvalidPayloadError(f"EVM charge payload {key} is out of range")
@@ -304,11 +317,22 @@ class AuthorizationPayload(BaseModel):
     valid_before: str = Field(alias="validBefore")
     nonce: str
     signature: str
+    tempo_settlement_salt: str | None = Field(default=None, alias="tempoSettlementSalt")
+    """Salt of the Tempo facilitator's ``nonce-v1`` recipient binding, set only on
+    credentials converted from an x402 payment and forwarded to the facilitator."""
 
     @model_validator(mode="before")
     @classmethod
     def _check(cls, data: Any) -> dict[str, Any]:
         return _parse_authorization_payload(data)
+
+    @field_validator("tempo_settlement_salt")
+    @classmethod
+    def _check_salt(cls, salt: str | None) -> str | None:
+        # Checked here too, since the field also fills from its Python name.
+        if salt is not None and not _HASH_RE.fullmatch(salt):
+            raise InvalidPayloadError(f"EVM charge payload {TEMPO_SETTLEMENT_SALT} is malformed")
+        return salt
 
 
 class MethodDetails(BaseModel):
@@ -452,6 +476,11 @@ class ChargeIntent:
                 raise ValueError(
                     f"x402_extra must be at most {_MAX_X402_EXTRA_BYTES} bytes of JSON"
                 )
+            # Check a requested Tempo recipient binding once, so payments never hit a bad one.
+            try:
+                tempo_settlement_recipient({"extra": self.x402_extra})
+            except ValueError as error:
+                raise ValueError(f"x402_extra: {error}") from error
         if x402_extensions is not None and not is_mapping(x402_extensions):
             raise ValueError("x402_extensions must be an object")
         # Normalize to the JSON the challenge carries, which clients echo in the payment payload.
@@ -548,26 +577,34 @@ class ChargeIntent:
             "nonce": authorization["nonce"],
             "signature": parsed["signature"],
         }
+        # The Tempo facilitator recomputes the buyer's recipient commitment from this salt.
+        if parsed.get(TEMPO_SETTLEMENT_SALT) is not None:
+            payload[TEMPO_SETTLEMENT_SALT] = parsed[TEMPO_SETTLEMENT_SALT]
         return payload, to_source(address=authorization["from"], chain_id=self._chain_id(request))
 
     def _facilitator_payment(
         self, credential: Credential, payload: Mapping[str, Any], request: dict[str, Any]
     ) -> tuple[PaymentPayload, PaymentRequirements]:
         requirements = self.x402_requirements(request)
+        body: dict[str, Any] = {
+            "authorization": {
+                "from": payload["from"],
+                "to": payload["to"],
+                "value": payload["value"],
+                "validAfter": payload["validAfter"],
+                "validBefore": payload["validBefore"],
+                "nonce": payload["nonce"],
+            },
+            "signature": payload["signature"],
+        }
+        # Forward the x402 client's Tempo recipient-binding salt, as mppx does.
+        salt = payload.get(TEMPO_SETTLEMENT_SALT)
+        if is_x402_credential(credential) and isinstance(salt, str):
+            body[TEMPO_SETTLEMENT_SALT] = salt
         payment: PaymentPayload = {
             "x402Version": X402_VERSION,
             "accepted": requirements,
-            "payload": {
-                "authorization": {
-                    "from": payload["from"],
-                    "to": payload["to"],
-                    "value": payload["value"],
-                    "validAfter": payload["validAfter"],
-                    "validBefore": payload["validBefore"],
-                    "nonce": payload["nonce"],
-                },
-                "signature": payload["signature"],
-            },
+            "payload": body,
         }
         # Facilitators read the client's ``extensions`` and ``resource`` (Bazaar catalogs
         # resources from them), so forward them as x402 servers do. A SIWX proof and the route
@@ -751,6 +788,9 @@ class ChargeIntent:
         self, credential: Credential, payload: dict[str, Any], request: dict[str, Any]
     ) -> tuple[str, Any]:
         if self.settle is not None:
+            if not is_x402_credential(credential):
+                # Only an x402 payment carries the Tempo recipient-binding salt.
+                payload = {k: v for k, v in payload.items() if k != TEMPO_SETTLEMENT_SALT}
             authorization = Authorization(
                 credential=credential,
                 payload=payload,
