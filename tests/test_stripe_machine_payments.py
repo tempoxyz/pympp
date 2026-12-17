@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
 from mpp import Challenge, Credential, Receipt
-from mpp.errors import CredentialReplayedError
+from mpp.errors import CredentialReplayedError, OfferUnavailableError
 from mpp.methods.stripe import MachinePayments, create
 from mpp.methods.stripe import _defaults as stripe_defaults
 from mpp.methods.tempo import ChargeIntent as TempoChargeIntent
@@ -15,7 +14,7 @@ from mpp.methods.tempo import server as tempo_server
 from mpp.methods.tempo._defaults import CHAIN_ID, PATH_USD, TESTNET_CHAIN_ID, USDC
 from mpp.server import Mpp, ServerMethod, pay
 from mpp.store import MemoryStore
-from tests import MockRequest, challenge, http_request
+from tests import MockRequest, challenge, challenges, http_request
 
 TEMPO_ADDRESS = "0x" + "1" * 40
 
@@ -71,6 +70,7 @@ async def test_defaults_are_spt_only_and_include_configured_metadata() -> None:
     assert [method.name for method in methods] == ["stripe"]
     assert (await wire(methods[0]))["recipient"] == "bn_test"
     assert request["methodDetails"] == {
+        "livemode": False,
         "metadata": {"order": "123"},
         "networkId": "bn_test",
         "paymentMethodTypes": ["card", "link"],
@@ -285,28 +285,80 @@ def test_base_charge_pins_rail_configuration() -> None:
 
 
 @pytest.mark.asyncio
-async def test_single_base_method_refuses_sub_cent_payment_before_settling() -> None:
-    from eth_account import Account
+async def test_single_crypto_method_refuses_sub_cent_charge() -> None:
+    _, payments = make_payments(deposit_addresses={"tempo": TEMPO_ADDRESS, "base": BASE_ADDRESS})
+    methods = [
+        payments.tempo.charge(),
+        payments.base.charge(settle=lambda _auth: "0x" + "cd" * 32),
+    ]
+    for method in methods:
+        server = Mpp(methods=method, realm="api.example.com", secret_key="secret")
+        # Defining the route succeeds; each request is refused.
+        handler = server.charge(amount="0.001")
 
-    from mpp.methods.evm import BASE_SEPOLIA_USDC
-    from mpp.methods.evm import client as evm_client
-    from mpp.runtime import CredentialParams
+        with pytest.raises(OfferUnavailableError, match="under 0.01"):
+            await handler(http_request())
+        assert isinstance(challenge(await server.charge(amount="0.01")(http_request())), Challenge)
 
-    client, payments = make_payments(deposit_addresses={"base": BASE_ADDRESS})
-    settled: list[Any] = []
-    method = payments.base.charge(settle=lambda auth: settled.append(auth) or "0x" + "cd" * 32)
-    server = Mpp(methods=method, realm="api.example.com", secret_key="secret")
-    handler = server.charge(amount="0.001")
-    issued = challenge(await handler(http_request()))
-    payer = evm_client.charge(
-        currency=BASE_SEPOLIA_USDC, account=Account.from_key("0x" + "11" * 32)
+
+@pytest.mark.asyncio
+async def test_single_tempo_method_still_offers_zero_amount_proof() -> None:
+    _, payments = make_payments(deposit_addresses={"tempo": TEMPO_ADDRESS})
+
+    assert (await wire(payments.tempo.charge(), amount="0"))["amount"] == "0"
+
+
+@pytest.mark.asyncio
+async def test_composed_route_drops_only_a_sub_cent_crypto_quote() -> None:
+    from dataclasses import replace
+
+    from mpp.methods.stripe.payment_intent_method import with_payment_intent_input
+    from mpp.server.method import RequestContext
+
+    _, payments = make_payments(deposit_addresses={"tempo": TEMPO_ADDRESS})
+
+    def quote(context: RequestContext) -> dict[str, Any]:
+        return {**context.request, "amount": "0.005", "recipient": TEMPO_ADDRESS}
+
+    async def record(*_: Any) -> None:
+        return None
+
+    tempo = with_payment_intent_input(
+        replace(payments.tempo.charge(), resolve_request=quote), record
     )
-    authorization = await payer.create_credential(CredentialParams(challenge=issued))
+    server = Mpp(
+        methods=[tempo, payments.spt.charge()], realm="api.example.com", secret_key="secret"
+    )
 
-    await handler(http_request(authorization))
+    issued = challenges(await server.charge(amount="0.50")(http_request()))
 
-    assert settled == []
-    assert client.payment_intents.calls == []
+    assert [item.method for item in issued] == ["stripe"]
+
+    # A Tempo credential issued before the quote dropped under 0.01 gets the remaining offer.
+    earlier = challenge(
+        await Mpp(
+            methods=payments.tempo.charge(), realm="api.example.com", secret_key="secret"
+        ).charge(amount="0.50")(http_request())
+    )
+    authorization = Credential(
+        challenge=earlier.to_echo(), payload={"type": "hash", "hash": "0x" + "ab" * 32}
+    ).to_authorization()
+    retried = challenges(await server.charge(amount="0.50")(http_request(authorization)))
+    assert [item.method for item in retried] == ["stripe"]
+
+    # Discovery leaves out the unavailable offer and keeps the others.
+    from mpp.discovery import HandlerRoute, generate
+
+    document = generate(
+        server, [HandlerRoute(method="get", path="/r", handler=server.charge(amount="0.50"))]
+    )
+    offers = document["paths"]["/r"]["get"]["x-payment-info"]["offers"]
+    assert [offer["method"] for offer in offers] == ["stripe"]
+
+    with pytest.raises(OfferUnavailableError):
+        await Mpp(methods=[tempo], realm="api.example.com", secret_key="secret").charge(
+            amount="0.50"
+        )(http_request())
 
 
 @pytest.mark.asyncio
@@ -338,40 +390,43 @@ async def test_payment_intent_input_keeps_async_resolvers_coroutine_functions() 
     assert resolved == {"amount": "1", "resolved": True, "payment_intent_options": options}
 
 
-@pytest.mark.asyncio
-async def test_base_charge_passes_a_failed_recording_to_on_record_error() -> None:
-    from eth_account import Account
+def facilitator(method: ServerMethod) -> Any:
+    """The facilitator of an ``evm/charge`` method's x402 intent."""
+    assert method.x402 is not None
+    return cast(Any, method.x402).facilitator
 
-    from mpp.methods.evm import BASE_SEPOLIA_USDC
-    from mpp.methods.evm import client as evm_client
-    from mpp.methods.stripe import crypto_payment_recorder
-    from mpp.methods.stripe.crypto_payment_recorder import RecordErrorPayment
-    from mpp.runtime import CredentialParams
 
-    failures: list[tuple[Exception, RecordErrorPayment]] = []
-    client, payments = make_payments(
-        deposit_addresses={"base": BASE_ADDRESS},
-        metadata={"order": "123"},
-        on_record_error=lambda error, payment: failures.append((error, payment)),
-    )
-    failure = RuntimeError("stripe down")
-    client.payment_intents.error = failure
-    reference = "0x" + "cd" * 32
-    method = payments.base.charge(settle=lambda _: reference)
-    server = Mpp(methods=method, realm="api.example.com", secret_key="secret")
-    handler = server.charge(amount="0.25")
-    issued = challenge(await handler(http_request()))
-    payer = evm_client.charge(
-        currency=BASE_SEPOLIA_USDC, account=Account.from_key("0x" + "11" * 32)
-    )
-    authorization = await payer.create_credential(CredentialParams(challenge=issued))
+def facilitator_url(method: ServerMethod) -> str:
+    return facilitator(method).url
 
-    await handler(http_request(authorization))
-    await asyncio.gather(*crypto_payment_recorder._hook_tasks)
 
-    [(error, payment)] = failures
-    assert error is failure
-    assert payment.network == "base"
-    assert payment.reference == reference
-    assert payment.amount == "250000"
-    assert payment.metadata["order"] == "123"
+def test_base_charge_defaults_to_the_testnet_facilitator_in_test_mode() -> None:
+    _, payments = make_payments(deposit_addresses={"base": BASE_ADDRESS})
+
+    method = payments.base.charge()
+    [default] = [m for m in payments.default_methods(base={}) if m.name == "evm"]
+
+    assert facilitator_url(method) == "https://x402.org/facilitator"
+    assert facilitator_url(default) == "https://x402.org/facilitator"
+
+
+def test_base_charge_requires_a_facilitator_in_live_mode() -> None:
+    _, payments = make_payments(livemode=True, deposit_addresses={"base": BASE_ADDRESS})
+
+    with pytest.raises(ValueError, match="need a `facilitator` in live mode"):
+        payments.base.charge()
+    method = payments.base.charge(facilitator="https://facilitator.example")
+    assert facilitator_url(method) == "https://facilitator.example"
+
+
+def test_base_charge_keeps_an_explicit_facilitator_and_a_custom_settle() -> None:
+    _, test = make_payments(deposit_addresses={"base": BASE_ADDRESS})
+    _, live = make_payments(livemode=True, deposit_addresses={"base": BASE_ADDRESS})
+
+    explicit = test.base.charge(facilitator="https://facilitator.example")
+    settled = live.base.charge(settle=lambda _: "0x" + "cd" * 32)
+    test_settled = test.base.charge(settle=lambda _: "0x" + "cd" * 32)
+
+    assert facilitator_url(explicit) == "https://facilitator.example"
+    assert facilitator(settled) is None
+    assert facilitator(test_settled) is None
