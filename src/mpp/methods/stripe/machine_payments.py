@@ -319,7 +319,9 @@ def create(
     :class:`~mpp.methods.stripe.crypto_payment_recorder.RecordErrorPayment` when a settled
     Tempo or Base payment could not be recorded as a Stripe PaymentIntent. The hook runs in a
     background task, which the paid response waits for at most 2 seconds, and the payment carries
-    what recording it later needs, such as from a queue. An error the hook raises is logged.
+    what recording it later needs, such as from a queue. An error the hook raises is logged. A
+    synchronous hook runs on the event loop and holds it, past that bound, until it returns, so
+    keep it short or make it async.
     """
     return MachinePayments(
         network_id=network_id,

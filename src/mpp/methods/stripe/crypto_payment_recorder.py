@@ -87,7 +87,8 @@ async def record_crypto_payment(
     interrupted before it finished, such as by a request deadline, reaches the hook as a
     ``RuntimeError`` before the interruption carries on. The hook runs in a background task that
     the paid response waits for at most 2 seconds, so it never ends that response by raising or
-    stalling; a synchronous hook runs on the event loop, so keep it short or make it async.
+    stalling. A synchronous hook runs on the event loop and holds it, past that bound, until it
+    returns, so keep it short or make it async.
     """
     reference = receipt.reference
     idempotency_key = _idempotency_key(reference, credential)
