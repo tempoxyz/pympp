@@ -221,8 +221,10 @@ async def test_compose_and_direct_broadcast_accept_private_options(payment):
     handler = server.compose(
         (server.methods[0], {"amount": "0.50", "payment_intent_options": resolver})
     )
-    paid = credential(challenges(await handler(http_request()))[0])
-    await server.broadcast_credential(paid, payment_intent_options=resolver)
+    challenge = challenges(await handler(http_request()))[0]
+    await server.broadcast_credential(credential(challenge), payment_intent_options=resolver)
+    # A separate credential: a Stripe charge is recorded per credential and pays once.
+    paid = credential(challenge, spt="spt_second", valid=True)
     assert isinstance(await handler(http_request(paid.to_authorization())), PaymentVerified)
     assert resolver.await_count == 2 and len(client.payment_intents.calls) == 2
 
@@ -232,7 +234,12 @@ async def test_attempt_options_are_isolated(payment):
     challenge = await issue(server)
     await asyncio.gather(
         *(
-            pay(server, credential(challenge).to_authorization(), {"customer": customer})
+            # Separate credentials: a copy of one sent meanwhile is refused before Stripe sees it.
+            pay(
+                server,
+                credential(challenge, spt=f"spt_{customer}", valid=True).to_authorization(),
+                {"customer": customer},
+            )
             for customer in ("cus_a", "cus_b")
         )
     )

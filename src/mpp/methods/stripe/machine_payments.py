@@ -11,6 +11,7 @@ from mpp.methods import CanOfferFn
 from mpp.methods.stripe import server as stripe
 from mpp.methods.stripe.connect import ConnectSettlement
 from mpp.methods.tempo._defaults import CHAIN_ID, TESTNET_CHAIN_ID, default_currency_for_chain
+from mpp.store import CompareAndSetStore
 
 if TYPE_CHECKING:
     from stripe import StripeClient
@@ -54,12 +55,16 @@ class SptPayments:
         metadata: dict[str, str] | None,
         connect: ConnectSettlement | None = None,
         livemode: bool | None = None,
+        store: Store | None = None,
     ) -> None:
         self._network_id = network_id
         self._livemode = livemode
         self._client = client
         self._metadata = metadata
         self._connect = connect
+        # SPT charges use the shared store to recover a charge whose outcome was unknown on any
+        # instance, when it can compare-and-set.
+        self._store = store if isinstance(store, CompareAndSetStore) else None
 
     def charge(self) -> ServerMethod:
         return stripe.charge(
@@ -72,6 +77,7 @@ class SptPayments:
             metadata=self._metadata,
             livemode=self._livemode,
             connect=self._connect,
+            store=self._store,
         )
 
 
@@ -277,7 +283,7 @@ class MachinePayments:
 
         resolved_metadata = dict(metadata) if metadata is not None else None
         self._tempo_address = tempo_address
-        self.spt = SptPayments(network_id, client, resolved_metadata, connect, livemode)
+        self.spt = SptPayments(network_id, client, resolved_metadata, connect, livemode, store)
         self.tempo = TempoPayments(
             livemode, client, tempo_address, resolved_metadata, store, connect
         )
@@ -312,7 +318,8 @@ def create(
     """Create machine payments from an initialized StripeClient.
 
     ``store`` is the atomic replay store shared by every server instance; Tempo
-    charges use it to reject replayed transaction hashes across replicas.
+    charges use it to reject replayed transaction hashes across replicas, and SPT charges to
+    recover a charge whose outcome was unknown on any instance.
     ``connect`` is a static ``ConnectSettlement`` that routes SPT charges and
     recorded Tempo payments to a Stripe Connect account.
     """
