@@ -81,7 +81,9 @@ def charge(
         on_payment_success: Called with each successful Stripe charge event.
         store: Atomic store (with ``compare_and_set``) recording each credential's charge. A
             charge whose outcome is unknown (no response from Stripe, a Stripe 5xx, or a
-            PaymentIntent still ``processing``) is answered with a 500 and ``Retry-After``, and
+            PaymentIntent still ``processing``) raises
+            :class:`~mpp.errors.PaymentOutcomeUnknownError`, with ``retry_after`` set when a
+            resend can still land before the Challenge expires, and
             the same credential sent again recovers Stripe's result for the first request and
             pays for that request once. Share one store across instances so a retry can land on
             any of them. Defaults to an in-memory store for this method.

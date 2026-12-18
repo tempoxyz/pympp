@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -295,3 +296,114 @@ def test_store_without_compare_and_set_is_refused() -> None:
 
     with pytest.raises(TypeError, match="compare_and_set"):
         ChargeIntent(secret_key="sk_test", store=PlainStore())  # type: ignore[arg-type]
+
+
+async def test_cleanup_timers_are_one_per_record_and_forgotten_once_fired(monkeypatch) -> None:
+    import mpp.methods.stripe.intents as intents
+
+    monkeypatch.setattr(intents, "_record_expiry", lambda _expires: intents._now_ms() + 50)
+    charge = intent(TimeoutError("lost reply"), TimeoutError("lost again"))
+    paid = credential()
+    for _ in range(2):
+        with pytest.raises(PaymentOutcomeUnknownError):
+            await charge.verify(paid, REQUEST)
+    key = _charge_key("challenge-1", "spt_test_abc")
+    assert list(charge._timers) == [key]
+    await asyncio.sleep(0.2)
+    assert charge._timers == {}
+    assert await charge._store.get(key) is None
+
+
+async def test_aclose_cancels_pending_cleanup_timers() -> None:
+    charge = intent(TimeoutError("lost reply"))
+    with pytest.raises(PaymentOutcomeUnknownError):
+        await charge.verify(credential(), REQUEST)
+    (handle,) = charge._timers.values()
+    await charge.aclose()
+    assert charge._timers == {}
+    assert handle.cancelled()
+
+
+async def test_records_in_a_shared_memory_store_are_cleaned_up_too() -> None:
+    charge = intent(TimeoutError("lost reply"), store=MemoryStore())
+    with pytest.raises(PaymentOutcomeUnknownError):
+        await charge.verify(credential(), REQUEST)
+    assert list(charge._timers) == [_charge_key("challenge-1", "spt_test_abc")]
+    await charge.aclose()
+
+
+async def test_store_refusing_compare_and_set_keeps_charges_in_this_process(caplog) -> None:
+    class NoScripting(MemoryStore):
+        async def compare_and_set(self, key: str, expected: Any, value: Any) -> bool:
+            raise NotImplementedError("Redis server refused EVAL")
+
+    store = NoScripting()
+    charge = intent(TimeoutError("lost reply"), replay("succeeded"), store=store)
+    paid = credential()
+    with pytest.raises(PaymentOutcomeUnknownError) as caught:
+        await charge.verify(paid, REQUEST)
+    assert caught.value.retry_after == 2
+    assert "cannot compare_and_set" in caplog.text
+    # Recovery still works within this process.
+    assert (await charge.verify(paid, REQUEST)).reference == "pi_1"
+    with pytest.raises(CredentialReplayedError):
+        await charge.verify(paid, REQUEST)
+    assert await store.get(_charge_key("challenge-1", "spt_test_abc")) is None
+
+
+async def test_unwritable_served_record_leaves_the_charge_pending_with_its_payment_intent() -> None:
+    store = MemoryStore()
+    original = store.compare_and_set
+
+    async def compare_and_set(key: str, expected: Any, value: Any) -> bool:
+        if value is not None and json.loads(value)["type"] == "mppx:stripe:served":
+            store.compare_and_set = original  # type: ignore[method-assign]
+            raise RuntimeError("down")
+        return await original(key, expected, value)
+
+    store.compare_and_set = compare_and_set  # type: ignore[method-assign]
+    charge = intent(fresh("succeeded"), store=store, statuses=("succeeded",))
+    paid = credential()
+    with pytest.raises(PaymentOutcomeUnknownError) as caught:
+        await charge.verify(paid, REQUEST)
+    # A resend can recover at once, not only after this request's lease runs out.
+    assert caught.value.retry_after == 2
+    raw = await store.get(_charge_key("challenge-1", "spt_test_abc"))
+    assert raw is not None
+    stored = json.loads(raw)
+    assert stored["type"] == "mppx:stripe:pending"
+    assert stored["paymentIntent"] == "pi_1"
+    assert (await charge.verify(paid, REQUEST)).reference == "pi_1"
+    assert len(calls(charge).created) == 1
+    assert [pi for pi, _ in calls(charge).retrieved] == ["pi_1"]
+
+
+async def test_stale_payment_intent_is_not_paired_with_another_account() -> None:
+    from mpp.errors import StripeChargeError
+
+    charge = intent()
+    key = _charge_key("challenge-1", "spt_test_abc")
+    expires = (datetime.now(UTC) + timedelta(hours=1)).timestamp() * 1000
+    record = {"expires": expires, "stripeAccount": "acct_b", "type": "mppx:stripe:pending"}
+    await charge._store.put(key, json.dumps(record))
+    error = StripeChargeError("stripe.outcome_unknown", stripe={"payment_intent": "pi_a"})
+    assert await charge._unsettled(error, key, expires, "acct_a", None) == expires
+    stored = json.loads(await charge._store.get(key))
+    assert stored["stripeAccount"] == "acct_b"
+    assert "paymentIntent" not in stored
+    await charge.aclose()
+
+
+async def test_receipt_does_not_wait_for_the_served_record_expiry_write() -> None:
+    store = MemoryStore()
+    blocked = asyncio.Event()
+
+    async def put_until(key: str, value: Any, expires_at: float) -> None:
+        await blocked.wait()
+
+    store.put_until = put_until  # type: ignore[method-assign]
+    charge = intent(fresh("succeeded"), store=store)
+    receipt = await asyncio.wait_for(charge.verify(credential(), REQUEST), timeout=1)
+    assert receipt.reference == "pi_1"
+    blocked.set()
+    await asyncio.gather(*charge._cleanups)

@@ -14,7 +14,7 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from typing import Any, TypeVar, cast
 from urllib.parse import quote
@@ -188,7 +188,7 @@ _NOOP = _Noop()
 
 class _ReplayedUnknown(Exception):
     """Stripe replayed a 5xx for this idempotency key: the first request's outcome is unknown,
-    and sending the Credential again replays the same 5xx, so it gets no ``Retry-After``."""
+    and sending the Credential again replays the same 5xx, so it gets no ``retry_after``."""
 
     def __init__(self, charge_error: StripeChargeError) -> None:
         super().__init__(str(charge_error))
@@ -354,8 +354,10 @@ class ChargeIntent:
         if store is not None and not isinstance(store, CompareAndSetStore):
             raise TypeError("stripe.charge store must support compare_and_set")
         self._store: Any = store if store is not None else MemoryStore()
-        self._default_store = store is None
-        self._timers: set[asyncio.TimerHandle] = set()
+        # Whether records are kept in a store this intent created for itself.
+        self._store_in_process = store is None
+        # Each record's pending cleanup timer, by key, while the store is in memory.
+        self._timers: dict[str, asyncio.TimerHandle] = {}
         self._cleanups: set[asyncio.Task[None]] = set()
         self._client = client
         self._secret_key = secret_key
@@ -374,7 +376,10 @@ class ChargeIntent:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close the HTTP client if we own it."""
+        """Close the HTTP client if we own it, and cancel pending record cleanups."""
+        for handle in self._timers.values():
+            handle.cancel()
+        self._timers.clear()
         if self._owns_client and self._http_client is not None:
             await self._http_client.aclose()
             self._http_client = None
@@ -455,7 +460,7 @@ class ChargeIntent:
             retry_after: float | None = None,
             record_expires: float | None = None,
         ) -> PaymentOutcomeUnknownError:
-            """The error for a charge whose outcome is unknown, with ``Retry-After`` when a retry
+            """The error for a charge whose outcome is unknown, with ``retry_after`` when a retry
             after that many seconds can still land before the Challenge and its record expire."""
             unknown = PaymentOutcomeUnknownError(
                 challenge, error, credential=credential, request=request
@@ -488,10 +493,12 @@ class ChargeIntent:
         lease: float | None = reserved.get("lease")
         sent = {"sdk": recorded_sdk}
 
-        async def pending(error: StripeChargeError) -> PaymentOutcomeUnknownError:
-            recorded = await self._unsettled(
-                error, key, record_expires, stripe_account, sent["sdk"]
-            )
+        async def pending(
+            error: StripeChargeError, account: str | None = stripe_account
+        ) -> PaymentOutcomeUnknownError:
+            """Record the charge as pending; ``account`` is the one its PaymentIntent, if any,
+            was created on."""
+            recorded = await self._unsettled(error, key, record_expires, account, sent["sdk"])
             if recorded is None:
                 return outcome_unknown(error)
             return outcome_unknown(error, _RETRY_AFTER_SECONDS, recorded)
@@ -502,7 +509,7 @@ class ChargeIntent:
                 return await self._retrieve(payment_intent, account)
             except Exception as error:
                 unknown = _status_error(payment_intent, status)
-                raise await pending(unknown) from error
+                raise await pending(unknown, account) from error
 
         # Stripe keeps idempotency keys per account: on another account, sending the charge
         # again would make a new charge. A pending charge stays pending until its Credential is
@@ -608,10 +615,12 @@ class ChargeIntent:
         if status == "requires_action":
             await self._release(key, owner)
             raise PaymentActionRequiredError("Stripe PaymentIntent requires action")
+        # The account the PaymentIntent was created on.
+        pi_account = recorded_account if pending_intent is not None else stripe_account
         if status != "succeeded":
             failed = _status_error(pi["id"], status)
             if failed.outcome == "unknown":
-                raise await pending(failed) from failed
+                raise await pending(failed, pi_account) from failed
             await self._release(key, owner)
             raise failed
         claimed = await self._claim(key, record_expires)
@@ -619,6 +628,11 @@ class ChargeIntent:
             unknown = StripeChargeError(
                 "stripe.outcome_unknown", stripe={"payment_intent": pi["id"], "status": "succeeded"}
             )
+            # Record the charge as pending with its PaymentIntent, so the same Credential sent
+            # again reads it from Stripe at once instead of waiting out this request's lease.
+            recorded = await self._unsettled(unknown, key, record_expires, pi_account, sent["sdk"])
+            if recorded is not None:
+                raise outcome_unknown(unknown, _RETRY_AFTER_SECONDS, recorded) from unknown
             retry_after = (lease - _now_ms()) / 1000 if lease is not None else _RETRY_AFTER_SECONDS
             raise outcome_unknown(unknown, retry_after, record_expires) from unknown
         if not claimed:
@@ -629,6 +643,26 @@ class ChargeIntent:
             method="stripe",
             external_id=parsed_request.externalId,
         )
+
+    async def _update_record(self, key: str, fn: Callable[[Any | None], tuple[Any, _R]]) -> _R:
+        """Apply *fn* to a charge record with ``_update``.
+
+        A store that refuses compare-and-set (such as Redis denying EVAL) is replaced, for this
+        intent, by an in-memory store, so charges keep working with recovery scoped to this
+        process, as ``tempo.charge`` does for its sponsor budget.
+        """
+        try:
+            return await _update(self._store, key, fn)
+        except NotImplementedError:
+            if self._store_in_process:
+                raise
+            _logger.warning(
+                "stripe.charge's store cannot compare_and_set, so charge records are kept in "
+                "this process. Pass a store that supports it to recover charges on any instance."
+            )
+            self._store = MemoryStore()
+            self._store_in_process = True
+            return await _update(self._store, key, fn)
 
     async def _reserve(
         self, key: str, expires: float, stripe_account: str | None
@@ -686,7 +720,7 @@ class ChargeIntent:
             return _NOOP, cast(str, current["type"])
 
         try:
-            state = await _update(self._store, key, change)
+            state = await self._update_record(key, change)
         except Exception as error:
             raise InternalPaymentError() from error
         if state == _SERVED:
@@ -710,7 +744,7 @@ class ChargeIntent:
             return _record(**rest, **({"sdk": sdk} if sdk is not None else {})), True
 
         try:
-            recorded = await _update(self._store, key, change)
+            recorded = await self._update_record(key, change)
         except Exception as error:
             raise InternalPaymentError() from error
         if not recorded:
@@ -732,7 +766,7 @@ class ChargeIntent:
             return (None if matches else _NOOP), None
 
         with contextlib.suppress(Exception):
-            await _update(self._store, key, change)
+            await self._update_record(key, change)
 
     async def _unsettled(
         self,
@@ -743,7 +777,8 @@ class ChargeIntent:
         sent_sdk: str | None,
     ) -> float | None:
         """Record a charge whose outcome is unknown as pending, with its PaymentIntent when known,
-        so the same Credential sent again recovers Stripe's result. Returns the record's expiry,
+        so the same Credential sent again recovers Stripe's result. ``stripe_account`` is the
+        account the error's PaymentIntent, if any, was created on. Returns the record's expiry,
         or ``None`` when it wasn't written or the Credential was already served."""
 
         def change(raw: Any | None) -> tuple[Any, float | None]:
@@ -761,10 +796,14 @@ class ChargeIntent:
                 if current is not None and current["type"] == _PENDING
                 else None
             )
+            # The error's PaymentIntent is recorded only with the account it was created on, so
+            # a stale request can't pair it with another account in a newer record.
             payment_intent = (
                 recorded_intent
                 if isinstance(recorded_intent, str)
                 else _string(error.stripe.get("payment_intent"))
+                if account == stripe_account
+                else None
             )
             value = _record(
                 expires=kept,
@@ -776,7 +815,7 @@ class ChargeIntent:
             return value, kept
 
         try:
-            recorded = await _update(self._store, key, change)
+            recorded = await self._update_record(key, change)
         except Exception:
             return None
         if recorded is not None:
@@ -794,12 +833,14 @@ class ChargeIntent:
             return _record(expires=expires, type=_SERVED), True
 
         try:
-            claimed = await _update(self._store, key, change)
+            claimed = await self._update_record(key, change)
         except Exception:
             self._drop_expired(key, expires)
             return None
         if claimed:
-            await self._expire_served(key, expires)
+            # In the background: a cancellation landing on this write must not cost the request
+            # its Receipt now that the record is served.
+            self._spawn(self._expire_served(key, expires))
         return claimed
 
     async def _expire_served(self, key: str, expires: float) -> None:
@@ -813,10 +854,19 @@ class ChargeIntent:
         except Exception as error:
             _logger.error("pympp: stripe charge record failed: %s", type(error).__name__)
 
+    def _spawn(self, coroutine: Coroutine[Any, Any, None]) -> None:
+        """Run *coroutine* in a task kept referenced until it finishes."""
+        task = asyncio.get_running_loop().create_task(coroutine)
+        self._cleanups.add(task)
+        task.add_done_callback(self._cleanups.discard)
+
     def _drop_expired(self, key: str, expires: float) -> None:
-        """With the default in-memory store, delete a record left pending or reserved once it
-        expires. Other stores keep it until the key is written again or their own cleanup runs."""
-        if not self._default_store:
+        """With an in-memory store, delete a record left pending or reserved once it expires.
+        Other stores keep it until the key is written again or their own cleanup runs.
+
+        Each record has at most one pending timer, and a timer is forgotten once it fires.
+        """
+        if not isinstance(self._store, MemoryStore):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -824,19 +874,22 @@ class ChargeIntent:
             return
 
         def drop() -> None:
+            if self._timers.get(key) is handle:
+                del self._timers[key]
+
             async def run() -> None:
                 def change(raw: Any | None) -> tuple[Any, None]:
                     return (None if raw is not None and _live(raw) is None else _NOOP), None
 
                 with contextlib.suppress(Exception):
-                    await _update(self._store, key, change)
+                    await self._update_record(key, change)
 
-            task = loop.create_task(run())
-            self._cleanups.add(task)
-            task.add_done_callback(self._cleanups.discard)
+            self._spawn(run())
 
+        if (previous := self._timers.pop(key, None)) is not None:
+            previous.cancel()
         handle = loop.call_later(max(0.0, expires - _now_ms()) / 1000 + 0.001, drop)
-        self._timers.add(handle)
+        self._timers[key] = handle
 
     async def _retrieve(self, payment_intent: str, stripe_account: str | None) -> str:
         """Read a PaymentIntent's current status on the Connect account it was created on."""
