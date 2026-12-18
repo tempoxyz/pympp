@@ -298,7 +298,7 @@ async def test_a_challenge_without_a_nonce_is_not_recoverable() -> None:
 
 
 class _PlainStore:
-    """A store without compare_and_set, so a replay could not be used atomically."""
+    """A store without update, so a replay could not be used atomically."""
 
     def __init__(self) -> None:
         self.data: dict[str, Any] = {}
@@ -306,24 +306,21 @@ class _PlainStore:
     async def get(self, key: str) -> Any:
         return self.data.get(key)
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         self.data[key] = value
 
     async def delete(self, key: str) -> None:
         self.data.pop(key, None)
-
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        if key in self.data:
-            return False
-        self.data[key] = value
-        return True
 
 
 class _FailingStore(MemoryStore):
     async def get(self, key: str) -> Any:
         raise RuntimeError("store down")
 
-    async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
+        raise RuntimeError("store down")
+
+    async def update(self, key: str, fn: Any) -> Any:
         raise RuntimeError("store down")
 
 
@@ -338,7 +335,7 @@ def _settled_credential(expires: str | None = "2999-01-01T00:00:00Z") -> Credent
 
 class TestSettledRecords:
     @pytest.mark.asyncio
-    async def test_store_without_compare_and_set_keeps_no_record(self) -> None:
+    async def test_store_without_update_keeps_no_record(self) -> None:
         store = _PlainStore()
         request = http_request(url=URL)
         credential = _settled_credential()
@@ -429,14 +426,14 @@ async def test_a_failing_store_recovers_nothing() -> None:
     authorization = await route.credential()
     assert isinstance(await route.pay(authorization), PaymentVerified)
 
-    read = route.store.get
+    update = route.store.update
 
-    async def down(key: str) -> Any:
+    async def down(key: str, fn: Any) -> Any:
         if key.startswith(SETTLED_KEY_PREFIX):
             raise RuntimeError("store down")
-        return await read(key)
+        return await update(key, fn)
 
-    route.store.get = down  # type: ignore[method-assign]
+    route.store.update = down  # type: ignore[method-assign]
     assert isinstance(await route.pay(authorization), PaymentRequired)
 
 
@@ -451,41 +448,25 @@ async def test_an_invalid_payload_recovers_nothing() -> None:
     assert await recover(http_request(url=URL), bad, True) is None
 
 
-class _CasStore(_PlainStore):
-    """A store with compare_and_set but no expiry of its own."""
+class _AtomicStore(_PlainStore):
+    """An atomic store; ``taken_first`` makes another request use a record just before."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.swap_fails = False
+        self.taken_first = False
 
-    async def compare_and_set(self, key: str, expected: Any, value: Any) -> bool:
-        if self.swap_fails or self.data.get(key) != expected:
-            return False
-        if value is None:
+    async def update(self, key: str, fn: Any) -> Any:
+        if self.taken_first:
             self.data.pop(key, None)
-        else:
-            self.data[key] = value
-        return True
-
-
-class _ExpiringCasStore(_CasStore):
-    """A store with compare_and_set whose records expire on their own."""
-
-    async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
-        return await self.put_if_absent(key, value)
+        change = fn(self.data.get(key))
+        if change.op == "set":
+            self.data[key] = change.value
+        elif change.op == "delete":
+            self.data.pop(key, None)
+        return change.result
 
 
 class TestStoresThatKeepNoRecord:
-    @pytest.mark.asyncio
-    async def test_store_without_expiry_keeps_no_record(self) -> None:
-        # A record that is never read again must not stay stored forever.
-        store = _CasStore()
-        request = http_request(url=URL)
-        credential = _settled_credential()
-        await _settled.save(store, request, credential, Receipt.success(TX_HASH))
-        assert store.data == {}
-        assert await _settled.take(store, request, credential, take=True) is None
-
     @pytest.mark.asyncio
     async def test_capped_memory_store_keeps_no_record(self) -> None:
         # Its slots are left to replay protection, which refuses new keys at capacity.
@@ -499,7 +480,7 @@ class TestStoresThatKeepNoRecord:
 class TestStoreReads:
     @pytest.mark.asyncio
     async def test_record_read_after_it_expired_is_deleted(self) -> None:
-        store = _ExpiringCasStore()
+        store = _AtomicStore()
         request = http_request(url=URL)
         credential = _settled_credential()
         await _settled.save(store, request, credential, Receipt.success(TX_HASH))
@@ -511,7 +492,7 @@ class TestStoreReads:
 
     @pytest.mark.asyncio
     async def test_record_without_a_receipt_recovers_nothing(self) -> None:
-        store = _ExpiringCasStore()
+        store = _AtomicStore()
         request = http_request(url=URL)
         credential = _settled_credential()
         await _settled.save(store, request, credential, Receipt.success(TX_HASH))
@@ -521,15 +502,14 @@ class TestStoreReads:
 
     @pytest.mark.asyncio
     async def test_a_replay_another_request_used_first_recovers_nothing(self) -> None:
-        store = _ExpiringCasStore()
+        store = _AtomicStore()
         request = http_request(url=URL)
         credential = _settled_credential()
         await _settled.save(store, request, credential, Receipt.success(TX_HASH))
-        store.swap_fails = True
+        store.taken_first = True
         assert await _settled.take(store, request, credential, take=True) is None
-        store.swap_fails = False
-        receipt = await _settled.take(store, request, credential, take=True)
-        assert receipt is not None and receipt.reference == TX_HASH
+        store.taken_first = False
+        assert await _settled.take(store, request, credential, take=True) is None
         assert store.data == {}
 
 

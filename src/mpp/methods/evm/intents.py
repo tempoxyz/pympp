@@ -8,12 +8,12 @@ settles either through an x402 facilitator or a custom ``settle`` hook.
 from __future__ import annotations
 
 import copy
-import heapq
 import inspect
 import json
 import logging
 import re
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -43,7 +43,7 @@ from mpp.methods.evm._eip3009 import (
     recover_authorizer,
     to_source,
 )
-from mpp.store import MemoryStore
+from mpp.store import MemoryStore, _is_claimed, _require_atomic, release_claim, try_claim
 from mpp.x402._server import ROUTE_BINDING_EXTENSION, RouteBinding, is_x402_credential
 from mpp.x402._types import (
     EIP3009,
@@ -76,47 +76,22 @@ class _ClaimCache(MemoryStore):
 
     A claim only has to outlive its authorization's ``validBefore``: after that
     the authorization can't settle on-chain, and ``ChargeIntent`` caps how far in
-    the future that can be. Expired claims are pruned from a heap on write, so
-    memory is bounded by the payment rate times that window. Live claims, pending
-    or settled, are never evicted: at ``max_entries`` the cache refuses new claims
-    (the payment fails without a new challenge) rather than forget a payment and
-    invite a second one. The heap is compacted when rolled-back claims leave
-    stale entries in it.
+    the future that can be. Each claim is a replay marker that expires a minute after
+    it (see :func:`~mpp.store.try_claim`), so memory is bounded by the payment rate
+    times that window. Live claims, pending or settled, are never evicted: at
+    ``max_entries`` the cache refuses new claims (the payment fails without a new
+    challenge) rather than forget a payment and invite a second one.
     """
 
     def __init__(self, max_entries: int = 1_000_000) -> None:
-        super().__init__()
-        self._limit = max_entries
-        self._expires: dict[str, float] = {}
-        self._heap: list[tuple[float, str]] = []
+        super().__init__(max_entries=max_entries)
 
-    def claim_until(self, key: str, valid_before: int) -> None:
-        expires = valid_before + 60
-        self._expires[key] = expires
-        heapq.heappush(self._heap, (expires, key))
-        if len(self._heap) > 2 * len(self._expires) + 1024:
-            self._heap = [(when, name) for name, when in self._expires.items()]
-            heapq.heapify(self._heap)
-
-    def _prune(self, now: float) -> None:
-        while self._heap and self._heap[0][0] <= now:
-            expires, key = heapq.heappop(self._heap)
-            if self._expires.get(key) == expires:
-                del self._expires[key]
-                self._data.pop(key, None)
-
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        self._prune(time.time())
-        if key in self._data:
-            return False
-        if len(self._data) >= self._limit:
-            raise _ClaimCacheFull("in-process EVM claim cache is full; configure a store")
-        self._data[key] = value
-        return True
-
-    async def delete(self, key: str) -> None:
-        self._expires.pop(key, None)
-        self._data.pop(key, None)
+    def _check_capacity(self, key: str) -> None:
+        try:
+            super()._check_capacity(key)
+        except RuntimeError as error:
+            message = "in-process EVM claim cache is full; configure a store"
+            raise _ClaimCacheFull(message) from error
 
 
 def _fallback_store(option: str = "evm.charge(store=...) or Mpp(store=...)") -> _ClaimCache:
@@ -659,7 +634,7 @@ class ChargeIntent:
         # as a replay before the facilitator calls it unpayable; clients treat a 402
         # after a signed authorization as final, so they never pay twice.
         claim = self._claim_key(payload, request)
-        if self._store is not None and await self._store.get(claim) is not None:
+        if self._store is not None and _is_claimed(await self._store.get(claim)):
             raise CredentialReplayedError("EVM authorization has already been used")
 
         if self.settle is None and self.facilitator is not None:
@@ -699,42 +674,29 @@ class ChargeIntent:
         claim_key = self._claim_key(payload, request)
         if self._store is None:
             self._store = _fallback_store()
-        # An authorization can't settle after validBefore, so an explicit in-process
-        # MemoryStore keeps each claim only until then, as the fallback cache does.
-        memory = (
-            self._store
-            if isinstance(self._store, MemoryStore) and not isinstance(self._store, _ClaimCache)
-            else None
-        )
-        expires_at = max(int(payload["validBefore"]), int(time.time())) + 60
+        store = _require_atomic(self._store, "evm.charge")
+        # An authorization can't settle after validBefore, so its claim lapses a minute later.
+        # A claim an earlier release stored ("pending" or the settlement reference) still
+        # counts as claimed.
+        expires = (max(int(payload["validBefore"]), int(time.time())) + 60) * 1000
+        owner = uuid.uuid4().hex
         try:
-            if memory is not None:
-                claimed = await memory.put_if_absent_until(claim_key, "pending", expires_at)
-            else:
-                claimed = await self._store.put_if_absent(claim_key, "pending")
+            claimed = await try_claim(store, claim_key, expires, owner)
         except _ClaimCacheFull as error:
             # Refuse without a new challenge rather than forget a live claim.
             raise InternalPaymentError() from error
         if not claimed:
             raise CredentialReplayedError("EVM authorization has already been used")
-        if isinstance(self._store, _ClaimCache):
-            self._store.claim_until(claim_key, int(payload["validBefore"]))
 
         try:
             reference, extensions = await self._settle(credential, payload, request)
         except (VerificationFailedError, InvalidPayloadError):
             # Nothing settled: let the payer retry with the same authorization.
-            if self._store is not None:
-                await self._store.delete(claim_key)
+            await release_claim(store, claim_key, owner)
             raise
         # Snapshot before the next await so a settler that reuses one mapping across
         # payments can't change this receipt's extensions.
         settled_extensions = _json_extensions(extensions)
-        if memory is not None:
-            # compare_and_set keeps the claim's expiry; put would make it permanent.
-            await memory.compare_and_set(claim_key, "pending", reference)
-        elif self._store is not None:
-            await self._store.put(claim_key, reference)
 
         return Receipt(
             status="success",

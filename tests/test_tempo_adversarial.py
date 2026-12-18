@@ -12,8 +12,9 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 from unittest.mock import patch
 
 import httpx
@@ -38,8 +39,10 @@ from mpp.methods.tempo.intents import (
     _canonical_raw_transaction,
     _raw_transaction_hash,
 )
-from mpp.store import MemoryStore
+from mpp.store import Change, MemoryStore
 from tests import TEST_REALM, internal_cause, make_credential
+
+_T = TypeVar("_T")
 
 CHAIN_ID = TESTNET_CHAIN_ID
 CURRENCY = PATH_USD
@@ -733,22 +736,13 @@ class MarkerStore(MemoryStore):
         super().__init__()
         self.outcome = outcome
 
-    async def _marker(self, key: str) -> bool | None:
+    async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
         if not key.startswith("mpp:charge-broadcast:"):
-            return None
+            return await super().update(key, fn)
         if self.outcome == "raise":
             raise ConnectionError("store unavailable")
-        return False
-
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        marker = await self._marker(key)
-        return await super().put_if_absent(key, value) if marker is None else marker
-
-    async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
-        marker = await self._marker(key)
-        if marker is None:
-            return await super().put_if_absent_until(key, value, expires_at)
-        return marker
+        # Another submission's marker is already there.
+        return fn("0x76" + "00" * 32).result
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -189,9 +190,11 @@ async def test_tempo_charge_uses_factory_store_for_replay_protection(
     assert first_intent._store is store
     assert second_intent._store is store
     tx_hash = "0x" + "ab" * 32
-    assert await first_intent._reserve_hash(tx_hash) is not None
+    key = first_intent._hash_store_key(tx_hash)
+    until = (time.time() + 300) * 1000
+    assert await first_intent._claim_replay(key, until, replayed="used") is not None
     with pytest.raises(CredentialReplayedError):
-        await second_intent._reserve_hash(tx_hash)
+        await second_intent._claim_replay(key, until, replayed="used")
 
 
 BASE_ADDRESS = "0x" + "2" * 40

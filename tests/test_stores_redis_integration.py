@@ -8,9 +8,12 @@ Run with:
 from __future__ import annotations
 
 import os
+import time
 import uuid
 
 import pytest
+
+from mpp.store import _encode_marker, release_claim, try_claim
 
 REDIS_URL = os.environ.get("REDIS_URL")
 
@@ -70,16 +73,18 @@ class TestRedisStoreIntegration:
         assert result == b"new"
 
     @pytest.mark.asyncio
-    async def test_put_if_absent_returns_true_when_absent(self, store) -> None:
-        result = await store.put_if_absent("new-key", "val")
+    async def test_try_claim_returns_true_when_absent(self, store) -> None:
+        expires = _in_ms(60)
+        result = await try_claim(store, "new-key", expires, "o")
         assert result is True
-        assert await store.get("new-key") == b"val"
+        assert await store.get("new-key") == _encode_marker(expires, "o").encode()
 
     @pytest.mark.asyncio
-    async def test_put_if_absent_returns_false_when_exists(self, store) -> None:
+    async def test_try_claim_returns_false_when_exists(self, store) -> None:
         await store.put("existing", "original")
-        result = await store.put_if_absent("existing", "new")
+        result = await try_claim(store, "existing", _in_ms(60), "o")
         assert result is False
+        await release_claim(store, "existing", "o")
         assert await store.get("existing") == b"original"
 
     @pytest.mark.asyncio
@@ -102,16 +107,24 @@ class TestRedisStoreIntegration:
         store = RedisStore(redis_client, key_prefix=store_prefix, ttl_seconds=1)
         try:
             await store.put("ordinary", "temporary")
-            assert await store.put_if_absent("paid", "receipt")
+            expires = _in_ms(60)
+            assert await try_claim(store, "paid", expires, "a")
+            # As an earlier release's put_if_absent wrote a claim: no expiry.
+            await redis_client.set(f"{store_prefix}legacy", "receipt")
             await asyncio.sleep(1.1)
 
             assert await store.get("ordinary") is None
-            assert not await store.put_if_absent("paid", "replay")
-            assert await store.get("paid") == b"receipt"
-            assert await redis_client.ttl(f"{store_prefix}paid") == -1
+            assert not await try_claim(store, "paid", expires, "b")
+            assert await store.get("paid") == _encode_marker(expires, "a").encode()
+            # The claim keeps its own deadline (PXAT), not the store's TTL.
+            assert 50_000 < await redis_client.pttl(f"{store_prefix}paid") <= 60_000
+            assert not await try_claim(store, "legacy", expires, "b")
+            await release_claim(store, "legacy", "b")
+            assert await store.get("legacy") == b"receipt"
+            assert await redis_client.ttl(f"{store_prefix}legacy") == -1
         finally:
-            await store.delete("ordinary")
-            await store.delete("paid")
+            for key in ("ordinary", "paid", "legacy"):
+                await store.delete(key)
 
     @pytest.mark.asyncio
     async def test_default_store_has_no_ttl(self, redis_client, store_prefix) -> None:
@@ -126,14 +139,15 @@ class TestRedisStoreIntegration:
         await store.delete("persist-key")
 
     @pytest.mark.asyncio
-    async def test_put_if_absent_is_atomic(self, store) -> None:
-        """Two concurrent put_if_absent calls — exactly one wins."""
+    async def test_try_claim_is_atomic(self, store) -> None:
+        """Two concurrent try_claim calls — exactly one wins."""
         import asyncio
 
         key = "race-key"
+        expires = _in_ms(60)
         results = await asyncio.gather(
-            store.put_if_absent(key, "a"),
-            store.put_if_absent(key, "b"),
+            try_claim(store, key, expires, "a"),
+            try_claim(store, key, expires, "b"),
         )
         assert sorted(results) == [False, True]
 
@@ -162,3 +176,8 @@ class TestRedisStoreIntegration:
 
         await store_a.delete("shared-name")
         await store_b.delete("shared-name")
+
+
+def _in_ms(seconds: float) -> int:
+    """Unix milliseconds *seconds* from now, as a claim's ``expires``."""
+    return int((time.time() + seconds) * 1000)
