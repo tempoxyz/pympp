@@ -15,6 +15,7 @@ from mpp.methods import CanOfferFn, Method, PaymentSuccessHandler
 
 if TYPE_CHECKING:
     from mpp import Challenge, Credential, Receipt
+    from mpp.server._method_events import MethodEvents
     from mpp.server._payment_replay import RecoverFn
     from mpp.server.http import Request, Response
     from mpp.store import Store
@@ -190,6 +191,9 @@ class ServerMethod:
     # Internal: the x402 ``maxTimeoutSeconds`` the method offers, which bounds how long an
     # authorization stays valid after an x402 client signs it.
     _max_timeout_seconds: int | None = None
+    # Internal: forwards events the method emits outside a payment request, such as a session's
+    # `settlement.success` and `settlement.failed`, to every `Mpp` it is configured on.
+    _events: MethodEvents | None = None
     credential_options: tuple[str, ...] = ()
     needs_request_body: bool = False
     respond: RespondFn | None = None

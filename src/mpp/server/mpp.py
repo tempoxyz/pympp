@@ -505,6 +505,11 @@ class Mpp:
         self._payment_success_hooks: set[tuple[str, str, int]] = set()
         for method in self.methods:
             self._register_payment_success_handler(method)
+            if method._events is not None:
+                # Events the method emits outside a request, such as session settlements.
+                method._events.subscribe(
+                    self._events, name=method.method.name, intent=method.method.intent
+                )
 
         keys: dict[str, list[ServerMethod]] = {}
         intents: dict[str, list[ServerMethod]] = {}
