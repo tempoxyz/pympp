@@ -2723,6 +2723,29 @@ async def test_caller_payment_is_not_replaced(header: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("verb", "paid"), [("HEAD", False), ("GET", True)], ids=["head", "get"])
+async def test_legacy_x402_credential_on_head_is_not_paid_again(verb: str, paid: bool) -> None:
+    # A 402 to HEAD has no body to tell a replay apart, so it is final.
+    method = MockMethod()
+    challenge = Challenge(id="retry", method="tempo", intent="charge", request={"amount": "1000"})
+    inner = MockTransport(
+        [
+            httpx.Response(
+                402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+            ),
+            httpx.Response(200),
+        ]
+    )
+    transport = PaymentTransport(methods=[method.client], inner=inner)
+    response = await transport.handle_async_request(
+        httpx.Request(verb, "https://example.com", headers={"X-PAYMENT": "caller-signature"})
+    )
+    assert response.status_code == (200 if paid else 402)
+    assert method.create_credential.await_count == (1 if paid else 0)
+    assert len(inner.requests) == (2 if paid else 1)
+
+
+@pytest.mark.asyncio
 async def test_paid_redirect_does_not_start_another_payment() -> None:
     method = MockMethod()
     challenge = Challenge(id="retry", method="tempo", intent="charge", request={"amount": "1000"})
@@ -2791,6 +2814,27 @@ async def test_supplied_payment_keeps_redirect_guards(header: str) -> None:
             response = await client.get("https://example.com", headers={header: "Payment existing"})
             assert response.status_code == 402
             assert header not in inner.requests[1].headers
+    method.create_credential.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb", ["GET", "POST", "HEAD"])
+async def test_legacy_x402_credential_never_follows_a_cross_origin_redirect(verb: str) -> None:
+    method = MockMethod()
+    inner = MockTransport(
+        [
+            httpx.Response(307, headers={"location": "https://other.example/paid"}),
+            httpx.Response(200),
+        ]
+    )
+    async with httpx.AsyncClient(
+        transport=PaymentTransport(methods=[method.client], inner=inner), follow_redirects=True
+    ) as client:
+        with pytest.raises(PaymentError, match="across redirect"):
+            await client.request(
+                verb, "https://example.com", headers={"X-PAYMENT": "caller-signature"}
+            )
+    assert len(inner.requests) == 1
     method.create_credential.assert_not_called()
 
 
