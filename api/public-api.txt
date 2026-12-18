@@ -317,15 +317,18 @@ module mpp.errors
         status = 402
         title = 'Insufficient Balance'
         type = 'https://paymentauth.org/problems/session/insufficient-balance'
-    class OfferUnavailableError(ValueError)
-    class PaymentLimitExceededError(Exception)
+    class OfferUnavailableError(mpp.errors.MppError, ValueError)
+        property code: str
+    class PaymentLimitExceededError(mpp.errors.MppError)
         reason: str
         limit: str
         def __init__(self, reason: str, *, limit: str = 'max_payment') -> None
-    class SpendingLimitExceededError(Exception)
+        property code: str
+    class SpendingLimitExceededError(mpp.errors.MppError)
         account: str
         access_key: str | None
         def __init__(self, account: str, access_key: str | None = None) -> None
+        property code: str
     class CredentialReplayedError(mpp.errors.VerificationError)
         def __init__(self, reason: str = 'Credential has already been used', *, details: dict[str, Any] | None = None) -> None
         status = 402
@@ -1247,8 +1250,9 @@ module mpp.methods.tempo.session.client
         @dataclass(frozen=True, slots=True)
         field owner: str
         field weight: int
-    class ConfigurableVouchersUnsupportedError(ValueError)
+    class ConfigurableVouchersUnsupportedError(mpp.errors.MppError, ValueError)
         def __init__(self, *, signer: str) -> None
+        property code: str
     class JsonChannelKv(typing.Protocol)
         def __init__(self, *args, **kwargs)
         def delete(self, key: str) -> None | Awaitable[None]
@@ -1324,8 +1328,9 @@ module mpp.methods.tempo.session.client
         field kw_only units: int | None = None
         @classmethod def from_wire(cls, value: Any) -> SessionSnapshot
         def to_wire(self) -> dict[str, Any]
-    class SignerConfigChangedError(Exception)
+    class SignerConfigChangedError(mpp.errors.MppError)
         def __init__(self, *, signer: str, reason: str, channel_id: str | None = None) -> None
+        property code: str
     class UncertainFundingError(Exception)
     def create_channel_store() -> MemoryChannelStore
     def create_json_channel_store(kv: JsonChannelKv) -> JsonChannelStore

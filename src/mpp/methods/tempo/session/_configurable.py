@@ -16,6 +16,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
 
+from mpp.errors import MppError
+
 CONFIGURABLE_ACCOUNT_ADDRESS = "0xAACC000000000000000000000000000000000000"
 """The TIP-1107 configurable account precompile."""
 
@@ -485,7 +487,7 @@ class ConfigurableAccount:
         ).encode()
 
 
-class SignerConfigChangedError(Exception):
+class SignerConfigChangedError(MppError):
     """A `topUp` reverted because the channel's voucher signer changed its configuration.
 
     From T15 (TIP-1166), a channel whose signer had a config commitment at open stays bound
@@ -493,6 +495,11 @@ class SignerConfigChangedError(Exception):
     without one at open retires its root key (`RootKeyRetired`), the escrow refuses to add
     deposit. Vouchers already signed stay valid; close the channel and open a new one.
     """
+
+    @property
+    def code(self) -> str:
+        """``tempo.signer_config_changed``."""
+        return "tempo.signer_config_changed"
 
     def __init__(self, *, signer: str, reason: str, channel_id: str | None = None) -> None:
         super().__init__(
@@ -507,9 +514,14 @@ class SignerConfigChangedError(Exception):
         """The channel whose top-up reverted, when known."""
 
 
-class ConfigurableVouchersUnsupportedError(ValueError):
+class ConfigurableVouchersUnsupportedError(MppError, ValueError):
     """The server does not advertise `configurableVouchers`, so it would reject the
     configurable account vouchers of a channel this client would open."""
+
+    @property
+    def code(self) -> str:
+        """``tempo.configurable_vouchers_unsupported``."""
+        return "tempo.configurable_vouchers_unsupported"
 
     def __init__(self, *, signer: str) -> None:
         super().__init__(

@@ -20,6 +20,7 @@ from mpp.errors import (
     PaymentMethodUnsupportedError,
     PaymentOutcomeUnknownError,
     PaymentRequiredError,
+    PaymentSimulationError,
     VerificationError,
     VerificationFailedError,
 )
@@ -551,3 +552,95 @@ class TestErrorCodes:
         second.__cause__ = first
         assert errors.code(first) is None
         assert errors.find(first, ValueError) is None
+
+
+class TestOperatorErrorCodes:
+    """Codes on errors that are not Problem Details (mppx operator error codes)."""
+
+    def test_codes(self) -> None:
+        from mpp.errors import (
+            LegacyUnicodeEscapedChallengeError,
+            OfferUnavailableError,
+            PaymentLimitExceededError,
+            SpendingLimitExceededError,
+            ZoneSettlementPendingError,
+        )
+        from mpp.methods.tempo.session._configurable import (
+            ConfigurableVouchersUnsupportedError,
+            SignerConfigChangedError,
+        )
+
+        address = "0x0000000000000000000000000000000000000001"
+        cases: list[tuple[MppError, str]] = [
+            (PaymentSimulationError(phase="sponsored"), "tempo.simulation_failed"),
+            (LegacyUnicodeEscapedChallengeError(), "legacy_unicode_escaped_challenge"),
+            (
+                ConfigurableVouchersUnsupportedError(signer=address),
+                "tempo.configurable_vouchers_unsupported",
+            ),
+            (
+                SignerConfigChangedError(signer=address, reason="RootKeyRetired"),
+                "tempo.signer_config_changed",
+            ),
+            (SpendingLimitExceededError(address), "tempo.spending_limit_exceeded"),
+            (
+                ZoneSettlementPendingError(challenge_id="id", zone_id=3),
+                "tempo.zone_settlement_pending",
+            ),
+            (PaymentLimitExceededError("amount"), "payment_limit_exceeded"),
+            (OfferUnavailableError("amount under 0.01"), "offer_unavailable"),
+        ]
+        for error, expected in cases:
+            assert isinstance(error, MppError)
+            assert error.code == expected
+            assert errors.code(error) == expected
+
+    def test_limit_errors_are_not_payment_errors(self) -> None:
+        from mpp.errors import PaymentLimitExceededError, SpendingLimitExceededError
+        from mpp.methods.tempo.session._configurable import (
+            ConfigurableVouchersUnsupportedError,
+            SignerConfigChangedError,
+        )
+
+        for cls in (
+            PaymentLimitExceededError,
+            SpendingLimitExceededError,
+            SignerConfigChangedError,
+            ConfigurableVouchersUnsupportedError,
+        ):
+            assert issubclass(cls, MppError)
+            assert not issubclass(cls, PaymentError)
+        assert issubclass(ConfigurableVouchersUnsupportedError, ValueError)
+
+    def test_simulation_error_keeps_verification_failed_problem(self) -> None:
+        error = PaymentSimulationError("Payment verification failed.", phase="sender")
+        assert error.code == "tempo.simulation_failed"
+        assert error.to_problem_details() == VerificationError().to_problem_details()
+
+    def test_simulation_error_sends_an_assigned_code(self) -> None:
+        error = PaymentSimulationError(phase="sender")
+        error.code = "custom.code"
+        assert error.code == "custom.code"
+        assert error.to_problem_details()["code"] == "custom.code"
+
+    def test_code_and_find_reach_a_simulation_error_behind_an_internal_error(self) -> None:
+        simulation = PaymentSimulationError(phase="sender")
+        try:
+            raise InternalPaymentError() from simulation
+        except InternalPaymentError as raised:
+            error = raised
+
+        assert error.code == "internal_payment_error"
+        assert errors.code(error) == "internal_payment_error"
+        assert errors.code(error.__cause__) == "tempo.simulation_failed"
+        found = errors.find(error, PaymentSimulationError)
+        assert found is not None
+        assert found.phase == "sender"
+
+
+class TestVerificationFailedReason:
+    def test_reason_is_kept_without_prefix(self) -> None:
+        assert VerificationFailedError("transaction reverted").reason == "transaction reverted"
+        assert VerificationFailedError().reason is None
+        assert CredentialReplayedError().reason == "Credential has already been used"
+        assert VerificationError("Transaction reverted").reason == "Transaction reverted"
