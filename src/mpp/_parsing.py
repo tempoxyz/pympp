@@ -39,10 +39,10 @@ MAX_AUTHORIZATION_SIZE = 64 * 1024
 # Syntax-level Payment Auth grammar: payment-method-id = 1*LOWERALPHA (a-z only).
 # Supported-method dispatch is handled after parsing.
 _PAYMENT_METHOD_ID_RE = re.compile(r"[a-z]+")
-# Characters mppx accepts in an auth-param name.
-_AUTH_PARAM_KEY_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
 _TCHARS = frozenset(string.ascii_letters + string.digits + "!#$%&'*+-.^_" + chr(96) + "|~")
-"""RFC 9110 ``tchar``: an unquoted auth-param value is a token, 1*tchar."""
+"""RFC 9110 ``tchar``: an auth-param name and an unquoted value are tokens, 1*tchar."""
+_OWS = frozenset(" \t")
+"""RFC 9110 OWS characters: spaces and horizontal tabs, not other Unicode whitespace."""
 
 
 class ParseError(Exception):
@@ -335,25 +335,34 @@ def _parse_auth_params(
     length = len(params_str)
     index = 0
     while index < length:
-        while index < length and (params_str[index].isspace() or params_str[index] == ","):
+        while index < length and (params_str[index] in _OWS or params_str[index] == ","):
             index += 1
         if index >= length:
             break
 
+        # An auth-param name is a full token (RFC 9110), so scan every tchar.
         key_start = index
-        while index < length and params_str[index] in _AUTH_PARAM_KEY_CHARS:
+        while index < length and params_str[index] in _TCHARS:
             index += 1
         # Auth-param names are case-insensitive (RFC 9110 §11.2).
         key = params_str[key_start:index].lower()
         if not key:
             raise ParseError("Malformed auth-param")
 
-        while index < length and params_str[index].isspace():
+        key_end = index
+        while index < length and params_str[index] in _OWS:
             index += 1
         if index >= length or params_str[index] != "=":
-            break
+            # A token followed by OWS, a comma or the end starts another auth scheme.
+            # Anything else, such as non-OWS whitespace before "=", is malformed,
+            # including non-OWS whitespace after the OWS run.
+            if index < length and params_str[index].isspace():
+                raise ParseError("Malformed auth-param")
+            if key_end >= length or params_str[key_end] in _OWS or params_str[key_end] == ",":
+                break
+            raise ParseError("Malformed auth-param")
         index += 1
-        while index < length and params_str[index].isspace():
+        while index < length and params_str[index] in _OWS:
             index += 1
 
         if index < length and params_str[index] == '"':
@@ -373,7 +382,7 @@ def _parse_auth_params(
 
         # Auth-params are separated by OWS "," OWS: anything else after a value,
         # such as text after a closing quote or another auth-param, is malformed.
-        while index < length and params_str[index].isspace():
+        while index < length and params_str[index] in _OWS:
             index += 1
         if index < length and params_str[index] != ",":
             raise ParseError("Malformed auth-param")
@@ -426,7 +435,7 @@ def assert_not_legacy_unicode_escaped(challenge: object) -> None:
 
 
 _PAYMENT_SCHEME = "payment"
-_TRAILING_SEPARATOR_RE = re.compile(r",\s*\Z")
+_TRAILING_SEPARATOR_RE = re.compile(r",[ \t]*\Z")
 _QUOTED_CONTROL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
 """Control characters a quoted-string cannot hold: all but HTAB (RFC 9110 §5.6.4)."""
 _EMPTY_ELEMENT_RE = re.compile(r"[ \t]*,")
@@ -490,9 +499,17 @@ def split_payment_challenges(value: str) -> list[str]:
     starts = _payment_scheme_starts(value)
     if not starts:
         return []
+    # Keep the whitespace before a scheme only when it holds non-OWS, so parsing rejects it.
+    chunk_starts: list[int] = []
+    for start in starts:
+        chunk_start = start
+        while chunk_start > 0 and value[chunk_start - 1].isspace():
+            chunk_start -= 1
+        ows = all(character in _OWS for character in value[chunk_start:start])
+        chunk_starts.append(start if ows else chunk_start)
     return [
         _TRAILING_SEPARATOR_RE.sub("", value[start:end])
-        for start, end in zip(starts, [*starts[1:], len(value)], strict=True)
+        for start, end in zip(chunk_starts, [*chunk_starts[1:], len(value)], strict=True)
     ]
 
 
@@ -515,9 +532,14 @@ def parse_www_authenticate(header: str) -> Challenge:
     if not starts:
         raise ParseError("Expected 'Payment' authentication scheme")
 
+    # Only OWS may sit between the preceding list comma and the scheme.
+    before = header[: starts[0]]
+    if any(character not in _OWS for character in before[len(before.rstrip()) :]):
+        raise ParseError("Invalid Payment scheme separator")
+
     rest = header[starts[0] + len(_PAYMENT_SCHEME) :]
     _check_payment_scheme_separator(rest)
-    params_str = rest.strip()
+    params_str = rest.strip(" \t")
     quoted_raw: dict[str, str] = {}
     params = _parse_auth_params(params_str, quoted_raw=quoted_raw)
     # The raw value holds escaped characters too, so an escaped control is refused as well.
