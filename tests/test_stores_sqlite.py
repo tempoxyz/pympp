@@ -37,6 +37,37 @@ async def test_writes_commit_on_an_autocommit_connection(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="sqlite3 autocommit needs Python 3.12")
+async def test_cancelled_write_still_commits_on_an_autocommit_connection(tmp_path) -> None:
+    import aiosqlite
+
+    path = str(tmp_path / "cancel.db")
+    async with await SQLiteStore.create(path):
+        pass
+    holder = await aiosqlite.connect(path, autocommit=True)
+    db = await aiosqlite.connect(path, autocommit=True)
+    try:
+        store = SQLiteStore(db)
+        # Hold the write lock so the store's BEGIN IMMEDIATE waits, then cancel the caller.
+        await holder.execute("BEGIN IMMEDIATE")
+        write = asyncio.ensure_future(store.put("k", "v"))
+        await asyncio.sleep(0.1)
+        write.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await write
+        await holder.execute("COMMIT")
+
+        await store.put("k2", "v2")
+        assert not db.in_transaction
+        async with await SQLiteStore.create(path) as other:
+            assert await other.get("k") == "v"
+            assert await other.get("k2") == "v2"
+    finally:
+        await db.close()
+        await holder.close()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_updates_across_connections_never_lose_writes(tmp_path) -> None:
     path = str(tmp_path / "shared.db")
     stores = [await SQLiteStore.create(path) for _ in range(4)]

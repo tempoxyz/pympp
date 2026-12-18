@@ -67,6 +67,8 @@ class SQLiteStore:
         # another coroutine runs a write holds a lock that can deadlock with another
         # connection's write.
         self._lock = asyncio.Lock()
+        # Write transactions in flight, kept referenced until they finish (see ``_write``).
+        self._writes: set[asyncio.Future[int]] = set()
         self._ttl = ttl_seconds
         self._max_attempts = max_attempts
 
@@ -121,7 +123,27 @@ class SQLiteStore:
         await self._db.execute("DELETE FROM kv WHERE expires_at <= ?", (now,))
 
     async def _write(self, sql: str, params: tuple[Any, ...], *, prune: bool = False) -> int:
-        """Run one write statement in its own transaction; return the rows it changed."""
+        """Run one write statement in its own transaction; return the rows it changed.
+
+        The transaction runs in its own task, shielded from the caller's cancellation:
+        aiosqlite still runs a statement queued before the caller was cancelled, so a
+        cancelled ``BEGIN`` would otherwise leave the transaction open, and on an
+        ``autocommit=True`` connection nothing would end it.
+        """
+        task = asyncio.ensure_future(self._write_transaction(sql, params, prune=prune))
+        self._writes.add(task)
+        task.add_done_callback(self._write_done)
+        return await asyncio.shield(task)
+
+    def _write_done(self, task: asyncio.Future[int]) -> None:
+        self._writes.discard(task)
+        # Retrieve the outcome so a write whose caller was cancelled logs no warning.
+        if not task.cancelled():
+            task.exception()
+
+    async def _write_transaction(
+        self, sql: str, params: tuple[Any, ...], *, prune: bool = False
+    ) -> int:
         async with self._lock:
             began = not self._db.in_transaction
             if began:
