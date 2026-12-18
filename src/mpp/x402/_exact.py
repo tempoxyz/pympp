@@ -17,6 +17,7 @@ from eth_utils.address import to_checksum_address
 from mpp import Challenge
 from mpp._typing import is_mapping
 from mpp.methods.evm._eip3009 import authorization_domain, sign_authorization
+from mpp.x402 import _tempo_settlement
 from mpp.x402._client import payment_requirements
 from mpp.x402._header import encode_payment_signature
 from mpp.x402._server import ROUTE_BINDING_EXTENSION, route_nonce
@@ -77,6 +78,8 @@ def check_exact(
         raise ValueError(f"x402 exact {transfer_method} signing is not implemented")
     if not isinstance(extra.get("name"), str) or not isinstance(extra.get("version"), str):
         raise ValueError("x402 exact EIP-3009 requires token name and version")
+    # An offer asking for the Tempo recipient binding without a valid recipient can't be signed.
+    _tempo_settlement.recipient_of(accepted)
     return accepted
 
 
@@ -104,16 +107,29 @@ def create_payment_signature(
     The authorization is valid from 600 seconds ago until ``maxTimeoutSeconds``
     from now. Its nonce is random, or, when the server sent mppx's
     ``extensions.mppx`` route binding, the route-bound nonce over the salted
-    extensions, as mppx's client signs.
+    extensions, as mppx's client signs. When the requirements ask for the Tempo
+    facilitator's ``nonce-v1`` binding, the nonce commits to
+    ``extra.tempoSettlement``, salted with that random or route-bound nonce, and the
+    salt is sent as ``payload.tempoSettlementSalt``.
     """
     accepted = check_exact(challenge, chain_id=chain_id, currency=currency, max_amount=max_amount)
     resource = challenge.request["resource"]
     extensions = challenge.request.get("extensions")
     if is_mapping(extensions) and is_mapping(extensions.get(ROUTE_BINDING_EXTENSION)):
         extensions = _with_nonce_salt(dict(extensions))
-        nonce = route_nonce(accepted=accepted, resource=resource, extensions=extensions)
+        unbound = route_nonce(accepted=accepted, resource=resource, extensions=extensions)
     else:
-        nonce = "0x" + os.urandom(32).hex()
+        unbound = "0x" + os.urandom(32).hex()
+    # The Tempo facilitator pays out to extra.tempoSettlement, outside the signature: commit to
+    # it in the nonce, salted with the route-bound or random nonce so route binding still holds.
+    tempo_recipient = _tempo_settlement.recipient_of(accepted)
+    nonce = (
+        _tempo_settlement.nonce(
+            chain_id=_chain_id(accepted["network"]), recipient=tempo_recipient, salt=unbound
+        )
+        if tempo_recipient is not None
+        else unbound
+    )
     extra: dict[str, Any] = dict(accepted.get("extra") or {})
     now = int(time.time())
     authorization = {
@@ -134,10 +150,13 @@ def create_payment_signature(
         ),
         payload=authorization,
     )
+    payload: dict[str, Any] = {"authorization": authorization, "signature": signature}
+    if tempo_recipient is not None:
+        payload[_tempo_settlement.SALT_KEY] = unbound
     payment: dict[str, Any] = {
         "x402Version": X402_VERSION,
         "accepted": accepted,
-        "payload": {"authorization": authorization, "signature": signature},
+        "payload": payload,
         "resource": resource,
     }
     if extensions is not None:
