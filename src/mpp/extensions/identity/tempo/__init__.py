@@ -6,7 +6,9 @@ payment from an account the token grants to the app::
 
     from mpp.extensions.identity import tempo
 
-    tempo_id = tempo.server.create(client_id="app_...", store=store)
+    tempo_id = tempo.server.create(
+        audience="https://api.example", client_id="app_...", store=store
+    )
     mpp = Mpp(methods=..., requires_auth=True)
     handler = mpp.charge(amount="0.01", identity=identity.Route(payment=tempo_id.payment_check))
 
