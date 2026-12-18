@@ -264,6 +264,12 @@ module mpp.errors
         def __init__(self, reason: str | None = None, *, details: dict[str, Any] | None = None, retry_after: float | None = None) -> None
         title = 'Verification Failed'
         type = 'https://paymentauth.org/problems/verification-failed'
+    class StripeChargeError(mpp.errors.VerificationFailedError)
+        outcome: Literal['not_charged', 'unknown']
+        stripe: dict[str, Any]
+        def __init__(self, code: str, *, stripe: dict[str, Any] | None = None) -> None
+        title = 'Verification Failed'
+        type = 'https://paymentauth.org/problems/verification-failed'
     class InternalPaymentError(mpp.errors.PaymentError)
         def __init__(self) -> None
         status = 500
