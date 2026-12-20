@@ -2,12 +2,87 @@
 
 from __future__ import annotations
 
+import asyncio
+import sys
 import time
 from unittest.mock import patch
 
 import pytest
 
+from mpp.store import Change, _encode_marker, try_claim
 from mpp.stores.sqlite import SQLiteStore
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="sqlite3 autocommit needs Python 3.12")
+async def test_writes_commit_on_an_autocommit_connection(tmp_path) -> None:
+    import aiosqlite
+
+    path = str(tmp_path / "autocommit.db")
+    async with await SQLiteStore.create(path):
+        pass
+    db = await aiosqlite.connect(path, autocommit=True)
+    try:
+        store = SQLiteStore(db)
+        await store.put("k", "v")
+        assert await store.update("n", lambda current: Change.set("1", current)) is None
+        assert await try_claim(store, "c", (time.time() + 60) * 1000, "o") is True
+        assert not db.in_transaction
+        async with await SQLiteStore.create(path) as other:
+            assert await other.get("k") == "v"
+            assert await other.get("n") == "1"
+            await other.put("w", "x")
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="sqlite3 autocommit needs Python 3.12")
+async def test_cancelled_write_still_commits_on_an_autocommit_connection(tmp_path) -> None:
+    import aiosqlite
+
+    path = str(tmp_path / "cancel.db")
+    async with await SQLiteStore.create(path):
+        pass
+    holder = await aiosqlite.connect(path, autocommit=True)
+    db = await aiosqlite.connect(path, autocommit=True)
+    try:
+        store = SQLiteStore(db)
+        # Hold the write lock so the store's BEGIN IMMEDIATE waits, then cancel the caller.
+        await holder.execute("BEGIN IMMEDIATE")
+        write = asyncio.ensure_future(store.put("k", "v"))
+        await asyncio.sleep(0.1)
+        write.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await write
+        await holder.execute("COMMIT")
+
+        await store.put("k2", "v2")
+        assert not db.in_transaction
+        async with await SQLiteStore.create(path) as other:
+            assert await other.get("k") == "v"
+            assert await other.get("k2") == "v2"
+    finally:
+        await db.close()
+        await holder.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_updates_across_connections_never_lose_writes(tmp_path) -> None:
+    path = str(tmp_path / "shared.db")
+    stores = [await SQLiteStore.create(path) for _ in range(4)]
+    try:
+
+        async def increment(store: SQLiteStore) -> None:
+            for _ in range(10):
+                await store.update("n", lambda current: Change.set(str(int(current or 0) + 1)))
+
+        # Several coroutines per connection and several connections, as server workers do.
+        await asyncio.gather(*(increment(stores[i % 4]) for i in range(12)))
+        assert await stores[0].get("n") == "120"
+    finally:
+        for store in stores:
+            await store.close()
 
 
 @pytest.fixture
@@ -44,19 +119,6 @@ class TestSQLiteStore:
         assert result == "new"
 
     @pytest.mark.asyncio
-    async def test_put_if_absent_returns_true_when_key_absent(self, store) -> None:
-        result = await store.put_if_absent("new-key", "val")
-        assert result is True
-        assert await store.get("new-key") == "val"
-
-    @pytest.mark.asyncio
-    async def test_put_if_absent_returns_false_when_key_exists(self, store) -> None:
-        await store.put("existing", "original")
-        result = await store.put_if_absent("existing", "new-val")
-        assert result is False
-        assert await store.get("existing") == "original"
-
-    @pytest.mark.asyncio
     async def test_expired_key_returns_none(self, store) -> None:
         """Keys past their TTL should not be returned by get()."""
         far_past = time.time() - 1000
@@ -68,7 +130,7 @@ class TestSQLiteStore:
         assert await store.get("expired") is None
 
     @pytest.mark.asyncio
-    async def test_put_if_absent_reclaims_expired_key(self, store) -> None:
+    async def test_try_claim_reclaims_expired_key(self, store) -> None:
         """An expired key should be cleaned up, allowing a new insert."""
         far_past = time.time() - 1000
         await store._db.execute(
@@ -77,12 +139,13 @@ class TestSQLiteStore:
         )
         await store._db.commit()
 
-        result = await store.put_if_absent("reclaim", "new")
+        expires = int((time.time() + 60) * 1000)
+        result = await try_claim(store, "reclaim", expires, "new")
         assert result is True
-        assert await store.get("reclaim") == "new"
+        assert await store.get("reclaim") == _encode_marker(expires, "new")
 
     @pytest.mark.asyncio
-    async def test_put_if_absent_prunes_expired_rows_globally(self, store) -> None:
+    async def test_try_claim_prunes_expired_rows_globally(self, store) -> None:
         far_past = time.time() - 1000
         await store._db.executemany(
             "INSERT INTO kv (key, value, expires_at) VALUES (?, ?, ?)",
@@ -90,7 +153,7 @@ class TestSQLiteStore:
         )
         await store._db.commit()
 
-        result = await store.put_if_absent("fresh", "new")
+        result = await try_claim(store, "fresh", (time.time() + 60) * 1000)
         assert result is True
 
         cursor = await store._db.execute("SELECT key FROM kv ORDER BY key")
@@ -120,27 +183,30 @@ class TestSQLiteStore:
         path = str(tmp_path / "replay.db")
         with patch("mpp.stores.sqlite.time.time", return_value=1000):
             async with await SQLiteStore.create(path, ttl_seconds=1) as store:
-                assert await store.put_if_absent("replay", "original") is True
+                assert await try_claim(store, "replay", 4_600_000, "original") is True
 
         with patch("mpp.stores.sqlite.time.time", return_value=1002):
             async with await SQLiteStore.create(path, ttl_seconds=1) as store:
-                assert await store.put_if_absent("replay", "duplicate") is False
-                assert await store.get("replay") == "original"
+                assert await try_claim(store, "replay", 4_600_000, "duplicate") is False
+                assert await store.get("replay") == _encode_marker(4_600_000, "original")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("write_method", ["put", "put_if_absent"])
+    @pytest.mark.parametrize("write_method", ["put", "try_claim"])
     async def test_global_cleanup_preserves_replay_claim(self, write_method) -> None:
         async with await SQLiteStore.create(":memory:", ttl_seconds=1) as store:
             with patch("mpp.stores.sqlite.time.time", return_value=1000):
                 await store.put("temporary", "value")
-                assert await store.put_if_absent("replay", "original") is True
+                assert await try_claim(store, "replay", 4_600_000, "original") is True
 
             with patch("mpp.stores.sqlite.time.time", return_value=1002):
-                await getattr(store, write_method)("fresh", "value")
+                if write_method == "put":
+                    await store.put("fresh", "value")
+                else:
+                    assert await try_claim(store, "fresh", 4_600_000)
                 cursor = await store._db.execute("SELECT key FROM kv ORDER BY key")
                 assert await cursor.fetchall() == [("fresh",), ("replay",)]
-                assert await store.put_if_absent("replay", "duplicate") is False
-                assert await store.get("replay") == "original"
+                assert await try_claim(store, "replay", 4_600_000, "duplicate") is False
+                assert await store.get("replay") == _encode_marker(4_600_000, "original")
 
     @pytest.mark.asyncio
     async def test_default_store_entries_do_not_expire(self) -> None:

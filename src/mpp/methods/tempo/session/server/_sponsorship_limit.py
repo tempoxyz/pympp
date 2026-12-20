@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from mpp.methods.tempo.session._protocol import OpenPayload, TopUpPayload
-from mpp.store import CompareAndSetStore
+from mpp.store import AtomicStore, Change
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -57,8 +57,9 @@ class SponsorshipLimit:
     """Limits on fee-payer-sponsored channel opens and top-ups (mppx ``sponsorshipLimit``).
 
     Args:
-        store: Compare-and-set store holding one usage record per payer and chain; share it
-            across instances (such as :class:`~mpp.stores.RedisStore`) so the limit holds for all.
+        store: Atomic store (:class:`~mpp.store.AtomicStore`) holding one usage record per
+            payer and chain; share it across instances (such as
+            :class:`~mpp.stores.RedisStore`) so the limit holds for all.
         per_day: Sponsored opens, and separately sponsored top-ups, per payer per UTC day
             (default 5).
     """
@@ -69,10 +70,8 @@ class SponsorshipLimit:
     def __post_init__(self) -> None:
         if isinstance(self.per_day, bool) or not isinstance(self.per_day, int) or self.per_day < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError("`sponsorship_limit.per_day` must be a non-negative integer.")
-        if not isinstance(self.store, CompareAndSetStore):
-            raise TypeError(
-                "`sponsorship_limit.store` must support compare_and_set (an atomic store)."
-            )
+        if not isinstance(self.store, AtomicStore):
+            raise TypeError("`sponsorship_limit.store` must be an atomic store (with update).")
 
 
 # secp256r1 (P-256) domain parameters.
@@ -301,19 +300,15 @@ def _read_usage(raw: Any, day: str) -> dict[str, Any]:
 
 
 async def _update_usage(store: Store, key: str, day: str, change: Any) -> Any:
-    """Apply change(usage) -> (usage or None, result) with compare-and-set until it sticks."""
-    cas = cast(CompareAndSetStore, store)
-    while True:
-        raw = await cas.get(key)
+    """Apply change(usage) -> (usage or None, result) atomically with the store's ``update``."""
+
+    def apply(raw: Any | None) -> Change[Any]:
         usage, result = change(_read_usage(raw, day))
         if usage is None:
-            return result
-        value = json.dumps(usage, separators=(",", ":"))
-        if await cas.compare_and_set(key, raw, value) or (
-            # Stores returning bytes may compare either the bytes or the text they were given.
-            isinstance(raw, bytes) and await cas.compare_and_set(key, raw.decode(), value)
-        ):
-            return result
+            return Change.noop(result)
+        return Change.set(json.dumps(usage, separators=(",", ":")), result)
+
+    return await cast(AtomicStore, store).update(key, apply)
 
 
 def _usage_key(chain_id: int, payer: str) -> str:

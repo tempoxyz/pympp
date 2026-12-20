@@ -9,10 +9,10 @@ Monotonicity invariants (kept by the update helpers):
 - ``settled_on_chain`` only increases
 - ``deposit`` reflects the latest on-chain value
 
-:class:`StoreChannelStore` wraps a pympp :class:`~mpp.store.Store`. With a
-:class:`~mpp.store.CompareAndSetStore` (``MemoryStore``, ``RedisStore``, ``SQLiteStore``)
-:meth:`~StoreChannelStore.update_channel` is a compare-and-set retry loop, linearizable
-across processes; with a plain store it serializes updates within this process only.
+:class:`StoreChannelStore` wraps a pympp :class:`~mpp.store.Store`. With an
+:class:`~mpp.store.AtomicStore` (every built-in store) :meth:`~StoreChannelStore.update_channel`
+runs through the store's ``update``, linearizable across processes; with a plain store it
+serializes updates within this process only.
 Channel records are stored as canonical JSON text under the normalized channel ID, with
 ``bigint`` fields as decimal strings, so every backend round-trips and compares them exactly.
 """
@@ -31,9 +31,15 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Generic, Literal, Protocol, TypeVar, cast
 
-from mpp.errors import InsufficientBalanceError, PaymentError, VerificationFailedError
+from mpp.errors import (
+    InsufficientBalanceError,
+    InternalPaymentError,
+    PaymentError,
+    VerificationFailedError,
+)
 from mpp.methods.tempo.session._protocol import ChannelDescriptor, SignedVoucher, uint96
-from mpp.store import CompareAndSetStore, Store
+from mpp.store import AtomicStore, Store, UpdateConflictError
+from mpp.store import Change as KeyValueChange
 
 _R = TypeVar("_R")
 
@@ -993,7 +999,7 @@ _CAS_PROBE_KEY = "mpp:session:cas-probe"
 """Key the store atomicity probe writes before a broadcast, then removes."""
 
 _CAS_REFUSED = (
-    "the session channel store refused compare_and_set; use a store that supports it, "
+    "the session channel store refused an atomic update; use a store that supports it, "
     "such as a Redis server that allows EVAL"
 )
 
@@ -1007,7 +1013,7 @@ class StoreChannelStore:
 
     def __init__(self, store: Store) -> None:
         self._store = store
-        self._cas = isinstance(store, CompareAndSetStore)
+        self._cas = isinstance(store, AtomicStore)
         self._cas_checked = False
         self._cas_probe_lock = asyncio.Lock()
         self._cas_probe_key = f"{_CAS_PROBE_KEY}:{secrets.token_hex(8)}"
@@ -1059,71 +1065,57 @@ class StoreChannelStore:
             return change.result
 
     async def check_atomic_update(self, channel_id: str) -> None:
-        """Raise when a compare-and-set store refuses ``compare_and_set``.
+        """Raise when an atomic store refuses ``update``.
 
         Credential handlers call it before broadcasting a transaction whose outcome they
         must then record, so a store that cannot record it fails before any funds move.
         The probe writes and then deletes a throwaway key next to the channel's, so it
-        exercises the same write a channel update makes (Redis's ``SET ... KEEPTTL``).
+        exercises the same write a channel update makes (Redis's compare-and-swap script).
 
         Raises:
-            NotImplementedError: The backing store refused ``compare_and_set``.
+            NotImplementedError: The backing store refused ``update``.
         """
         if not self._cas or self._cas_checked:
             return
         async with self._cas_probe_lock:
             if self._cas_checked:
                 return
-            store = cast(CompareAndSetStore, self._store)
+            store = cast(AtomicStore, self._store)
             try:
-                # The adapter's own key: no other prober races it, so a False write is a
-                # refusal, and a probe that cannot be cleaned up leaves one key per adapter.
-                # Compare against what is there: an interrupted earlier probe may have left
-                # its write behind, which must not read as a refusal.
-                raw = await store.get(self._cas_probe_key)
-                written = await self._compare_and_set_raw(self._cas_probe_key, raw, "1")
+                # The adapter's own key: no other prober races it, and a probe that cannot be
+                # cleaned up leaves one key per adapter.
+                await store.update(self._cas_probe_key, lambda _: KeyValueChange.set("1"))
             except NotImplementedError as error:
                 raise NotImplementedError(_CAS_REFUSED) from error
-            if not written:
-                raise NotImplementedError(_CAS_REFUSED)
             # The write path is what channel updates need; removing the probe is best effort.
             with contextlib.suppress(Exception):
-                raw = await store.get(self._cas_probe_key)
-                if raw is not None:
-                    await self._compare_and_set_raw(self._cas_probe_key, raw, None)
+                await store.update(self._cas_probe_key, lambda _: KeyValueChange.delete())
             self._cas_checked = True
-
-    async def _compare_and_set_raw(self, key: str, raw: Any | None, value: str | None) -> bool:
-        """compare_and_set against a value read back, as bytes or as the text it holds."""
-        store = cast(CompareAndSetStore, self._store)
-        return await store.compare_and_set(key, raw, value) or (
-            # Stores returning bytes may compare either the bytes or the text they were given.
-            isinstance(raw, bytes) and await store.compare_and_set(key, raw.decode(), value)
-        )
 
     async def _update_cas(
         self, key: str, fn: Callable[[ChannelState | None], StoreChange[_R]]
     ) -> _R:
-        store = cast(CompareAndSetStore, self._store)
-        while True:
-            raw = await store.get(key)
+        store = cast(AtomicStore, self._store)
+
+        def apply(raw: Any | None) -> KeyValueChange[_R]:
             change = fn(_decode_stored(key, raw))
             if change.op == "noop":
-                return change.result
-            value: str | None = None
+                return KeyValueChange.noop(change.result)
             if change.op == "set":
                 normalized = _normalize_state(key, change.value)
                 if normalized is None:
                     raise ValueError("a set change needs a value")
-                value = encode_channel_state(normalized)
-            if raw is None and value is None:
-                return change.result
-            try:
-                written = await self._compare_and_set_raw(key, raw, value)
-            except NotImplementedError as error:
-                raise NotImplementedError(_CAS_REFUSED) from error
-            if written:
-                return change.result
+                return KeyValueChange.set(encode_channel_state(normalized), change.result)
+            if raw is None:
+                return KeyValueChange.noop(change.result)
+            return KeyValueChange.delete(change.result)
+
+        try:
+            return await store.update(key, apply)
+        except NotImplementedError as error:
+            raise NotImplementedError(_CAS_REFUSED) from error
+        except UpdateConflictError as error:
+            raise InternalPaymentError() from error
 
 
 # Adapters by store identity, held weakly: the adapter references its store, so a weak-key
@@ -1146,7 +1138,7 @@ async def check_atomic_update(store: ChannelStore, channel_id: str) -> None:
     """Raise before a broadcast when ``store`` cannot record its outcome atomically.
 
     Raises:
-        NotImplementedError: A compare-and-set backing store refused ``compare_and_set``.
+        NotImplementedError: An atomic backing store refused ``update``.
     """
     if isinstance(store, StoreChannelStore):
         await store.check_atomic_update(channel_id)

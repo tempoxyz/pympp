@@ -122,7 +122,7 @@ from mpp.methods.tempo.session.server.sponsorship_limit import (
     reserve_sponsorship,
     reserve_top_up,
 )
-from mpp.store import CompareAndSetStore
+from mpp.store import AtomicStore
 
 
 def _now_ms() -> int:
@@ -1330,14 +1330,14 @@ def _open_sponsorship_limit(context: CredentialContext) -> SessionSponsorshipLim
 
 def _sponsorship_budget_store(
     context: CredentialContext, *, limit: SessionSponsorshipLimit, action: str
-) -> CompareAndSetStore:
+) -> AtomicStore:
     budget_store = limit.store
     if budget_store is None and isinstance(context.store, StoreChannelStore):
         candidate = context.store.store
-        if isinstance(candidate, CompareAndSetStore):
+        if isinstance(candidate, AtomicStore):
             budget_store = candidate
     if budget_store is None:
-        raise VerificationFailedError(f"Sponsored {action} require a shared compare-and-set store")
+        raise VerificationFailedError(f"Sponsored {action} require a shared atomic store")
     return budget_store
 
 

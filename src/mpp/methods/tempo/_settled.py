@@ -7,10 +7,10 @@ Credential sent again for the same request (such as after a lost response) gets 
 once without settling again (mppx). A record is deleted when that replay uses it or when it is
 read after it expired.
 
-Using the one replay must be atomic, and a record that is never read again must not stay
-stored, so records are kept only in a store with ``compare_and_set`` and
-``put_if_absent_until``, as every built-in store has. A ``MemoryStore`` with
-``max_entries`` keeps none: its slots are left to replay protection.
+Using the one replay must be atomic, so records are kept only in an
+:class:`~mpp.store.AtomicStore`, as every built-in store is; each is written with ``put``
+and a ``ttl_ms`` (mppx), so a record that is never read again does not stay stored. A
+``MemoryStore`` with ``max_entries`` keeps none: its slots are left to replay protection.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from mpp import Credential, Receipt
-from mpp.store import CompareAndSetStore, ExpiringStore, MemoryStore, Store
+from mpp.store import AtomicStore, Change, MemoryStore, Store
 
 if TYPE_CHECKING:
     from mpp.server.http import Request
@@ -71,7 +71,7 @@ def _keeps_records(store: Store | None) -> bool:
     """
     if isinstance(store, MemoryStore) and store._max_entries is not None:  # pyright: ignore[reportPrivateUsage]
         return False
-    return isinstance(store, CompareAndSetStore) and isinstance(store, ExpiringStore)
+    return isinstance(store, AtomicStore)
 
 
 async def save(
@@ -84,7 +84,7 @@ async def save(
     """
     if not _keeps_records(store):
         return
-    assert isinstance(store, ExpiringStore)
+    assert store is not None
     expires_at = _expires_at(credential.challenge.expires)
     if expires_at is None or expires_at <= time.time():
         return
@@ -99,7 +99,8 @@ async def save(
                 "type": _TYPE,
             }
         )
-        await store.put_if_absent_until(_store_key(credential), value, expires_at)
+        # The record keeps its own expiry too, which every reader checks.
+        await store.put(_store_key(credential), value, ttl_ms=(expires_at - time.time()) * 1000)
     except Exception:  # noqa: BLE001 - the payment has settled
         return
 
@@ -137,25 +138,31 @@ async def take(
     """
     if not _keeps_records(store):
         return None
-    assert isinstance(store, CompareAndSetStore)
-    key = _store_key(credential)
-    current = await store.get(key)
-    record = _record(current)
-    if record is None:
+    assert isinstance(store, AtomicStore)
+    request_digest = _request_digest(request)
+
+    missing: tuple[str, str | None] | None = None
+
+    # The result is the kept Receipt and payer, or None.
+    def use(current: Any | None) -> Change[tuple[str, str | None] | None]:
+        record = _record(current)
+        if record is None:
+            return Change.noop(missing)
+        if record["expires"] <= time.time():
+            return Change.delete(missing)
+        receipt = record.get("receipt")
+        if (
+            record.get("challengeId") != credential.challenge.id
+            or record.get("request") != request_digest
+            or not isinstance(receipt, str)
+        ):
+            return Change.noop(missing)
+        payer = record.get("payer")
+        found = (receipt, payer if isinstance(payer, str) else None)
+        return Change.delete(found) if take else Change.noop(found)
+
+    found = await store.update(_store_key(credential), use)
+    if found is None:
         return None
-    if record["expires"] <= time.time():
-        await store.compare_and_set(key, current, None)
-        return None
-    if record.get("challengeId") != credential.challenge.id or record.get(
-        "request"
-    ) != _request_digest(request):
-        return None
-    receipt = record.get("receipt")
-    if not isinstance(receipt, str):
-        return None
-    if take and not await store.compare_and_set(key, current, None):
-        return None
-    payer = record.get("payer")
-    return replace(
-        Receipt.from_payment_receipt(receipt), payer=payer if isinstance(payer, str) else None
-    )
+    receipt, payer = found
+    return replace(Receipt.from_payment_receipt(receipt), payer=payer)
