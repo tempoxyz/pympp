@@ -11,6 +11,7 @@ from mpp.methods import CanOfferFn
 from mpp.methods.stripe import server as stripe
 from mpp.methods.stripe.connect import ConnectSettlement
 from mpp.methods.tempo._defaults import CHAIN_ID, TESTNET_CHAIN_ID, default_currency_for_chain
+from mpp.store import AtomicStore
 
 if TYPE_CHECKING:
     from stripe import StripeClient
@@ -270,7 +271,7 @@ class MachinePayments:
         stripe_intents._resolve_payment_intents(client)
         if connect is not None and not isinstance(connect, ConnectSettlement):
             raise TypeError("create() connect must be a ConnectSettlement or None")
-        if not callable(getattr(store, "put_if_absent", None)):
+        if not isinstance(store, AtomicStore):
             raise ValueError("create() requires a shared atomic `store` for replay protection")
         addresses = deposit_addresses or {}
         tempo_address = addresses.get("tempo")

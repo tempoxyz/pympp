@@ -1,7 +1,7 @@
 """Aggregate in-flight fee exposure for locally sponsored Tempo charges.
 
 A sponsor's reservations live in one JSON document per ``(chain, sponsor)`` in a
-:class:`~mpp.store.CompareAndSetStore` shared by every process using the sponsor::
+:class:`~mpp.store.AtomicStore` shared by every process using the sponsor::
 
     {"reservations": {<id>: {"expiresAt", "fee", "leaseUntil", "owner", "phase",
                              "transactionHash"}}, "version": 1}
@@ -23,7 +23,7 @@ from typing import Any, Final, Literal, TypeVar
 from mpp._typing import is_dict
 from mpp.errors import InternalPaymentError, VerificationError
 from mpp.methods.tempo.fee_payer_policy import DEFAULT_POLICY
-from mpp.store import CompareAndSetStore, MemoryStore
+from mpp.store import AtomicStore, Change, MemoryStore, UpdateConflictError
 
 _INITIAL_POLL_INTERVAL_MS: Final = 10
 _MAX_POLL_INTERVAL_MS: Final = 250
@@ -75,7 +75,7 @@ class SponsorBudget:
     """Maximum number of sponsored transactions awaiting a terminal receipt."""
     max_in_flight_total_fee: int = DEFAULT_POLICY.max_total_fee * 10
     """Maximum aggregate declared fee, in attodollars, of those transactions."""
-    store: CompareAndSetStore | None = None
+    store: AtomicStore | None = None
     """Store shared by every process using the sponsor (default: the charge store)."""
 
     def __post_init__(self) -> None:
@@ -85,8 +85,8 @@ class SponsorBudget:
         total_fee = self.max_in_flight_total_fee
         if isinstance(total_fee, bool) or not isinstance(total_fee, int) or total_fee < 1:
             raise ValueError("max_in_flight_total_fee must be a positive integer")
-        if self.store is not None and not isinstance(self.store, CompareAndSetStore):
-            raise TypeError("SponsorBudget.store must support compare_and_set")
+        if self.store is not None and not isinstance(self.store, AtomicStore):
+            raise TypeError("SponsorBudget.store must be an AtomicStore (with update)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,31 +131,30 @@ def _decode(raw: Any) -> dict[str, Any] | None:
 
 
 async def _update(
-    store: CompareAndSetStore,
+    store: AtomicStore,
     key: str,
     change: Callable[[dict[str, Any] | None], tuple[_R, dict[str, Any] | None]],
 ) -> _R:
     """Apply ``change`` atomically; it returns a result and the new reservations, if any."""
-    while True:
-        raw = await store.get(key)
+
+    def apply(raw: Any | None) -> Change[_R]:
         result, reservations = change(_decode(raw.decode() if isinstance(raw, bytes) else raw))
         if reservations is None:
-            return result
-        value = (
-            json.dumps({"reservations": reservations, "version": 1}, sort_keys=True)
-            if reservations
-            else None
+            return Change.noop(result)
+        if not reservations:
+            return Change.delete(result)
+        return Change.set(
+            json.dumps({"reservations": reservations, "version": 1}, sort_keys=True), result
         )
-        if await store.compare_and_set(key, raw, value):
-            return result
-        # Stores that return bytes may compare either the bytes or the text they
-        # were given; both stand for the same document.
-        if isinstance(raw, bytes) and await store.compare_and_set(key, raw.decode(), value):
-            return result
+
+    try:
+        return await store.update(key, apply)
+    except UpdateConflictError as error:
+        raise InternalPaymentError() from error
 
 
 async def _mutate_owned(
-    store: CompareAndSetStore,
+    store: AtomicStore,
     reservation: Reservation,
     mutate: Callable[[dict[str, Any]], dict[str, Any] | None],
     unless: Callable[[dict[str, Any]], bool] | None = None,
@@ -179,7 +178,7 @@ async def _mutate_owned(
 
 
 async def transition(
-    store: CompareAndSetStore,
+    store: AtomicStore,
     reservation: Reservation,
     phase: Literal["broadcasting", "pending"],
 ) -> bool:
@@ -187,7 +186,7 @@ async def transition(
     return await _mutate_owned(store, reservation, lambda entry: {**entry, "phase": phase})
 
 
-async def release(store: CompareAndSetStore, reservation: Reservation) -> bool:
+async def release(store: AtomicStore, reservation: Reservation) -> bool:
     """Release a reservation only while the caller still owns it."""
     return await _mutate_owned(store, reservation, lambda _: None)
 
@@ -198,7 +197,7 @@ def _is_stale(entry: dict[str, Any], now: int) -> bool:
     )
 
 
-async def _reconcile(store: CompareAndSetStore, key: str, is_settled: IsSettled) -> None:
+async def _reconcile(store: AtomicStore, key: str, is_settled: IsSettled) -> None:
     """Release expired reservations, stale prepared leases and settled broadcasts."""
     raw = await store.get(key)
     current = _decode(raw.decode() if isinstance(raw, bytes) else raw)
@@ -252,7 +251,7 @@ async def _reconcile(store: CompareAndSetStore, key: str, is_settled: IsSettled)
 
 
 async def reserve(
-    store: CompareAndSetStore,
+    store: AtomicStore,
     budget: SponsorBudget,
     *,
     chain_id: int,

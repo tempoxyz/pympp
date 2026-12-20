@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mpp.errors import VerificationFailedError
 from mpp.methods.tempo.fee_payer_policy import DEFAULT_POLICY
-from mpp.store import CompareAndSetStore
+from mpp.store import AtomicStore, Change, UpdateConflictError
 
 __all__ = ["SessionSponsorshipLimit"]
 
@@ -34,7 +34,7 @@ class SessionSponsorshipLimit:
     """Aggregate sponsored attempts; also bounds the retained rolling-window history."""
     window_seconds: int = 86_400
     """Rolling window duration, default 24 hours."""
-    store: CompareAndSetStore | None = None
+    store: AtomicStore | None = None
     """Shared atomic backend; defaults to the session channel store."""
 
     def __post_init__(self) -> None:
@@ -42,8 +42,8 @@ class SessionSponsorshipLimit:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        if self.store is not None and not isinstance(self.store, CompareAndSetStore):
-            raise TypeError("sponsorship limit store must support compare_and_set")
+        if self.store is not None and not isinstance(self.store, AtomicStore):
+            raise TypeError("sponsorship limit store must be an AtomicStore (with update)")
 
 
 class _Entry(BaseModel):
@@ -92,7 +92,7 @@ def default_open_sponsorship_limit() -> SessionSponsorshipLimit:
 async def reserve_sponsorship(
     *,
     limit: SessionSponsorshipLimit,
-    store: CompareAndSetStore,
+    store: AtomicStore,
     chain_id: int,
     sponsor: str,
     payer: str,
@@ -108,9 +108,9 @@ async def reserve_sponsorship(
     transaction_id = transaction_id.lower()
     if maximum_fee < 0:
         raise VerificationFailedError("Invalid sponsorship fee limit")
-    for _ in range(100):
+
+    def change(raw: Any | None) -> Change[None]:
         now = time.time()
-        raw = await store.get(key)
         try:
             usage = _Usage.model_validate_json(raw) if raw is not None else _Usage(entries=[])
         except (ValidationError, TypeError, ValueError) as error:
@@ -119,7 +119,7 @@ async def reserve_sponsorship(
         if any(
             entry.transaction_id == transaction_id and entry.payer == payer for entry in entries
         ):
-            return
+            return Change.noop()
         if (
             sum(entry.payer == payer for entry in entries) >= limit.per_payer
             or len(entries) >= limit.max_transactions
@@ -127,18 +127,20 @@ async def reserve_sponsorship(
         ):
             raise SponsorshipExhaustedError(exhausted_message)
         entries.append(_Entry(at=now, payer=payer, fee=maximum_fee, transaction_id=transaction_id))
-        value = json.dumps(_Usage(entries=entries).model_dump(), separators=(",", ":"))
-        if await store.compare_and_set(key, raw, value):
-            return
-        if isinstance(raw, bytes) and await store.compare_and_set(key, raw.decode(), value):
-            return
-    raise VerificationFailedError("Sponsorship reservation contention exceeded retry limit")
+        return Change.set(json.dumps(_Usage(entries=entries).model_dump(), separators=(",", ":")))
+
+    try:
+        await store.update(key, change)
+    except UpdateConflictError as error:
+        raise VerificationFailedError(
+            "Sponsorship reservation contention exceeded retry limit"
+        ) from error
 
 
 async def reserve_top_up(
     *,
     limit: SessionSponsorshipLimit,
-    store: CompareAndSetStore,
+    store: AtomicStore,
     chain_id: int,
     sponsor: str,
     payer: str,

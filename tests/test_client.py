@@ -36,7 +36,13 @@ from mpp.events import (
     PaymentEventName,
 )
 from mpp.methods import Method
-from mpp.runtime import ChallengeCandidate, ClientMethod, CredentialParams, PaymentRuntime
+from mpp.runtime import (
+    AttemptOutcome,
+    ChallengeCandidate,
+    ClientMethod,
+    CredentialParams,
+    PaymentRuntime,
+)
 from tests import make_credential
 
 _NOISE_GZIP = gzip.compress(random.Random(0).randbytes(100_000))
@@ -3017,3 +3023,223 @@ async def test_payment_methods_refuse_legacy_unicode_escaped_challenge() -> None
     tempo_challenge = Challenge.from_www_authenticate(_legacy_header("caf\\u2014.example.com"))
     with pytest.raises(LegacyUnicodeEscapedChallengeError):
         await _tempo_method().create_credential(tempo_challenge)
+
+
+class TestPaymentExpiredAnswer:
+    """payment-expired answering a sent credential never pays a new Challenge (mppx#1588)."""
+
+    _EXPIRED = json.dumps(
+        {"type": "https://paymentauth.org/problems/payment-expired", "status": 402}
+    ).encode()
+
+    def _expired(self, *challenges: Challenge) -> httpx.Response:
+        return httpx.Response(
+            402,
+            headers=[
+                *(("www-authenticate", c.to_www_authenticate("example.com")) for c in challenges),
+                ("content-type", "application/problem+json"),
+            ],
+            content=self._EXPIRED,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("offer_same_too", [False, True], ids=["fresh", "fresh-first"])
+    async def test_does_not_pay_a_fresh_challenge(self, offer_same_too: bool) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        offered = (fresh, challenge) if offer_same_too else (fresh,)
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                self._expired(*offered),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        method.create_credential.side_effect = [
+            make_credential(payload={"type": "transaction", "signature": "0x01"}, challenge_id=c)
+            for c in ("test-id", "fresh-id")
+        ]
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 402
+        assert await response.aread() == self._EXPIRED
+        assert method.create_credential.await_count == 1
+        assert len(inner.requests) == 2
+
+    @pytest.mark.asyncio
+    async def test_resends_the_same_credential_for_the_same_challenge(self) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                self._expired(challenge),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        method.create_credential.side_effect = [
+            make_credential(payload={"type": "transaction", "signature": "0x01"}, challenge_id=c)
+            for c in ("test-id", "fresh-id")
+        ]
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 200
+        assert method.create_credential.await_count == 1
+        assert len(inner.requests) == 3
+        assert (
+            inner.requests[1].headers["authorization"]
+            == (inner.requests[2].headers["authorization"])
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_later_answer_still_pays_nothing_new(self) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                self._expired(challenge),
+                httpx.Response(
+                    402, headers={"www-authenticate": fresh.to_www_authenticate("example.com")}
+                ),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        # The resent credential's next answer offers only a new Challenge: still final.
+        assert response.status_code == 402
+        assert method.create_credential.await_count == 1
+        assert len(inner.requests) == 3
+
+    @staticmethod
+    def _settling(outcomes: list[str], settled: bool) -> tuple[ClientMethod, list[str]]:
+        created: list[str] = []
+
+        async def create(params: CredentialParams) -> str:
+            assert params.attempt is not None
+
+            async def settle(outcome: AttemptOutcome) -> bool:
+                outcomes.append(outcome.status)
+                return settled
+
+            params.attempt.settle = settle
+            created.append(params.challenge.id)
+            return make_credential(
+                payload={"type": "transaction", "signature": "0x01"},
+                challenge_id=params.challenge.id,
+            ).to_authorization()
+
+        method = ClientMethod(
+            method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
+            create_credential=create,
+        )
+        return method, created
+
+    @pytest.mark.asyncio
+    async def test_the_resent_credentials_outcome_reaches_the_method(self) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                self._expired(challenge),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        outcomes: list[str] = []
+        method, created = self._settling(outcomes, settled=True)
+        transport = PaymentTransport(methods=[method], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 200
+        assert created == ["test-id"]
+        assert outcomes == ["accepted"]
+
+    @pytest.mark.asyncio
+    async def test_reports_the_rejection_once(self) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                self._expired(fresh),
+            ]
+        )
+        outcomes: list[str] = []
+        method, _ = self._settling(outcomes, settled=False)
+        transport = PaymentTransport(methods=[method], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 402
+        assert outcomes == ["rejected"]
+
+    @pytest.mark.asyncio
+    async def test_does_not_resend_a_credential_for_another_challenge(self) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                self._expired(challenge),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        method.create_credential.return_value = make_credential(
+            payload={"type": "transaction", "signature": "0x01"}, challenge_id="earlier-id"
+        )
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 402
+        assert method.create_credential.await_count == 1
+        assert len(inner.requests) == 2
+
+    @pytest.mark.asyncio
+    async def test_signs_a_fresh_zero_amount_proof(self) -> None:
+        request = {"amount": "0", "currency": "0x20c0", "recipient": "0xdead"}
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request=request)
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request=request)
+        inner = MockTransport(
+            [
+                httpx.Response(
+                    402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+                ),
+                self._expired(fresh),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+        method = MockMethod()
+        method.create_credential.side_effect = [
+            make_credential(payload={"type": "proof", "signature": "0x01"}, challenge_id=c)
+            for c in ("test-id", "fresh-id")
+        ]
+        transport = PaymentTransport(methods=[method.client], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        # A zero-amount proof settles nothing, so the fresh Challenge is signed.
+        assert response.status_code == 200
+        assert method.create_credential.await_count == 2

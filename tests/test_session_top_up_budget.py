@@ -11,7 +11,7 @@ from mpp.methods.tempo.session.server.sponsorship_limit import (
     SessionSponsorshipLimit,
     reserve_top_up,
 )
-from mpp.store import MemoryStore
+from mpp.store import MemoryStore, UpdateConflictError
 
 
 async def reserve(store, limit, payer="payer", fee=10, transaction_id=None):
@@ -106,8 +106,8 @@ async def test_bytes_backend_reservations_complete():
 
 async def test_permanent_contention_is_bounded():
     class BusyStore(MemoryStore):
-        async def compare_and_set(self, key, expected, value):
-            return False
+        async def update(self, key, fn):
+            raise UpdateConflictError(f'Memory store update of "{key}" conflicted 32 times.')
 
     with pytest.raises(VerificationFailedError, match="contention"):
         await reserve(BusyStore(), SessionSponsorshipLimit())
@@ -166,8 +166,8 @@ async def test_default_open_allowance_exceeds_top_up_cap_and_isolates_buckets():
     await reserve(store, SessionSponsorshipLimit(), payer="0xpayer-0", transaction_id="0xtopup-1")
 
 
-def test_configured_budget_store_requires_atomic_compare_and_set():
-    with pytest.raises(TypeError, match="compare_and_set"):
+def test_configured_budget_store_requires_an_atomic_store():
+    with pytest.raises(TypeError, match="AtomicStore"):
         SessionSponsorshipLimit(store=object())  # pyright: ignore[reportArgumentType]
 
 
