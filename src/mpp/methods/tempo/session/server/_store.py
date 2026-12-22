@@ -24,13 +24,13 @@ import contextlib
 import json
 import math
 import secrets
-import time
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Generic, Literal, Protocol, TypeVar, cast
 
+from mpp._time import now_ms as _now_ms
 from mpp.errors import (
     InsufficientBalanceError,
     InternalPaymentError,
@@ -397,10 +397,6 @@ def resolve_precompile_channel_identity(
 def _now_iso() -> str:
     now = datetime.now(UTC)
     return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
-
-
-def _now_ms() -> int:
-    return int(time.time() * 1000)
 
 
 def open_channel_state(

@@ -27,6 +27,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, Protocol, TypeVar, overload, runtime_checkable
 
+from mpp._time import now_ms_float as _now_ms
+
 _T = TypeVar("_T")
 _R = TypeVar("_R")
 
@@ -252,10 +254,6 @@ async def release_claim(store: AtomicStore, key: str, owner: str) -> None:
         return Change.noop()
 
     await store.update(key, release)
-
-
-def _now_ms() -> float:
-    return time.time() * 1000
 
 
 def _finite(value: float) -> bool:
