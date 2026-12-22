@@ -592,7 +592,7 @@ async def test_unreadable_preference_leaves_the_fee_token_to_the_chain() -> None
     ],
 )
 async def test_access_key_charge_leaves_the_fee_token_to_the_chain(
-    balances: dict[str, int],
+    balances: dict[str, int | Callable[[], int]],
 ) -> None:
     # As mppx: an access key's spending limits may not cover another token, so
     # the chain picks the fee token (the root's preference, then the currency).
