@@ -234,6 +234,38 @@ async def test_redis_claim_ignores_other_writes_while_it_runs():
     assert client.eval.await_count == 2
 
 
+async def test_redis_claim_fails_when_a_wrapper_writes_its_marker_as_bytes():
+    client = AsyncMock()
+    client.get.return_value = None
+    client.eval.return_value = 2
+    redis = RedisStore(client)
+
+    class BytesWrapper:
+        """A store that hands Redis each written value as UTF-8 bytes."""
+
+        async def get(self, key):
+            return await redis.get(key)
+
+        async def put(self, key, value, *, ttl_ms=None):
+            await redis.put(key, value, ttl_ms=ttl_ms)
+
+        async def delete(self, key):
+            await redis.delete(key)
+
+        async def update(self, key, fn):
+            def encoded(current):
+                change = fn(current)
+                if change.op != "set":
+                    return change
+                return Change.set(change.value.encode(), change.result)
+
+            return await redis.update(key, encoded)
+
+    with patch("time.time", return_value=1000):
+        assert not await try_claim(BytesWrapper(), "k", 1_000_100, "a")
+    client.eval.assert_awaited_once()
+
+
 async def test_redis_update_replaces_an_expired_record():
     from mpp.store import _encode_stored
     from mpp.stores.redis import _SWAP

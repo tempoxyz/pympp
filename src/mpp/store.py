@@ -341,6 +341,16 @@ def _decode_marker(value: Any) -> dict[str, Any] | None:
     return marker
 
 
+def _is_claim_marker(value: Any) -> bool:  # pyright: ignore[reportUnusedFunction]  # stores/
+    """Whether *value* is the replay marker :func:`try_claim` is writing (see
+    :data:`_CLAIM_MARKER`), in any representation (text, bytes or a dict)."""
+    claim = _CLAIM_MARKER.get()
+    if claim is None or value is None:
+        return False
+    marker = _decode_marker(value)
+    return marker is not None and marker == _decode_marker(claim)
+
+
 def _replay_marker_expires(value: Any) -> float | None:
     """When the replay marker *value* holds expires, in Unix milliseconds, or ``None``."""
     marker = _decode_marker(value)
