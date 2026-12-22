@@ -13,13 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, TypeVar
 
+from mpp._time import now_ms as _now_ms
 from mpp._typing import is_dict
 from mpp.errors import InternalPaymentError, VerificationError
 from mpp.methods.tempo.fee_payer_policy import DEFAULT_POLICY
@@ -105,10 +105,6 @@ class Reservation:
 
 IsSettled = Callable[[str], Awaitable[bool]]
 _R = TypeVar("_R")
-
-
-def _now_ms() -> int:
-    return int(time.time() * 1000)
 
 
 def _key(chain_id: int, sponsor: str) -> str:
