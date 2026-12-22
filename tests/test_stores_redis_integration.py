@@ -152,6 +152,24 @@ class TestRedisStoreIntegration:
         assert sorted(results) == [False, True]
 
     @pytest.mark.asyncio
+    async def test_try_claim_fails_once_redis_clock_passed_expires(
+        self, store, redis_client, store_prefix, monkeypatch
+    ) -> None:
+        """A claim whose deadline Redis's clock has passed fails, even while this host's
+        clock, running behind, still sees it as unexpired."""
+        import mpp.store
+
+        seconds, micros = await redis_client.time()
+        redis_now = seconds * 1000 + micros // 1000
+        # This host's clock runs 5 s behind Redis's.
+        monkeypatch.setattr(mpp.store, "_now_ms", lambda: time.time() * 1000 - 5000)
+        expires = redis_now - 1000
+
+        assert not await try_claim(store, "skewed", expires, "a")
+        assert not await try_claim(store, "skewed", expires, "b")
+        assert await redis_client.get(f"{store_prefix}skewed") is None
+
+    @pytest.mark.asyncio
     async def test_multiple_keys(self, store) -> None:
         await store.put("a", "1")
         await store.put("b", "2")

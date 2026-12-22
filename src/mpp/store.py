@@ -136,6 +136,12 @@ class UpdateConflictError(RuntimeError):
     """
 
 
+class _ClaimExpiredError(UpdateConflictError):
+    """Raised by a store's compare-and-swap when the replay marker it would write has already
+    expired by the store's own clock, which may run ahead of this host's: nothing was written,
+    and :func:`try_claim` reports the claim as failed."""
+
+
 @runtime_checkable
 class AtomicStore(Store, Protocol):
     """A :class:`Store` with atomic read-modify-write, as mppx's ``AtomicStore``.
@@ -219,7 +225,10 @@ async def try_claim(store: AtomicStore, key: str, expires: float, owner: str | N
             return Change.noop(False)
         return Change.set(marker, True)
 
-    claimed = await store.update(key, claim)
+    try:
+        claimed = await store.update(key, claim)
+    except _ClaimExpiredError:
+        return False
     # The claim's own expiry may have passed while the write ran.
     return claimed and _future_ms(expires)
 
