@@ -2,4 +2,4 @@
 pympp: patch
 ---
 
-Fixed payment scheme regex patterns to avoid nested possessive quantifiers (`*+`) that were mishandled by CPython 3.11.0–3.11.4, replacing them with atomic groups (`(?>…)`) for compatibility. Added tests covering the affected credential extraction cases.
+Fixed servers on Python 3.11.0 to 3.11.4 failing to read `Payment` credentials from the `Authorization` header.
