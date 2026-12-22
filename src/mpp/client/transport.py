@@ -169,6 +169,17 @@ def _is_realm_bound_tempo(challenge: Challenge) -> bool:
     )
 
 
+def _realm_refused(challenge: Challenge, url: httpx.URL, trusted_realm: str | None) -> bool:
+    """Whether a request to ``url`` refuses to pay ``challenge``: a realm-bound Tempo offer whose
+    realm is neither the request host nor the realm trusted for its origin."""
+    return (
+        _is_realm_bound_tempo(challenge)
+        and challenge.realm.lower() != url.host.lower()
+        and challenge.realm.lower() != url.raw_host.decode("ascii").lower()
+        and challenge.realm != trusted_realm
+    )
+
+
 def _payment_origins(
     origins: Sequence[str] | None,
     *,
@@ -837,6 +848,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 # The fee the selected offer's method quoted while it was selected.
                 quoted: tuple[Challenge, int] | None = None
                 if self._max_payment is not None or self._authorize is not None:
+                    # The realm check below moves past realm-bound offers this host may not
+                    # pay; move past them first, so the offer checked is the one paid.
+                    trusted_realm = self._trusted_tempo_realms.get(current_origin)
+                    while len(candidates) > 1 and _realm_refused(
+                        candidates[0].challenge, request.url, trusted_realm
+                    ):
+                        candidates = candidates[1:]
                     # The selected offer is checked and, when refused, the payment fails
                     # rather than paying a later offer, as mppx does. The check reads the
                     # request and expiry, never the description.
@@ -979,11 +997,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 # A zero-amount Tempo proof or a Tempo session payment signs for the
                 # challenge realm. Do not let a different host obtain a credential that
                 # it can relay to the server named by that realm.
-                while (
-                    _is_realm_bound_tempo(challenge)
-                    and challenge.realm.lower() != request.url.host.lower()
-                    and challenge.realm.lower() != request.url.raw_host.decode("ascii").lower()
-                    and challenge.realm != self._trusted_tempo_realms.get(current_origin)
+                while _realm_refused(
+                    challenge, request.url, self._trusted_tempo_realms.get(current_origin)
                 ):
                     kind = "Session" if challenge.intent == "session" else "Zero-amount"
                     error = PaymentError(

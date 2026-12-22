@@ -336,6 +336,31 @@ async def test_transport_refuses_the_first_offer_its_fee_takes_over_max_payment(
     assert quoted == ["zone"]
 
 
+async def test_transport_refuses_an_offer_after_a_foreign_realm_proof_its_fee_takes_over() -> None:
+    # The zero-amount proof for another realm is skipped, so the offer paid is the one checked.
+    # A second quote fails the test rather than quoting the same 402 again without end.
+    method, paid, quoted = fee_client({"zone": [5, AssertionError("quoted again")]})
+    proof = challenge(id="proof", amount="0")
+    server = Server(
+        httpx.Response(
+            402,
+            headers=[
+                ("www-authenticate", proof.to_www_authenticate("elsewhere.example")),
+                ("www-authenticate", challenge(id="zone").to_www_authenticate("example.com")),
+            ],
+        ),
+        httpx.Response(200),
+    )
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    request = httpx.Request("GET", "https://example.com")
+    with pytest.raises(PaymentLimitExceededError) as refused:
+        await transport.handle_async_request(request)
+    assert refused.value.reason == "amount"
+    paid.assert_not_awaited()
+    assert quoted == ["zone"]
+    assert len(server.requests) == 1
+
+
 class TrackedStream(httpx.AsyncByteStream):
     """A 402 body that records when its connection is released."""
 
