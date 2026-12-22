@@ -4,8 +4,11 @@ Values live as text in one table (``mppx_store`` by default, created on first us
 an ``expires`` column for temporary claims. Every write is a single statement, so it
 needs no interactive transactions, only ``ON CONFLICT`` and ``RETURNING`` (Postgres,
 SQLite 3.35+). The table has the layout of mppx's ``Store.sql()``, with ``expires`` in
-milliseconds since the Unix epoch, but values are stored as given rather than in mppx's
-JSON envelopes, so give a pympp server its own table rather than sharing one with mppx.
+milliseconds since the Unix epoch. Values put with ``ttl_ms`` are stored as mppx stores
+them, in its expiring record (``{"expires":…,"type":"mppx:expiring","value":…}`` JSON text)
+with the ``expires`` column set, so pympp and mppx read each other's expiring values and
+replay markers. Other values are stored as given rather than as mppx's JSON, so give a pympp
+server its own table unless its values are JSON text.
 
 Use :meth:`SQLStore.postgres` with an ``asyncpg`` pool (``pip install pympp[postgres]``),
 :meth:`SQLStore.sqlite` with an ``aiosqlite`` connection (``pip install pympp[sqlite]``),
@@ -25,10 +28,23 @@ import asyncio
 import re
 import time
 import weakref
-from collections.abc import Sequence
-from typing import Any, Literal, Protocol
+from collections.abc import Callable, Sequence
+from typing import Any, Literal, Protocol, TypeVar
 
-from mpp.store import _validate_expiry
+from mpp.store import (
+    _MAX_UPDATE_ATTEMPTS,
+    Change,
+    _claim_owned_by,
+    _compare_and_swap,
+    _decode_stored,
+    _encode_marker,
+    _encode_stored,
+    _future_ms,
+    _put_expires_ms,
+    _put_stored,
+)
+
+_T = TypeVar("_T")
 
 SQLDialect = Literal["postgres", "sqlite"]
 """Placeholder style: Postgres numbers them (``$1``), SQLite uses ``?``."""
@@ -105,10 +121,11 @@ class _SQLiteDriver:
 class SQLStore:
     """Atomic key-value store on a SQL database, shared by every process using the table.
 
-    Implements :class:`~mpp.store.ExpiringStore`, :class:`~mpp.store.ExpiringPutStore` and
-    :class:`~mpp.store.CompareAndSetStore`.
-    Keys written by ``put``, ``put_if_absent`` and ``compare_and_set`` never expire;
-    ``put_until`` values and ``put_if_absent_until`` claims expire at their deadline, after
+    Implements :class:`~mpp.store.AtomicStore` with mppx's SQL store's ``try_claim`` and
+    ``release_claim`` fast paths.
+    Keys written by ``put`` and ``update`` never expire; ``put(..., ttl_ms=...)`` values and
+    replay markers (from :func:`~mpp.store.try_claim` or written directly) expire at their
+    deadline, as rows earlier releases wrote with an expiry do, after
     which ``get`` reports them missing and the next claim replaces them in the same statement.
     Expiring writes also purge expired rows, at most once a minute per store, so the table
     stays bounded although replay keys are rarely written twice; :meth:`purge_expired` purges
@@ -119,6 +136,8 @@ class SQLStore:
         table: Table holding the values, optionally schema-qualified.
         create_table: Create the table on first use (``CREATE TABLE IF NOT EXISTS``).
             Set ``False`` when migrations create it.
+        max_attempts: Compare-and-swap attempts before ``update`` raises
+            :class:`~mpp.store.UpdateConflictError`, as mppx's ``maxAttempts``.
 
     Raises:
         ValueError: If *table* is not a plain or schema-qualified SQL identifier.
@@ -130,6 +149,7 @@ class SQLStore:
         *,
         table: str = "mppx_store",
         create_table: bool = True,
+        max_attempts: int = _MAX_UPDATE_ATTEMPTS,
     ) -> None:
         if not _TABLE_NAME.fullmatch(table):
             raise ValueError(f'Invalid SQL store table name: "{table}".')
@@ -139,25 +159,45 @@ class SQLStore:
         self._ready = not create_table
         self._lock = asyncio.Lock()
         self._purged_at: float | None = None
+        self._max_attempts = max_attempts
 
     @classmethod
     def postgres(
-        cls, client: Any, *, table: str = "mppx_store", create_table: bool = True
+        cls,
+        client: Any,
+        *,
+        table: str = "mppx_store",
+        create_table: bool = True,
+        max_attempts: int = _MAX_UPDATE_ATTEMPTS,
     ) -> SQLStore:
         """Store on an ``asyncpg`` pool or connection (anything with ``fetch(sql, *args)``).
 
         Use a pool when requests run concurrently: one connection runs one query at a time.
         """
-        return cls(_PostgresDriver(client), table=table, create_table=create_table)
+        return cls(
+            _PostgresDriver(client),
+            table=table,
+            create_table=create_table,
+            max_attempts=max_attempts,
+        )
 
     @classmethod
-    def sqlite(cls, db: Any, *, table: str = "mppx_store", create_table: bool = True) -> SQLStore:
+    def sqlite(
+        cls,
+        db: Any,
+        *,
+        table: str = "mppx_store",
+        create_table: bool = True,
+        max_attempts: int = _MAX_UPDATE_ATTEMPTS,
+    ) -> SQLStore:
         """Store on a dedicated ``aiosqlite`` connection; each statement commits on its own.
 
         Don't share the connection with other application work: the store commits and
         rolls back the connection's transaction, and refuses to run while one is open.
         """
-        return cls(_SQLiteDriver(db), table=table, create_table=create_table)
+        return cls(
+            _SQLiteDriver(db), table=table, create_table=create_table, max_attempts=max_attempts
+        )
 
     async def _ensure_table(self) -> None:
         if self._ready:
@@ -205,20 +245,97 @@ class SQLStore:
         return len(rows)
 
     async def get(self, key: str) -> Any | None:
+        return _decode_stored(await self._read(key))
+
+    async def _read(self, key: str) -> Any | None:
         rows = await self._query(
             f"SELECT value FROM {self._quoted} WHERE key = ? AND (expires IS NULL OR expires > ?)",
             [key, _now_ms()],
         )
         return rows[0][0] if rows else None
 
-    async def put(self, key: str, value: Any) -> None:
-        await self._upsert(key, value, None)
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
+        """Write *value*, replacing any value and expiry; with *ttl_ms*, until it expires.
 
-    async def put_until(self, key: str, value: Any, expires_at: float) -> None:
-        """Write expiring at *expires_at*, replacing any value and expiry, in one statement."""
-        _validate_expiry(expires_at)
-        await self._upsert(key, value, expires_at * 1000)
+        A replay marker expires at its own deadline, as mppx's SQL store writes it. With
+        *ttl_ms*, the value is stored as mppx's expiring record (see the module docs); a value
+        without one that has that record's shape is stored inside a record that never expires,
+        so it reads back as written.
+        """
+        if value is None:
+            await self.delete(key)
+            return
+        stored, expires = _put_stored(value, ttl_ms)
+        await self._upsert(key, stored, expires)
+        if expires is not None:
+            await self._purge_periodically()
+
+    async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T:
+        """Atomic read-modify-write: one conditional statement per attempt, retried on conflict.
+
+        A write replaces the row's expiry: none, or a replay marker's own deadline.
+
+        Raises:
+            UpdateConflictError: When the write conflicted on every attempt.
+        """
+        return await _compare_and_swap(
+            key=key,
+            fn=fn,
+            read=lambda: self._read(key),
+            swap=lambda expected, value: self._swap(key, expected, value),
+            label="SQL store",
+            max_attempts=self._max_attempts,
+            decode=_decode_stored,
+            encode=_encode_stored,
+        )
+
+    async def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool:
+        """Claim *key* until *expires* in one statement, as mppx's SQL ``tryClaim``.
+
+        Inserts the replay marker, or replaces a row whose expiry has passed. Prefer
+        :func:`~mpp.store.try_claim`, which calls this.
+        """
+        if not _future_ms(expires):
+            return False
+        claimed = await self._claim(key, _encode_marker(expires, owner), expires)
         await self._purge_periodically()
+        # The claim's own expiry may have passed while the statement ran.
+        return claimed and _future_ms(expires)
+
+    async def release_claim(self, key: str, owner: str) -> None:
+        """Delete *key*'s claim only while *owner* holds it, as mppx's SQL ``releaseClaim``.
+
+        Prefer :func:`~mpp.store.release_claim`, which calls this.
+        """
+        current = await self._read(key)
+        if current is not None and _claim_owned_by(_decode_stored(current), owner):
+            await self._query(
+                f"DELETE FROM {self._quoted} WHERE key = ? AND value = ?", [key, current]
+            )
+
+    async def _swap(self, key: str, expected: Any | None, value: Any | None) -> bool:
+        expires = None if value is None else _put_expires_ms(value, None)
+        if expected is None:
+            if value is None:
+                return await self.get(key) is None
+            claimed = await self._claim(key, value, expires)
+        elif value is None:
+            rows = await self._query(
+                f"DELETE FROM {self._quoted} WHERE key = ? AND value = ? "
+                "AND (expires IS NULL OR expires > ?) RETURNING key",
+                [key, expected, _now_ms()],
+            )
+            return len(rows) > 0
+        else:
+            rows = await self._query(
+                f"UPDATE {self._quoted} SET value = ?, expires = ? WHERE key = ? AND value = ? "
+                "AND (expires IS NULL OR expires > ?) RETURNING key",
+                [value, expires, key, expected, _now_ms()],
+            )
+            claimed = len(rows) > 0
+        if expires is not None:
+            await self._purge_periodically()
+        return claimed
 
     async def _upsert(self, key: str, value: Any, expires: float | None) -> None:
         await self._query(
@@ -229,18 +346,6 @@ class SQLStore:
 
     async def delete(self, key: str) -> None:
         await self._query(f"DELETE FROM {self._quoted} WHERE key = ?", [key])
-
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        """Atomic insert of a claim that never expires, replacing only an expired row."""
-        return await self._claim(key, value, None)
-
-    async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
-        """Atomic insert expiring at *expires_at*, replacing only an expired row."""
-        _validate_expiry(expires_at)
-        # The claim's own deadline may have passed while the statement ran.
-        claimed = await self._claim(key, value, expires_at * 1000)
-        await self._purge_periodically()
-        return claimed and expires_at > time.time()
 
     async def _purge_periodically(self) -> None:
         # Replay keys (one per challenge or transaction) are never claimed again, so
@@ -255,27 +360,6 @@ class SQLStore:
             # The claim already succeeded or failed on its own; a purge error must not
             # change its result, and the next interval retries.
             pass
-
-    async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        """Atomic conditional write: one statement keyed on the current live value."""
-        now = _now_ms()
-        if expected is None:
-            if value is None:
-                return await self.get(key) is None
-            return await self._claim(key, value, None)
-        if value is None:
-            rows = await self._query(
-                f"DELETE FROM {self._quoted} WHERE key = ? AND value = ? "
-                "AND (expires IS NULL OR expires > ?) RETURNING key",
-                [key, expected, now],
-            )
-        else:
-            rows = await self._query(
-                f"UPDATE {self._quoted} SET value = ? WHERE key = ? AND value = ? "
-                "AND (expires IS NULL OR expires > ?) RETURNING key",
-                [value, key, expected, now],
-            )
-        return len(rows) > 0
 
     async def _claim(self, key: str, value: Any, expires_at: float | None) -> bool:
         # One statement: insert the row, or replace one whose expiry has passed.

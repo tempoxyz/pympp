@@ -568,7 +568,7 @@ async def test_spaces_around_the_token_are_allowed(issuer: Issuer, authorization
 
 
 class FailingStore(MemoryStore):
-    async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
+    def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool:
         raise ConnectionError("store down")
 
 
@@ -1038,13 +1038,31 @@ def test_htu_uses_the_encoded_host() -> None:
     assert jwt.htu("https://b\u00fccher.example/a") == "https://xn--bcher-kva.example/a"
 
 
-class StringStore(MemoryStore):
-    """A store that, like Redis and Postgres, only takes string values."""
+class StringStore:
+    """A store that, like Redis and Postgres, only takes string values, and, like Redis, claims
+    through ``update``."""
 
-    async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
+    def __init__(self) -> None:
+        self.data: dict[str, Any] = {}
+
+    async def get(self, key: str) -> Any:
+        return self.data.get(key)
+
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         if not isinstance(value, str):
             raise TypeError(f"expected str, got {type(value).__name__}")
-        return await super().put_if_absent_until(key, value, expires_at)
+        self.data[key] = value
+
+    async def delete(self, key: str) -> None:
+        self.data.pop(key, None)
+
+    async def update(self, key: str, fn: Any) -> Any:
+        change = fn(self.data.get(key))
+        if change.op == "set":
+            await self.put(key, change.value)
+        elif change.op == "delete":
+            await self.delete(key)
+        return change.result
 
 
 async def test_dpop_replay_claims_work_with_string_stores(issuer: Issuer) -> None:

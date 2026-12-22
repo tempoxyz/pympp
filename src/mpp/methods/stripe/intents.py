@@ -37,7 +37,7 @@ from mpp.methods.stripe.analytics import merge_metadata, sdk_identifier
 from mpp.methods.stripe.connect import ConnectInput, ConnectSettlement, resolve_settlement
 from mpp.methods.stripe.payment_intent_options import PaymentIntentInput, resolve_options
 from mpp.methods.stripe.schemas import ChargeRequest, StripeCredentialPayload
-from mpp.store import CompareAndSetStore, MemoryStore
+from mpp.store import AtomicStore, Change, MemoryStore
 
 _logger = logging.getLogger(__name__)
 
@@ -97,14 +97,15 @@ def _api_error_fields(error: object) -> dict[str, Any]:
     if not is_dict(error):
         return {}
     payment_intent = error.get("payment_intent")
-    payment_intent = payment_intent if is_dict(payment_intent) else {}
+    # Stripe expands the PaymentIntent into an object; a bare ID names it too.
+    details = payment_intent if is_dict(payment_intent) else {}
     fields = {
         "type": _string(error.get("type")),
         "code": _string(error.get("code")),
         "decline_code": _string(error.get("decline_code")),
         "param": _string(error.get("param")),
-        "payment_intent": _string(payment_intent.get("id")),
-        "status": _string(payment_intent.get("status")),
+        "payment_intent": _string(details.get("id")) or _string(payment_intent),
+        "status": _string(details.get("status")),
     }
     return {key: value for key, value in fields.items() if value is not None}
 
@@ -125,17 +126,27 @@ def _sdk_error_fields(error: BaseException) -> dict[str, Any]:
     return fields
 
 
-def _charge_error(stripe: dict[str, Any]) -> StripeChargeError:
+def _carries_payment_intent(error: object) -> bool:
+    """Whether a REST error body's ``error`` object references a PaymentIntent in any form."""
+    return is_dict(error) and error.get("payment_intent") is not None
+
+
+def _charge_error(stripe: dict[str, Any], *, payment_intent: bool = False) -> StripeChargeError:
     """Classify a failed PaymentIntent request from Stripe's structured fields, never its message.
 
     Only a status Stripe refuses requests with is a definitive refusal, and only when any
     PaymentIntent it carries holds no charge; a PaymentIntent without a status may hold one.
     Otherwise the request may have charged (``stripe.outcome_unknown``). See
     https://docs.stripe.com/error-low-level.
+
+    ``payment_intent`` says the error referenced a PaymentIntent even when no usable ID or
+    status survived in ``stripe``: such a reference still needs a status that holds no charge.
     """
     status = stripe.get("status")
     no_charge = (
-        status in _NOT_CHARGED_STATUSES if status is not None else "payment_intent" not in stripe
+        status in _NOT_CHARGED_STATUSES
+        if status is not None
+        else not payment_intent and "payment_intent" not in stripe
     )
     refused = (
         stripe.get("status_code") in _REFUSED_STATUS_CODES
@@ -175,8 +186,6 @@ the reservation counts as pending."""
 _RESERVED = "mppx:stripe:reserved"
 _PENDING = "mppx:stripe:pending"
 _SERVED = "mppx:stripe:served"
-
-_MAX_UPDATE_ATTEMPTS = 32
 
 
 class _Noop:
@@ -263,22 +272,19 @@ def _record(**fields: Any) -> str:
     )
 
 
-async def _update(store: Any, key: str, fn: Callable[[Any | None], tuple[Any, _R]]) -> _R:
-    """Atomically apply *fn* to the record at *key* with compare-and-set, retrying on conflict.
+async def _update(store: AtomicStore, key: str, fn: Callable[[Any | None], tuple[Any, _R]]) -> _R:
+    """Atomically apply *fn* to the record at *key* with the store's ``update``.
 
     *fn* returns the value to write (``None`` deletes, ``_NOOP`` keeps the record) and a result.
     """
-    for _ in range(_MAX_UPDATE_ATTEMPTS):
-        raw = await store.get(key)
+
+    def change(raw: Any | None) -> Change[_R]:
         value, result = fn(raw)
         if value is _NOOP:
-            return result
-        if await store.compare_and_set(key, raw, value):
-            return result
-        # Stores that return bytes may compare either the bytes or the text they were given.
-        if isinstance(raw, bytes) and await store.compare_and_set(key, raw.decode(), value):
-            return result
-    raise RuntimeError(f'Stripe charge record update of "{key}" conflicted.')
+            return Change.noop(result)
+        return Change.delete(result) if value is None else Change.set(value, result)
+
+    return await store.update(key, change)
 
 
 def _settles(error: BaseException) -> bool:
@@ -326,7 +332,7 @@ class ChargeIntent:
         secret_key: str | None = None,
         http_client: Any | None = None,
         timeout: float = DEFAULT_TIMEOUT,
-        store: CompareAndSetStore | None = None,
+        store: AtomicStore | None = None,
     ) -> None:
         """Initialize the charge intent.
 
@@ -338,7 +344,7 @@ class ChargeIntent:
             http_client: Optional httpx client for raw HTTP calls.
                 If provided, the caller is responsible for closing it.
             timeout: Request timeout in seconds (default: 30).
-            store: Atomic store (with ``compare_and_set``) recording each Credential's charge,
+            store: Atomic store (``mpp.store.AtomicStore``) recording each Credential's charge,
                 keyed by its Challenge and a digest of its SPT. A charge is reserved before it
                 is sent to Stripe; one whose outcome is unknown is recorded as pending, and the
                 same Credential sent again recovers Stripe's result for the first request and
@@ -347,13 +353,15 @@ class ChargeIntent:
 
         Raises:
             ValueError: If neither ``client`` nor ``secret_key`` is provided.
-            TypeError: If ``store`` has no ``compare_and_set``.
+            TypeError: If ``store`` has no ``update``.
         """
         if client is None and secret_key is None:
             raise ValueError("Either client or secret_key is required")
-        if store is not None and not isinstance(store, CompareAndSetStore):
-            raise TypeError("stripe.charge store must support compare_and_set")
-        self._store: Any = store if store is not None else MemoryStore()
+        if store is not None and not isinstance(store, AtomicStore):
+            raise TypeError(
+                "stripe.charge store must be atomic (mpp.store.AtomicStore) with update()"
+            )
+        self._store: AtomicStore = store if store is not None else MemoryStore()
         # Whether records are kept in a store this intent created for itself.
         self._store_in_process = store is None
         # Each record's pending cleanup timer, by key, while the store is in memory.
@@ -647,7 +655,7 @@ class ChargeIntent:
     async def _update_record(self, key: str, fn: Callable[[Any | None], tuple[Any, _R]]) -> _R:
         """Apply *fn* to a charge record with ``_update``.
 
-        A store that refuses compare-and-set (such as Redis denying EVAL) is replaced, for this
+        A store that refuses atomic updates (such as Redis denying EVAL) is replaced, for this
         intent, by an in-memory store, so charges keep working with recovery scoped to this
         process, as ``tempo.charge`` does for its sponsor budget.
         """
@@ -657,8 +665,9 @@ class ChargeIntent:
             if self._store_in_process:
                 raise
             _logger.warning(
-                "stripe.charge's store cannot compare_and_set, so charge records are kept in "
-                "this process. Pass a store that supports it to recover charges on any instance."
+                "stripe.charge's store cannot update records atomically, so charge records are "
+                "kept in this process. Pass a store that supports it to recover charges on any "
+                "instance."
             )
             self._store = MemoryStore()
             self._store_in_process = True
@@ -846,11 +855,11 @@ class ChargeIntent:
     async def _expire_served(self, key: str, expires: float) -> None:
         """Give a served record its expiry in the store's backend, so the store can reclaim it.
         Served is final, so writing it again can't undo a transition."""
-        put_until = getattr(self._store, "put_until", None)
-        if not callable(put_until) or expires <= _now_ms():
+        ttl_ms = expires - _now_ms()
+        if ttl_ms <= 0:
             return
         try:
-            await cast(Any, put_until)(key, _record(expires=expires, type=_SERVED), expires / 1000)
+            await self._store.put(key, _record(expires=expires, type=_SERVED), ttl_ms=ttl_ms)
         except Exception as error:
             _logger.error("pympp: stripe charge record failed: %s", type(error).__name__)
 
@@ -1003,7 +1012,9 @@ class ChargeIntent:
                 raise _charge_failure(
                     StripeChargeError("stripe.outcome_unknown", stripe=fields), err
                 ) from err
-            raise _charge_failure(_charge_error(fields), err) from err
+            raise _charge_failure(
+                _charge_error(fields, payment_intent=_carries_payment_intent(error_detail)), err
+            ) from err
 
     async def _create_with_secret_key(
         self,
@@ -1092,7 +1103,12 @@ class ChargeIntent:
             # stays out of the error: it can echo server-only options and Connect accounts.
             if not is_dict(stripe_error):
                 raise _charge_failure(StripeChargeError("stripe.outcome_unknown", stripe=fields))
-            raise _charge_failure(_charge_error({**_api_error_fields(stripe_error), **fields}))
+            raise _charge_failure(
+                _charge_error(
+                    {**_api_error_fields(stripe_error), **fields},
+                    payment_intent=_carries_payment_intent(stripe_error),
+                )
+            )
 
         try:
             result = response.json()

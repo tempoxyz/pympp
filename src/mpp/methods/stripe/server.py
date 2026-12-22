@@ -24,7 +24,7 @@ from mpp.server.method import RequestContext, ServerMethod, VerifyContext
 if TYPE_CHECKING:
     from mpp import Receipt
     from mpp.methods import CanOfferFn, PaymentSuccessHandler
-    from mpp.store import CompareAndSetStore
+    from mpp.store import AtomicStore
 
 __all__ = ["charge"]
 
@@ -46,7 +46,7 @@ def charge(
     timeout: float = DEFAULT_TIMEOUT,
     can_offer: CanOfferFn | None = None,
     on_payment_success: PaymentSuccessHandler | None = None,
-    store: CompareAndSetStore | None = None,
+    store: AtomicStore | None = None,
 ) -> ServerMethod:
     """Create the Stripe charge server method, verified with Shared Payment Tokens.
 
@@ -79,7 +79,7 @@ def charge(
         timeout: Stripe request timeout in seconds.
         can_offer: Decides whether to advertise an offer for a wire request.
         on_payment_success: Called with each successful Stripe charge event.
-        store: Atomic store (with ``compare_and_set``) recording each credential's charge. A
+        store: Atomic store (``mpp.store.AtomicStore``) recording each credential's charge. A
             charge whose outcome is unknown (no response from Stripe, a Stripe 5xx, or a
             PaymentIntent still ``processing``) raises
             :class:`~mpp.errors.PaymentOutcomeUnknownError`, with ``retry_after`` set when a

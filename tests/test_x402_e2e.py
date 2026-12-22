@@ -877,7 +877,8 @@ class TestComposedServers:
         assert facilitator.settle_requests == []
 
     async def test_shared_realm_advertises_each_tokens_domain(self) -> None:
-        facilitator = StubFacilitator()
+        # The facilitator lists both networks in GET /supported, so both offers go out.
+        facilitator = StubFacilitator(networks=("eip155:84532", f"eip155:{CELO_USDT.chain_id}"))
         async with serve(facilitator.app()) as facilitator_url:
             servers = [
                 Mpp(

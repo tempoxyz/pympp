@@ -186,7 +186,7 @@ async def test_instances_sharing_a_store_recover() -> None:
 
 async def test_store_that_cannot_write_stops_the_charge() -> None:
     store = MemoryStore()
-    store.compare_and_set = AsyncMock(side_effect=RuntimeError("down"))  # type: ignore[method-assign]
+    store.update = AsyncMock(side_effect=RuntimeError("down"))  # type: ignore[method-assign]
     charge = intent(fresh(), store=store)
     with pytest.raises(InternalPaymentError):
         await charge.verify(credential(), REQUEST)
@@ -198,24 +198,24 @@ async def test_store_failure_while_recovering_is_not_a_replay() -> None:
     charge = intent(TimeoutError("lost reply"), replay("succeeded"), store=store)
     with pytest.raises(PaymentOutcomeUnknownError):
         await charge.verify(credential(), REQUEST)
-    store.get = AsyncMock(side_effect=RuntimeError("down"))  # type: ignore[method-assign]
+    store.update = AsyncMock(side_effect=RuntimeError("down"))  # type: ignore[method-assign]
     with pytest.raises(InternalPaymentError):
         await charge.verify(credential(), REQUEST)
 
 
 async def test_unwritable_pending_record_has_no_retry_after() -> None:
     store = MemoryStore()
-    original = store.compare_and_set
+    original = store.update
     writes = 0
 
-    async def compare_and_set(key: str, expected: Any, value: Any) -> bool:
+    async def update(key: str, fn: Any) -> Any:
         nonlocal writes
         writes += 1
         if writes > 1:
             raise RuntimeError("down")
-        return await original(key, expected, value)
+        return await original(key, fn)
 
-    store.compare_and_set = compare_and_set  # type: ignore[method-assign]
+    store.update = update  # type: ignore[method-assign]
     charge = intent(TimeoutError("lost reply"), store=store)
     with pytest.raises(PaymentOutcomeUnknownError) as caught:
         await charge.verify(credential(), REQUEST)
@@ -273,7 +273,7 @@ async def test_pending_record_keeps_the_sdk_identifier_options_set() -> None:
     with pytest.raises(PaymentOutcomeUnknownError):
         await charge.verify(paid, REQUEST, {"metadata": {"mpp_sdk": "custom"}})
     stored = await charge._store.get(_charge_key("challenge-1", "spt_test_abc"))
-    assert json.loads(stored)["sdk"] == "custom"
+    assert json.loads(stored or "")["sdk"] == "custom"
     # The retry sends the identifier the create was first sent with, whatever the options say now.
     await charge.verify(paid, REQUEST, {"metadata": {"mpp_sdk": "changed"}})
     body, _ = calls(charge).created[1]
@@ -285,16 +285,16 @@ async def test_reservation_records_this_builds_sdk_identifier() -> None:
     with pytest.raises(PaymentOutcomeUnknownError):
         await charge.verify(credential(), REQUEST)
     stored = await charge._store.get(_charge_key("challenge-1", "spt_test_abc"))
-    assert json.loads(stored)["sdk"] == sdk_identifier()
+    assert json.loads(stored or "")["sdk"] == sdk_identifier()
 
 
-def test_store_without_compare_and_set_is_refused() -> None:
+def test_store_without_update_is_refused() -> None:
     class PlainStore:
         async def get(self, key: str) -> Any: ...
         async def put(self, key: str, value: Any) -> None: ...
         async def delete(self, key: str) -> None: ...
 
-    with pytest.raises(TypeError, match="compare_and_set"):
+    with pytest.raises(TypeError, match="update"):
         ChargeIntent(secret_key="sk_test", store=PlainStore())  # type: ignore[arg-type]
 
 
@@ -332,9 +332,9 @@ async def test_records_in_a_shared_memory_store_are_cleaned_up_too() -> None:
     await charge.aclose()
 
 
-async def test_store_refusing_compare_and_set_keeps_charges_in_this_process(caplog) -> None:
+async def test_store_refusing_atomic_updates_keeps_charges_in_this_process(caplog) -> None:
     class NoScripting(MemoryStore):
-        async def compare_and_set(self, key: str, expected: Any, value: Any) -> bool:
+        async def update(self, key: str, fn: Any) -> Any:
             raise NotImplementedError("Redis server refused EVAL")
 
     store = NoScripting()
@@ -343,7 +343,7 @@ async def test_store_refusing_compare_and_set_keeps_charges_in_this_process(capl
     with pytest.raises(PaymentOutcomeUnknownError) as caught:
         await charge.verify(paid, REQUEST)
     assert caught.value.retry_after == 2
-    assert "cannot compare_and_set" in caplog.text
+    assert "cannot update records atomically" in caplog.text
     # Recovery still works within this process.
     assert (await charge.verify(paid, REQUEST)).reference == "pi_1"
     with pytest.raises(CredentialReplayedError):
@@ -353,15 +353,16 @@ async def test_store_refusing_compare_and_set_keeps_charges_in_this_process(capl
 
 async def test_unwritable_served_record_leaves_the_charge_pending_with_its_payment_intent() -> None:
     store = MemoryStore()
-    original = store.compare_and_set
+    original = store.update
 
-    async def compare_and_set(key: str, expected: Any, value: Any) -> bool:
+    async def update(key: str, fn: Any) -> Any:
+        value = fn(await store.get(key)).value
         if value is not None and json.loads(value)["type"] == "mppx:stripe:served":
-            store.compare_and_set = original  # type: ignore[method-assign]
+            store.update = original  # type: ignore[method-assign]
             raise RuntimeError("down")
-        return await original(key, expected, value)
+        return await original(key, fn)
 
-    store.compare_and_set = compare_and_set  # type: ignore[method-assign]
+    store.update = update  # type: ignore[method-assign]
     charge = intent(fresh("succeeded"), store=store, statuses=("succeeded",))
     paid = credential()
     with pytest.raises(PaymentOutcomeUnknownError) as caught:
@@ -388,7 +389,7 @@ async def test_stale_payment_intent_is_not_paired_with_another_account() -> None
     await charge._store.put(key, json.dumps(record))
     error = StripeChargeError("stripe.outcome_unknown", stripe={"payment_intent": "pi_a"})
     assert await charge._unsettled(error, key, expires, "acct_a", None) == expires
-    stored = json.loads(await charge._store.get(key))
+    stored = json.loads(await charge._store.get(key) or "")
     assert stored["stripeAccount"] == "acct_b"
     assert "paymentIntent" not in stored
     await charge.aclose()
@@ -398,10 +399,10 @@ async def test_receipt_does_not_wait_for_the_served_record_expiry_write() -> Non
     store = MemoryStore()
     blocked = asyncio.Event()
 
-    async def put_until(key: str, value: Any, expires_at: float) -> None:
+    async def put(key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         await blocked.wait()
 
-    store.put_until = put_until  # type: ignore[method-assign]
+    store.put = put  # type: ignore[method-assign]
     charge = intent(fresh("succeeded"), store=store)
     receipt = await asyncio.wait_for(charge.verify(credential(), REQUEST), timeout=1)
     assert receipt.reference == "pi_1"

@@ -680,17 +680,19 @@ class TestEdgeCases:
             async def get(self, key: str) -> Any:
                 return self.data.get(key)
 
-            async def put(self, key: str, value: Any) -> None:
+            async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
                 self.data[key] = value
 
             async def delete(self, key: str) -> None:
                 self.data.pop(key, None)
 
-            async def put_if_absent(self, key: str, value: Any) -> bool:
-                if key in self.data:
-                    return False
-                self.data[key] = value
-                return True
+            async def update(self, key: str, fn: Any) -> Any:
+                change = fn(self.data.get(key))
+                if change.op == "set":
+                    self.data[key] = change.value
+                elif change.op == "delete":
+                    self.data.pop(key, None)
+                return change.result
 
         store = PlainStore()
         payload = fresh_payload()
