@@ -1,0 +1,267 @@
+"""Charge policy for the Tempo client: the chain, amount and recipient limits a
+Challenge must meet, and the Challenge fields they read.
+
+:mod:`mpp.methods.tempo.client` imports this module and binds the functions that
+take ``self`` as ``TempoMethod`` methods.
+"""
+
+from __future__ import annotations
+
+import re
+from decimal import Decimal, InvalidOperation
+from typing import TYPE_CHECKING, Any
+
+from mpp._typing import is_dict, is_list
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from mpp.methods.tempo.client import TempoMethod
+
+__all__ = [
+    "_ADDRESS_RE",
+    "_ATOMIC_AMOUNT_RE",
+    "_challenge_chain_id",
+    "_check_allowed_chain_id",
+    "_check_amount_caps",
+    "_check_charge_policy",
+    "_check_expected_recipients",
+    "_check_recipient_addresses",
+    "_has_server_memo",
+    "_parse_max_amount",
+    "_parse_max_atomic_amount",
+    "_resolve_currencies",
+    "_server_memo",
+]
+
+
+_ADDRESS_RE = re.compile(r"0x[a-fA-F0-9]{40}")
+
+
+_ATOMIC_AMOUNT_RE = re.compile(r"[0-9]+")
+
+
+def _check_charge_policy(
+    self: TempoMethod, request: dict[str, Any], expected_chain_id: int | None
+) -> None:
+    """Reject a challenge whose chain, recipients, amount or split memos violate the policy.
+
+    Runs during challenge selection and again before signing.
+    """
+    challenge_chain_id = _challenge_chain_id(request)
+    if (
+        expected_chain_id is not None
+        and challenge_chain_id is not None
+        and challenge_chain_id != expected_chain_id
+    ):
+        raise ValueError(
+            f"Challenge requests chain ID {challenge_chain_id}, "
+            f"but client is restricted to {expected_chain_id}"
+        )
+    # A challenge without a chain is paid on the pinned chain or, unpinned,
+    # the configured default (mainnet), which the allowlist must also admit.
+    # A chain pinned only by a custom rpc_url is unknown until its RPC is asked;
+    # signing resolves it first and checks again.
+    rpc_pinned = self._rpc_url_explicit and not self._chain_id_explicit
+    self._check_allowed_chain_id(
+        challenge_chain_id
+        if challenge_chain_id is not None
+        else expected_chain_id
+        if expected_chain_id is not None
+        else None
+        if rpc_pinned
+        else self.chain_id
+    )
+    _check_recipient_addresses(request)
+    self._check_expected_recipients(request)
+    self._check_amount_caps(request)
+    from mpp.methods.tempo.schemas import reject_fixed_attribution_memos
+
+    reject_fixed_attribution_memos(request)
+
+
+def _check_allowed_chain_id(self: TempoMethod, chain_id: int | None) -> None:
+    """Reject a payment chain outside ``allowed_chain_ids``.
+
+    An unknown chain is only rejected by an empty allowlist; signing
+    always resolves the chain first, so it is checked again then.
+    """
+    allowed = self.allowed_chain_ids
+    if allowed is None:
+        return
+    if not allowed or (chain_id is not None and chain_id not in allowed):
+        raise ValueError(f"Chain ID not allowed: {chain_id if chain_id is not None else 'unknown'}")
+
+
+def _check_amount_caps(self: TempoMethod, request: dict[str, Any]) -> None:
+    """Reject a challenge above either cap or outside the pinned currencies.
+
+    The caps bound ``amount`` (base units, splits included) and only apply to
+    currencies the client pinned, so their value is fixed by the client.
+    """
+    max_atomic, max_token = self._amount_caps()
+    if max_atomic is None and max_token is None:
+        return
+    currency = request.get("currency")
+    pinned = {pinned.lower() for pinned in self._pinned_currencies()}
+    if not isinstance(currency, str) or currency.lower() not in pinned:
+        raise ValueError(
+            f"Challenge requests currency {currency!r}, "
+            "which is not a currency the client pinned for its amount caps"
+        )
+    try:
+        amount = int(request["amount"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("Challenge amount must be an integer in base units") from error
+    if max_atomic is not None and amount > max_atomic:
+        raise ValueError("Tempo charge amount exceeds max_atomic_amount.")
+    if max_token is not None and amount > max_token:
+        raise ValueError("Tempo charge amount exceeds max_amount.")
+
+
+def _check_expected_recipients(self: TempoMethod, request: dict[str, Any]) -> None:
+    """Reject a primary or split recipient outside ``expected_recipients``."""
+    if self.expected_recipients is not None:
+        allowed = {recipient.lower() for recipient in self.expected_recipients}
+        recipient = request.get("recipient")
+        if not isinstance(recipient, str) or recipient.lower() not in allowed:
+            raise ValueError(
+                f"Challenge requests recipient {recipient!r}, "
+                "which is not in the client's expected recipients"
+            )
+        method_details = request.get("methodDetails")
+        splits = method_details.get("splits") if is_dict(method_details) else None
+        for split in splits or ():
+            split_recipient = split.get("recipient") if is_dict(split) else None
+            if not isinstance(split_recipient, str) or split_recipient.lower() not in allowed:
+                raise ValueError(
+                    f"Challenge requests split recipient {split_recipient!r}, "
+                    "which is not in the client's expected recipients"
+                )
+
+
+def _check_recipient_addresses(request: dict[str, Any]) -> None:
+    """Reject a primary or split recipient that is not a 20-byte hex address.
+
+    The transfer calldata embeds each recipient as one ABI word, so a longer
+    value would spill into the amount word and sign a transfer the amount caps
+    never saw.
+    """
+    recipient = request.get("recipient")
+    if not isinstance(recipient, str) or _ADDRESS_RE.fullmatch(recipient) is None:
+        raise ValueError(f"Challenge recipient is not a valid address: {recipient!r}")
+    method_details = request.get("methodDetails")
+    splits = method_details.get("splits") if is_dict(method_details) else None
+    if splits is not None and not is_list(splits):
+        raise ValueError("Challenge splits must be a list")
+    # As mppx's charge request schema: one to ten splits. A verifier refuses an empty list,
+    # so paying it as a plain push would spend funds for a credential it rejects.
+    from mpp.methods.tempo.schemas import MAX_SPLITS
+
+    if splits is not None and not 1 <= len(splits) <= MAX_SPLITS:
+        raise ValueError(f"Challenge splits must name 1 to {MAX_SPLITS} recipients")
+    for split in splits or ():
+        split_recipient = split.get("recipient") if is_dict(split) else None
+        if not isinstance(split_recipient, str) or _ADDRESS_RE.fullmatch(split_recipient) is None:
+            raise ValueError(
+                f"Challenge split recipient is not a valid address: {split_recipient!r}"
+            )
+
+
+def _resolve_currencies(currencies: Sequence[str]) -> tuple[str, ...]:
+    """Validate and deduplicate an ordered currency list, preserving order."""
+    if isinstance(currencies, str):
+        raise ValueError("currencies must be a sequence of addresses, not a string")
+    seen: set[str] = set()
+    resolved: list[str] = []
+    for currency in currencies:
+        if not isinstance(currency, str) or _ADDRESS_RE.fullmatch(currency) is None:
+            raise ValueError(f"Invalid Tempo currency address: {currency!r}")
+        key = currency.lower()
+        if key not in seen:
+            seen.add(key)
+            resolved.append(currency)
+    if not resolved:
+        raise ValueError("currencies must contain at least one currency")
+    return tuple(resolved)
+
+
+def _challenge_chain_id(request: dict[str, Any]) -> int | None:
+    """Return the challenge's numeric ``methodDetails.chainId``, ignoring other values."""
+    method_details = request.get("methodDetails")
+    chain_id = method_details.get("chainId") if is_dict(method_details) else None
+    if chain_id is None:
+        return None
+    try:
+        return int(chain_id)
+    except (TypeError, ValueError):
+        return None
+
+
+def _server_memo(method_details: Any) -> str | None:
+    """Return ``methodDetails.memo`` when it is a valid 32-byte hex string."""
+    if not is_dict(method_details):
+        return None
+    raw = method_details.get("memo")
+    if not isinstance(raw, str) or not raw:
+        return None
+    hex_str = raw[2:] if raw.startswith(("0x", "0X")) else raw
+    if len(hex_str) != 64:
+        return None
+    try:
+        parsed = bytes.fromhex(hex_str)
+    except ValueError:
+        return None
+    return "0x" + parsed.hex()
+
+
+def _has_server_memo(method_details: Any) -> bool:
+    """Return whether a challenge's ``methodDetails`` sets a server ``memo``.
+
+    Every payer of the route shares that memo, so it can't bind a pushed transfer
+    to the client that claims it: servers refuse push for such a challenge.
+    """
+    return is_dict(method_details) and method_details.get("memo") is not None
+
+
+def _parse_max_atomic_amount(value: int | str) -> int:
+    """Validate a base-unit cap given as a non-negative int or a string of digits."""
+    if isinstance(value, str) and _ATOMIC_AMOUNT_RE.fullmatch(value):
+        return int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    raise ValueError("max_atomic_amount must be a non-negative integer or digit string")
+
+
+def _parse_max_amount(value: str | Decimal, decimals: int, *, intent: str = "charge") -> int:
+    """Convert a token-unit cap to base units exactly.
+
+    Rejects significant fractional digits beyond ``decimals`` instead of
+    rounding, so the conversion can never raise the cap. Trailing zeros are
+    accepted.
+    """
+    if isinstance(decimals, bool) or not isinstance(decimals, int) or decimals < 0:
+        raise ValueError("max_amount_decimals must be a non-negative integer")
+    if not isinstance(value, str | Decimal):
+        raise ValueError(
+            "max_amount must be a decimal string or Decimal in token units; "
+            "use max_atomic_amount for base units"
+        )
+    try:
+        parsed = Decimal(value.strip() if isinstance(value, str) else value)
+    except InvalidOperation:
+        raise ValueError(f"Invalid max_amount: {value!r}") from None
+    sign, digits, exponent = parsed.as_tuple()
+    if sign or not isinstance(exponent, int):
+        raise ValueError("max_amount must be a finite, non-negative amount")
+    coefficient = int("".join(map(str, digits)))
+    shift = exponent + decimals
+    if shift >= 0:
+        return coefficient * 10**shift
+    atomic, remainder = divmod(coefficient, 10**-shift)
+    if remainder:
+        raise ValueError(
+            f"Tempo {intent} max_amount {value} has more fractional digits "
+            f"than {decimals} decimals allow."
+        )
+    return atomic
