@@ -26,7 +26,7 @@ from mpp.methods.evm.server import charge as evm_charge
 from mpp.methods.evm.server import facilitator_pay_to
 from mpp.methods.tempo import ChargeIntent as TempoChargeIntent
 from mpp.methods.tempo import server as tempo_server
-from mpp.server import Mpp, PaymentRequired, PaymentVerified
+from mpp.server import Mpp, PaymentRequired, PaymentVerified, compose
 from mpp.server.method import RequestContext, ServerMethod
 from mpp.server.verify import verify_or_challenge
 from mpp.store import MemoryStore
@@ -1071,6 +1071,50 @@ class TestFacilitatorNetworkCheck:
             URL,
             extensions=dict(required.get("extensions", {})),
         )
+
+        result = await handler(x402_request(signature))
+
+        assert isinstance(result, PaymentVerified), result
+        assert (withheld.settles, offered.settles) == (0, 1)
+
+    async def test_a_paid_retry_settles_through_the_offer_its_route_binding_names(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Counting(SupportedFacilitator):
+            settles = 0
+
+            async def settle(self, payment_payload: Any, payment_requirements: Any) -> Any:
+                self.settles += 1
+                return await super().settle(payment_payload, payment_requirements)
+
+        now = [1000.0]
+        monkeypatch.setattr(evm_intents.time, "monotonic", lambda: now[0])
+        withheld = Counting(kinds("eip155:8453"))
+        offered = Counting(kinds("eip155:84532"))
+        first = facilitator_method(withheld)
+        second = facilitator_method(offered)
+        handler = compose(
+            Mpp(methods=first, realm="first.example.com", secret_key="k").compose(
+                (first, {"amount": "0.01", "meta": {"plan": "first"}})
+            ),
+            Mpp(methods=second, realm="second.example.com", secret_key="k").compose(
+                (second, {"amount": "0.01", "meta": {"plan": "second"}})
+            ),
+        )
+
+        header = payment_required(await handler(x402_request()))
+        assert header is not None
+        required = decode_payment_required(header)
+        assert len(required["accepts"]) == 1
+        signature = sign_x402_payment(
+            PAYER,
+            dict(required["accepts"][0]),
+            URL,
+            extensions=dict(required.get("extensions", {})),
+        )
+        # The first offer's facilitator starts settling the network before the retry.
+        withheld.answer = kinds("eip155:84532")
+        now[0] += 61
 
         result = await handler(x402_request(signature))
 

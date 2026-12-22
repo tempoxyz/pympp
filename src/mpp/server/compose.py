@@ -87,7 +87,12 @@ from mpp.server.verify import (
 )
 from mpp.x402 import siwx
 from mpp.x402._header import InvalidHeaderError, decode_payment_signature
-from mpp.x402._server import X402Input, challenges_payment_required_header
+from mpp.x402._server import (
+    X402Input,
+    _contains_extensions,
+    challenges_payment_required_header,
+    route_extensions,
+)
 from mpp.x402._types import (
     PAYMENT_REQUIRED_HEADER,
     PAYMENT_SIGNATURE_HEADER,
@@ -1774,9 +1779,14 @@ class ComposedHandler:
                 )
             ]
             if len(candidates) > 1:
-                # Offers with the same terms: pay through one whose facilitator settles x402
-                # on the network, the one the 402 advertised, before one whose facilitator
-                # does not.
+                # Offers with the same terms: a payment carrying mppx's route binding pays the
+                # offer whose binding it echoes, whatever the facilitators answer now.
+                bound = [offer for offer in candidates if _x402_binds(payment, offer, x402)]
+                if bound:
+                    candidates = bound
+            if len(candidates) > 1:
+                # Otherwise pay through one whose facilitator settles x402 on the network, the
+                # one the 402 advertised, before one whose facilitator does not.
                 await _check_x402_networks(call, candidates)
                 candidates.sort(key=lambda offer: call.x402_networks.get(id(offer)) is False)
             if candidates:
@@ -1975,6 +1985,18 @@ async def _issue(
     """Verify a prepared offer, recording it as the issuer of any Challenge it answers with."""
     call.issuers.add(id(prepared))
     return await prepared.verify(authorization, x402)
+
+
+def _x402_binds(payment: PaymentPayload, prepared: _PreparedOffer, x402: X402Input) -> bool:
+    """Whether an x402 payment echoes the route binding this offer advertises."""
+    body = prepared.body
+    expected = route_extensions(
+        http_method=x402.http_method,
+        scope=prepared.request.get("_mppx_scope"),
+        digest=_body_digest.canonical(_body_digest.compute(body)) if body is not None else None,
+        meta=prepared.offer.meta,
+    )
+    return _contains_extensions(payment.get("extensions"), expected)
 
 
 def _offers_x402(prepared: _PreparedOffer) -> bool:
