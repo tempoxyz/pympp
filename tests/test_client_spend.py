@@ -252,14 +252,48 @@ def tempo_client() -> tuple[ClientMethod, AsyncMock]:
 LIMIT = [AssetLimit(network="tempo", asset="USD", amount=1000)]
 
 
-async def test_transport_pays_the_first_offer_max_payment_allows() -> None:
+@pytest.mark.parametrize(
+    ("refused_fields", "reason"),
+    [({"amount": "5000"}, "amount"), ({"currency": "EUR"}, "asset")],
+    ids=["amount", "asset"],
+)
+async def test_transport_refuses_the_first_offer_over_max_payment(
+    refused_fields: dict[str, Any], reason: str
+) -> None:
+    # As mppx does: the selected offer is refused rather than paying a later one it allows.
     method, paid = tempo_client()
-    over, within = challenge(id="over", amount="5000"), challenge(id="within")
+    over, within = challenge(id="over", **refused_fields), challenge(id="within")
     server = Server(offer(over, within), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    with pytest.raises(PaymentLimitExceededError) as refused:
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert (refused.value.limit, refused.value.reason) == ("max_payment", reason)
+    paid.assert_not_awaited()
+    assert len(server.requests) == 1
+
+
+async def test_transport_pays_the_first_offer_when_max_payment_allows_it() -> None:
+    method, paid = tempo_client()
+    within, over = challenge(id="within"), challenge(id="over", amount="5000")
+    server = Server(offer(within, over), httpx.Response(200))
     transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert response.status_code == 200
     assert [call.args[0].id for call in paid.await_args_list] == ["within"]
+
+
+async def test_transport_refuses_the_first_offer_authorize_refuses() -> None:
+    method, paid = tempo_client()
+
+    def authorize(plan: Plan, context: Context) -> None:
+        if context.challenge.id == "refused":
+            raise PaymentLimitExceededError("amount", limit="authorize")
+
+    server = Server(offer(challenge(id="refused"), challenge(id="allowed")), httpx.Response(200))
+    transport = PaymentTransport(methods=[method], inner=server, authorize=authorize)
+    with pytest.raises(PaymentLimitExceededError):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    paid.assert_not_awaited()
 
 
 def fee_client(
@@ -290,15 +324,16 @@ async def raise_zone_fee(challenge: Challenge) -> None:
         await limit.check(limit.fee + 1)
 
 
-async def test_transport_skips_an_offer_its_fee_takes_over_max_payment() -> None:
+async def test_transport_refuses_the_first_offer_its_fee_takes_over_max_payment() -> None:
     method, paid, quoted = fee_client({"zone": 5})
     server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
     transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
-    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
-    assert response.status_code == 200
-    assert [call.args[0].id for call in paid.await_args_list] == ["direct"]
-    # Each offer is quoted once, and only until one fits.
-    assert quoted == ["zone", "direct"]
+    with pytest.raises(PaymentLimitExceededError) as refused:
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert refused.value.reason == "amount"
+    paid.assert_not_awaited()
+    # Only the selected offer is quoted.
+    assert quoted == ["zone"]
 
 
 class TrackedStream(httpx.AsyncByteStream):
@@ -391,37 +426,30 @@ async def test_transport_refuses_when_every_offer_fee_takes_it_over_max_payment(
     paid.assert_not_awaited()
 
 
-async def test_transport_tries_the_next_offer_when_a_fee_quoted_on_payment_is_over() -> None:
+async def test_transport_refuses_when_a_fee_quoted_on_payment_is_over() -> None:
     # The quote fails while offers are selected, so the offer is quoted again when paid.
     method, paid, quoted = fee_client({"zone": [RuntimeError("fee unavailable"), 5]})
     server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
     transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
-    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
-    assert response.status_code == 200
-    assert [call.args[0].id for call in paid.await_args_list] == ["direct"]
-    assert quoted == ["zone", "zone", "direct"]
+    with pytest.raises(PaymentLimitExceededError):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    paid.assert_not_awaited()
+    assert quoted == ["zone", "zone"]
 
 
 @pytest.mark.parametrize("later", [True, False])
-async def test_transport_tries_the_next_offer_when_a_fee_rises_while_paid(later: bool) -> None:
-    # The method's fee rose after it was counted, and max_payment refuses the larger one.
+async def test_transport_refuses_when_a_fee_rises_while_paid(later: bool) -> None:
+    # The method's fee rose after it was counted, and max_payment refuses the larger one:
+    # the refusal is reported, whether or not a later offer exists.
     method, paid, _ = fee_client({})
     paid.side_effect = raise_zone_fee
     offers = [challenge(id="zone"), challenge(id="direct")] if later else [challenge(id="zone")]
     server = Server(offer(*offers), httpx.Response(200))
     transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
-    request = httpx.Request("GET", "https://example.com")
-    if not later:
-        # With no other offer, the refusal is reported.
-        with pytest.raises(PaymentLimitExceededError):
-            await transport.handle_async_request(request)
-        assert [call.args[0].id for call in paid.await_args_list] == ["zone"]
-        return
-    response = await transport.handle_async_request(request)
-    assert response.status_code == 200
-    assert [call.args[0].id for call in paid.await_args_list] == ["zone", "direct"]
-    # The 402 is answered again without another request to the server.
-    assert len(server.requests) == 2
+    with pytest.raises(PaymentLimitExceededError):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert [call.args[0].id for call in paid.await_args_list] == ["zone"]
+    assert len(server.requests) == 1
 
 
 async def test_transport_returns_a_readable_402_when_a_fee_refuses_a_paid_retry() -> None:
@@ -465,9 +493,9 @@ async def test_transport_raises_a_limit_refusal_a_fee_quote_raises() -> None:
     paid.assert_not_awaited()
 
 
-async def test_transport_tries_the_next_offer_when_a_payment_it_joined_is_refused() -> None:
+async def test_transport_refuses_when_a_payment_it_joined_is_refused() -> None:
     # Two requests pay the same Challenge through one signing, started by the first: its fee
-    # rose over the first's max_payment, so the one that joined tries its next offer too.
+    # rose over the first's max_payment, and over the one that joined's, so both refuse.
     method, paid, _ = fee_client({})
     signing: list[asyncio.Task[None]] = []
     joined = asyncio.Event()
@@ -495,7 +523,7 @@ async def test_transport_tries_the_next_offer_when_a_payment_it_joined_is_refuse
         inner=Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200)),
         max_payment=LIMIT,
     )
-    refused, response = await asyncio.wait_for(
+    refused, joined_refused = await asyncio.wait_for(
         asyncio.gather(
             first.handle_async_request(httpx.Request("GET", "https://example.com")),
             second.handle_async_request(httpx.Request("GET", "https://example.com")),
@@ -504,9 +532,8 @@ async def test_transport_tries_the_next_offer_when_a_payment_it_joined_is_refuse
         5,
     )
     assert isinstance(refused, PaymentLimitExceededError)
-    assert isinstance(response, httpx.Response)
-    assert response.status_code == 200
-    assert [call.args[0].id for call in paid.await_args_list] == ["zone", "zone", "direct"]
+    assert isinstance(joined_refused, PaymentLimitExceededError)
+    assert [call.args[0].id for call in paid.await_args_list] == ["zone", "zone"]
 
 
 async def test_transport_pays_again_when_a_payment_it_joined_is_refused_under_a_lower_limit() -> (
@@ -643,8 +670,9 @@ async def test_transport_returns_a_readable_402_when_a_joined_offer_is_refused_a
     assert [call.args[0].id for call in paid.await_args_list] == ["first", "zone"]
 
 
-async def test_transport_pays_each_method_offer_again_after_a_joined_refusal() -> None:
-    # Two methods offered under one Challenge ID: each one's joined refusal is paid again once.
+async def test_transport_pays_the_selected_method_offer_again_once_after_a_joined_refusal() -> None:
+    # Two methods offered under one Challenge ID: the selected one's joined refusal is paid
+    # again once, and a second refusal is raised rather than paying the other method's offer.
     tempo, tempo_paid, _ = fee_client({})
     other, other_paid, _ = fee_client({})
     other = replace(other, method=replace(other.method, name="other"))
@@ -664,12 +692,12 @@ async def test_transport_pays_each_method_offer_again_after_a_joined_refusal() -
         AssetLimit(network=network, asset="USD", amount=1001) for network in ["tempo", "other"]
     ]
     transport = PaymentTransport(methods=[tempo, other], inner=server, max_payment=limits)
-    response = await asyncio.wait_for(
-        transport.handle_async_request(httpx.Request("GET", "https://example.com")), 5
-    )
-    assert response.status_code == 200
+    with pytest.raises(PaymentLimitExceededError):
+        await asyncio.wait_for(
+            transport.handle_async_request(httpx.Request("GET", "https://example.com")), 5
+        )
     assert len(tempo_paid.await_args_list) == 2
-    assert len(other_paid.await_args_list) == 2
+    other_paid.assert_not_awaited()
 
 
 async def test_transport_reports_a_negative_fee_quoted_while_offers_are_selected() -> None:
@@ -819,15 +847,16 @@ def test_requirement_refuses_a_padded_amount_the_signer_cannot_parse() -> None:
     assert raised.value.reason == "asset"
 
 
-async def test_transport_skips_an_offer_with_an_unparseable_padded_amount() -> None:
+async def test_transport_refuses_an_offer_with_an_unparseable_padded_amount() -> None:
     method, paid = tempo_client()
     padded = challenge(id="padded", amount="0" * 5000 + "1")
     within = challenge(id="within")
     server = Server(offer(padded, within), httpx.Response(200))
     transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
-    response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
-    assert response.status_code == 200
-    assert [call.args[0].id for call in paid.await_args_list] == ["within"]
+    with pytest.raises(PaymentLimitExceededError) as refused:
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert refused.value.reason == "asset"
+    paid.assert_not_awaited()
 
 
 async def test_transport_skips_an_offer_with_an_oversized_amount() -> None:
