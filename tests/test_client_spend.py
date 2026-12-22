@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import pickle
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -19,7 +20,7 @@ from mpp.client.transport import PaymentTransport, _FeeRefusedError
 from mpp.errors import PaymentError, PaymentExpiredError, PaymentLimitExceededError
 from mpp.events import PAYMENT_FAILED
 from mpp.methods import Method
-from mpp.runtime import ClientMethod, CredentialParams
+from mpp.runtime import ChallengeCandidate, ClientMethod, CredentialParams
 from mpp.x402._client import X402Challenge
 
 TOKEN = "0x20c0000000000000000000000000000000000000"
@@ -471,6 +472,27 @@ async def test_transport_refuses_when_a_fee_rises_while_paid(later: bool) -> Non
     offers = [challenge(id="zone"), challenge(id="direct")] if later else [challenge(id="zone")]
     server = Server(offer(*offers), httpx.Response(200))
     transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    with pytest.raises(PaymentLimitExceededError):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+    assert [call.args[0].id for call in paid.await_args_list] == ["zone"]
+    assert len(server.requests) == 1
+
+
+async def test_transport_refuses_when_a_fee_rises_while_paid_and_the_order_changes() -> None:
+    # The refusal stands when the 402 is answered again with another offer ordered first.
+    method, paid, _ = fee_client({})
+    paid.side_effect = raise_zone_fee
+    orders = 0
+
+    def order(candidates: Sequence[ChallengeCandidate]) -> list[ChallengeCandidate]:
+        nonlocal orders
+        orders += 1
+        return list(candidates) if orders == 1 else list(reversed(candidates))
+
+    server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, order_challenges=order
+    )
     with pytest.raises(PaymentLimitExceededError):
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert [call.args[0].id for call in paid.await_args_list] == ["zone"]
