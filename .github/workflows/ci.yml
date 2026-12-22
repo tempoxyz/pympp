@@ -91,8 +91,10 @@ jobs:
       fail-fast: false
       matrix:
         # 3.12 is left out: the integration job runs the whole suite, these
-        # tests included, on 3.12.
-        python-version: ["3.11", "3.13", "3.14"]
+        # tests included, on 3.12. 3.11.4 is the last 3.11 release whose `re`
+        # mishandles nested possessive quantifiers, which the header regexes
+        # must not depend on.
+        python-version: ["3.11.4", "3.11", "3.13", "3.14"]
 
     # Redis-backed store tests run on every Python version.
     services:
