@@ -512,6 +512,69 @@ class VerificationFailedError(PaymentError):
         self.retry_after = retry_after
 
 
+_STRIPE_CHARGE_REASONS: dict[str, str] = {
+    "stripe.card_declined": "Stripe declined the payment method",
+    "stripe.amount_too_small": "the amount is below the Stripe minimum for this payment method",
+    "stripe.token_rejected": "Stripe rejected the shared payment token",
+    "stripe.request_rejected": "Stripe rejected the payment request",
+    "stripe.payment_failed": "the Stripe payment did not succeed",
+    "stripe.outcome_unknown": "the Stripe payment outcome is unknown",
+}
+"""Fixed, payer-safe reason for each Stripe charge failure, shown in the problem's detail."""
+
+
+class StripeChargeError(VerificationFailedError):
+    """A Stripe charge's PaymentIntent was refused or did not succeed.
+
+    ``code`` says why:
+
+    - ``stripe.card_declined``: the card issuer or Stripe declined the payment method.
+    - ``stripe.amount_too_small``: the amount is below Stripe's minimum for the payment method.
+    - ``stripe.token_rejected``: Stripe refused the shared payment token.
+    - ``stripe.request_rejected``: Stripe refused the request for another reason (invalid
+      request, authentication, permissions, rate limit).
+    - ``stripe.payment_failed``: the PaymentIntent ended without a charge
+      (``requires_payment_method``, ``requires_confirmation``, ``canceled``).
+    - ``stripe.outcome_unknown``: the request may have charged: no response, a status Stripe
+      does not use to refuse a request, or a PaymentIntent in any other status, such as
+      ``processing`` or ``requires_capture``.
+
+    ``outcome`` says whether money may have moved: ``not_charged`` for every code except
+    ``stripe.outcome_unknown``, which is ``unknown``. A ``not_charged`` error is answered as a
+    402 ``verification-failed`` problem whose detail never includes Stripe's message or decline
+    code. An ``unknown`` one is the cause of the :class:`PaymentOutcomeUnknownError` the
+    server raises, so the client is not invited to pay again.
+
+    ``stripe`` holds Stripe's own fields (``type``, ``code``, ``decline_code``, ``param``,
+    ``status_code``, ``request_id``, ``payment_intent``, ``status``) for server-side logs and
+    support. It is never serialized. The Stripe error, when there was one, is ``__cause__``.
+    Matches mppx's ``Errors.StripeChargeError``.
+    """
+
+    type = VerificationFailedError.type
+    title = VerificationFailedError.title
+
+    outcome: Literal["not_charged", "unknown"]
+    """Whether Stripe may have charged: ``not_charged`` is definitive, ``unknown`` needs
+    reconciling."""
+    stripe: dict[str, Any]
+    """Stripe's own error and PaymentIntent fields. Server-side only; never serialized."""
+
+    def __init__(self, code: str, *, stripe: dict[str, Any] | None = None) -> None:
+        if code not in _STRIPE_CHARGE_REASONS:
+            raise ValueError(f"Unknown Stripe charge error code: {code!r}")
+        super().__init__(_STRIPE_CHARGE_REASONS[code])
+        self._charge_code = code
+        self.code = code
+        self.outcome = "unknown" if code == "stripe.outcome_unknown" else "not_charged"
+        self.stripe = dict(stripe) if stripe else {}
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # BaseException rebuilds from self.args alone, which holds the message, not the code.
+        # The constructor's code rebuilds the message; __dict__ restores any later assignment.
+        return (type(self), (self._charge_code,), self.__dict__)
+
+
 class InternalPaymentError(PaymentError):
     """Payment processing failed because of an unexpected internal error.
 
