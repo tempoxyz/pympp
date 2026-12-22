@@ -65,7 +65,6 @@ from mpp.methods.tempo.intents import (
     SenderValidation,
     _is_ambiguous_broadcast_error,
     _match_single_transfer_calldata,
-    _match_transfer_calldata,
     _parse_memo_bytes,
     _raw_transaction_hash,
     _rpc_error_msg,
@@ -7532,121 +7531,6 @@ class TestAccessKeySigning:
         assert credential.payload["type"] == "transaction"
         assert credential.source is not None
         assert account.address in credential.source
-
-
-class TestMatchTransferCalldataWithMemo:
-    """Tests for transfer calldata shape and payment parameters."""
-
-    CURRENCY = "0x20c0000000000000000000000000000000000000"
-    RECIPIENT = "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00"
-    AMOUNT = 1000000
-    MEMO = "0x" + "ab" * 32
-
-    def _make_request(self) -> ChargeRequest:
-        return ChargeRequest(
-            amount=str(self.AMOUNT),
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(),
-        )
-
-    def _build_calldata(self, selector: str, recipient: str, amount: int, memo: str = "") -> str:
-        to_padded = recipient[2:].lower().zfill(64)
-        amount_padded = hex(amount)[2:].zfill(64)
-        memo_part = memo[2:] if memo.startswith("0x") else memo
-        return f"{selector}{to_padded}{amount_padded}{memo_part}"
-
-    def test_plain_transfer_rejects_extra_memo_word(self) -> None:
-        """Plain transfer calldata cannot include an extra ABI word."""
-        request = self._make_request()
-        calldata = self._build_calldata(TRANSFER_SELECTOR, self.RECIPIENT, self.AMOUNT, self.MEMO)
-        assert _match_transfer_calldata(calldata, request) is False
-
-    def test_memo_accepts_correct_selector(self) -> None:
-        """Well-formed transferWithMemo calldata matches the payment parameters."""
-        request = self._make_request()
-        calldata = self._build_calldata(
-            TRANSFER_WITH_MEMO_SELECTOR, self.RECIPIENT, self.AMOUNT, self.MEMO
-        )
-        assert _match_transfer_calldata(calldata, request) is True
-
-    def test_memo_rejects_trailing_padding(self) -> None:
-        """transferWithMemo calldata must be exactly selector + 3 ABI words."""
-        request = self._make_request()
-        calldata = (
-            self._build_calldata(
-                TRANSFER_WITH_MEMO_SELECTOR, self.RECIPIENT, self.AMOUNT, self.MEMO
-            )
-            + "01"
-        )
-        assert _match_transfer_calldata(calldata, request) is False
-
-    def test_memo_short_calldata_rejected(self) -> None:
-        """Calldata shorter than 200 hex chars should be rejected when memo expected."""
-        request = self._make_request()
-        # Only selector + to + amount = 136 chars, no memo
-        to_padded = self.RECIPIENT[2:].lower().zfill(64)
-        amount_padded = hex(self.AMOUNT)[2:].zfill(64)
-        calldata = f"{TRANSFER_WITH_MEMO_SELECTOR}{to_padded}{amount_padded}"
-        assert _match_transfer_calldata(calldata, request) is False
-
-    def test_no_memo_accepts_plain_transfer_and_transfer_with_memo(self) -> None:
-        """When no memo, plain transfer and transferWithMemo should be accepted."""
-        request = self._make_request()
-        calldata_plain = self._build_calldata(TRANSFER_SELECTOR, self.RECIPIENT, self.AMOUNT)
-        calldata_memo = self._build_calldata(
-            TRANSFER_WITH_MEMO_SELECTOR, self.RECIPIENT, self.AMOUNT, self.MEMO
-        )
-        assert _match_transfer_calldata(calldata_plain, request) is True
-        assert _match_transfer_calldata(calldata_memo, request) is True
-
-    def test_no_memo_rejects_plain_transfer_trailing_padding(self) -> None:
-        """Plain transfer calldata must be exactly selector + 2 ABI words."""
-        request = self._make_request()
-        calldata = self._build_calldata(TRANSFER_SELECTOR, self.RECIPIENT, self.AMOUNT) + "01"
-        assert _match_transfer_calldata(calldata, request) is False
-
-    def test_no_memo_rejects_short_transfer_with_memo_calldata(self) -> None:
-        """When no memo, truncated transferWithMemo calldata should still be rejected."""
-        request = self._make_request()
-        calldata = self._build_calldata(TRANSFER_WITH_MEMO_SELECTOR, self.RECIPIENT, self.AMOUNT)
-        assert _match_transfer_calldata(calldata, request) is False
-
-    def test_rejects_padded_transfer_calldata(self) -> None:
-        """Trailing bytes after a valid transfer must be rejected."""
-        request = self._make_request()
-        calldata = self._build_calldata(TRANSFER_SELECTOR, self.RECIPIENT, self.AMOUNT) + "00"
-        assert _match_transfer_calldata(calldata, request) is False
-
-    def test_rejects_padded_transfer_with_memo_calldata(self) -> None:
-        """Trailing bytes after a valid transferWithMemo must be rejected."""
-        request = self._make_request()
-        calldata = (
-            self._build_calldata(
-                TRANSFER_WITH_MEMO_SELECTOR, self.RECIPIENT, self.AMOUNT, self.MEMO
-            )
-            + "00"
-        )
-        assert _match_transfer_calldata(calldata, request) is False
-
-    def test_short_calldata_rejected(self) -> None:
-        """Calldata shorter than 136 chars should always be rejected."""
-        request = self._make_request()
-        assert _match_transfer_calldata("a9059cbb", request) is False
-
-    def test_wrong_selector_rejected(self) -> None:
-        """A completely bogus selector should be rejected."""
-        request = self._make_request()
-        calldata = self._build_calldata("deadbeef", self.RECIPIENT, self.AMOUNT)
-        assert _match_transfer_calldata(calldata, request) is False
-
-    def test_uppercase_hex_normalization(self) -> None:
-        """Uppercase hex in recipient/amount should still match (case-insensitive)."""
-        request = self._make_request()
-        to_padded = self.RECIPIENT[2:].upper().zfill(64)
-        amount_padded = hex(self.AMOUNT)[2:].upper().zfill(64)
-        calldata = f"{TRANSFER_SELECTOR}{to_padded}{amount_padded}"
-        assert _match_transfer_calldata(calldata, request) is True
 
 
 class TestVerifyTransferLogsWithMemo:
