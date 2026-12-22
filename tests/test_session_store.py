@@ -27,7 +27,7 @@ from mpp.methods.tempo.session.server._store import (
     RetainedVoucher,
     StoreChannelStore,
 )
-from mpp.store import CompareAndSetStore, MemoryStore
+from mpp.store import AtomicStore, Change, MemoryStore
 from mpp.stores.sqlite import SQLiteStore
 
 REDIS_URL = os.environ.get("REDIS_URL")
@@ -97,7 +97,7 @@ async def seed(cs: store.ChannelStore, **overrides: Any) -> ChannelState | None:
 
 
 class PlainStore:
-    """A store without compare_and_set: the adapter falls back to an in-process lock."""
+    """A store without update: the adapter falls back to an in-process lock."""
 
     def __init__(self, delay: float = 0) -> None:
         self._data: dict[str, Any] = {}
@@ -107,19 +107,13 @@ class PlainStore:
         await asyncio.sleep(self._delay)
         return self._data.get(key)
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         await asyncio.sleep(self._delay)
         self._data[key] = value
 
     async def delete(self, key: str) -> None:
         await asyncio.sleep(self._delay)
         self._data.pop(key, None)
-
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        if key in self._data:
-            return False
-        self._data[key] = value
-        return True
 
 
 class CustomChannelStore:
@@ -424,7 +418,7 @@ def test_codec_round_trips_every_field() -> None:
     assert store.decode_channel_state(encoded) == state
     assert store.decode_channel_state(encoded.encode()) == state
     assert store.decode_channel_state(store.channel_state_to_json(state)) == state
-    # Canonical: re-encoding the decoded value gives the same bytes compare_and_set compares.
+    # Canonical: re-encoding the decoded value gives the same bytes a compare-and-swap compares.
     assert store.encode_channel_state(store.decode_channel_state(encoded)) == encoded
 
 
@@ -450,25 +444,30 @@ async def test_from_store_returns_one_adapter_per_store() -> None:
 
 
 class CountingCasStore(MemoryStore):
-    """A compare-and-set store that counts its writes."""
+    """An atomic store that counts the updates that write."""
 
     def __init__(self) -> None:
         super().__init__()
         self.writes = 0
 
-    async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool:
-        self.writes += 1
-        return await super().compare_and_set(key, expected, value)
+    async def update(self, key: str, fn: Callable[[Any | None], Change[Any]]) -> Any:
+        def counted(current: Any | None) -> Change[Any]:
+            change = fn(current)
+            if change.op != "noop":
+                self.writes += 1
+            return change
+
+        return await super().update(key, counted)
 
 
 class CountingPlainStore(PlainStore):
-    """A store without compare_and_set that counts its writes."""
+    """A store without update that counts its writes."""
 
     def __init__(self) -> None:
         super().__init__()
         self.writes = 0
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
         self.writes += 1
         await super().put(key, value)
 
@@ -993,12 +992,11 @@ async def backend(request: pytest.FixtureRequest, tmp_path: Any) -> AsyncIterato
 
 async def _workers(make: StoreFactory, count: int) -> list[StoreChannelStore]:
     # Separate adapters (and connections) per worker, so nothing serializes in-process
-    # except what the backend itself does. A store without compare_and_set only serializes
+    # except what the backend itself does. A store without update only serializes
     # within one adapter, so its workers share it.
     stores = [await make() for _ in range(count)]
     return [
-        StoreChannelStore(s) if isinstance(s, CompareAndSetStore) else store.from_store(s)
-        for s in stores
+        StoreChannelStore(s) if isinstance(s, AtomicStore) else store.from_store(s) for s in stores
     ]
 
 
@@ -1108,3 +1106,16 @@ def test_pending_close_valid_before_round_trips_through_json() -> None:
     assert encoded["pendingCloseValidBefore"] == "1100"
     assert store.channel_state_from_json(encoded) == state
     assert "pendingCloseValidBefore" not in store.channel_state_to_json(make_channel())
+
+
+@pytest.mark.asyncio
+async def test_update_conflict_raises_internal_payment_error() -> None:
+    from unittest.mock import AsyncMock
+
+    from mpp.errors import InternalPaymentError
+    from mpp.store import UpdateConflictError
+
+    backing = MemoryStore()
+    backing.update = AsyncMock(side_effect=UpdateConflictError("conflicted 32 times."))
+    with pytest.raises(InternalPaymentError):
+        await StoreChannelStore(backing).update_channel("0x" + "11" * 32, lambda current: current)

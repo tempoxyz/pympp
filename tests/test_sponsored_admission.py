@@ -1,13 +1,14 @@
 """Atomic admission serializes payer spending before transaction simulation."""
 
 import asyncio
+import json
 import time
 
 import pytest
 
 from mpp.errors import CredentialReplayedError, InternalPaymentError, VerificationError
 from mpp.methods.tempo import _sponsored_admission as admission
-from mpp.store import MemoryStore
+from mpp.store import Change, MemoryStore, UpdateConflictError
 
 
 async def challenge(store, tx="0x01", payer="0xAA", *, expiring=True):
@@ -124,8 +125,14 @@ async def test_adopted_challenge_survives_its_creators_cleanup():
 @pytest.mark.asyncio
 async def test_literal_bytes_store_releases_both_claims():
     class LiteralBytesStore(MemoryStore):
-        async def put_if_absent(self, key, value):
-            return await super().put_if_absent(key, value.encode())
+        async def update(self, key, fn):
+            def as_bytes(current):
+                change = fn(current)
+                if change.op == "set" and isinstance(change.value, str):
+                    return Change.set(change.value.encode(), change.result)
+                return change
+
+            return await super().update(key, as_bytes)
 
     store = LiteralBytesStore()
     for claim in [await challenge(store), await payer(store)]:
@@ -147,20 +154,6 @@ async def test_shared_challenge_allows_distinct_payers():
     first = await challenge(store)
     second = await challenge(store, "0x02", payer="0xCC")
     assert first.key != second.key
-
-
-@pytest.mark.asyncio
-async def test_released_competing_challenge_is_retried():
-    class RacingStore(MemoryStore):
-        raced = False
-
-        async def put_if_absent(self, key, value):
-            if not self.raced:
-                self.raced = True
-                return False
-            return await super().put_if_absent(key, value)
-
-    assert (await challenge(RacingStore())).created
 
 
 @pytest.mark.asyncio
@@ -221,12 +214,18 @@ async def test_wall_clock_expiry_does_not_admit_another_transaction_on_a_lagging
 @pytest.mark.asyncio
 @pytest.mark.parametrize("broken", [False, True])
 async def test_atomic_store_probe_cleans_up_and_rejects_broken_cas(broken):
-    from unittest.mock import AsyncMock
 
-    store = MemoryStore()
+    class DeleteIgnoringStore(MemoryStore):
+        async def update(self, key, fn):
+            def ignore_delete(current):
+                change = fn(current)
+                return Change.noop(change.result) if change.op == "delete" else change
+
+            return await super().update(key, ignore_delete)
+
+    store = DeleteIgnoringStore() if broken else MemoryStore()
     if broken:
-        store.compare_and_set = AsyncMock(return_value=False)
-        with pytest.raises(RuntimeError, match="working compare_and_set"):
+        with pytest.raises(RuntimeError, match="working update"):
             await admission.ensure_atomic_store(store)
     else:
         await admission.ensure_atomic_store(store)
@@ -282,19 +281,30 @@ async def test_repeated_cleanup_cannot_release_a_replacement_attempt():
 
 
 @pytest.mark.asyncio
-async def test_concurrent_attempt_cleanup_preserves_expiry():
+async def test_concurrent_attempt_cleanup_removes_the_binding():
     class ContendedStore(MemoryStore):
-        async def compare_and_set(self, key, expected, value):
+        async def update(self, key, fn):
             await asyncio.sleep(0)
-            return await super().compare_and_set(key, expected, value)
+            return await super().update(key, fn)
 
     store = ContendedStore()
     first = await challenge(store)
-    expiry = store._expiry_deadlines[first.key]
     claims = [first, *await asyncio.gather(*(challenge(store) for _ in range(10)))]
-    assert store._expiry_deadlines[first.key] == expiry
+    assert len(json.loads(await store.get(first.key) or "")["attempts"]) == 11
     await asyncio.gather(*(admission.release(store, claim) for claim in claims))
     assert await store.get(first.key) is None
+
+
+@pytest.mark.asyncio
+async def test_retained_binding_expires_with_the_acceptance_window():
+    store = MemoryStore()
+    claim = await challenge(store)
+    assert claim.key not in store._expiry_deadlines
+    await admission.release(store, claim, retain=True)
+    assert claim.expires_at is not None
+    assert store._expiry_deadlines[claim.key] <= claim.expires_at + 0.01
+    with pytest.raises(CredentialReplayedError):
+        await challenge(store, "0x02")
 
 
 @pytest.mark.asyncio
@@ -352,13 +362,12 @@ async def test_confirmed_exclusion_releases_crashed_attempt_without_deleting_rep
 
 
 @pytest.mark.asyncio
-async def test_failed_cleanup_cas_keeps_ownership_and_has_a_retry_bound():
+async def test_conflicting_cleanup_keeps_ownership():
     from unittest.mock import AsyncMock
 
     store = MemoryStore()
     claim = await challenge(store)
-    store.compare_and_set = AsyncMock(return_value=False)
+    store.update = AsyncMock(side_effect=UpdateConflictError("conflicted 32 times."))
     with pytest.raises(InternalPaymentError):
         await admission.release(store, claim)
-    assert store.compare_and_set.await_count == 100
     assert await store.get(claim.key) == claim.value

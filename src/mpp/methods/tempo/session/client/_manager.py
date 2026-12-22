@@ -231,6 +231,7 @@ class SessionManager:
         voucher_signer: ConfigurableAccount | None = None,
         require_https: bool | None = None,
         trust_env: bool = True,
+        currencies: Sequence[str] | None = None,
     ) -> None:
         from mpp.client.transport import PaymentTransport
 
@@ -254,6 +255,7 @@ class SessionManager:
             rpc_url=rpc_url,
             http_client=http_client,
             voucher_signer=voucher_signer,
+            currencies=currencies,
         )
         # The manager keeps its own transaction boundary (mppx unregisters the
         # response hook): opens are stored at once and rolled back on failure.
@@ -777,6 +779,7 @@ class SessionManager:
             send=self._send,
             url=url,
             authorization=self._last_authorization,
+            currency=channel.descriptor.token,
         )
         if not response.is_success:
             detail = response.text[:500] if response.content else ""
@@ -836,6 +839,7 @@ def session_manager(
     voucher_signer: ConfigurableAccount | None = None,
     require_https: bool | None = None,
     trust_env: bool = True,
+    currencies: Sequence[str] | None = None,
 ) -> SessionManager:
     """Create a :class:`SessionManager` (mppx ``tempo.session.manager``).
 
@@ -854,6 +858,9 @@ def session_manager(
     - ``trust_env``: whether the default transport, used without ``transport``, sends requests
       through the proxies the environment names (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``,
       ``NO_PROXY``), like httpx's ``trust_env``. Requests to loopback hosts always go direct.
+    - ``currencies``: allowlist of TIP-20 currency addresses the manager pays sessions in,
+      compared case-insensitively; offers in other currencies are skipped, so a server offering
+      one session challenge per currency is paid in an allowed one.
 
     Example:
         from mpp.methods.tempo import TempoAccount
@@ -882,4 +889,5 @@ def session_manager(
         voucher_signer=voucher_signer,
         require_https=require_https,
         trust_env=trust_env,
+        currencies=currencies,
     )

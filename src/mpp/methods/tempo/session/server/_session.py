@@ -83,7 +83,7 @@ from mpp.server.method import (
     ValidateContext,
     VerifyContext,
 )
-from mpp.store import CompareAndSetStore
+from mpp.store import AtomicStore
 
 if TYPE_CHECKING:
     import httpx
@@ -124,7 +124,7 @@ def _fallback_store() -> Store:
             "tempo.session has no store configured and is using an in-memory store. Channel "
             "state (accepted vouchers and spend) is scoped to this process, so another worker "
             "or replica, or this one after a restart, cannot charge or close its channels. "
-            "Pass a shared compare-and-set store (e.g. mpp.stores.RedisStore) via "
+            "Pass a shared atomic store (e.g. mpp.stores.RedisStore) via "
             "tempo.session(store=...) or Mpp(store=...) when running more than one instance."
         )
     return MemoryStore()
@@ -264,12 +264,12 @@ def session(
         rpc_url: RPC endpoint (default: the chain's).
         http_client: HTTP client for RPC calls, owned by the caller.
         escrow_contract: Escrow advertised to clients (default: the TIP-1034 precompile).
-        store: Channel store: a :class:`~mpp.store.CompareAndSetStore` (MemoryStore,
-            RedisStore, SQLiteStore) shared by every instance, so channel updates are
+        store: Channel store: an :class:`~mpp.store.AtomicStore` (MemoryStore,
+            RedisStore, SQLiteStore, SQLStore) shared by every instance, so channel updates are
             linearizable; defaults to the ``Mpp(store=...)`` store, or else a per-process
             in-memory store, which raises in production or on a multi-instance platform.
             Pass ``MemoryStore()`` to accept instance-local channel state there. A store without
-            ``compare_and_set`` raises ``TypeError``.
+            ``update`` raises ``TypeError``.
         fee_payer: Account that sponsors open/top-up and server settle/close fees; ``True``
             makes ``account`` the fee payer.
         fee_payer_policy: Overrides of the fee-payer policy (``max_gas``, ...).
@@ -344,9 +344,9 @@ def session(
     def checked_store(value: Store) -> StoreChannelStore:
         # Charges, credits and sponsorship reservations need atomic channel updates. Refuse a
         # store without them here, before any open or top-up is broadcast against it.
-        if not isinstance(value, CompareAndSetStore):
+        if not isinstance(value, AtomicStore):
             raise TypeError(
-                "tempo.session() requires a compare-and-set store, such as MemoryStore, "
+                "tempo.session() requires an atomic store, such as MemoryStore, "
                 "RedisStore or SQLiteStore"
             )
         return from_store(value)

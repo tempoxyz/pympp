@@ -615,7 +615,7 @@ class TestBootstrapPreflight:
 
     async def test_unexpected_failures_are_internal_errors(self) -> None:
         class BrokenStore(MemoryStore):
-            async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool:
+            def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool:
                 raise RuntimeError("down")
 
         boot = Bootstrap()
@@ -676,29 +676,27 @@ class TestBootstrapInternals:
         with pytest.raises(PaymentExpiredError):
             bootstrap._assert_not_expired(replace(echo, expires="2000-01-01T00:00:00Z"))  # pyright: ignore[reportPrivateUsage]
 
-    async def test_plain_stores_claim_proofs_without_expiry(self) -> None:
+    async def test_proof_claims_need_an_atomic_store(self) -> None:
         class PlainStore:
-            def __init__(self) -> None:
-                self.keys: set[str] = set()
-
             async def get(self, key: str) -> Any:
                 return None
 
-            async def put(self, key: str, value: Any) -> None: ...
+            async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None: ...
 
             async def delete(self, key: str) -> None: ...
 
-            async def put_if_absent(self, key: str, value: Any) -> bool:
-                if key in self.keys:
-                    return False
-                self.keys.add(key)
-                return True
-
-        store: Any = PlainStore()
         claim = bootstrap._claim_proof  # pyright: ignore[reportPrivateUsage]
-        assert await claim(store, "c", "2030-01-01T00:00:00Z")
+        with pytest.raises(TypeError, match="atomic store"):
+            await claim(PlainStore(), "c", "2030-01-01T00:00:00Z")  # type: ignore[arg-type]
+
+    async def test_proofs_claimed_by_earlier_releases_stay_claimed(self) -> None:
+        store = MemoryStore()
+        # Earlier releases claimed a proof by storing "1" at its key.
+        await store.put("mppx:charge:proof:c", "1")
+        claim = bootstrap._claim_proof  # pyright: ignore[reportPrivateUsage]
         assert not await claim(store, "c", "2030-01-01T00:00:00Z")
-        assert store.keys == {"mppx:charge:proof:c"}
+        assert await claim(store, "d", "2030-01-01T00:00:00Z")
+        assert not await claim(store, "d", "2030-01-01T00:00:00Z")
 
 
 async def _paid(_: Any) -> Receipt:

@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import random
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
@@ -36,7 +37,7 @@ from mpp.methods.tempo._attribution import encode as encode_attribution
 from mpp.methods.tempo.intents import TRANSFER_WITH_MEMO_TOPIC
 from mpp.runtime import ClientMethod, CredentialParams
 from mpp.server import Mpp, PaymentRequired, PaymentVerified, Request
-from mpp.store import MemoryStore
+from mpp.store import MemoryStore, try_claim
 from mpp.stores.sqlite import SQLiteStore
 from tests import http_request, server_method
 
@@ -248,19 +249,21 @@ class TestReplayClaims:
     ) -> None:
         connections = [await stores() for _ in range(3)]
         keys = [f"claim:{index}" for index in range(20)]
+        expires = (time.time() + 600) * 1000
 
         async def claim(index: int) -> tuple[str, str, bool]:
-            key, value = keys[index % len(keys)], f"claimant-{index}"
-            won = await connections[index % len(connections)].put_if_absent(key, value)
-            return key, value, won
+            key, owner = keys[index % len(keys)], f"claimant-{index}"
+            won = await try_claim(connections[index % len(connections)], key, expires, owner)
+            return key, owner, won
 
         results = await asyncio.gather(*(claim(index) for index in range(claimants)))
 
-        winners = {key: value for key, value, won in results if won}
+        winners = {key: owner for key, owner, won in results if won}
         assert sum(won for _, _, won in results) == len(keys)
         assert sorted(winners) == sorted(keys)
         for connection in connections:
-            assert {key: await connection.get(key) for key in keys} == winners
+            owners = {key: json.loads(await connection.get(key))["owner"] for key in keys}
+            assert owners == winners
 
 
 # trio --------------------------------------------------------------------------

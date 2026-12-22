@@ -408,7 +408,8 @@ class TestProofVerification:
 
         deadline = store._expiry_deadlines[f"mppx:charge:proof:{CHALLENGE_ID}"]
         expires = datetime.fromisoformat(credential.challenge.expires.replace("Z", "+00:00"))
-        assert deadline == expires.timestamp() + _PROOF_CLAIM_GRACE
+        # The claim deadline goes through Unix milliseconds, so compare to the millisecond.
+        assert deadline == pytest.approx(expires.timestamp() + _PROOF_CLAIM_GRACE, abs=1e-3)
 
     async def test_without_store_rejects_replayed_proof(self) -> None:
         # As mppx: proofs are claimed in the fallback store when none is configured.

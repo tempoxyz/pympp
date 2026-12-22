@@ -59,6 +59,7 @@ module mpp
     MalformedCredentialError -> mpp.errors.MalformedCredentialError
     MultipleCredentialsError -> mpp.errors.MultipleCredentialsError
     MemoryStore -> mpp.store.MemoryStore
+    MppError -> mpp.errors.MppError
     Method -> mpp.methods.Method
     NoMethodFoundError -> mpp.errors.NoMethodFoundError
     PAYMENT_AUTHORIZATION_HEADER = 'Payment-Authorization'
@@ -211,13 +212,18 @@ module mpp.errors
         malformed_credential = 'Use a supported wallet to construct valid credentials for one of the supported payment methods returned in the WWW-Authenticate header. See https://mpp.dev/tools/wallet.md'
         method_unsupported = 'Use a supported wallet to pay for this resource using one of the supported payment methods returned in the WWW-Authenticate header. See https://mpp.dev/tools/wallet.md'
         payment_required = 'Use a supported wallet to pay for this resource using one of the supported payment methods returned in the WWW-Authenticate header. See https://mpp.dev/tools/wallet.md'
-    class PaymentError(Exception)
+    class MppError(Exception)
+        property code: str
+    def find(error: object, error_type: type[_E]) -> _E | None
+    def code(error: object) -> str | None
+    class PaymentError(mpp.errors.MppError)
         status: int = 402
         title: str = 'Payment Error'
         hint: str | None = None
         details: dict[str, Any] | None = None
         retry_challenge: Any | None = None
         type: str = 'https://paymentauth.org/problems/payment-error'
+        property code: str
         property retry_after: int | None
         def to_problem_details(self, challenge_id: str | None = None) -> dict[str, Any]
     class PaymentOutcomeUnknownError(mpp.errors.PaymentError, RuntimeError)
@@ -256,6 +262,12 @@ module mpp.errors
         type = 'https://paymentauth.org/problems/invalid-challenge'
     class VerificationFailedError(mpp.errors.PaymentError)
         def __init__(self, reason: str | None = None, *, details: dict[str, Any] | None = None, retry_after: float | None = None) -> None
+        title = 'Verification Failed'
+        type = 'https://paymentauth.org/problems/verification-failed'
+    class StripeChargeError(mpp.errors.VerificationFailedError)
+        outcome: Literal['not_charged', 'unknown']
+        stripe: dict[str, Any]
+        def __init__(self, code: str, *, stripe: dict[str, Any] | None = None) -> None
         title = 'Verification Failed'
         type = 'https://paymentauth.org/problems/verification-failed'
     class InternalPaymentError(mpp.errors.PaymentError)
@@ -458,7 +470,7 @@ module mpp.extensions.identity.tempo.server
         @dataclass(frozen=True, slots=True)
         field verifier: Verifier[Caller]
         field payment_check: PaymentCheck[Payer]
-    def create(*, client_id: str | Sequence[str] | None = None, store: ExpiringStore | None = None, chain_id: int = 4217, audience: str | None = None, issuer: str = 'https://id.tempo.xyz', allow: Allow | None = None, http: httpx.AsyncClient | None = None) -> TempoId
+    def create(*, client_id: str | Sequence[str] | None = None, store: AtomicStore | None = None, chain_id: int = 4217, audience: str | None = None, issuer: str = 'https://id.tempo.xyz', allow: Allow | None = None, http: httpx.AsyncClient | None = None) -> TempoId
 
 module mpp.extensions.mcp
     CODE_MALFORMED_CREDENTIAL = -32602
@@ -758,6 +770,7 @@ module mpp.methods.evm.intents
         name = 'charge'
         async def validate(self, credential: Credential, request: dict[str, Any]) -> Validation
         def x402_credential_payload(self, payment: PaymentPayload, request: dict[str, Any]) -> tuple[dict[str, Any], str | None]
+        async def x402_offers_network(self, request: dict[str, Any]) -> bool
         def x402_requirements(self, request: dict[str, Any]) -> PaymentRequirements
 
 module mpp.methods.evm.server
@@ -840,8 +853,18 @@ module mpp.methods.stripe.connect
 
 module mpp.methods.stripe.crypto_payment_recorder
     logger: logging.Logger
+    class RecordErrorPayment
+        @dataclass(frozen=True, slots=True)
+        field amount: str
+        field network: str
+        field reference: str
+        field metadata: dict[str, str]
+        field connect: ConnectSettlement | None = None
+        field idempotency_key: str | None = None
+        field payment_intent_options: dict[str, Any] = <factory dict>
+    OnRecordError = collections.abc.Callable[[Exception, mpp.methods.stripe.crypto_payment_recorder.RecordErrorPayment], collections.abc.Awaitable[None] | None]
     def recorded_cents(network: str, request: dict[str, Any]) -> int
-    async def record_crypto_payment(*, client: Any, network: str, metadata: dict[str, str] | None, credential: Credential | None, request: dict[str, Any], receipt: Receipt, payment_intent_options: dict[str, Any] | None = None, resolved_metadata: dict[str, str] | None = None, connect: ConnectSettlement | None = None) -> None
+    async def record_crypto_payment(*, client: Any, network: str, metadata: dict[str, str] | None, credential: Credential | None, request: dict[str, Any], receipt: Receipt, payment_intent_options: dict[str, Any] | None = None, resolved_metadata: dict[str, str] | None = None, connect: ConnectSettlement | None = None, on_record_error: OnRecordError | None = None) -> None
 
 module mpp.methods.stripe.intents
     class ChargeIntent
@@ -859,15 +882,15 @@ module mpp.methods.stripe.machine_payments
         def __init__(self, network_id: str, client: StripeClient, metadata: dict[str, str] | None, connect: ConnectSettlement | None = None, livemode: bool | None = None) -> None
         def charge(self) -> ServerMethod
     class TempoPayments
-        def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None) -> None
+        def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None, on_record_error: OnRecordError | None = None) -> None
         def charge(self) -> ServerMethod
     class BasePayments
-        def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None) -> None
+        def __init__(self, livemode: bool, client: StripeClient, recipient: str | None, metadata: dict[str, str] | None, store: Store, connect: ConnectSettlement | None = None, on_record_error: OnRecordError | None = None) -> None
         def charge(self, *, metadata: Mapping[str, str] | None = None, **options: Any) -> ServerMethod
     class MachinePayments
-        def __init__(self, *, network_id: str, livemode: bool, client: StripeClient, store: Store, deposit_addresses: DepositAddresses | None = None, metadata: Mapping[str, str] | None = None, connect: ConnectSettlement | None = None) -> None
+        def __init__(self, *, network_id: str, livemode: bool, client: StripeClient, store: Store, deposit_addresses: DepositAddresses | None = None, metadata: Mapping[str, str] | None = None, connect: ConnectSettlement | None = None, on_record_error: OnRecordError | None = None) -> None
         def default_methods(self, *, base: Mapping[str, Any] | None = None) -> list[ServerMethod]
-    def create(*, network_id: str, livemode: bool, client: StripeClient, store: Store, deposit_addresses: DepositAddresses | None = None, metadata: Mapping[str, str] | None = None, connect: ConnectSettlement | None = None) -> MachinePayments
+    def create(*, network_id: str, livemode: bool, client: StripeClient, store: Store, deposit_addresses: DepositAddresses | None = None, metadata: Mapping[str, str] | None = None, connect: ConnectSettlement | None = None, on_record_error: OnRecordError | None = None) -> MachinePayments
 
 module mpp.methods.stripe.payment_intent_method
     RecordPayment = collections.abc.Callable[[mpp.Credential, dict[str, typing.Any], mpp.Receipt, dict[str, typing.Any], dict[str, str]], collections.abc.Awaitable[None]]
@@ -1282,7 +1305,7 @@ module mpp.methods.tempo.session.client
         field kw_only auto_swap: bool | AutoSwap | None = None
         field kw_only valid_before: int | None = None
     class SessionManager
-        def __init__(self, *, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, transport: httpx.AsyncBaseTransport | None = None, bootstrap: bool = False, trusted_tempo_realms: Mapping[str, str] | None = None, voucher_signer: ConfigurableAccount | None = None, require_https: bool | None = None, trust_env: bool = True) -> None
+        def __init__(self, *, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, transport: httpx.AsyncBaseTransport | None = None, bootstrap: bool = False, trusted_tempo_realms: Mapping[str, str] | None = None, voucher_signer: ConfigurableAccount | None = None, require_https: bool | None = None, trust_env: bool = True, currencies: Sequence[str] | None = None) -> None
         async def aclose(self) -> None
         property channel: ChannelEntry | None
         property channel_id: str | None
@@ -1327,7 +1350,7 @@ module mpp.methods.tempo.session.client
     def deserialize_snapshot(value: str) -> SessionSnapshot
     def serialize_snapshot(snapshot: SessionSnapshot) -> str
     def session(*, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, on_channel_update: Callable[[ChannelEntry], None] | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, currencies: Sequence[str] | None = None, expected_recipients: Sequence[str] | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | None = None, max_amount_decimals: int | None = None, origin: str | None = None, voucher_signer: ConfigurableAccount | None = None, on_channel_opening: Callable[[ChannelOpening], Awaitable[None] | None] | None = None) -> ClientMethod
-    def session_manager(*, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, transport: httpx.AsyncBaseTransport | None = None, bootstrap: bool = False, trusted_tempo_realms: Mapping[str, str] | None = None, voucher_signer: ConfigurableAccount | None = None, require_https: bool | None = None, trust_env: bool = True) -> SessionManager
+    def session_manager(*, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, transport: httpx.AsyncBaseTransport | None = None, bootstrap: bool = False, trusted_tempo_realms: Mapping[str, str] | None = None, voucher_signer: ConfigurableAccount | None = None, require_https: bool | None = None, trust_env: bool = True, currencies: Sequence[str] | None = None) -> SessionManager
 
 module mpp.methods.tempo.session.server
     class ChannelState
@@ -1473,7 +1496,7 @@ module mpp.methods.tempo.session.server.sponsorship_limit
         field kw_only max_total_fee: int = 5000000000000000000
         field kw_only max_transactions: int = 100
         field kw_only window_seconds: int = 86400
-        field kw_only store: CompareAndSetStore | None = None
+        field kw_only store: AtomicStore | None = None
 
 module mpp.methods.tempo.sponsor_budget
     def process_store() -> MemoryStore
@@ -1481,7 +1504,7 @@ module mpp.methods.tempo.sponsor_budget
         @dataclass(frozen=True, slots=True)
         field kw_only max_in_flight_reservations: int = 100
         field kw_only max_in_flight_total_fee: int = 500000000000000000
-        field kw_only store: CompareAndSetStore | None = None
+        field kw_only store: AtomicStore | None = None
     class Reservation
         @dataclass(frozen=True, slots=True)
         field key: str
@@ -1489,9 +1512,9 @@ module mpp.methods.tempo.sponsor_budget
         field owner: str
         field waited: bool = False
     IsSettled = collections.abc.Callable[[str], collections.abc.Awaitable[bool]]
-    async def transition(store: CompareAndSetStore, reservation: Reservation, phase: Literal['broadcasting', 'pending']) -> bool
-    async def release(store: CompareAndSetStore, reservation: Reservation) -> bool
-    async def reserve(store: CompareAndSetStore, budget: SponsorBudget, *, chain_id: int, sponsor: str, transaction_hash: str, fee: int, expires_at: int, wait_until: int, is_settled: IsSettled) -> Reservation
+    async def transition(store: AtomicStore, reservation: Reservation, phase: Literal['broadcasting', 'pending']) -> bool
+    async def release(store: AtomicStore, reservation: Reservation) -> bool
+    async def reserve(store: AtomicStore, budget: SponsorBudget, *, chain_id: int, sponsor: str, transaction_hash: str, fee: int, expires_at: int, wait_until: int, is_settled: IsSettled) -> Reservation
 
 module mpp.runtime
     class AttemptOutcome
@@ -1769,37 +1792,39 @@ module mpp.store
         def __init__(self, *args, **kwargs)
         async def delete(self, key: str) -> None
         async def get(self, key: str) -> Any | None
-        async def put(self, key: str, value: Any) -> None
-        async def put_if_absent(self, key: str, value: Any) -> bool
-    class ExpiringStore(mpp.store.Store, typing.Protocol)
-        async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
-    class ExpiringPutStore(mpp.store.Store, typing.Protocol)
-        async def put_until(self, key: str, value: Any, expires_at: float) -> None
-    class CompareAndSetStore(mpp.store.Store, typing.Protocol)
-        async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool
+        async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None
+    class Change(typing.Generic[~_R])
+        @dataclass(frozen=True, slots=True)
+        field op: Literal['noop', 'set', 'delete']
+        field result: _R
+        field value: Any = None
+        @staticmethod def delete(result: Any = None) -> Change[Any]
+        @staticmethod def noop(result: Any = None) -> Change[Any]
+        @staticmethod def set(value: Any, result: Any = None) -> Change[Any]
+    class UpdateConflictError(RuntimeError)
+    class AtomicStore(mpp.store.Store, typing.Protocol)
+        async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T
+    async def try_claim(store: AtomicStore, key: str, expires: float, owner: str | None = None) -> bool
+    async def release_claim(store: AtomicStore, key: str, owner: str) -> None
     class MemoryStore
         def __init__(self, *, max_entries: int | None = None) -> None
-        async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool
         async def delete(self, key: str) -> None
         async def get(self, key: str) -> Any | None
-        async def put(self, key: str, value: Any) -> None
-        async def put_if_absent(self, key: str, value: Any) -> bool
-        async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
-        async def put_until(self, key: str, value: Any, expires_at: float) -> None
+        async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None
+        async def release_claim(self, key: str, owner: str) -> None
+        def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool
+        async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T
 
 module mpp.stores
     MemoryStore -> mpp.store.MemoryStore
 
 module mpp.stores.redis
     class RedisStore
-        def __init__(self, client: Any, *, key_prefix: str = 'mpp:', ttl_seconds: int | None = None) -> None
-        async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool
+        def __init__(self, client: Any, *, key_prefix: str = 'mpp:', ttl_seconds: int | None = None, max_attempts: int = 32) -> None
         async def delete(self, key: str) -> None
         async def get(self, key: str) -> Any | None
-        async def put(self, key: str, value: Any) -> None
-        async def put_if_absent(self, key: str, value: Any) -> bool
-        async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
-        async def put_until(self, key: str, value: Any, expires_at: float) -> None
+        async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None
+        async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T
 
 module mpp.stores.sql
     SQLDialect = typing.Literal['postgres', 'sqlite']
@@ -1808,31 +1833,29 @@ module mpp.stores.sql
         property dialect: SQLDialect
         async def query(self, sql: str, params: Sequence[Any]) -> Sequence[Sequence[Any]]
     class SQLStore
-        def __init__(self, driver: SQLDriver, *, table: str = 'mppx_store', create_table: bool = True) -> None
-        async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool
+        def __init__(self, driver: SQLDriver, *, table: str = 'mppx_store', create_table: bool = True, max_attempts: int = 32) -> None
         async def delete(self, key: str) -> None
         async def get(self, key: str) -> Any | None
-        @classmethod def postgres(cls, client: Any, *, table: str = 'mppx_store', create_table: bool = True) -> SQLStore
+        @classmethod def postgres(cls, client: Any, *, table: str = 'mppx_store', create_table: bool = True, max_attempts: int = 32) -> SQLStore
         async def purge_expired(self) -> int
-        async def put(self, key: str, value: Any) -> None
-        async def put_if_absent(self, key: str, value: Any) -> bool
-        async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
-        async def put_until(self, key: str, value: Any, expires_at: float) -> None
-        @classmethod def sqlite(cls, db: Any, *, table: str = 'mppx_store', create_table: bool = True) -> SQLStore
+        async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None
+        async def release_claim(self, key: str, owner: str) -> None
+        @classmethod def sqlite(cls, db: Any, *, table: str = 'mppx_store', create_table: bool = True, max_attempts: int = 32) -> SQLStore
+        async def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool
+        async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T
 
 module mpp.stores.sqlite
     NO_TTL_EXPIRES_AT = 253402300799.0
     class SQLiteStore
-        def __init__(self, db: Any, *, ttl_seconds: int | None = None) -> None
+        def __init__(self, db: Any, *, ttl_seconds: int | None = None, max_attempts: int = 32) -> None
         async def close(self) -> None
-        async def compare_and_set(self, key: str, expected: Any | None, value: Any | None) -> bool
-        @classmethod async def create(cls, path: str = 'mpp.db', *, ttl_seconds: int | None = None) -> SQLiteStore
+        @classmethod async def create(cls, path: str = 'mpp.db', *, ttl_seconds: int | None = None, max_attempts: int = 32) -> SQLiteStore
         async def delete(self, key: str) -> None
         async def get(self, key: str) -> Any | None
-        async def put(self, key: str, value: Any) -> None
-        async def put_if_absent(self, key: str, value: Any) -> bool
-        async def put_if_absent_until(self, key: str, value: Any, expires_at: float) -> bool
-        async def put_until(self, key: str, value: Any, expires_at: float) -> None
+        async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None
+        async def release_claim(self, key: str, owner: str) -> None
+        async def try_claim(self, key: str, expires: float, owner: str | None = None) -> bool
+        async def update(self, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T
 
 module mpp.tempo
     TempoAccount -> mpp.methods.tempo.account.TempoAccount

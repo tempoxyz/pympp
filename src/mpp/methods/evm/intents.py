@@ -8,18 +8,23 @@ settles either through an x402 facilitator or a custom ``settle`` hook.
 from __future__ import annotations
 
 import copy
-import heapq
 import inspect
 import json
 import logging
 import re
+import threading
 import time
+import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 from urllib.parse import urlsplit, urlunsplit
 
+import anyio
+import anyio.lowlevel
+import anyio.to_thread
 import rfc8785
 from eth_utils.address import to_checksum_address
 from pydantic import (
@@ -51,7 +56,7 @@ from mpp.methods.evm._eip3009 import (
     recover_authorizer,
     to_source,
 )
-from mpp.store import MemoryStore
+from mpp.store import MemoryStore, _is_claimed, _require_atomic, release_claim, try_claim
 from mpp.x402._server import ROUTE_BINDING_EXTENSION, RouteBinding, is_x402_credential
 from mpp.x402._tempo_settlement import SALT_KEY as TEMPO_SETTLEMENT_SALT
 from mpp.x402._tempo_settlement import recipient_of as tempo_settlement_recipient
@@ -65,6 +70,7 @@ from mpp.x402._types import (
     X402FormatError,
     failure_reason,
     parse_eip3009_payload,
+    parse_supported_response,
 )
 from mpp.x402.facilitator import Facilitator, FacilitatorError
 from mpp.x402.siwx import EXTENSION_KEY as SIWX_EXTENSION
@@ -86,47 +92,22 @@ class _ClaimCache(MemoryStore):
 
     A claim only has to outlive its authorization's ``validBefore``: after that
     the authorization can't settle on-chain, and ``ChargeIntent`` caps how far in
-    the future that can be. Expired claims are pruned from a heap on write, so
-    memory is bounded by the payment rate times that window. Live claims, pending
-    or settled, are never evicted: at ``max_entries`` the cache refuses new claims
-    (the payment fails without a new challenge) rather than forget a payment and
-    invite a second one. The heap is compacted when rolled-back claims leave
-    stale entries in it.
+    the future that can be. Each claim is a replay marker that expires a minute after
+    it (see :func:`~mpp.store.try_claim`), so memory is bounded by the payment rate
+    times that window. Live claims, pending or settled, are never evicted: at
+    ``max_entries`` the cache refuses new claims (the payment fails without a new
+    challenge) rather than forget a payment and invite a second one.
     """
 
     def __init__(self, max_entries: int = 1_000_000) -> None:
-        super().__init__()
-        self._limit = max_entries
-        self._expires: dict[str, float] = {}
-        self._heap: list[tuple[float, str]] = []
+        super().__init__(max_entries=max_entries)
 
-    def claim_until(self, key: str, valid_before: int) -> None:
-        expires = valid_before + 60
-        self._expires[key] = expires
-        heapq.heappush(self._heap, (expires, key))
-        if len(self._heap) > 2 * len(self._expires) + 1024:
-            self._heap = [(when, name) for name, when in self._expires.items()]
-            heapq.heapify(self._heap)
-
-    def _prune(self, now: float) -> None:
-        while self._heap and self._heap[0][0] <= now:
-            expires, key = heapq.heappop(self._heap)
-            if self._expires.get(key) == expires:
-                del self._expires[key]
-                self._data.pop(key, None)
-
-    async def put_if_absent(self, key: str, value: Any) -> bool:
-        self._prune(time.time())
-        if key in self._data:
-            return False
-        if len(self._data) >= self._limit:
-            raise _ClaimCacheFull("in-process EVM claim cache is full; configure a store")
-        self._data[key] = value
-        return True
-
-    async def delete(self, key: str) -> None:
-        self._expires.pop(key, None)
-        self._data.pop(key, None)
+    def _check_capacity(self, key: str) -> None:
+        try:
+            super()._check_capacity(key)
+        except RuntimeError as error:
+            message = "in-process EVM claim cache is full; configure a store"
+            raise _ClaimCacheFull(message) from error
 
 
 def _fallback_store(option: str = "evm.charge(store=...) or Mpp(store=...)") -> _ClaimCache:
@@ -449,6 +430,7 @@ class ChargeIntent:
         self.domain_name = name
         self.domain_version = version
         self.facilitator = facilitator
+        self._support_check: tuple[Facilitator, _SupportCheck] | None = None
         self.settle = settle
         self.max_timeout_seconds = max_timeout_seconds
         self._store = store
@@ -552,6 +534,25 @@ class ChargeIntent:
                 "version": self.domain_version,
             },
         }
+
+    async def x402_offers_network(self, request: dict[str, Any]) -> bool:
+        """Whether to offer x402 for a charge request on its network.
+
+        Before offering x402, a charge settled by its facilitator checks that the
+        facilitator lists ``exact`` x402 v2 payments on the network in ``GET /supported``.
+        Otherwise a misconfigured server, such as a Base mainnet charge on a testnet
+        facilitator, would offer a payment that fails only after the buyer signed it.
+        A custom ``settle`` hook, a facilitator without ``supported()`` and a route with
+        SIWX (whose sign-in challenge rides on the x402 offer) skip the check.
+        """
+        if self.settle is not None or self.siwx is not None or self.facilitator is None:
+            return True
+        facilitator = self.facilitator
+        checked = self._support_check
+        # Follow a facilitator swapped in after construction.
+        if checked is None or checked[0] is not facilitator:
+            checked = self._support_check = (facilitator, _support_check(facilitator))
+        return await checked[1].supports(facilitator, network_of(self._chain_id(request)))
 
     def x402_credential_payload(
         self, payment: PaymentPayload, request: dict[str, Any]
@@ -696,7 +697,7 @@ class ChargeIntent:
         # as a replay before the facilitator calls it unpayable; clients treat a 402
         # after a signed authorization as final, so they never pay twice.
         claim = self._claim_key(payload, request)
-        if self._store is not None and await self._store.get(claim) is not None:
+        if self._store is not None and _is_claimed(await self._store.get(claim)):
             raise CredentialReplayedError("EVM authorization has already been used")
 
         if self.settle is None and self.facilitator is not None:
@@ -736,42 +737,29 @@ class ChargeIntent:
         claim_key = self._claim_key(payload, request)
         if self._store is None:
             self._store = _fallback_store()
-        # An authorization can't settle after validBefore, so an explicit in-process
-        # MemoryStore keeps each claim only until then, as the fallback cache does.
-        memory = (
-            self._store
-            if isinstance(self._store, MemoryStore) and not isinstance(self._store, _ClaimCache)
-            else None
-        )
-        expires_at = max(int(payload["validBefore"]), int(time.time())) + 60
+        store = _require_atomic(self._store, "evm.charge")
+        # An authorization can't settle after validBefore, so its claim lapses a minute later.
+        # A claim an earlier release stored ("pending" or the settlement reference) still
+        # counts as claimed.
+        expires = (max(int(payload["validBefore"]), int(time.time())) + 60) * 1000
+        owner = uuid.uuid4().hex
         try:
-            if memory is not None:
-                claimed = await memory.put_if_absent_until(claim_key, "pending", expires_at)
-            else:
-                claimed = await self._store.put_if_absent(claim_key, "pending")
+            claimed = await try_claim(store, claim_key, expires, owner)
         except _ClaimCacheFull as error:
             # Refuse without a new challenge rather than forget a live claim.
             raise InternalPaymentError() from error
         if not claimed:
             raise CredentialReplayedError("EVM authorization has already been used")
-        if isinstance(self._store, _ClaimCache):
-            self._store.claim_until(claim_key, int(payload["validBefore"]))
 
         try:
             reference, extensions = await self._settle(credential, payload, request)
         except (VerificationFailedError, InvalidPayloadError):
             # Nothing settled: let the payer retry with the same authorization.
-            if self._store is not None:
-                await self._store.delete(claim_key)
+            await release_claim(store, claim_key, owner)
             raise
         # Snapshot before the next await so a settler that reuses one mapping across
         # payments can't change this receipt's extensions.
         settled_extensions = _json_extensions(extensions)
-        if memory is not None:
-            # compare_and_set keeps the claim's expiry; put would make it permanent.
-            await memory.compare_and_set(claim_key, "pending", reference)
-        elif self._store is not None:
-            await self._store.put(claim_key, reference)
 
         return Receipt(
             status="success",
@@ -830,6 +818,170 @@ class ChargeIntent:
                 "facilitator reported success without a transaction"
             )
         return settled["transaction"], settled.get("extensions")
+
+
+_SUPPORT_CHECK_TTL_SECONDS = 60.0
+"""How long an answer that omits a network, or a failed check, is remembered."""
+
+_SUPPORTED_TIMEOUT_SECONDS = 5.0
+"""How long to wait for ``GET /supported`` before offering without the check."""
+
+
+class _SupportCheck:
+    """A facilitator's ``GET /supported`` check, shared by every offer that uses it.
+
+    A supported network is remembered for the process. An unsupported one, and a
+    check that fails, times out or returns something unreadable, are remembered for
+    a minute, so a facilitator outage costs at most one wait a minute rather than
+    one on every 402. Failed checks never withhold the offer. The check holds no
+    reference to its facilitator, so the registry below can drop it with the client.
+    """
+
+    def __init__(self) -> None:
+        self._supported: set[str] = set()
+        self._unsupported_until: dict[str, float] = {}
+        self._unchecked_until: dict[str, float] = {}
+        self._pending: dict[tuple[str, object], anyio.Event] = {}
+        # Networks whose synchronous supported() runs in a worker thread, which a timeout
+        # abandons but can't stop: no second thread starts for one until it returns.
+        self._workers: set[str] = set()
+
+    async def supports(self, facilitator: Facilitator, network: str) -> bool:
+        # Concurrent 402s share one request per event loop: an anyio.Event can only be
+        # awaited on the loop that created it.
+        key = (network, anyio.lowlevel.current_token())
+        while True:
+            if network in self._supported:
+                return True
+            now = time.monotonic()
+            if self._unsupported_until.get(network, 0.0) > now:
+                return False
+            if self._unchecked_until.get(network, 0.0) > now:
+                return True
+            pending = self._pending.get(key)
+            if pending is None:
+                break
+            # Read the in-flight request's answer once it lands.
+            await pending.wait()
+        # A request already cancelled starts no new check: only one under way finishes.
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        event = self._pending[key] = anyio.Event()
+        answer = True
+        try:
+            # Finish the check (bounded by its timeout) even if this request is cancelled,
+            # so its answer is remembered for the 402s that follow.
+            with anyio.CancelScope(shield=True):
+                answer = await self._ask(facilitator, network)
+        finally:
+            del self._pending[key]
+            event.set()
+        return answer
+
+    async def _call(self, supported: Callable[[], Any], network: str) -> Any:
+        """Call a facilitator's ``supported()`` so the check's timeout can bound it.
+
+        A coroutine function is awaited. Any other callable runs in a worker thread, so a
+        blocking client can't hold up the event loop, and its answer is dropped once the
+        timeout passes. While an earlier call's thread for the network is still running, the
+        check fails (and offers x402) without starting another.
+        """
+        if inspect.iscoroutinefunction(supported):
+            return await supported()
+        workers = self._workers
+        with _support_checks_lock:
+            if network in workers:
+                raise RuntimeError("an earlier supported() call is still running")
+            workers.add(network)
+        # "started" once the thread runs; "dropped" when the wait ended before it did, so a
+        # thread starting later does nothing and the network can be checked again.
+        state = {"started": False, "dropped": False}
+
+        def run() -> Any:
+            with _support_checks_lock:
+                if state["dropped"]:
+                    return None
+                state["started"] = True
+            try:
+                return supported()
+            finally:
+                with _support_checks_lock:
+                    workers.discard(network)
+
+        try:
+            result = await anyio.to_thread.run_sync(run, abandon_on_cancel=True)
+        finally:
+            with _support_checks_lock:
+                if not state["started"]:
+                    state["dropped"] = True
+                    workers.discard(network)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    async def _ask(self, facilitator: Facilitator, network: str) -> bool:
+        supported: Any = getattr(facilitator, "supported", None)
+        if not callable(supported):
+            self._supported.add(network)
+            return True
+        response: Any = None
+        try:
+            with anyio.move_on_after(_SUPPORTED_TIMEOUT_SECONDS):
+                response = parse_supported_response(await self._call(supported, network))
+        except Exception:
+            response = None
+        if response is None:
+            # A failed, late or unreadable answer offers x402 rather than withholding it.
+            self._unchecked_until[network] = time.monotonic() + _SUPPORT_CHECK_TTL_SECONDS
+            return True
+        networks = [
+            kind["network"]
+            for kind in response["kinds"]
+            if kind["scheme"] == EXACT_SCHEME and kind["x402Version"] == X402_VERSION
+        ]
+        if network in networks:
+            self._supported.add(network)
+            return True
+        self._unsupported_until[network] = time.monotonic() + _SUPPORT_CHECK_TTL_SECONDS
+        # Log only network ids, a bounded number of them, never other facilitator text.
+        listed = [item for item in networks if isinstance(item, str) and _NETWORK.fullmatch(item)]
+        logger.warning(
+            "the x402 facilitator does not support exact payments on %s, so routes on it "
+            "offer no x402 payment. It supports: %s.",
+            network,
+            ", ".join(dict.fromkeys(listed[:_LOGGED_NETWORKS])) or "none",
+        )
+        return False
+
+
+_NETWORK = re.compile(r"[-a-z0-9]{3,8}:[-_a-zA-Z0-9]{1,32}")
+"""A CAIP-2 network id, such as ``eip155:8453``."""
+
+_LOGGED_NETWORKS = 20
+"""How many supported networks the unsupported-network warning lists at most."""
+
+_support_checks: dict[int, _SupportCheck] = {}
+_support_checks_lock = threading.Lock()
+
+
+def _support_check(facilitator: Facilitator) -> _SupportCheck:
+    """The ``GET /supported`` check of a facilitator client, shared by every offer using it.
+
+    Checks are keyed by the client object itself (not by equality), as mppx keys them,
+    and dropped once the client is collected. A client that can't be weakly referenced
+    gets a check of its own.
+    """
+    key = id(facilitator)
+    # Servers on several threads share the registry: one check per client, never two.
+    with _support_checks_lock:
+        check = _support_checks.get(key)
+        if check is None:
+            check = _SupportCheck()
+            try:
+                weakref.finalize(facilitator, _support_checks.pop, key, None)
+            except TypeError:
+                return check
+            _support_checks[key] = check
+        return check
 
 
 def _facilitator_resource(resource: Mapping[str, Any]) -> ResourceInfo | None:

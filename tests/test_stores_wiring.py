@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import time
+
 import pytest
 
 from mpp import Challenge, Credential
 from mpp.errors import CredentialReplayedError
 from mpp.methods.tempo import server as tempo_server
 from mpp.server import Mpp
-from mpp.store import MemoryStore
+from mpp.store import AtomicStore, MemoryStore, try_claim
 from tests import challenge, http_request
 
 
@@ -109,8 +112,10 @@ class TestStoreProtocolConformance:
         assert await store.get("k") is None
 
     @pytest.mark.asyncio
-    async def test_memory_store_put_if_absent(self) -> None:
+    async def test_memory_store_is_atomic_and_claims_once(self) -> None:
         store = MemoryStore()
-        assert await store.put_if_absent("k", "v1") is True
-        assert await store.put_if_absent("k", "v2") is False
-        assert await store.get("k") == "v1"
+        assert isinstance(store, AtomicStore)
+        expires = (time.time() + 60) * 1000
+        assert await try_claim(store, "k", expires, "v1") is True
+        assert await try_claim(store, "k", expires, "v2") is False
+        assert json.loads(await store.get("k") or "")["owner"] == "v1"
