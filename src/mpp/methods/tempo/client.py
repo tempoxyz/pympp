@@ -47,7 +47,6 @@ from mpp.methods.tempo._defaults import (
 )
 from mpp.methods.tempo._fee_token import (
     DEFAULT_FEE_BUDGET,
-    access_key_fee_token,
     access_key_fee_tokens,
     decode_user_token,
     default_fee_tokens,
@@ -682,16 +681,13 @@ class TempoMethod:
         raise TransactionError("Charges require a funded supported stablecoin for transaction fees")
 
     async def _access_key_limits(
-        self, rpc_url: str, tokens: Sequence[str], *, strict: bool = False
+        self, rpc_url: str, tokens: Sequence[str]
     ) -> dict[str, int] | None:
         """Return the signing access key's remaining spending limit per lowercase token.
 
         Returns ``None`` without an access key, when the key does not enforce
-        limits, or when the key cannot be read and ``strict`` is false. Leaves
-        out tokens whose limit cannot be read.
-
-        Raises:
-            Exception: When ``strict`` and the key cannot be read.
+        limits, or when the key cannot be read. Leaves out tokens whose limit
+        cannot be read.
         """
         if self.root_account is None or self.account is None:
             return None
@@ -716,8 +712,6 @@ class TempoMethod:
             if int(words[192:256], 16) == 0:
                 return None
         except Exception:
-            if strict:
-                raise
             return None
         unique = list(dict.fromkeys(token.lower() for token in tokens))
         limits = await asyncio.gather(
@@ -1621,21 +1615,11 @@ class TempoMethod:
             elif not swapping:
                 # As mppx, a payer pays in the token the chain would pick, or in
                 # another default fee token when the currency cannot also cover gas.
-                # An access key pays gas in the charge currency when that covers the
-                # amount plus gas, else in a funded access-key fee token its spending
-                # limits cover, else in the currency.
+                # An access key's spending limits may not cover another token, so
+                # it leaves the choice to the chain (the root's preference, then the
+                # payment currency).
                 fee_token = (
-                    await access_key_fee_token(
-                        amount=int(amount),
-                        balance_of=balance_of,
-                        chain_id=chain_id,
-                        currency=currency,
-                        limits=lambda: self._access_key_limits(
-                            resolved_rpc,
-                            [currency, *access_key_fee_tokens(chain_id)],
-                            strict=True,
-                        ),
-                    )
+                    None
                     if self.root_account
                     else await payer_fee_token(
                         amount=int(amount),
