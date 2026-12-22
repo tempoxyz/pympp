@@ -90,14 +90,15 @@ def _api_error_fields(error: object) -> dict[str, Any]:
     if not is_dict(error):
         return {}
     payment_intent = error.get("payment_intent")
-    payment_intent = payment_intent if is_dict(payment_intent) else {}
+    # Stripe expands the PaymentIntent into an object; a bare ID names it too.
+    details = payment_intent if is_dict(payment_intent) else {}
     fields = {
         "type": _string(error.get("type")),
         "code": _string(error.get("code")),
         "decline_code": _string(error.get("decline_code")),
         "param": _string(error.get("param")),
-        "payment_intent": _string(payment_intent.get("id")),
-        "status": _string(payment_intent.get("status")),
+        "payment_intent": _string(details.get("id")) or _string(payment_intent),
+        "status": _string(details.get("status")),
     }
     return {key: value for key, value in fields.items() if value is not None}
 
@@ -118,17 +119,27 @@ def _sdk_error_fields(error: BaseException) -> dict[str, Any]:
     return fields
 
 
-def _charge_error(stripe: dict[str, Any]) -> StripeChargeError:
+def _carries_payment_intent(error: object) -> bool:
+    """Whether a REST error body's ``error`` object references a PaymentIntent in any form."""
+    return is_dict(error) and error.get("payment_intent") is not None
+
+
+def _charge_error(stripe: dict[str, Any], *, payment_intent: bool = False) -> StripeChargeError:
     """Classify a failed PaymentIntent request from Stripe's structured fields, never its message.
 
     Only a status Stripe refuses requests with is a definitive refusal, and only when any
     PaymentIntent it carries holds no charge; a PaymentIntent without a status may hold one.
     Otherwise the request may have charged (``stripe.outcome_unknown``). See
     https://docs.stripe.com/error-low-level.
+
+    ``payment_intent`` says the error referenced a PaymentIntent even when no usable ID or
+    status survived in ``stripe``: such a reference still needs a status that holds no charge.
     """
     status = stripe.get("status")
     no_charge = (
-        status in _NOT_CHARGED_STATUSES if status is not None else "payment_intent" not in stripe
+        status in _NOT_CHARGED_STATUSES
+        if status is not None
+        else not payment_intent and "payment_intent" not in stripe
     )
     refused = (
         stripe.get("status_code") in _REFUSED_STATUS_CODES
@@ -420,7 +431,9 @@ class ChargeIntent:
                 raise _charge_failure(
                     StripeChargeError("stripe.outcome_unknown", stripe=fields), err
                 ) from err
-            raise _charge_failure(_charge_error(fields), err) from err
+            raise _charge_failure(
+                _charge_error(fields, payment_intent=_carries_payment_intent(error_detail)), err
+            ) from err
 
     async def _create_with_secret_key(
         self,
@@ -505,7 +518,12 @@ class ChargeIntent:
             # stays out of the error: it can echo server-only options and Connect accounts.
             if not is_dict(stripe_error):
                 raise _charge_failure(StripeChargeError("stripe.outcome_unknown", stripe=fields))
-            raise _charge_failure(_charge_error({**_api_error_fields(stripe_error), **fields}))
+            raise _charge_failure(
+                _charge_error(
+                    {**_api_error_fields(stripe_error), **fields},
+                    payment_intent=_carries_payment_intent(stripe_error),
+                )
+            )
 
         try:
             result = response.json()

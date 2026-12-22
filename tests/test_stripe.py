@@ -1652,6 +1652,44 @@ class TestStripeChargeError:
             await intent.verify(_make_credential(), SAMPLE_REQUEST)
         assert errors.code(caught.value.cause) == "stripe.outcome_unknown"
 
+    @pytest.mark.parametrize("backend", ["sdk", "http"])
+    @pytest.mark.parametrize("payment_intent", ["pi_1", {}, {"object": "payment_intent"}])
+    async def test_a_refusal_referencing_an_unresolved_payment_intent_is_unknown(
+        self, backend: str, payment_intent: Any
+    ) -> None:
+        error = {"type": "card_error", "code": "card_declined", "payment_intent": payment_intent}
+        intent = (
+            _sdk_intent(_sdk_error(402, error))
+            if backend == "sdk"
+            else _http_intent(402, {"error": error})
+        )
+        with pytest.raises(PaymentOutcomeUnknownError) as caught:
+            await intent.verify(_make_credential(), SAMPLE_REQUEST)
+        failure = errors.find(caught.value, StripeChargeError)
+        assert failure is not None
+        assert failure.code == "stripe.outcome_unknown"
+        if payment_intent == "pi_1":
+            assert failure.stripe["payment_intent"] == "pi_1"
+
+    @pytest.mark.parametrize("backend", ["sdk", "http"])
+    async def test_a_refusal_naming_a_payment_intent_that_holds_no_charge_is_declined(
+        self, backend: str
+    ) -> None:
+        error = {
+            "type": "card_error",
+            "code": "card_declined",
+            "payment_intent": {"id": "pi_1", "status": "requires_payment_method"},
+        }
+        intent = (
+            _sdk_intent(_sdk_error(402, error))
+            if backend == "sdk"
+            else _http_intent(402, {"error": error})
+        )
+        with pytest.raises(StripeChargeError) as caught:
+            await intent.verify(_make_credential(), SAMPLE_REQUEST)
+        assert caught.value.code == "stripe.card_declined"
+        assert caught.value.outcome == "not_charged"
+
     @pytest.mark.parametrize(
         "status", ["requires_payment_method", "requires_confirmation", "canceled"]
     )
