@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -17,11 +18,12 @@ from mpp.errors import (
     CredentialReplayedError,
     InternalPaymentError,
     PaymentOutcomeUnknownError,
+    StripeChargeError,
 )
 from mpp.methods.stripe import ChargeIntent
 from mpp.methods.stripe.analytics import sdk_identifier
 from mpp.methods.stripe.connect import ConnectSettlement
-from mpp.methods.stripe.intents import _charge_key
+from mpp.methods.stripe.intents import _charge_key, _record_expiry
 from mpp.store import MemoryStore
 
 REQUEST: dict[str, Any] = {
@@ -380,8 +382,6 @@ async def test_unwritable_served_record_leaves_the_charge_pending_with_its_payme
 
 
 async def test_stale_payment_intent_is_not_paired_with_another_account() -> None:
-    from mpp.errors import StripeChargeError
-
     charge = intent()
     key = _charge_key("challenge-1", "spt_test_abc")
     expires = (datetime.now(UTC) + timedelta(hours=1)).timestamp() * 1000
@@ -408,3 +408,249 @@ async def test_receipt_does_not_wait_for_the_served_record_expiry_write() -> Non
     assert receipt.reference == "pi_1"
     blocked.set()
     await asyncio.gather(*charge._cleanups)
+
+
+KEY = _charge_key("challenge-1", "spt_test_abc")
+
+
+def in_an_hour() -> float:
+    return (datetime.now(UTC) + timedelta(hours=1)).timestamp() * 1000
+
+
+async def seed(store: Any, kind: str, **fields: Any) -> None:
+    record = {"expires": in_an_hour(), "type": f"mppx:stripe:{kind}", **fields}
+    await store.put(KEY, json.dumps(record))
+
+
+async def stored_record(store: Any) -> dict[str, Any]:
+    return json.loads(await store.get(KEY) or "{}")
+
+
+def fail_updates_after(store: MemoryStore, allowed: int) -> None:
+    """Let the first *allowed* updates through, then fail every later one."""
+    original = store.update
+    updates = 0
+
+    async def update(key: str, fn: Any) -> Any:
+        nonlocal updates
+        updates += 1
+        if updates > allowed:
+            raise RuntimeError("down")
+        return await original(key, fn)
+
+    store.update = update  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"\xff",
+        "not json",
+        "[]",
+        '{"type":"mppx:stripe:served"}',
+        '{"expires":1,"type":"mppx:stripe:served"}',
+        '{"expires":9999999999999,"type":"other"}',
+        '{"expires":9999999999999,"type":"mppx:stripe:reserved"}',
+    ],
+)
+async def test_unreadable_or_expired_record_does_not_block_a_charge(raw: Any) -> None:
+    store = MemoryStore()
+    await store.put(KEY, raw)
+    receipt = await intent(fresh(), store=store).verify(credential(), REQUEST)
+    assert receipt.reference == "pi_1"
+    assert (await stored_record(store))["type"] == "mppx:stripe:served"
+
+
+async def test_reservation_in_flight_refuses_a_copy() -> None:
+    store = MemoryStore()
+    await seed(store, "reserved", lease=in_an_hour(), owner="other")
+    charge = intent(store=store)
+    with pytest.raises(CredentialReplayedError, match="already being processed"):
+        await charge.verify(credential(), REQUEST)
+    assert calls(charge).created == []
+
+
+async def test_reservation_whose_lease_ran_out_is_recovered() -> None:
+    store = MemoryStore()
+    await seed(store, "reserved", lease=1, owner="other", sdk="pympp/0.0.1")
+    charge = intent(replay("succeeded"), store=store)
+    assert (await charge.verify(credential(), REQUEST)).reference == "pi_1"
+    body, _ = calls(charge).created[0]
+    assert body["metadata"]["mpp_sdk"] == "pympp/0.0.1"
+
+
+async def test_two_retries_of_a_pending_charge_are_served_once() -> None:
+    store = MemoryStore()
+    await seed(store, "pending", sdk=sdk_identifier())
+    both_sent = asyncio.Barrier(2)
+
+    class Together(Intents):
+        async def create_async(self, body: dict[str, Any], options: dict[str, Any]) -> Any:
+            await both_sent.wait()
+            return await super().create_async(body, options)
+
+    def instance() -> ChargeIntent:
+        client = SimpleNamespace(payment_intents=Together(replay("succeeded")))
+        return ChargeIntent(client=client, store=store)
+
+    results = await asyncio.gather(
+        instance().verify(credential(), REQUEST),
+        instance().verify(credential(), REQUEST),
+        return_exceptions=True,
+    )
+    assert sorted(type(result).__name__ for result in results) == [
+        "CredentialReplayedError",
+        "Receipt",
+    ]
+
+
+async def test_late_unknown_outcome_keeps_a_served_record() -> None:
+    charge = intent()
+    await seed(charge._store, "served")
+    error = StripeChargeError("stripe.outcome_unknown", stripe={"payment_intent": "pi_1"})
+    assert await charge._unsettled(error, KEY, in_an_hour(), None, None) is None
+    assert (await stored_record(charge._store))["type"] == "mppx:stripe:served"
+    assert charge._timers == {}
+
+
+@pytest.mark.parametrize("error", [ServerError(409), ServerError(500, replayed=True)])
+async def test_answer_that_does_not_settle_a_pending_charge_keeps_it(error: Exception) -> None:
+    store = MemoryStore()
+    await seed(store, "pending")
+    charge = intent(error, replay("succeeded"), store=store)
+    with pytest.raises(PaymentOutcomeUnknownError):
+        await charge.verify(credential(), REQUEST)
+    assert (await stored_record(store))["type"] == "mppx:stripe:pending"
+    assert (await charge.verify(credential(), REQUEST)).reference == "pi_1"
+    await charge.aclose()
+
+
+async def test_store_lost_after_the_charge_waits_out_the_lease() -> None:
+    store = MemoryStore()
+    fail_updates_after(store, 1)
+    with pytest.raises(PaymentOutcomeUnknownError) as caught:
+        await intent(fresh(), store=store).verify(credential(), REQUEST)
+    # The record still says reserved, so a retry can only recover once its lease runs out.
+    retry_after = caught.value.retry_after
+    assert retry_after is not None and 80 < retry_after <= 90
+
+
+async def test_store_lost_before_recording_the_sdk_identifier_stops_the_charge() -> None:
+    store = MemoryStore()
+    fail_updates_after(store, 1)
+    charge = intent(fresh(), store=store)
+    with pytest.raises(InternalPaymentError):
+        await charge.verify(credential(), REQUEST, {"metadata": {"mpp_sdk": "custom"}})
+    assert calls(charge).created == []
+
+
+async def test_lost_reservation_stops_the_charge() -> None:
+    store = MemoryStore()
+    charge = intent(fresh(), store=store)
+
+    async def options(*_args: Any) -> dict[str, Any]:
+        # Another request takes the record while the options are resolved.
+        await seed(store, "reserved", lease=in_an_hour(), owner="other")
+        return {"metadata": {"mpp_sdk": "custom"}}
+
+    with pytest.raises(InternalPaymentError):
+        await charge.verify(credential(), REQUEST, options)
+    assert calls(charge).created == []
+    assert (await stored_record(store))["owner"] == "other"
+
+
+@pytest.mark.parametrize("expires", [None, "not a date"])
+def test_record_without_a_readable_challenge_expiry_lasts_a_day(expires: str | None) -> None:
+    day = (datetime.now(UTC) + timedelta(hours=24)).timestamp() * 1000
+    assert _record_expiry(expires) == pytest.approx(day, abs=5_000)
+
+
+async def test_challenge_without_an_expiry_can_be_recovered() -> None:
+    paid = credential()
+    paid = replace(paid, challenge=replace(paid.challenge, expires=None))
+    charge = intent(TimeoutError("lost reply"), replay("succeeded"))
+    with pytest.raises(PaymentOutcomeUnknownError) as caught:
+        await charge.verify(paid, REQUEST)
+    assert caught.value.retry_after == 2
+    assert (await charge.verify(paid, REQUEST)).reference == "pi_1"
+
+
+async def test_served_record_expiry_write() -> None:
+    store = MemoryStore()
+    put = AsyncMock(side_effect=RuntimeError("down"))
+    store.put = put  # type: ignore[method-assign]
+    charge = intent(store=store)
+    # A record already past its expiry is not written again.
+    await charge._expire_served(KEY, 1)
+    put.assert_not_awaited()
+    # A failed write is logged; the record is served either way.
+    await charge._expire_served(KEY, in_an_hour())
+    put.assert_awaited_once()
+
+
+async def test_records_in_another_store_have_no_cleanup_timer() -> None:
+    class Shared:
+        """An atomic store that isn't a ``MemoryStore``."""
+
+        def __init__(self) -> None:
+            inner = MemoryStore()
+            self.get, self.put, self.delete = inner.get, inner.put, inner.delete
+            self.update = inner.update
+
+    charge = intent(TimeoutError("lost reply"), store=Shared())
+    with pytest.raises(PaymentOutcomeUnknownError):
+        await charge.verify(credential(), REQUEST)
+    assert charge._timers == {}
+
+
+async def test_known_payment_intent_is_read_on_its_connect_account() -> None:
+    store = MemoryStore()
+    await seed(store, "pending", paymentIntent="pi_1", stripeAccount="acct_a")
+    charge = intent(store=store, statuses=("succeeded",))
+    assert (await charge.verify(credential(), REQUEST)).reference == "pi_1"
+    ((_, options),) = calls(charge).retrieved
+    assert options["stripe_account"] == "acct_a"
+
+
+async def test_secret_key_path_reads_on_the_connect_account() -> None:
+    store = MemoryStore()
+    await seed(store, "pending", paymentIntent="pi_1", stripeAccount="acct_a")
+    http_client = AsyncMock(spec=httpx.AsyncClient)
+    http_client.get.side_effect = [
+        httpx.Response(500),
+        httpx.Response(200, json={"id": "pi_1"}),
+        httpx.Response(200, json={"id": "pi_1", "status": "succeeded"}),
+    ]
+    charge = ChargeIntent(secret_key="sk_test", http_client=http_client, store=store)
+    # A failed read, or one without a status, leaves the outcome unknown.
+    for _ in range(2):
+        with pytest.raises(PaymentOutcomeUnknownError):
+            await charge.verify(credential(), REQUEST)
+    assert (await charge.verify(credential(), REQUEST)).reference == "pi_1"
+    assert http_client.get.await_args.kwargs["headers"]["Stripe-Account"] == "acct_a"
+    http_client.post.assert_not_awaited()
+    await charge.aclose()
+
+
+async def test_synchronous_client_reads_the_payment_intent() -> None:
+    store = MemoryStore()
+    await seed(store, "pending", paymentIntent="pi_1")
+    payment_intents = SimpleNamespace(
+        create=None,
+        retrieve=lambda payment_intent, options: SimpleNamespace(
+            id=payment_intent, status="succeeded"
+        ),
+    )
+    charge = ChargeIntent(client=SimpleNamespace(payment_intents=payment_intents), store=store)
+    assert (await charge.verify(credential(), REQUEST)).reference == "pi_1"
+
+
+async def test_client_that_cannot_read_payment_intents_leaves_the_outcome_unknown() -> None:
+    store = MemoryStore()
+    await seed(store, "pending", paymentIntent="pi_1")
+    charge = ChargeIntent(
+        client=SimpleNamespace(payment_intents=SimpleNamespace(create=None)), store=store
+    )
+    with pytest.raises(PaymentOutcomeUnknownError):
+        await charge.verify(credential(), REQUEST)
+    await charge.aclose()
