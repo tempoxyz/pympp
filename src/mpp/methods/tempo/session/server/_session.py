@@ -25,6 +25,7 @@ from mpp import Receipt
 from mpp._units import normalize_amount, parse_units
 from mpp._validation import Validation
 from mpp.errors import VerificationFailedError
+from mpp.events import SETTLEMENT_FAILED, SETTLEMENT_SUCCESS
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._protocol import (
     OpenPayload,
@@ -52,10 +53,14 @@ from mpp.methods.tempo.session.server._schedule import (
 from mpp.methods.tempo.session.server._settlement import (
     OnSessionSettlement,
     OnSessionSettlementFailure,
+    SessionSettlementContext,
+    SessionSettlementFailureContext,
     apply_verified_http_accounting,
     charge_session_channel,
+    emit_session_settlement,
     ignore_retryable_settlement_failure,
     maybe_settle_scheduled,
+    report_session_settlement_failure,
     resolve_channel_store,
     should_apply_verified_http_accounting,
     should_charge_voucher_on_acceptance,
@@ -75,6 +80,7 @@ from mpp.methods.tempo.session.server._verification import (
     require_session_credential_payload,
     validate_credential_payload,
 )
+from mpp.server._method_events import MethodEvents
 from mpp.server.method import (
     PreflightContext,
     RequestContext,
@@ -281,7 +287,11 @@ def session(
         min_voucher_delta: Minimum voucher increase (decimal string, default "0").
         settlement_schedule: Server-owned automatic settlement cadence.
         on_session_settlement: Called after a settlement or close transaction confirms.
+            Deprecated: use ``mpp.on("settlement.success", handler)`` on the server ``Mpp``.
         on_session_settlement_failure: Called when a scheduled settlement or close fails.
+            Deprecated: use ``mpp.on("settlement.failed", handler)`` on the server ``Mpp``.
+            The events cover settlements this method sends; ``supervise_closes``, ``settle``
+            and ``settle_batch`` still report only through the callbacks passed to them.
         channel_state_ttl: Milliseconds validation trusts a cached on-chain read (default 5000).
         reusable_challenges: Let a challenge pay later requests to the same route until it
             expires: it is bound to the route and channel terms, not the amount it quoted,
@@ -340,6 +350,40 @@ def session(
     if fee_payer is True and account is None:
         raise ValueError("fee_payer=True requires an account")
     schedule = resolve_settlement_schedule(settlement_schedule, decimals)
+
+    # Settlements reach `mpp.on("settlement.success" | "settlement.failed")` on every `Mpp` this
+    # method is configured on, after the deprecated callbacks.
+    events = MethodEvents()
+    settlement_callback = on_session_settlement
+    failure_callback = on_session_settlement_failure
+
+    async def emit_settlement(context: SessionSettlementContext) -> None:
+        await emit_session_settlement(settlement_callback, context)
+        await events.emit(
+            SETTLEMENT_SUCCESS,
+            {
+                "amount": context.amount,
+                "channel_id": context.channel_id,
+                "delta": context.delta,
+                "trigger": context.trigger,
+                "tx_hash": context.tx_hash,
+            },
+        )
+
+    async def emit_settlement_failure(context: SessionSettlementFailureContext) -> None:
+        await report_session_settlement_failure(failure_callback, context)
+        await events.emit(
+            SETTLEMENT_FAILED,
+            {
+                "chain_id": context.chain_id,
+                "channel_id": context.channel_id,
+                "error": context.error,
+                "trigger": context.trigger,
+            },
+        )
+
+    on_session_settlement = emit_settlement
+    on_session_settlement_failure = emit_settlement_failure
 
     def checked_store(value: Store) -> StoreChannelStore:
         # Charges, credits and sponsorship reservations need atomic channel updates. Refuse a
@@ -670,6 +714,7 @@ def session(
         respond=respond,
         use_store=use_store,
         _has_store=lambda: bool(channel_stores),
+        _events=events,
         stable_binding=_reusable_binding if reusable_challenges else _snapshot_free_binding,
         preflight=preflight if bootstrap else None,
         # Accounting and respond classify a POST as content by its body (mppx: request.body
