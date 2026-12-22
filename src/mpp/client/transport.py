@@ -180,6 +180,18 @@ def _realm_refused(challenge: Challenge, url: httpx.URL, trusted_realm: str | No
     )
 
 
+def _realm_refused_prefix(
+    candidates: Sequence[ChallengeCandidate], url: httpx.URL, trusted_realm: str | None
+) -> int:
+    """How many offers at the front the realm check refuses, leaving at least one."""
+    skip = 0
+    while skip < len(candidates) - 1 and _realm_refused(
+        candidates[skip].challenge, url, trusted_realm
+    ):
+        skip += 1
+    return skip
+
+
 def _payment_origins(
     origins: Sequence[str] | None,
     *,
@@ -851,15 +863,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     # The realm check below moves past realm-bound offers this host may not
                     # pay; move past them first, so the offer checked is the one paid.
                     trusted_realm = self._trusted_tempo_realms.get(current_origin)
-                    while len(candidates) > 1 and _realm_refused(
-                        candidates[0].challenge, request.url, trusted_realm
-                    ):
-                        candidates = candidates[1:]
+                    allowed: list[ChallengeCandidate] = list(candidates)
+                    del allowed[: _realm_refused_prefix(allowed, request.url, trusted_realm)]
+                    offered = allowed[:1]
                     # The selected offer is checked and, when refused, the payment fails
                     # rather than paying a later offer, as mppx does. The check reads the
                     # request and expiry, never the description.
                     refusal: PaymentLimitExceededError | None = None
-                    allowed: list[ChallengeCandidate] = list(candidates)
                     if allowed:
                         selected = allowed[0]
                         refusal = next(
@@ -941,11 +951,11 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         await self._events.emit(
                             PAYMENT_FAILED,
                             _client_payment_failed_payload(
-                                challenge=candidates[0].challenge,
+                                challenge=offered[0].challenge,
                                 challenges=challenges,
                                 credential=None,
                                 error=refusal,
-                                method=candidates[0].method,
+                                method=offered[0].method,
                                 request=request,
                                 response=response,
                             ),
