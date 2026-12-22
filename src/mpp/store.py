@@ -24,6 +24,7 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, Protocol, TypeVar, overload, runtime_checkable
 
@@ -138,6 +139,16 @@ class UpdateConflictError(RuntimeError):
     """
 
 
+class _ClaimExpiredError(UpdateConflictError):
+    """Raised by a store's compare-and-swap when the replay marker it wrote is
+    :data:`_CLAIM_MARKER` and expired at once by the store's own clock, which may run ahead of
+    this host's: :func:`try_claim` reports the claim as failed."""
+
+
+_CLAIM_MARKER: ContextVar[str | None] = ContextVar("_CLAIM_MARKER", default=None)
+"""The marker :func:`try_claim` is writing through :meth:`AtomicStore.update`, if any."""
+
+
 @runtime_checkable
 class AtomicStore(Store, Protocol):
     """A :class:`Store` with atomic read-modify-write, as mppx's ``AtomicStore``.
@@ -221,7 +232,13 @@ async def try_claim(store: AtomicStore, key: str, expires: float, owner: str | N
             return Change.noop(False)
         return Change.set(marker, True)
 
-    claimed = await store.update(key, claim)
+    token = _CLAIM_MARKER.set(marker)
+    try:
+        claimed = await store.update(key, claim)
+    except _ClaimExpiredError:
+        return False
+    finally:
+        _CLAIM_MARKER.reset(token)
     # The claim's own expiry may have passed while the write ran.
     return claimed and _future_ms(expires)
 
@@ -320,6 +337,16 @@ def _decode_marker(value: Any) -> dict[str, Any] | None:
     if not isinstance(expires, int | float) or not _finite(expires):
         return None
     return marker
+
+
+def _is_claim_marker(value: Any) -> bool:  # pyright: ignore[reportUnusedFunction]  # stores/
+    """Whether *value* is the replay marker :func:`try_claim` is writing (see
+    :data:`_CLAIM_MARKER`), in any representation (text, bytes or a dict)."""
+    claim = _CLAIM_MARKER.get()
+    if claim is None or value is None:
+        return False
+    marker = _decode_marker(value)
+    return marker is not None and marker == _decode_marker(claim)
 
 
 def _replay_marker_expires(value: Any) -> float | None:
