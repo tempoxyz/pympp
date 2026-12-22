@@ -19,7 +19,7 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 from mpp.store import (
-    _CLAIMING,
+    _CLAIM_MARKER,
     _MAX_UPDATE_ATTEMPTS,
     Change,
     _ClaimExpiredError,
@@ -174,9 +174,9 @@ class RedisStore:
             "" if value is None else value,
             pxat,
         )
-        if result == 2 and _CLAIMING.get():
-            # Only a claim fails here: for other updates the write landed and expired, as in
-            # the other stores.
+        if result == 2 and value is not None and value == _CLAIM_MARKER.get():
+            # Only the claim's own marker fails here: for other writes the write landed and
+            # expired, as in the other stores.
             raise _ClaimExpiredError(f'Redis store claim of "{key}" expired as it was written.')
         return bool(result)
 
