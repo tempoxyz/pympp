@@ -188,6 +188,23 @@ async def test_redis_update_ignores_the_store_ttl():
     client.eval.assert_awaited_once_with(_SWAP, 1, "mpp:k", "0", "", "1", "v", "")
 
 
+async def test_redis_claim_fails_when_redis_clock_passed_its_expiry():
+    from mpp.store import UpdateConflictError
+    from mpp.stores.redis import _SWAP
+
+    client = AsyncMock()
+    client.get.return_value = None
+    # The script found the marker's deadline already passed by Redis's clock and wrote nothing.
+    client.eval.return_value = 2
+    store = RedisStore(client)
+    with patch("time.time", return_value=1000):
+        assert not await try_claim(store, "k", 1_000_100, "a")
+        marker = _encode_marker(1_000_100, "a")
+        client.eval.assert_awaited_once_with(_SWAP, 1, "mpp:k", "0", "", "1", marker, "1000100")
+        with pytest.raises(UpdateConflictError):
+            await store.update("k", lambda _: Change.set(marker))
+
+
 async def test_redis_update_replaces_an_expired_record():
     from mpp.store import _encode_stored
     from mpp.stores.redis import _SWAP
