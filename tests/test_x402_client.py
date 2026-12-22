@@ -15,7 +15,9 @@ from typing import Any
 
 import httpx
 import pytest
+from eth_abi.abi import encode as abi_encode
 from eth_account import Account
+from eth_utils.crypto import keccak
 
 from mpp import Challenge, Credential
 from mpp.client import Mpp, PaymentTransport
@@ -40,6 +42,7 @@ from mpp.x402 import (
     route_nonce,
     x402_challenges,
 )
+from mpp.x402 import _tempo_settlement as tempo_settlement
 from mpp.x402._client import payment_requirements, x402_credential
 
 PAYER = Account.from_key("0x" + "11" * 32)
@@ -318,6 +321,70 @@ class TestSigning:
         extensions = {"bazaar": {"info": {"a": 1}, "schema": {}}}
         payment = await sign(offer(extensions=extensions))
         assert payment["extensions"] == extensions
+
+
+TEMPO_PAYOUT = "0x" + "55" * 20
+
+
+def tempo_bound(**extra: Any) -> dict[str, Any]:
+    return requirements(
+        extra={
+            "name": "USDC",
+            "version": "2",
+            "tempoSettlement": TEMPO_PAYOUT,
+            "tempoSettlementBinding": "nonce-v1",
+            **extra,
+        }
+    )
+
+
+class TestTempoSettlementBinding:
+    def test_nonce_is_keccak_of_the_abi_encoded_commitment(self) -> None:
+        salt = "0x" + "ab" * 32
+        expected = keccak(
+            abi_encode(
+                ["string", "uint256", "address", "bytes32"],
+                ["tempo:x402:settlement:v1", 84532, TEMPO_PAYOUT, bytes.fromhex(salt[2:])],
+            )
+        )
+        nonce = tempo_settlement.nonce(chain_id=84532, recipient=TEMPO_PAYOUT, salt=salt)
+        assert nonce == "0x" + expected.hex()
+
+    async def test_signs_a_nonce_committing_to_the_tempo_recipient(self) -> None:
+        payment = await sign(offer(tempo_bound()))
+        salt = payment["payload"]["tempoSettlementSalt"]
+        assert len(salt) == 66
+        assert payment["payload"]["authorization"]["nonce"] == tempo_settlement.nonce(
+            chain_id=84532, recipient=TEMPO_PAYOUT, salt=salt
+        )
+
+    async def test_salt_is_the_route_bound_nonce(self) -> None:
+        extensions = route_extensions(http_method="POST")
+        payment = await sign(offer(tempo_bound(), extensions=extensions))
+        salt = payment["payload"]["tempoSettlementSalt"]
+        assert salt == route_nonce(
+            accepted=payment["accepted"],
+            resource=payment["resource"],
+            extensions=payment["extensions"],
+        )
+        assert payment["payload"]["authorization"]["nonce"] == tempo_settlement.nonce(
+            chain_id=84532, recipient=TEMPO_PAYOUT, salt=salt
+        )
+
+    async def test_offers_without_the_binding_send_no_salt(self) -> None:
+        unbound = requirements(extra={"name": "USDC", "version": "2", "tempoSettlement": "0x1"})
+        payment = await sign(offer(unbound))
+        assert "tempoSettlementSalt" not in payment["payload"]
+
+    @pytest.mark.parametrize("recipient", [None, "0x1234", 7])
+    async def test_offers_with_an_unusable_binding_are_skipped(self, recipient: Any) -> None:
+        broken = offer(tempo_bound(tempoSettlement=recipient))
+        assert not method().can_handle_challenge(broken)  # type: ignore[misc]
+        with pytest.raises(ValueError, match="requires a Tempo address"):
+            await sign(broken)
+        runtime = PaymentRuntime([method()])
+        fine = offer(tempo_bound())
+        assert runtime.match_challenge([broken, fine])[0] is fine
 
 
 # -- runtime -----------------------------------------------------------------

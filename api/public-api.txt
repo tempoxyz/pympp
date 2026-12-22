@@ -748,6 +748,7 @@ module mpp.methods.evm.intents
         field valid_before: str (alias 'validBefore')
         field nonce: str
         field signature: str
+        field tempo_settlement_salt: str | None = None (alias 'tempoSettlementSalt')
         model_config = {'frozen': True, 'populate_by_name': True}
     class MethodDetails(pydantic.main.BaseModel)
         field chain_id: int (alias 'chainId')
