@@ -158,15 +158,21 @@ class TestRedisStoreIntegration:
         """A claim whose deadline Redis's clock has passed fails, even while this host's
         clock, running behind, still sees it as unexpired."""
         import mpp.store
+        from mpp.store import Change
 
         seconds, micros = await redis_client.time()
         redis_now = seconds * 1000 + micros // 1000
-        # This host's clock runs 5 s behind Redis's.
-        monkeypatch.setattr(mpp.store, "_now_ms", lambda: time.time() * 1000 - 5000)
+        # This host's clock, frozen 5 s behind Redis's.
+        monkeypatch.setattr(mpp.store, "_now_ms", lambda: redis_now - 5000)
         expires = redis_now - 1000
+        assert mpp.store._future_ms(expires)
 
         assert not await try_claim(store, "skewed", expires, "a")
         assert not await try_claim(store, "skewed", expires, "b")
+        assert await redis_client.get(f"{store_prefix}skewed") is None
+        # A plain update that writes such a marker still lands, and expires, as in other stores.
+        marker = _encode_marker(expires, None)
+        assert await store.update("skewed", lambda _: Change.set(marker, "done")) == "done"
         assert await redis_client.get(f"{store_prefix}skewed") is None
 
     @pytest.mark.asyncio

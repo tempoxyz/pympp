@@ -24,6 +24,7 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, Protocol, TypeVar, overload, runtime_checkable
 
@@ -137,9 +138,13 @@ class UpdateConflictError(RuntimeError):
 
 
 class _ClaimExpiredError(UpdateConflictError):
-    """Raised by a store's compare-and-swap when the replay marker it would write has already
-    expired by the store's own clock, which may run ahead of this host's: nothing was written,
-    and :func:`try_claim` reports the claim as failed."""
+    """Raised by a store's compare-and-swap, while :data:`_CLAIMING` is set, when the replay
+    marker it wrote expired at once by the store's own clock, which may run ahead of this
+    host's: :func:`try_claim` reports the claim as failed."""
+
+
+_CLAIMING: ContextVar[bool] = ContextVar("_CLAIMING", default=False)
+"""Set while :func:`try_claim` writes its marker through :meth:`AtomicStore.update`."""
 
 
 @runtime_checkable
@@ -225,10 +230,13 @@ async def try_claim(store: AtomicStore, key: str, expires: float, owner: str | N
             return Change.noop(False)
         return Change.set(marker, True)
 
+    token = _CLAIMING.set(True)
     try:
         claimed = await store.update(key, claim)
     except _ClaimExpiredError:
         return False
+    finally:
+        _CLAIMING.reset(token)
     # The claim's own expiry may have passed while the write ran.
     return claimed and _future_ms(expires)
 

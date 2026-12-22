@@ -19,6 +19,7 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 from mpp.store import (
+    _CLAIMING,
     _MAX_UPDATE_ATTEMPTS,
     Change,
     _ClaimExpiredError,
@@ -33,9 +34,9 @@ _T = TypeVar("_T")
 
 # KEYS[1]; ARGV: has_expected, expected, has_value, value, pxat ('' for none).
 # A write replaces the key's expiry: a replay marker's deadline, else none.
-# Returns 1 when written, 0 when the key no longer holds the expected value, and 2 when the
-# marker's deadline has passed by Redis's clock, which may run ahead of the caller's: SET PXAT
-# would drop the marker at once, so the script writes nothing.
+# Returns 1 when written, 0 when the key no longer holds the expected value, and 2 when Redis
+# dropped the replay marker as soon as it was written: its deadline had already passed by
+# Redis's clock, which may run ahead of the caller's.
 _SWAP = """
 local current = redis.call('GET', KEYS[1])
 if ARGV[1] == '0' then
@@ -46,11 +47,8 @@ end
 if ARGV[3] == '0' then
   redis.call('DEL', KEYS[1])
 elseif ARGV[5] ~= '' then
-  local now = redis.call('TIME')
-  if tonumber(ARGV[5]) <= tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) then
-    return 2
-  end
   redis.call('SET', KEYS[1], ARGV[4], 'PXAT', ARGV[5])
+  if not redis.call('GET', KEYS[1]) then return 2 end
 else
   redis.call('SET', KEYS[1], ARGV[4])
 end
@@ -148,8 +146,7 @@ class RedisStore:
 
         Raises:
             NotImplementedError: When the server refuses the script.
-            UpdateConflictError: When the write conflicted on every attempt, or when a replay
-                marker's deadline has already passed by Redis's clock.
+            UpdateConflictError: When the write conflicted on every attempt.
         """
         return await _compare_and_swap(
             key=key,
@@ -177,8 +174,10 @@ class RedisStore:
             "" if value is None else value,
             pxat,
         )
-        if result == 2:
-            raise _ClaimExpiredError(f'Redis store update of "{key}" found its claim expired.')
+        if result == 2 and _CLAIMING.get():
+            # Only a claim fails here: for other updates the write landed and expired, as in
+            # the other stores.
+            raise _ClaimExpiredError(f'Redis store claim of "{key}" expired as it was written.')
         return bool(result)
 
     async def _eval(self, script: str, key: str, *args: Any) -> int:
