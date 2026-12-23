@@ -81,6 +81,7 @@ from mpp.x402._client import CREDENTIAL_HEADERS as X402_CREDENTIAL_HEADERS
 from mpp.x402._client import is_x402_challenge, x402_challenges
 from mpp.x402._header import encode_payment_signature
 from mpp.x402._types import (
+    LEGACY_PAYMENT_SIGNATURE_HEADER,
     PAYMENT_REQUIRED_HEADER,
     PAYMENT_SIGNATURE_HEADER,
     PaymentPayload,
@@ -693,10 +694,17 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         if self._identity is not None and current_origin != original_origin:
             # Bearer identity proofs never follow a cross-origin redirect.
             self._identity.strip_sensitive(request)
-        supplied_payment = _has_payment_credential(request.headers)
+        legacy_payment = LEGACY_PAYMENT_SIGNATURE_HEADER in request.headers
+        supplied_payment = _has_payment_credential(request.headers) or (
+            # A 402 to HEAD has no body to say a replay was refused (invalid-challenge), so a
+            # legacy x402 credential the caller attached counts too (mppx Fetch).
+            request.method.upper() == "HEAD" and legacy_payment
+        )
+        # httpx keeps custom headers on a cross-origin redirect, so a legacy x402 credential
+        # never follows one, whatever the method.
+        if (supplied_payment or legacy_payment) and current_origin != original_origin:
+            raise PaymentError("Refusing to send payment credential across redirect")
         if supplied_payment:
-            if current_origin != original_origin:
-                raise PaymentError("Refusing to send payment credential across redirect")
             request.extensions[_PAYMENT_ATTEMPTED_EXTENSION] = True
         if supplied_payment or request.extensions.get(_PAYMENT_ATTEMPTED_EXTENSION):
             # A request already carrying a credential is a paid attempt: identity resends it
