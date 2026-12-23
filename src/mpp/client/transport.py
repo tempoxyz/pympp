@@ -1082,18 +1082,41 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     # signing it again or checking spending options a second time: its attempt
                     # stays unsettled, so the resend's outcome still reaches the method (mppx
                     # Fetch). Only the same Challenge gets this far then.
-                    settled = (
-                        False
-                        if resend_only
-                        else await _settle_attempt(
-                            previous.attempt,
-                            AttemptOutcome(
-                                status="pending" if same else "rejected",
-                                response=response,
-                                challenges=tuple(challenges),
-                            ),
+                    try:
+                        settled = (
+                            False
+                            if resend_only
+                            else await _settle_attempt(
+                                previous.attempt,
+                                AttemptOutcome(
+                                    status="pending" if same else "rejected",
+                                    response=response,
+                                    challenges=tuple(challenges),
+                                    # Another Challenge is paid next in place of this one.
+                                    replaced=not same,
+                                ),
+                            )
                         )
-                    )
+                    except Exception as error:
+                        # The method refuses to pay another Challenge (such as a session open
+                        # the server may still submit): report it with the sent credential.
+                        try:
+                            await self._events.emit(
+                                PAYMENT_FAILED,
+                                _client_payment_failed_payload(
+                                    challenge=previous.challenge,
+                                    challenges=challenges,
+                                    credential=previous.credential,
+                                    error=error,
+                                    method=previous.method,
+                                    request=request,
+                                    response=response,
+                                ),
+                            )
+                        except asyncio.CancelledError as cancelled:
+                            # Like a cancelled paid request, surface the credential.
+                            raise error from cancelled
+                        raise
                     if same and not settled:
                         # The method still holds this credential's state: resend it.
                         reused, sent = previous.credential, previous

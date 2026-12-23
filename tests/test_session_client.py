@@ -30,7 +30,7 @@ from mpp.client.transport import (
     _response_challenges,  # pyright: ignore[reportPrivateUsage]
 )
 from mpp.errors import PaymentOutcomeUnknownError
-from mpp.events import CREDENTIAL_CREATED
+from mpp.events import CREDENTIAL_CREATED, PAYMENT_FAILED
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import client as tempo_client
 from mpp.methods.tempo._rpc import RpcError
@@ -1704,17 +1704,85 @@ class TestManagementHelpers:
 
 
 class TestDeferredOpen:
-    async def test_rejected_open_is_not_stored(self) -> None:
-        # A replacement challenge rejects the open: the next credential opens again
-        # instead of signing a voucher for a channel the server never opened.
+    async def test_unacknowledged_open_replaced_by_another_challenge_stops(self) -> None:
+        # A replacement challenge that does not acknowledge the open leaves its outcome
+        # unknown: the server can still submit the signed open, so no second open is signed.
         server = Server(lambda _: required(make_challenge()))
         method = SessionMethod(account=ACCOUNT)
-        assert (await get(transport_for(server, method))).status_code == 200
-        first, second = server.payloads
-        assert (first["action"], second["action"]) == ("open", "open")
-        entry = stored(method)
-        assert entry is not None and entry.channel_id == second["channelId"]
-        assert entry.cumulative_amount == 100
+        transport = transport_for(server, method)
+        failed: list[Any] = []
+        transport.on(PAYMENT_FAILED, failed.append)
+        with pytest.raises(PaymentOutcomeUnknownError) as raised:
+            await get(transport)
+        assert raised.value.challenge.id == server.challenge.id
+        assert raised.value.credential.to_authorization() == server.authorizations[0]
+        assert [p["action"] for p in server.payloads] == ["open"]
+        assert len(failed) == 1 and failed[0]["error"] is raised.value
+        assert stored(method) is None
+        # The scope lock was released: a later request may open a channel.
+        server.script = []
+        assert (await asyncio.wait_for(get(transport), 5)).status_code == 200
+        assert stored(method) is not None
+
+    async def test_cancelled_failure_observer_keeps_the_unknown_open_outcome(self) -> None:
+        # The signed open may still settle, so a cancellation while the observer runs must
+        # not hide the credential to reconcile.
+        server = Server(lambda _: required(make_challenge()))
+        transport = transport_for(server, SessionMethod(account=ACCOUNT))
+
+        async def observe(_: Any) -> None:
+            raise asyncio.CancelledError
+
+        transport.on(PAYMENT_FAILED, observe)
+        with pytest.raises(PaymentOutcomeUnknownError) as raised:
+            await get(transport)
+        assert isinstance(raised.value.__cause__, asyncio.CancelledError)
+        assert raised.value.credential.to_authorization() == server.authorizations[0]
+        assert [p["action"] for p in server.payloads] == ["open"]
+
+    async def test_unacknowledged_open_replaced_over_mcp_stops(self) -> None:
+        exceptions = pytest.importorskip("mcp.shared.exceptions")
+        types = pytest.importorskip("mcp.types")
+        from mpp.extensions.mcp import META_CREDENTIAL, McpClient
+
+        opened: list[Any] = []
+
+        class McpSession:
+            async def call_tool(self, name: str, arguments: Any, **kwargs: Any) -> Any:
+                credential = (kwargs.get("meta") or {}).get(META_CREDENTIAL)
+                if credential is not None:
+                    opened.append(credential)
+                fresh = make_challenge()
+                raise exceptions.McpError(
+                    types.ErrorData(
+                        code=-32042,
+                        message="Payment Required",
+                        data={
+                            "challenges": [
+                                {
+                                    "id": fresh.id,
+                                    "realm": fresh.realm,
+                                    "method": fresh.method,
+                                    "intent": fresh.intent,
+                                    "request": fresh.request,
+                                    "expires": fresh.expires,
+                                }
+                            ]
+                        },
+                    )
+                )
+
+        method = SessionMethod(account=ACCOUNT)
+        client = McpClient(
+            McpSession(),
+            methods=[method.client_method()],
+            trusted_tempo_realms=[make_challenge().realm],
+        )
+        with pytest.raises(PaymentOutcomeUnknownError) as raised:
+            await client.call_tool("premium_tool", {})
+        assert [credential["payload"]["action"] for credential in opened] == ["open"]
+        assert raised.value.credential.payload == opened[0]["payload"]
+        assert stored(method) is None
 
     @pytest.mark.parametrize("status", [500, 403, 307, None])
     async def test_unaccepted_open_is_discarded(self, status: int | None) -> None:

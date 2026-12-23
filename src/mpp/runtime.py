@@ -42,12 +42,14 @@ class AttemptOutcome:
     ``status`` is ``accepted`` (a successful response), ``rejected`` (a failed response,
     an error, or a replacement challenge) or ``pending`` (an identical challenge again, or
     a redirect). ``response`` is the response, when there is one; ``challenges`` are the
-    challenges it carried.
+    challenges it carried. ``replaced`` is set when the transport sends another credential
+    next in place of the one this attempt sent.
     """
 
     status: Literal["accepted", "pending", "rejected"]
     response: Any = None
     challenges: Sequence[Challenge] = ()
+    replaced: bool = False
 
 
 @dataclass(slots=True, kw_only=True, eq=False)
