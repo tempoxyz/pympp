@@ -396,7 +396,7 @@ MIT OR Apache-2.0
 
 ### Removed deprecated APIs
 
-These deprecated APIs were removed, as in mppx. Passing a removed option now raises a
+These APIs were removed, as in mppx 0.24.0. Passing a removed option now raises a
 `TypeError` instead of being accepted.
 
 | Removed | Use |
