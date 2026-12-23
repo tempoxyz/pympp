@@ -2,4 +2,4 @@
 pympp: patch
 ---
 
-Fixed out-of-range session amounts being classified as verification failures by validating `cumulativeAmount` and `additionalDeposit` fields against uint96 bounds during session credential payload parsing.
+Fixed session Credentials with a `cumulativeAmount` or `additionalDeposit` above uint96 failing with an unrelated error: they are now refused as verification failures.
