@@ -440,7 +440,10 @@ class McpClient:
                     settled = await _settle_reporting(
                         attempt,
                         AttemptOutcome(
-                            status="pending" if same else "rejected", challenges=replacements
+                            status="pending" if same else "rejected",
+                            challenges=replacements,
+                            # Another Challenge is paid next in place of this one.
+                            replaced=not same,
                         ),
                     )
                     if settled is None:
@@ -665,7 +668,8 @@ async def _settle_reporting(attempt: PaymentAttempt, outcome: AttemptOutcome) ->
 
     A method without a settle hook keeps no state, so only a pending outcome leaves its
     credential unsettled. A failing hook is logged, never raised: the tool call's own
-    outcome wins.
+    outcome wins. Only the method's report that the payment it sent may still settle (such
+    as a session open the server can still submit) is raised, as over HTTP.
     """
     settle = attempt.settle
     if settle is None:
@@ -673,6 +677,8 @@ async def _settle_reporting(attempt: PaymentAttempt, outcome: AttemptOutcome) ->
     attempt.settle = None
     try:
         settled = await settle(outcome)
+    except PaymentOutcomeUnknownError:
+        raise
     except Exception as error:  # noqa: BLE001 - the tool call's own outcome wins
         logger.warning(
             "Payment method failed to settle a paid tool call (%s)", type(error).__name__

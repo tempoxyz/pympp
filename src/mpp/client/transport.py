@@ -1100,18 +1100,22 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     except Exception as error:
                         # The method refuses to pay another Challenge (such as a session open
                         # the server may still submit): report it with the sent credential.
-                        await self._events.emit(
-                            PAYMENT_FAILED,
-                            _client_payment_failed_payload(
-                                challenge=previous.challenge,
-                                challenges=challenges,
-                                credential=previous.credential,
-                                error=error,
-                                method=previous.method,
-                                request=request,
-                                response=response,
-                            ),
-                        )
+                        try:
+                            await self._events.emit(
+                                PAYMENT_FAILED,
+                                _client_payment_failed_payload(
+                                    challenge=previous.challenge,
+                                    challenges=challenges,
+                                    credential=previous.credential,
+                                    error=error,
+                                    method=previous.method,
+                                    request=request,
+                                    response=response,
+                                ),
+                            )
+                        except asyncio.CancelledError as cancelled:
+                            # Like a cancelled paid request, surface the credential.
+                            raise error from cancelled
                         raise
                     if same and not settled:
                         # The method still holds this credential's state: resend it.
