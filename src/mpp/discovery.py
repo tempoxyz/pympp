@@ -272,9 +272,10 @@ def generate_proxy(
 def validate(document: Any) -> list[ValidationIssue]:
     """Validate a discovery document structurally and semantically.
 
-    Structural errors are reported alone. Otherwise every operation with
-    ``x-payment-info`` must declare a ``402`` response (error), and ``POST``, ``PUT`` and
-    ``PATCH`` operations should declare a ``requestBody`` (warning).
+    Structural errors are reported alone. Otherwise every payment offer must have
+    ``method``, ``intent`` and ``amount`` (``null`` for a dynamic price), every
+    operation with ``x-payment-info`` must declare a ``402`` response (error), and
+    ``POST``, ``PUT`` and ``PATCH`` operations should declare a ``requestBody`` (warning).
     """
     try:
         _DiscoveryDocument.model_validate(document)
@@ -290,14 +291,31 @@ def validate(document: Any) -> list[ValidationIssue]:
             if not is_mapping(operation):
                 continue
             operation_path = f"paths.{path_key}.{method}"
-            payment_info = operation.get("x-payment-info")
-            if not _truthy(payment_info):
+            if "x-payment-info" not in operation:
                 continue
+            payment_info = operation["x-payment-info"]
             try:
-                _PaymentInfo.model_validate(payment_info)
+                parsed = _PaymentInfo.model_validate(payment_info)
             except _PydanticValidationError as error:
                 issues.extend(_issues(error, f"{operation_path}.x-payment-info"))
                 continue
+            # Report paths in the original document: shorthand is the only offer.
+            nested = parsed.offers is not None
+            offers: list[_PaymentOffer] = parsed.offers if parsed.offers is not None else [parsed]
+            for index, offer in enumerate(offers):
+                for name in ("method", "intent", "amount"):
+                    # A dynamic price is published as an explicit null amount.
+                    if name in offer.model_fields_set:
+                        continue
+                    issues.append(
+                        ValidationIssue(
+                            message=f"Payment offer requires {name}",
+                            path=f"{operation_path}.x-payment-info"
+                            + (f".offers.{index}" if nested else "")
+                            + f".{name}",
+                            severity="error",
+                        )
+                    )
             responses = operation.get("responses")
             if not is_mapping(responses) or "402" not in responses:
                 issues.append(
