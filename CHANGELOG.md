@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.33.2 (2026-12-23)
+
+### Patch Changes
+
+- Added `settlement.success` and `settlement.failed` server events, which report a session's settlements and closes on every `Mpp` the session method is configured on. Deprecated the `on_session_settlement` and `on_session_settlement_failure` callbacks of `tempo.session()` in favor of these events. (by @brendanjryan, [#601](https://github.com/tempoxyz/pympp/pull/601))
+- Added support for the Tempo x402 facilitator's `nonce-v1` recipient binding: clients sign the payout commitment, and servers forward its salt to the facilitator on verify and settle. (by @brendanjryan, [#564](https://github.com/tempoxyz/pympp/pull/564))
+- Fixed `PaymentTransport` paying a later offer when `max_payment` or `authorize` refuses the selected one: the request now fails with `PaymentLimitExceededError`, as mppx does. (by @brendanjryan, [#620](https://github.com/tempoxyz/pympp/pull/620))
+- Fixed servers on Python 3.11.0 to 3.11.4 failing to read a `Payment` credential when the `Authorization` header also carries another scheme with a quoted parameter. (by @brendanjryan, [#621](https://github.com/tempoxyz/pympp/pull/621))
+- Added `MppError` with a stable `code`, plus `errors.find` and `errors.code`, and gave the SDK's errors machine-readable codes, which `to_problem_details()` now includes. Added `reason` to `VerificationFailedError` so callers can stop parsing error messages. (by @brendanjryan, [#592](https://github.com/tempoxyz/pympp/pull/592))
+
 ## 0.33.1 (2026-12-22)
 
 ### Patch Changes
