@@ -217,7 +217,6 @@ def _require_minimum(method: ServerMethod, minimum: CanOfferFn) -> ServerMethod:
             raise VerificationFailedError("amount is below the one-cent Stripe minimum")
 
     validate, broadcast = method.validate, method.broadcast
-    assert broadcast is not None
 
     async def guarded_validate(context: ValidateContext) -> Validation:
         check(context)
@@ -410,8 +409,7 @@ def _validate_connect_first(method: ServerMethod, connect: ConnectSettlement) ->
 
     return replace(
         method,
-        verify=guard(method.verify) if method.verify is not None else None,
-        broadcast=guard(method.broadcast) if method.broadcast is not None else None,
+        broadcast=guard(method.broadcast),
     )
 
 

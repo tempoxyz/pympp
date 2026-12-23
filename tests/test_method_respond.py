@@ -39,7 +39,7 @@ def _management(context: RespondContext) -> Response | None:
 
 
 def _server(**hooks: Any) -> Mpp:
-    hooks.setdefault("verify", _paid)
+    hooks.setdefault("broadcast", _paid)
     return Mpp(methods=server_method(**hooks), realm="example.com", secret_key="secret")
 
 
@@ -58,7 +58,7 @@ async def test_respond_receives_verify_context_input_and_receipt() -> None:
     async def respond(context: RespondContext) -> None:
         seen.append(context)
 
-    handler = _server(verify=verify, respond=respond).charge(amount="1")
+    handler = _server(broadcast=verify, respond=respond).charge(amount="1")
     request = http_request(method="POST", body=b"{}", headers={"X-Test": "1"})
     issued = challenge(await handler(request))
     paid = await handler(
@@ -89,7 +89,7 @@ async def test_validate_context_carries_input() -> None:
             request=context.request,
         )
 
-    handler = _server(verify=None, validate=validate, broadcast=_paid).charge(amount="1")
+    handler = _server(validate=validate, broadcast=_paid).charge(amount="1")
     issued = challenge(await handler(http_request(method="PUT")))
     paid = await handler(http_request(_authorization(issued), method="PUT"))
     assert isinstance(paid, PaymentVerified)
@@ -105,7 +105,7 @@ async def test_management_response_replaces_route_response_with_receipt() -> Non
         return Response(204, {"Cache-Control": "public, max-age=5", "X-Managed": "1"})
 
     server = _server(respond=respond)
-    server.on_payment_success(lambda _payload: order.append("success"))
+    server.on("payment.success", lambda _payload: order.append("success"))
     handler = server.charge(amount="1")
     issued = challenge(await handler(http_request(method="POST")))
     paid = await handler(http_request(_authorization(issued), method="POST"))
@@ -130,7 +130,7 @@ async def test_respond_must_return_a_response() -> None:
 
 def test_respond_must_be_callable() -> None:
     with pytest.raises(ValueError, match="respond must be callable"):
-        server_method(verify=_paid, respond="nope")
+        server_method(broadcast=_paid, respond="nope")
 
 
 async def test_validate_and_broadcast_credential_have_no_input() -> None:
@@ -140,7 +140,7 @@ async def test_validate_and_broadcast_credential_have_no_input() -> None:
         seen.append(context)
         return Receipt.success("0xabc")
 
-    server = _server(verify=verify)
+    server = _server(broadcast=verify)
     issued = challenge(await server.charge(amount="1")(http_request()))
     await server.broadcast_credential(Credential(challenge=issued.to_echo(), payload={}))
     assert seen[0].input is None

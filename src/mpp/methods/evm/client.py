@@ -15,7 +15,7 @@ from mpp import Challenge, Credential
 from mpp._parsing import assert_not_legacy_unicode_escaped
 from mpp._typing import is_list, is_mapping
 from mpp._units import normalize_amount, parse_units
-from mpp.methods import CanOfferFn, PaymentSuccessHandler
+from mpp.methods import CanOfferFn
 from mpp.methods.evm._eip3009 import (
     authorization_domain,
     challenge_hash,
@@ -363,7 +363,6 @@ def evm(
     siwx: SiwxOptions | None = None,
     x402_extra: Mapping[str, Any] | None = None,
     can_offer: CanOfferFn | None = None,
-    on_payment_success: PaymentSuccessHandler | None = None,
 ) -> ServerMethod: ...
 
 

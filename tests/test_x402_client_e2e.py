@@ -233,7 +233,7 @@ async def test_wrong_network_or_asset_is_not_paid() -> None:
     failures: list[dict[str, Any]] = []
     async with coinbase() as (url, facilitator, app):
         async with paying_client(currency=BASE_USDC) as (client, recorder):
-            client.on_payment_failed(failures.append)
+            client.on("payment.failed", failures.append)
             with pytest.raises(NoMethodFoundError):
                 await client.fetch(url)
     assert recorder.signatures() == []

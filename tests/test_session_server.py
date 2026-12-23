@@ -1666,16 +1666,14 @@ class TestSessionMethod:
             return "0xdef"
 
         monkeypatch.setattr(settlement, "settle", settled)
-        settlements: list[settlement.SessionSettlementContext] = []
-        handler = handler_for(
-            life,
-            settlement_schedule=SettlementSchedule(units=2),
-            on_session_settlement=settlements.append,
-        )
+        settlements: list[dict[str, Any]] = []
+        server = make_server(life, settlement_schedule=SettlementSchedule(units=2))
+        server.on("settlement.success", settlements.append)
+        handler = server.session(amount="0.0001", unit_type="request")
         result = await pay(handler, life.voucher_payload(200))
         assert isinstance(result, PaymentVerified)
         assert decode_header(result.receipt.to_payment_receipt())["txHash"] == "0xdef"
-        assert [(s.trigger, s.amount) for s in settlements] == [("scheduled", 200)]
+        assert [(s["trigger"], s["amount"]) for s in settlements] == [("scheduled", 200)]
 
     async def test_scheduled_settlement_failure_keeps_the_request_served(
         self, life: Lifecycle, monkeypatch: pytest.MonkeyPatch
@@ -1799,9 +1797,9 @@ class TestEngineHooks:
             raise AssertionError
 
         with pytest.raises(ValueError, match="respond must be callable"):
-            ServerMethod(method=definition, verify=verify, respond="204")  # type: ignore[arg-type]
+            ServerMethod(method=definition, broadcast=verify, respond="204")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="stable_binding must be callable"):
-            ServerMethod(method=definition, verify=verify, stable_binding={})  # type: ignore[arg-type]
+            ServerMethod(method=definition, broadcast=verify, stable_binding={})  # type: ignore[arg-type]
 
     def test_stable_binding_compares_scope_and_bound_fields(self) -> None:
         from mpp.server.verify import _requests_match
@@ -2861,7 +2859,7 @@ async def test_session_requires_an_atomic_store() -> None:
 
 
 class TestSettlementEvents:
-    async def test_scheduled_settlement_reaches_mpp_events_after_the_callback(
+    async def test_scheduled_settlement_reaches_mpp_events(
         self, life: Lifecycle, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         await opened(life, 100, spent=100, units=1)
@@ -2879,27 +2877,16 @@ class TestSettlementEvents:
             return "0xdef"
 
         monkeypatch.setattr(settlement, "settle", settled)
-        order: list[str] = []
-
-        def callback(_context: settlement.SessionSettlementContext) -> None:
-            order.append("callback")
-            raise RuntimeError("observer failed")
-
-        server = make_server(
-            life, settlement_schedule=SettlementSchedule(units=2), on_session_settlement=callback
-        )
+        server = make_server(life, settlement_schedule=SettlementSchedule(units=2))
         events: list[dict[str, Any]] = []
         wildcard: list[str] = []
-        server.on(
-            "settlement.success", lambda payload: (order.append("event"), events.append(payload))
-        )
+        server.on("settlement.success", events.append)
         server.on("*", lambda event: wildcard.append(event.name))
         handler = server.session(amount="0.0001", unit_type="request")
 
         result = await pay(handler, life.voucher_payload(200))
 
         assert isinstance(result, PaymentVerified)
-        assert order == ["callback", "event"]
         assert events == [
             {
                 "amount": 200,

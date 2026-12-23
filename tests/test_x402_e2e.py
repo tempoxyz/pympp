@@ -173,8 +173,8 @@ async def live() -> AsyncIterator[Live]:
             secret_key=SECRET_KEY,
         )
         events: list[tuple[str, dict[str, Any]]] = []
-        server.on_payment_success(lambda payload: events.append((PAYMENT_SUCCESS, payload)))
-        server.on_payment_failed(lambda payload: events.append((PAYMENT_FAILED, payload)))
+        server.on("payment.success", lambda payload: events.append((PAYMENT_SUCCESS, payload)))
+        server.on("payment.failed", lambda payload: events.append((PAYMENT_FAILED, payload)))
         async with serve(build_app(server)) as url:
             yield Live(url, facilitator, server, events)
 

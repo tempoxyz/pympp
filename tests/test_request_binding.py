@@ -42,7 +42,7 @@ async def test_direct_metadata_binding(api):
         calls.append(context.credential)
         return Receipt.success("paid")
 
-    server = _mpp(server_method(verify=paid))
+    server = _mpp(server_method(broadcast=paid))
 
     async def run(meta, authorization=None):
         if api == "charge":
@@ -110,7 +110,7 @@ def test_http_verbs_cannot_share_credential(configured_scope):
         return Receipt.success("paid")
 
     server = Mpp(
-        methods=server_method(verify=paid, request={"_mppx_scope": configured_scope}),
+        methods=server_method(broadcast=paid, request={"_mppx_scope": configured_scope}),
         realm="testserver",
         secret_key="secret",
     )
@@ -171,7 +171,7 @@ async def test_nonce_bound_lifecycle_and_legacy_empty_metadata():
 async def test_composed_malformed_opaque_is_rejected(opaque):
     from mpp import _b64url_encode
 
-    payment = _mpp(server_method(verify=_shared))
+    payment = _mpp(server_method(broadcast=_shared))
     gate = payment.compose((payment.methods[0], {"amount": "1.00"}))
     initial = await gate(http_request())
     echo = replace(challenge(initial).to_echo(), opaque=_b64url_encode(json.dumps(opaque)))
@@ -206,7 +206,7 @@ async def test_transient_failure_reuses_authenticated_challenge():
 
 @pytest.mark.asyncio
 async def test_staged_rollout_switch_applies_to_direct_and_composed():
-    payment = _mpp(server_method(verify=_shared), unique_challenges=False)
+    payment = _mpp(server_method(broadcast=_shared), unique_challenges=False)
     direct = challenge(await payment.charge(amount="1.00")(http_request()))
     assert not direct.opaque
     gate = payment.compose((payment.methods[0], {"amount": "1.00"}))
@@ -230,7 +230,7 @@ async def test_custom_business_scope_cannot_be_overwritten(key):
         calls.append(context.credential)
         return Receipt.success("paid")
 
-    server = Mpp(methods=server_method(verify=paid), realm="testserver", secret_key="secret")
+    server = Mpp(methods=server_method(broadcast=paid), realm="testserver", secret_key="secret")
 
     def handler(account):
         return server.charge(amount="100", _mppx_scope={key: account})
@@ -411,7 +411,7 @@ async def test_composed_stable_binding_settles_against_the_whole_echoed_request(
     def gate(memo):
         details = {"feePayer": True, "memo": memo, "tag": memo}
         method = server_method(
-            request={"methodDetails": details}, stable_binding=paired, verify=verify
+            request={"methodDetails": details}, stable_binding=paired, broadcast=verify
         )
         payment = _mpp(method)
         return payment.compose((payment.methods[0], {"amount": "1.00"}))
@@ -443,7 +443,7 @@ async def test_composed_stable_binding_events_report_the_echoed_request(fails):
     def gate(memo):
         details = {"feePayer": True, "memo": memo, "tag": memo}
         method = server_method(
-            request={"methodDetails": details}, stable_binding=paired, verify=verify
+            request={"methodDetails": details}, stable_binding=paired, broadcast=verify
         )
         payment = _mpp(method)
         for name in (PAYMENT_SUCCESS, PAYMENT_FAILED):

@@ -328,7 +328,7 @@ async def test_amount_above_max_amount_sends_no_payment(
     async with mppx_server(facilitator=stub_url) as base:
         tap = Tap(x402_only=x402_only)
         async with pympp_client(tap, max_amount="0.005") as (client, transport):
-            transport.on_payment_failed(failures.append)
+            transport.on("payment.failed", failures.append)
             with pytest.raises(NoMethodFoundError):
                 await client.get(f"{base}/paid")
 

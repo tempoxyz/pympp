@@ -57,12 +57,12 @@ async def _challenge(handler: ComposedHandler, tool: str = "test-tool") -> MCPCh
 
 
 def _method(intent: Any, *, name: str = "tempo", request: dict[str, Any] | None = None) -> Any:
-    """A server method whose hooks are the intent's verify, or validate and broadcast."""
+    """A server method whose hooks are the intent's validate and broadcast, or its verify."""
     hooks = {
-        hook: getattr(intent, hook)
-        for hook in ("verify", "validate", "broadcast")
-        if hasattr(intent, hook)
+        hook: getattr(intent, hook) for hook in ("validate", "broadcast") if hasattr(intent, hook)
     }
+    if "broadcast" not in hooks:
+        hooks["broadcast"] = intent.verify
     return server_method(name=name, intent=intent.name, request=request, **hooks)
 
 
@@ -1766,7 +1766,7 @@ async def test_tool_calls_carry_a_body_and_management_responses_stop_the_tool() 
         return Response(204) if len(seen) > 1 else None
 
     server = Mpp(
-        methods=server_method(name="tempo", intent="charge", verify=verify, respond=respond),
+        methods=server_method(name="tempo", intent="charge", broadcast=verify, respond=respond),
         realm="api.example.com",
         secret_key=MCP_TEST_SECRET,
     )

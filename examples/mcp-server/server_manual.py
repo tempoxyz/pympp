@@ -48,7 +48,7 @@ mpp = Mpp(
     methods=tempo.charge(
         chain_id=TESTNET_CHAIN_ID,
         rpc_url=RPC_URL,
-        currency=PATH_USD,
+        currencies=[PATH_USD],
         recipient=DESTINATION,
         fee_payer=fee_payer,
     ),

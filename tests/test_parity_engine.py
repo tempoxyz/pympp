@@ -42,7 +42,7 @@ OTHER = "0x" + "22" * 20
 
 def tempo_mpp(**kwargs: Any) -> Mpp:
     return Mpp(
-        methods=tempo_server.charge(recipient=RECIPIENT, currency=CURRENCY, **kwargs),
+        methods=tempo_server.charge(recipient=RECIPIENT, currencies=[CURRENCY], **kwargs),
         realm=REALM,
         secret_key=SECRET,
     )
@@ -57,7 +57,7 @@ async def _settle(*args: Any) -> str:
 
 
 def raw_mpp(**hooks: Any) -> Mpp:
-    hooks = hooks or {"verify": _verified}
+    hooks = hooks or {"broadcast": _verified}
     return Mpp(
         methods=server_method(request={"amount": "1"}, **hooks), realm=REALM, secret_key=SECRET
     )
@@ -74,7 +74,7 @@ class TestSharedStore:
         store = MemoryStore()
         evm = evm_server.charge(currency=BASE_SEPOLIA_USDC, recipient=RECIPIENT, settle=_settle)
         server = Mpp(
-            methods=[tempo_server.charge(recipient=RECIPIENT, currency=CURRENCY), evm],
+            methods=[tempo_server.charge(recipient=RECIPIENT, currencies=[CURRENCY]), evm],
             realm=REALM,
             secret_key=SECRET,
             store=store,
@@ -91,7 +91,7 @@ class TestSharedStore:
         await store.put(f"mpp:charge:{tx_hash}", tx_hash)
         evm = evm_server.charge(currency=BASE_SEPOLIA_USDC, recipient=RECIPIENT, settle=_settle)
         server = Mpp(
-            methods=[tempo_server.charge(recipient=RECIPIENT, currency=CURRENCY), evm],
+            methods=[tempo_server.charge(recipient=RECIPIENT, currencies=[CURRENCY]), evm],
             realm=REALM,
             secret_key=SECRET,
             store=store,
@@ -122,7 +122,9 @@ class TestRouteConfiguration:
             tempo_mpp().charge(**options)
 
     def test_route_without_a_recipient_fails_at_configuration(self) -> None:
-        server = Mpp(methods=tempo_server.charge(currency=CURRENCY), realm=REALM, secret_key=SECRET)
+        server = Mpp(
+            methods=tempo_server.charge(currencies=[CURRENCY]), realm=REALM, secret_key=SECRET
+        )
         with pytest.raises(ValueError, match="recipient"):
             server.charge(amount="1")
 
@@ -154,7 +156,7 @@ class TestRouteConfiguration:
             seen.append(dict(context.request))
             return {**context.request, "amount": "7"}
 
-        method = replace(server_method(verify=_verified), resolve_request=resolve_request)
+        method = replace(server_method(broadcast=_verified), resolve_request=resolve_request)
         server = Mpp(methods=method, realm=REALM, secret_key=SECRET)
         handler = server.charge(amount="not-checked-at-configuration")
         assert seen == []
@@ -171,8 +173,8 @@ class TestEngineErrors:
             Mpp(methods=[object()], realm=REALM, secret_key=SECRET)  # type: ignore[list-item]
 
     def test_nested_method_sequences_are_flattened(self) -> None:
-        first = server_method(verify=_verified)
-        second = server_method(name="other", verify=_verified)
+        first = server_method(broadcast=_verified)
+        second = server_method(name="other", broadcast=_verified)
         server = Mpp(methods=cast(Any, [[first], [[second]]]), realm=REALM, secret_key=SECRET)
         assert server.methods == (first, second)
 
@@ -353,15 +355,15 @@ class TestEngineErrors:
 
 class TestServerMethod:
     def test_hook_combinations(self) -> None:
-        definition = server_method(verify=_verified).method
-        with pytest.raises(TypeError, match="verify or broadcast"):
-            ServerMethod(method=definition)
-        with pytest.raises(TypeError, match="either verify or validate/broadcast"):
-            ServerMethod(method=definition, verify=_verified, validate=cast(Any, _verified))
-        with pytest.raises(TypeError, match="either verify or validate/broadcast"):
-            ServerMethod(method=definition, verify=_verified, broadcast=_verified)
+        definition = server_method(broadcast=_verified).method
+        with pytest.raises(TypeError, match="broadcast"):
+            ServerMethod(method=definition)  # type: ignore[call-arg]
+        with pytest.raises(TypeError, match="has no broadcast function"):
+            ServerMethod(method=definition, broadcast=cast(Any, None))
+        with pytest.raises(TypeError, match="verify"):
+            ServerMethod(method=definition, verify=_verified)  # type: ignore[call-arg]
         with pytest.raises(ValueError, match="can_offer"):
-            ServerMethod(method=definition, verify=_verified, can_offer="yes")  # type: ignore[arg-type]
+            ServerMethod(method=definition, broadcast=_verified, can_offer="yes")  # type: ignore[arg-type]
 
     async def test_resolve_accepts_sync_and_async_values(self) -> None:
         async def value() -> int:
@@ -646,7 +648,7 @@ class TestReviewFixes:
         seen: list[str] = []
         first, second = (
             replace(
-                self._faked(tempo_server.charge(recipient=recipient, currency=CURRENCY), [])[0],
+                self._faked(tempo_server.charge(recipient=recipient, currencies=[CURRENCY]), [])[0],
                 validate=self._recording(label, seen),
             )
             for label, recipient in (("first", RECIPIENT), ("second", OTHER))
@@ -691,7 +693,9 @@ class TestReviewFixes:
 
         seen: list[str] = []
         server = Mpp(
-            methods=self._faked(tempo_server.charge(recipient=RECIPIENT, currency=CURRENCY), seen),
+            methods=self._faked(
+                tempo_server.charge(recipient=RECIPIENT, currencies=[CURRENCY]), seen
+            ),
             realm=REALM,
             secret_key=SECRET,
         )
@@ -717,7 +721,7 @@ class TestReviewFixes:
 
     async def test_explicit_none_route_options_keep_method_defaults(self) -> None:
         seen: list[str] = []
-        methods = self._faked(tempo_server.charge(recipient=RECIPIENT, currency=CURRENCY), seen)
+        methods = self._faked(tempo_server.charge(recipient=RECIPIENT, currencies=[CURRENCY]), seen)
         server = Mpp(methods=methods, realm=REALM, secret_key=SECRET)
         issued = challenge(await server.charge(amount="1", currency=None)(http_request()))
         assert issued.request["currency"] == CURRENCY
@@ -729,59 +733,6 @@ class TestReviewFixes:
             meta=None,
         )
         assert seen == [CURRENCY]
-
-    async def test_payment_success_hook_runs_once_per_payment(self) -> None:
-        from mpp.methods.tempo import PATH_USD, USDC
-
-        calls: list[Any] = []
-        methods = self._faked(
-            tempo_server.charge(
-                recipient=RECIPIENT, currencies=[PATH_USD, USDC], on_payment_success=calls.append
-            ),
-            [],
-        )
-        assert len(methods) == 2
-        server = Mpp(methods=methods, realm=REALM, secret_key=SECRET)
-        payload = {"type": "hash", "hash": "0x12"}
-        issued = challenge(await server.tempo.charge(amount="1", currency=USDC)(http_request()))
-        await server.broadcast_credential(authorization(issued, payload), request={"amount": "1"})
-        assert len(calls) == 1
-        route = server.tempo.charge(amount="1", currency=PATH_USD)
-        issued = challenge(await route(http_request()))
-        result = await route(http_request(authorization(issued, payload)))
-        assert isinstance(result, PaymentVerified)
-        assert len(calls) == 2
-
-    async def test_payment_success_hooks_stay_with_their_configuration(self) -> None:
-        from mpp.methods.tempo import PATH_USD, USDC
-
-        first: list[Any] = []
-        second: list[Any] = []
-        methods = [
-            *self._faked(
-                tempo_server.charge(
-                    recipient=RECIPIENT, currencies=[PATH_USD], on_payment_success=first.append
-                ),
-                [],
-            ),
-            *self._faked(
-                tempo_server.charge(
-                    recipient=OTHER, currencies=[USDC], on_payment_success=second.append
-                ),
-                [],
-            ),
-        ]
-        server = Mpp(methods=methods, realm=REALM, secret_key=SECRET)
-        payload = {"type": "hash", "hash": "0x34"}
-        options = {"amount": "1", "currency": USDC}
-        issued = challenge(await server.tempo.charge(**options)(http_request()))
-        await server.broadcast_credential(authorization(issued, payload), request=options)
-        assert (len(first), len(second)) == (0, 1)
-        route = server.tempo.charge(amount="1", currency=PATH_USD)
-        issued = challenge(await route(http_request()))
-        result = await route(http_request(authorization(issued, payload)))
-        assert isinstance(result, PaymentVerified)
-        assert (len(first), len(second)) == (1, 1)
 
     async def test_broadcast_credential_settles_route_currency_or_chain_overrides(self) -> None:
         from mpp.errors import InvalidChallengeError
@@ -813,7 +764,7 @@ class TestReviewFixes:
         from mpp.errors import InvalidChallengeError
 
         seen: list[str] = []
-        methods = self._faked(tempo_server.charge(recipient=RECIPIENT, currency=CURRENCY), seen)
+        methods = self._faked(tempo_server.charge(recipient=RECIPIENT, currencies=[CURRENCY]), seen)
         server = Mpp(methods=methods, realm=REALM, secret_key=SECRET)
         issued = challenge(await server.charge(amount="1")(http_request()))
         credential = authorization(issued, {"type": "hash", "hash": "0x12"})
@@ -854,7 +805,7 @@ class TestReviewFixes:
 
         method = ServerMethod(
             method=Method(name="units", intent="charge", request_model=Input, payload_model=Input),
-            verify=_verified,
+            broadcast=_verified,
             defaults={"currency": CURRENCY, "recipient": RECIPIENT},
         )
         server = Mpp(methods=method, realm=REALM, secret_key=SECRET)
@@ -919,7 +870,7 @@ class TestReviewFixes:
         from mpp.extensions.mcp import MCPCredential, verify_or_challenge
 
         server = Mpp(
-            methods=server_method(request={"amount": "1"}, verify=_verified),
+            methods=server_method(request={"amount": "1"}, broadcast=_verified),
             realm=REALM,
             secret_key=SECRET,
             requires_auth=True,
@@ -966,7 +917,7 @@ class TestReviewFixesRound2:
         return [replace(method, validate=validate, broadcast=broadcast) for method in methods]
 
     def test_only_currency_defaults_compare_case_insensitively(self) -> None:
-        upper = server_method(name="plan", request={"amount": "1"}, verify=_verified)
+        upper = server_method(name="plan", request={"amount": "1"}, broadcast=_verified)
         upper = replace(upper, defaults={"sku": "PlanA"})
         lower = replace(upper, defaults={"sku": "plana"})
         server = Mpp(methods=[upper, lower], realm=REALM, secret_key=SECRET)
@@ -1126,7 +1077,7 @@ class TestReviewFixesRound2:
         server = Mpp(
             methods=server_method(
                 request={"amount": "1"},
-                verify=_verified,
+                broadcast=_verified,
                 resolve_request=resolve_request,
                 needs_request_body=True,
             ),
@@ -1175,11 +1126,10 @@ class TestOutOfBandSelection:
                 return Receipt.success("0x" + "ab" * 32)
 
         intent = Intent()
-        base = server_method(request={"amount": "1"}, verify=_verified)
+        base = server_method(request={"amount": "1"}, broadcast=_verified)
         methods = [
             replace(
                 base,
-                verify=None,
                 validate=intent.validate,
                 broadcast=intent.broadcast,
                 defaults={"currency": currency},
@@ -1281,8 +1231,8 @@ class TestOutOfBandSelection:
 
         seen: list[str] = []
         first, second, first_store, second_store = self._groups(
-            {"recipient": RECIPIENT, "currency": CURRENCY},
-            {"recipient": RECIPIENT, "currency": CURRENCY},
+            {"recipient": RECIPIENT, "currencies": [CURRENCY]},
+            {"recipient": RECIPIENT, "currencies": [CURRENCY]},
             seen,
         )
         server = Mpp(methods=[*first, *second], realm=REALM, secret_key=SECRET)
@@ -1398,7 +1348,7 @@ class TestOutOfBandSelection:
         methods = [
             replace(
                 stripe_server.charge(secret_key="sk_test", network_id="bn_1", currency=currency),
-                verify=recording(currency),
+                broadcast=recording(currency),
             )
             for currency in ("usd", "eur")
         ]
@@ -1489,7 +1439,7 @@ class TestOutOfBandSelection:
 
         server = Mpp(
             methods=server_method(
-                request={"amount": "1"}, verify=_verified, resolve_request=resolve_request
+                request={"amount": "1"}, broadcast=_verified, resolve_request=resolve_request
             ),
             realm=REALM,
             secret_key=SECRET,
@@ -1528,7 +1478,7 @@ class TestOutOfBandSelection:
 
         # Equal name, intent and defaults: only the route's request selects one.
         methods = [
-            server_method(verify=verify(label), resolve_request=self._bound_to(recipient))
+            server_method(broadcast=verify(label), resolve_request=self._bound_to(recipient))
             for label, recipient in (("first", RECIPIENT), ("second", OTHER))
         ]
         server = Mpp(methods=methods, realm=REALM, secret_key=SECRET)
@@ -1609,7 +1559,7 @@ class TestOutOfBandSelection:
             return verify
 
         methods = [
-            server_method(verify=verified(), resolve_request=resolve_request) for _ in range(2)
+            server_method(broadcast=verified(), resolve_request=resolve_request) for _ in range(2)
         ]
         server = Mpp(methods=methods, realm=REALM, secret_key=SECRET)
         options = {"amount": "1", "recipient": RECIPIENT}

@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
     from mpp import Credential, Receipt
     from mpp._validation import Validation
-    from mpp.methods import CanOfferFn, PaymentSuccessHandler
+    from mpp.methods import CanOfferFn
     from mpp.methods.tempo.account import TempoAccount
     from mpp.methods.tempo.relay import Relay
     from mpp.methods.tempo.remote_fee_payer import RemoteFeePayer
@@ -56,7 +56,6 @@ def charge(
     recipient: str | None = None,
     chain_id: int | None | object = _CHAIN_ID_UNSET,
     rpc_url: str | None = None,
-    currency: str | None = None,
     currencies: Sequence[str] | None = None,
     decimals: int = 6,
     fee_payer: TempoAccount | RemoteFeePayer | Mapping[str, Any] | str | None = None,
@@ -70,11 +69,9 @@ def charge(
     confirmation_timeout: float = DEFAULT_CONFIRMATION_TIMEOUT,
     relay: Relay | None = None,
     can_offer: CanOfferFn | None = None,
-    on_payment_success: PaymentSuccessHandler | None = None,
     supported_modes: Sequence[ChargeMode] | None = None,
     machine_token_enabled: bool = False,
     zones: Sequence[int] | Literal[True] | None = None,
-    zone_credential_grace_ms: float | None = None,
     credential_grace_ms: float | None = None,
     prepare_broadcast: PrepareBroadcast | None = None,
 ) -> list[ServerMethod]:
@@ -90,7 +87,6 @@ def charge(
         recipient: Default payment recipient.
         chain_id: Tempo chain ID (default: 4217, mainnet; 42431 for Moderato).
         rpc_url: RPC endpoint; overrides the URL resolved from ``chain_id``.
-        currency: Deprecated; use ``currencies=[currency]``.
         currencies: Ordered currency addresses to accept. Defaults to OUSD then
             USDC.e on mainnet, OUSD then pathUSD on Moderato.
         decimals: Token decimals used to convert route amounts (default: 6).
@@ -119,7 +115,6 @@ def charge(
         confirmation_timeout: Seconds to wait for a broadcast transaction's receipt.
         relay: Serve validation and settlement through the Tempo API relay.
         can_offer: Decides whether to advertise an offer for a wire request.
-        on_payment_success: Called with each successful Tempo charge event.
         supported_modes: Settlement modes routes advertise in
             ``methodDetails.supportedModes`` (``"pull"``: the server broadcasts a
             signed transaction; ``"push"``: the client broadcasts and sends its
@@ -135,8 +130,6 @@ def charge(
             challenge-bound memo and sends a ``zone`` credential naming the Tempo
             transaction that settled it. Zone payments are push payments without
             splits. ``None`` accepts none.
-        zone_credential_grace_ms: Deprecated; use ``credential_grace_ms``, which this
-            sets when ``credential_grace_ms`` is not given.
         credential_grace_ms: Milliseconds after its challenge expires that a ``hash``
             or ``zone`` credential is still accepted, when its transaction or withdrawal
             settled on Tempo before the expiry (default: 0, at most 300000). A client
@@ -154,7 +147,7 @@ def charge(
     from mpp.methods.tempo._zone import REDEMPTION_GRACE
 
     if credential_grace_ms is None:
-        credential_grace_ms = 0 if zone_credential_grace_ms is None else zone_credential_grace_ms
+        credential_grace_ms = 0
     if (
         isinstance(credential_grace_ms, bool)
         or not isinstance(credential_grace_ms, (int, float))
@@ -191,7 +184,6 @@ def charge(
         fee_payer=local_fee_payer,
         chain_id=chain_id,
         rpc_url=rpc_url,
-        currency=currency,
         currencies=currencies,
         recipient=recipient,
         decimals=decimals,
@@ -280,7 +272,6 @@ def charge(
             broadcast=broadcast,
             resolve_request=resolve_request,
             can_offer=can_offer,
-            on_payment_success=on_payment_success,
             defaults={"currency": accepted},
             use_store=use_store,
             # The relay consumes credentials itself, so it needs no local replay store.

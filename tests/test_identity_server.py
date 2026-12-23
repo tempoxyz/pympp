@@ -46,7 +46,7 @@ class Recorder:
             self.settled += 1
             return Receipt.success(f"{name}-tx")
 
-        return server_method(name=name, request={"amount": "1"}, verify=verify)
+        return server_method(name=name, request={"amount": "1"}, broadcast=verify)
 
 
 def api_key(recorder: Recorder, name: str = "key") -> Verifier[str]:
@@ -82,7 +82,7 @@ def server(recorder: Recorder, *methods: Any, requires_auth: bool = False) -> Mp
         secret_key=SECRET,
         requires_auth=requires_auth,
     )
-    mpp.on_payment_failed(recorder.failures.append)
+    mpp.on("payment.failed", recorder.failures.append)
     return mpp
 
 
@@ -364,7 +364,7 @@ def test_a_payment_check_refuses_methods_with_a_preflight_hook() -> None:
         return None
 
     method = server_method(
-        request={"amount": "1"}, verify=recorder.method().verify, preflight=preflight
+        request={"amount": "1"}, broadcast=recorder.method().broadcast, preflight=preflight
     )
     with pytest.raises(TypeError, match="preflight hook"):
         server(recorder, method).charge(identity=Route(payment=kyc(recorder)))
@@ -537,7 +537,7 @@ async def test_the_account_that_paid_must_be_the_one_the_check_vetted(
         return Valid("0xAbc")
 
     check = PaymentCheck(requires=(), verify=vet, payer=lambda account: account)
-    handler = server(recorder, server_method(request={"amount": "1"}, verify=settle)).charge(
+    handler = server(recorder, server_method(request={"amount": "1"}, broadcast=settle)).charge(
         identity=Route(payment=check)
     )
     [issued] = challenges(await handler(http_request()))

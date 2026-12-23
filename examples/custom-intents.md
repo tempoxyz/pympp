@@ -40,9 +40,9 @@ charge = Method(
 
 ## Server Method
 
-A `ServerMethod` adds the server hooks: `verify` (validation and settlement in
-one), or a non-mutating `validate` and a terminal `broadcast`. Hooks receive the
-parsed credential and the wire request the challenge carried:
+A `ServerMethod` adds the server hooks: a terminal `broadcast` and an optional
+non-mutating `validate`. Hooks receive the parsed credential and the wire request
+the challenge carried:
 
 ```python
 import stripe
@@ -51,7 +51,7 @@ from mpp import Receipt
 from mpp.server import InternalPaymentError, ServerMethod, VerificationError, VerifyContext
 
 
-async def verify(context: VerifyContext) -> Receipt:
+async def broadcast(context: VerifyContext) -> Receipt:
     request = context.challenge.request
     try:
         payment_intent = stripe.PaymentIntent.retrieve(
@@ -67,7 +67,7 @@ async def verify(context: VerifyContext) -> Receipt:
     return Receipt.success(reference=payment_intent.id, method="stripepi")
 
 
-method = ServerMethod(method=charge, verify=verify, defaults={"currency": "usd"})
+method = ServerMethod(method=charge, broadcast=broadcast, defaults={"currency": "usd"})
 ```
 
 ## Usage with Server

@@ -70,7 +70,7 @@ curl -i http://localhost:8000/paid
 from mpp.server import Mpp
 from mpp.methods.tempo import server as tempo
 
-server = Mpp(methods=tempo.charge(currency=PATH_USD, recipient=DESTINATION))
+server = Mpp(methods=tempo.charge(currencies=[PATH_USD], recipient=DESTINATION))
 ```
 
 `Mpp` sets up the payment handler with smart defaults:

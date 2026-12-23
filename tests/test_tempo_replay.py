@@ -51,7 +51,7 @@ class Route:
             rpc_url="https://rpc.test",
             store=self.store,
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._rpc)),
-            currency=CURRENCY,
+            currencies=[CURRENCY],
             recipient=RECIPIENT,
         )
 

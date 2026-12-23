@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 import random
+from typing import Any
 
 import uvicorn
 from localnet import LOCALNET_CHAIN_ID, chain_id, fund_on_localnet
@@ -20,7 +21,7 @@ from mpp import Credential, Receipt
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import server as tempo
 from mpp.methods.tempo._defaults import PATH_USD
-from mpp.methods.tempo.session.server import SessionSettlementContext, SettlementSchedule
+from mpp.methods.tempo.session.server import SettlementSchedule
 from mpp.server import Mpp, pay
 from mpp.stores import SQLiteStore
 
@@ -38,14 +39,14 @@ PORT = int(os.environ.get("PORT", "8000"))
 log = logging.getLogger("server")
 
 
-def on_settlement(event: SessionSettlementContext) -> None:
+def on_settlement(event: dict[str, Any]) -> None:
     log.info(
         "%s settlement: +%d (total %d) on %s… tx %s",
-        event.trigger,
-        event.delta,
-        event.amount,
-        event.channel_id[:10],
-        event.tx_hash,
+        event["trigger"],
+        event["delta"],
+        event["amount"],
+        event["channel_id"][:10],
+        event["tx_hash"],
     )
 
 
@@ -100,11 +101,11 @@ async def main() -> None:
                 store=store,
                 fee_payer=sponsor,
                 settlement_schedule=SettlementSchedule(units=100),
-                on_session_settlement=on_settlement,
             )
         ],
         secret_key=keys["MPP_SECRET_KEY"],
     )
+    mpp.on("settlement.success", on_settlement)
     log.info("payee %s, fee sponsor %s, rpc %s", payee.address, sponsor.address, RPC_URL)
     config = uvicorn.Config(create_app(mpp), host="0.0.0.0", port=PORT, log_level="warning")
     try:

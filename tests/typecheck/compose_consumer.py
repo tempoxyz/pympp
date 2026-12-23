@@ -7,8 +7,7 @@ from stripe import StripeClient
 
 import mpp.server as server_api
 from mpp import Credential, Receipt
-from mpp.events import ServerPaymentSuccessPayload
-from mpp.methods import CanOfferFn, PaymentSuccessHandler
+from mpp.methods import CanOfferFn
 from mpp.methods import stripe as stripe_module
 from mpp.methods.stripe import (
     DepositAddresses,
@@ -20,21 +19,14 @@ from mpp.methods.stripe import server as stripe_server
 from mpp.methods.tempo import server as tempo_server
 from mpp.store import MemoryStore
 
-
-async def on_payment_success(_payload: ServerPaymentSuccessPayload) -> None:
-    pass
-
-
 methods = tempo_server.charge(
-    currency="0x20c0000000000000000000000000000000000000",
+    currencies=["0x20c0000000000000000000000000000000000000"],
     recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
     can_offer=lambda _request: True,
-    on_payment_success=on_payment_success,
 )
 assert_type(methods, list[server_api.ServerMethod])
 method = methods[0]
 assert_type(method.can_offer, CanOfferFn | None)
-assert_type(method.on_payment_success, PaymentSuccessHandler | None)
 server = server_api.Mpp(methods=methods, realm="example.com", secret_key="secret")
 handler = server.compose(("tempo/charge", {"amount": "1.00", "meta": {"plan": "pro"}}))
 assert_type(handler, server_api.ComposedHandler)

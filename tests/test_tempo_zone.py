@@ -2690,9 +2690,7 @@ class TestServerZoneCredentialGrace:
     async def test_accepts_a_withdrawal_settled_before_the_expiry_within_the_grace(self) -> None:
         now = time.time()
         fixture: list[Fixture] = []
-        server = setup(
-            lambda: fixture, settled_at=lambda: now - 31, zone_credential_grace_ms=60_000
-        )
+        server = setup(lambda: fixture, settled_at=lambda: now - 31, credential_grace_ms=60_000)
         issued, memo = await issue(server, expires=iso(now - 1))
         fixture[:] = [Fixture(TAG_A, memo)]
         receipt = await server.broadcast_credential(zone_credential(issued, TAG_A))
@@ -2704,7 +2702,7 @@ class TestServerZoneCredentialGrace:
     async def test_rejects_a_withdrawal_settled_after_the_expiry(self) -> None:
         now = time.time()
         fixture: list[Fixture] = []
-        server = setup(lambda: fixture, settled_at=lambda: now, zone_credential_grace_ms=60_000)
+        server = setup(lambda: fixture, settled_at=lambda: now, credential_grace_ms=60_000)
         issued, memo = await issue(server, expires=iso(now - 1))
         fixture[:] = [Fixture(TAG_A, memo)]
         with pytest.raises(PaymentExpiredError):
@@ -2721,7 +2719,7 @@ class TestServerZoneCredentialGrace:
             lambda: fixture,
             rpc_methods=rpc_methods,
             settled_at=lambda: now - 200,
-            zone_credential_grace_ms=60_000,
+            credential_grace_ms=60_000,
         )
         issued, memo = await issue(server, expires=iso(now - 61))
         fixture[:] = [Fixture(TAG_A, memo)]
@@ -2784,7 +2782,7 @@ class TestServerZoneCredentialGrace:
                 currencies=[CURRENCY],
                 chain_id=MODERATO,
                 zones=[ZONE_ID],
-                zone_credential_grace_ms=grace,
+                credential_grace_ms=grace,
             )
 
     def test_accepts_the_largest_grace(self) -> None:
@@ -2793,7 +2791,7 @@ class TestServerZoneCredentialGrace:
             currencies=[CURRENCY],
             chain_id=MODERATO,
             zones=[ZONE_ID],
-            zone_credential_grace_ms=300_000,
+            credential_grace_ms=300_000,
         )
 
 
@@ -2802,7 +2800,7 @@ class TestServerZoneExpiryGraceMarker:
 
     @pytest.mark.asyncio
     async def test_marks_challenges_only_when_a_grace_is_configured(self) -> None:
-        marked, _ = await issue(setup(zone_credential_grace_ms=60_000))
+        marked, _ = await issue(setup(credential_grace_ms=60_000))
         unmarked, _ = await issue(setup())
         assert marked.opaque is not None
         assert marked.opaque.get("_mppx_expiry_grace") == "2"
@@ -2818,7 +2816,7 @@ class TestServerZoneExpiryGraceMarker:
             lambda: fixture,
             rpc_methods=rpc_methods,
             settled_at=lambda: now - 31,
-            zone_credential_grace_ms=60_000,
+            credential_grace_ms=60_000,
         )
         fixture[:] = [Fixture(TAG_A, memo)]
         with pytest.raises(PaymentExpiredError):
@@ -2828,7 +2826,7 @@ class TestServerZoneExpiryGraceMarker:
     @pytest.mark.asyncio
     async def test_a_marked_challenge_still_verifies_before_it_expires(self) -> None:
         fixture: list[Fixture] = []
-        server = setup(lambda: fixture, zone_credential_grace_ms=60_000)
+        server = setup(lambda: fixture, credential_grace_ms=60_000)
         issued, memo = await issue(server)
         fixture[:] = [Fixture(TAG_A, memo)]
         receipt = await server.broadcast_credential(zone_credential(issued, TAG_A))
@@ -2844,7 +2842,7 @@ class TestServerZoneExpiryGraceMarker:
                 chain_id=MODERATO,
                 zones=[ZONE_ID],
                 relay=Relay(api_key="test"),
-                zone_credential_grace_ms=60_000,
+                credential_grace_ms=60_000,
             )
 
     @pytest.mark.parametrize(

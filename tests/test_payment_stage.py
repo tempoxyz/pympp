@@ -65,7 +65,7 @@ def make_server(error: Exception) -> Mpp:
         raise error
 
     return Mpp(
-        methods=server_method(request={"amount": "1"}, verify=verify),
+        methods=server_method(request={"amount": "1"}, broadcast=verify),
         realm=REALM,
         secret_key=SECRET,
     )
@@ -74,7 +74,7 @@ def make_server(error: Exception) -> Mpp:
 async def fail_payment(error: Exception) -> list[dict[str, Any]]:
     server = make_server(error)
     failures: list[dict[str, Any]] = []
-    server.on_payment_failed(failures.append)
+    server.on("payment.failed", failures.append)
     handler = server.charge()
     issued = challenge(await handler(http_request()))
     credential = Credential(challenge=issued.to_echo(), payload={"token": "valid"})

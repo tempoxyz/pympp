@@ -95,7 +95,7 @@ def other_method() -> ServerMethod:
         return await intent.verify(context.credential, context.challenge.request)
 
     return raw_server_method(
-        name="other", request={"currency": "usd", "recipient": "acct_123"}, verify=verify
+        name="other", request={"currency": "usd", "recipient": "acct_123"}, broadcast=verify
     )
 
 
@@ -107,7 +107,7 @@ def server_method(**kwargs: Any) -> tuple[list[ServerMethod], RecordingIntent]:
         return await intent.verify(context.credential, context.challenge.request)
 
     methods = tempo_server.charge(recipient=RECIPIENT, **kwargs)
-    return [replace(m, validate=None, broadcast=None, verify=verify) for m in methods], intent
+    return [replace(m, validate=None, broadcast=verify) for m in methods], intent
 
 
 def create_server(method: Any = None, **kwargs: Any) -> Mpp:
@@ -379,14 +379,6 @@ class TestChallenges:
         assert result.request["currency"] == PATH_USD
 
     @pytest.mark.asyncio
-    async def test_legacy_currency_issues_one_plain_challenge(self) -> None:
-        method, _ = server_method(currency=USDC)
-        result = await charge(create_server(method), None, "1")
-
-        [result] = challenges_of(result)
-        assert result.request["currency"] == USDC
-
-    @pytest.mark.asyncio
     async def test_single_element_list_issues_one_plain_challenge(self) -> None:
         method, _ = server_method(currencies=[OUSD])
         result = await charge(create_server(method), None, "1")
@@ -482,7 +474,7 @@ class TestChallenges:
         method, _ = server_method()
         server = create_server(method)
         created: list[Any] = []
-        server.on_challenge_created(created.append)
+        server.on("challenge.created", created.append)
 
         await charge(server, None, "1")
 

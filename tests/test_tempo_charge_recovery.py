@@ -57,7 +57,6 @@ class Route:
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(self._rpc)),
             currencies=[CURRENCY],
             recipient=RECIPIENT,
-            on_payment_success=self.successes.append,
         )
         server = Mpp(
             methods=self.methods,
@@ -65,6 +64,7 @@ class Route:
             secret_key=SECRET,
             unique_challenges=unique_challenges,
         )
+        server.on("payment.success", self.successes.append)
         options: dict[str, Any] = {"digest": True} if digest else {}
         if identity is not None:
             options["identity"] = identity

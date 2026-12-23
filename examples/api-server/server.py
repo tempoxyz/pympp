@@ -29,7 +29,7 @@ fee_payer = TempoAccount.from_key(fee_payer_key) if fee_payer_key else None
 server = Mpp(
     methods=tempo.charge(
         chain_id=TESTNET_CHAIN_ID,
-        currency=PATH_USD,
+        currencies=[PATH_USD],
         recipient=DESTINATION,
         fee_payer=fee_payer,
     ),

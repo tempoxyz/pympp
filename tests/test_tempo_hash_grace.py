@@ -213,28 +213,6 @@ class TestHashCredentialGrace:
 
 
 class TestCredentialGraceOption:
-    @pytest.mark.asyncio
-    async def test_the_deprecated_zone_option_still_sets_the_grace(self) -> None:
-        now = time.time()
-        chain = Chain(mined_at=now - 31)
-        server = setup(chain, zone_credential_grace_ms=60_000)
-        issued = await issue(server, chain, iso(now - 1))
-
-        receipt = await server.broadcast_credential(hash_credential(issued))
-
-        assert receipt.reference == TX_HASH
-
-    @pytest.mark.asyncio
-    async def test_the_new_option_wins_over_the_deprecated_one(self) -> None:
-        now = time.time()
-        chain = Chain(mined_at=now - 31)
-        server = setup(chain, credential_grace_ms=0, zone_credential_grace_ms=60_000)
-        issued = await issue(server, chain, iso(now - 1))
-
-        assert GRACE_KEY not in (issued.opaque or {})
-        with pytest.raises(PaymentExpiredError):
-            await server.broadcast_credential(hash_credential(issued))
-
     @pytest.mark.parametrize("grace", [-1, float("nan"), float("inf"), 300_001, True])
     def test_refuses_an_invalid_grace(self, grace: Any) -> None:
         with pytest.raises(ValueError, match="credential_grace_ms must be"):
@@ -262,8 +240,6 @@ class TestCredentialGraceOption:
         [
             ({}, 0.0),
             ({"credential_grace": 30}, 30.0),
-            ({"zone_credential_grace": 30}, 30.0),
-            ({"credential_grace": 0, "zone_credential_grace": 30}, 0.0),
         ],
     )
     def test_intent_resolves_the_grace(self, options: dict[str, Any], grace: float) -> None:

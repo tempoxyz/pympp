@@ -712,7 +712,7 @@ class TestPreflightHook:
             return Response(204) if context.input.method == "HEAD" else None
 
         server = Mpp(
-            methods=server_method(verify=_paid, preflight=preflight),
+            methods=server_method(broadcast=_paid, preflight=preflight),
             realm="example.com",
             secret_key="secret",
         )
@@ -730,7 +730,7 @@ class TestPreflightHook:
             return "not a response"
 
         server = Mpp(
-            methods=server_method(verify=_paid, preflight=preflight),
+            methods=server_method(broadcast=_paid, preflight=preflight),
             realm="example.com",
             secret_key="secret",
         )
@@ -752,13 +752,13 @@ class TestPreflightHook:
 
         hidden = Mpp(
             methods=server_method(
-                verify=_paid, preflight=preflight_for("hidden"), can_offer=lambda _: False
+                broadcast=_paid, preflight=preflight_for("hidden"), can_offer=lambda _: False
             ),
             realm="example.com",
             secret_key="secret",
         )
         shown = Mpp(
-            methods=server_method(verify=_paid, preflight=preflight_for("shown")),
+            methods=server_method(broadcast=_paid, preflight=preflight_for("shown")),
             realm="example.com",
             secret_key="secret",
         )
@@ -769,7 +769,7 @@ class TestPreflightHook:
 
     def test_preflight_must_be_callable(self) -> None:
         with pytest.raises(ValueError, match="preflight must be callable"):
-            server_method(verify=_paid, preflight="x")
+            server_method(broadcast=_paid, preflight="x")
 
 
 def on_chain(

@@ -952,7 +952,7 @@ def key_server(check: PaymentCheck[Any] | None = None) -> Any:
 
         return Receipt.success("tx")
 
-    method = server_method(request={"amount": "1"}, verify=settle)
+    method = server_method(request={"amount": "1"}, broadcast=settle)
     server = Server(methods=method, realm="api.example", secret_key="secret")
     return server.charge(identity=Route(request=(from_fn(lookup),), payment=check))
 

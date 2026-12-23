@@ -49,7 +49,7 @@ class Recorder:
 def make_server(recorder: Recorder | None = None) -> Mpp:
     recorder = recorder or Recorder()
     return Mpp(
-        methods=server_method(request={"amount": "1"}, verify=recorder.verify),
+        methods=server_method(request={"amount": "1"}, broadcast=recorder.verify),
         realm=REALM,
         secret_key=SECRET,
     )
@@ -85,9 +85,9 @@ class TestThrowingListeners:
             raise RuntimeError("wildcard listener failed")
 
         server.on("*", wildcard)
-        server.on_challenge_created(raise_error("challenge.created", events))
-        server.on_payment_failed(raise_error("payment.failed", events))
-        server.on_payment_success(raise_error("payment.success", events))
+        server.on("challenge.created", raise_error("challenge.created", events))
+        server.on("payment.failed", raise_error("payment.failed", events))
+        server.on("payment.success", raise_error("payment.success", events))
         handler = server.charge()
 
         unpaid = await handler(http_request())
@@ -141,7 +141,7 @@ class TestThrowingListeners:
         async def fail(_payload: Any) -> None:
             raise RuntimeError("listener failed")
 
-        server.on_payment_success(fail)
+        server.on("payment.success", fail)
 
         receipt = await server.broadcast_credential(authorization(issued))
 
@@ -160,7 +160,7 @@ class TestSuccessPayloads:
             except FrozenInstanceError:
                 blocked.append(True)
 
-        server.on_payment_success(tamper)
+        server.on("payment.success", tamper)
 
         paid = await pay(server)
 
@@ -177,7 +177,7 @@ class TestSuccessPayloads:
             payload["receipt"] = Receipt.success("tx-replaced")
             payload["credential"] = None
 
-        server.on_payment_success(replace)
+        server.on("payment.success", replace)
 
         paid = await pay(server)
 
@@ -193,9 +193,10 @@ class TestSuccessPayloads:
             payload["receipt"] = None
             payload["request"]["amount"] = "mutated"
 
-        server.on_payment_success(tamper)
-        server.on_payment_success(
-            lambda payload: seen.append((payload["receipt"], payload["request"]["amount"]))
+        server.on("payment.success", tamper)
+        server.on(
+            "payment.success",
+            lambda payload: seen.append((payload["receipt"], payload["request"]["amount"])),
         )
 
         await pay(server)
@@ -207,8 +208,8 @@ class TestSuccessPayloads:
 
     async def test_listener_cannot_mutate_the_returned_credential(self) -> None:
         server = make_server()
-        server.on_payment_success(
-            lambda payload: payload["credential"].payload.update(token="mutated")
+        server.on(
+            "payment.success", lambda payload: payload["credential"].payload.update(token="mutated")
         )
 
         paid = await pay(server)
@@ -222,11 +223,12 @@ class TestFailureEvents:
         recorder = Recorder()
         server = make_server(recorder)
         events: list[str] = []
-        server.on_payment_success(lambda payload: events.append("success"))
-        server.on_payment_failed(
+        server.on("payment.success", lambda payload: events.append("success"))
+        server.on(
+            "payment.failed",
             lambda payload: events.append(
                 f"failed:{type(payload['error']).__name__}:{payload['credential']}"
-            )
+            ),
         )
 
         result = await server.charge()(http_request("Payment invalid"))
@@ -239,7 +241,7 @@ class TestFailureEvents:
     async def test_deeply_nested_credential_reports_failure(self) -> None:
         server = make_server()
         failures: list[Exception] = []
-        server.on_payment_failed(lambda payload: failures.append(payload["error"]))
+        server.on("payment.failed", lambda payload: failures.append(payload["error"]))
         nested = b'{"a":' + b"[" * 20_000 + b"]" * 20_000 + b"}"
         value = base64.urlsafe_b64encode(nested).decode().rstrip("=")
 
@@ -267,8 +269,8 @@ class TestFailureEvents:
         )
         failures: list[dict[str, Any]] = []
         successes: list[Any] = []
-        server.on_payment_failed(failures.append)
-        server.on_payment_success(successes.append)
+        server.on("payment.failed", failures.append)
+        server.on("payment.success", successes.append)
 
         result = await handler(http_request(forged.to_authorization()))
 
@@ -297,7 +299,7 @@ class TestFailureEvents:
             payload={"token": "valid"},
         )
         failures: list[dict[str, Any]] = []
-        server.on_payment_failed(failures.append)
+        server.on("payment.failed", failures.append)
 
         with pytest.raises(InvalidChallengeError):
             await server.broadcast_credential(forged)
@@ -378,7 +380,7 @@ async def test_echoed_request_too_deep_to_canonicalize_reports_failure(
 
     monkeypatch.setattr(verify, "_challenge_input", too_deep)
     failures: list[Exception] = []
-    server.on_payment_failed(lambda payload: failures.append(payload["error"]))
+    server.on("payment.failed", lambda payload: failures.append(payload["error"]))
 
     result = await server.charge()(http_request(credential.to_authorization()))
 

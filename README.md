@@ -394,6 +394,22 @@ Built on the ["Payment" HTTP Authentication Scheme](https://datatracker.ietf.org
 
 MIT OR Apache-2.0
 
+### Removed deprecated APIs
+
+These deprecated APIs were removed, as in mppx. Passing a removed option now raises a
+`TypeError` instead of being accepted.
+
+| Removed | Use |
+| --- | --- |
+| `currency` on server `tempo.charge()` | `currencies=[currency]` |
+| `zone_credential_grace_ms` on `tempo.charge()`, `zone_credential_grace` on `ChargeIntent` | `credential_grace_ms`, `credential_grace` |
+| `ServerMethod`'s `verify` hook and the `VerifyFn` type | `broadcast` (now required), with an optional non-mutating `validate`; `BroadcastFn` |
+| `on_payment_success` on `tempo.charge()`, `tempo.session()`, `evm.charge()`, `evm()`, `stripe.charge()` and `ServerMethod` | `mpp.on("payment.success", handler)`, checking `payload["method"]` and `payload["intent"]` |
+| `on_session_settlement`, `on_session_settlement_failure` on `tempo.session()` | `mpp.on("settlement.success", handler)`, `mpp.on("settlement.failed", handler)`: the payload is a dict of the same fields plus `method` |
+| `rebuild_challenge_on_failure` on `ServerMethod` | Nothing: the retry Challenge is always the original one |
+| client `on_challenge_received(h)`, `on_credential_created(h)`, `on_payment_failed(h)`, `on_payment_response(h)` | `on("challenge.received", h)`, `on("credential.created", h)`, `on("payment.failed", h)`, `on("payment.response", h)` |
+| server `Mpp.on_challenge_created(h)`, `on_payment_failed(h)`, `on_payment_success(h)` | `on("challenge.created", h)`, `on("payment.failed", h)`, `on("payment.success", h)` |
+
 ### Restrict automatic payment origins
 
 When fetching URLs from untrusted sources, configure exact origins before enabling

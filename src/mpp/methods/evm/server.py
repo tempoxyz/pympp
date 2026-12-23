@@ -33,7 +33,7 @@ from mpp.x402.facilitator import Facilitator, pay_to, resolve_facilitator
 if TYPE_CHECKING:
     from mpp import Credential, Receipt
     from mpp._validation import Validation
-    from mpp.methods import CanOfferFn, PaymentSuccessHandler
+    from mpp.methods import CanOfferFn
     from mpp.methods.evm.assets import EvmAsset
     from mpp.store import Store
     from mpp.x402._server import RouteBinding
@@ -84,7 +84,6 @@ def charge(
     x402_extra: Mapping[str, Any] | None = None,
     x402_extensions: Mapping[str, Any] | None = None,
     can_offer: CanOfferFn | None = None,
-    on_payment_success: PaymentSuccessHandler | None = None,
 ) -> ServerMethod:
     """Create a server ``evm/charge`` method paid with EIP-3009 authorizations.
 
@@ -128,7 +127,6 @@ def charge(
             payment payload, which reaches the facilitator. They can't override the
             ``mppx`` route binding or ``sign-in-with-x``.
         can_offer: Optional callback deciding whether to offer a request.
-        on_payment_success: Optional callback for this method's payments.
     """
     config = _config(
         currency=currency,
@@ -168,7 +166,6 @@ def charge(
         resolve_request=config.resolve_request,
         can_offer=can_offer,
         defaults={"currency": config.currency},
-        on_payment_success=on_payment_success,
         x402=intent,
         use_store=use_store,
         _has_store=lambda: intent._store is not None,

@@ -106,7 +106,7 @@ async def test_legacy_intent_falls_back_to_verify() -> None:
         return Receipt.success("legacy-reference")
 
     legacy = Mpp(
-        methods=server_method(verify=verify), realm="api.example.com", secret_key="test-secret"
+        methods=server_method(broadcast=verify), realm="api.example.com", secret_key="test-secret"
     )
     with pytest.raises(VerificationFailedError, match="non-mutating"):
         await legacy.validate_credential(_bound())
@@ -179,8 +179,8 @@ async def test_bound_broadcast_emits_success_but_validation_is_advisory() -> Non
     intent = VerifiableCharge()
     server = _server(intent)
     events: list[tuple[str, dict[str, Any]]] = []
-    server.on_payment_success(lambda payload: events.append(("success", payload)))
-    server.on_payment_failed(lambda payload: events.append(("failed", payload)))
+    server.on("payment.success", lambda payload: events.append(("success", payload)))
+    server.on("payment.failed", lambda payload: events.append(("failed", payload)))
     request = {"amount": "1000"}
     credential = _bound(request)
 
@@ -222,7 +222,7 @@ async def test_verified_payer_reaches_success_path(
     intent = PayerCharge()
     server = _server(intent)
     successes: list[dict[str, Any]] = []
-    server.on_payment_success(successes.append)
+    server.on("payment.success", successes.append)
     request = {"amount": "1000"}
     credential = _bound(request)
 
@@ -251,7 +251,7 @@ async def test_bound_broadcast_emits_failures() -> None:
     intent = RejectingCharge()
     server = _server(intent)
     failures: list[dict[str, Any]] = []
-    server.on_payment_failed(failures.append)
+    server.on("payment.failed", failures.append)
     request = {"amount": "1000"}
     credential = _bound(request)
 
@@ -284,7 +284,7 @@ async def test_bound_broadcast_emits_preparation_failures(
 ) -> None:
     server = _server()
     failures: list[dict[str, Any]] = []
-    server.on_payment_failed(failures.append)
+    server.on("payment.failed", failures.append)
 
     with pytest.raises((InvalidChallengeError, PaymentMethodUnsupportedError)):
         await server.broadcast_credential(credential, request=route_request)
@@ -298,7 +298,7 @@ async def test_bound_broadcast_emits_preparation_failures(
 
 @pytest.mark.asyncio
 async def test_invalid_intent_has_a_typed_failure() -> None:
-    with pytest.raises(TypeError, match="requires verify or broadcast"):
+    with pytest.raises(TypeError, match="broadcast"):
         server_method()
 
 

@@ -67,7 +67,6 @@ from mpp.server.http import (
     _private,
 )
 from mpp.server.method import (
-    SETTLING_METHOD,
     PreflightContext,
     RequestContext,
     RespondContext,
@@ -331,9 +330,6 @@ class _MethodIntent:
         self._gate = gate
         # The management response the method's ``respond`` hook returned, if any.
         self.response: Response | None = None
-        # Set once settlement returned a receipt, so a later failure (the payer match or the
-        # ``respond`` hook) is known to follow a payment that may have landed.
-        self.settled = False
         # The payer match the payment check returned for this Credential, once it passed.
         self._match: _PayerMatch | None = None
 
@@ -425,7 +421,6 @@ class _MethodIntent:
         if self._after_handler:
             return await self._check(context, credential, request, match)
         receipt, _ = await self._method.settle(context, before_broadcast=match.before_broadcast)
-        self.settled = True
         match.after_settle(receipt)
         if self._method.respond is not None:
             # Like mppx, after verification and before ``payment.success``.
@@ -580,7 +575,6 @@ class _AfterHandlerSettlement:
         offer = self._offer
         method = offer.offer.method
         events = offer.offer.server._events
-        token = SETTLING_METHOD.set(method)
         state = self._state
 
         def before_broadcast(validation: Validation) -> None:
@@ -588,43 +582,38 @@ class _AfterHandlerSettlement:
             state.broadcasting = True
 
         try:
-            try:
-                receipt, _ = await method.settle(
-                    deferred.context, before_broadcast=before_broadcast
-                )
-                deferred.match.after_settle(receipt)
-            except Exception as error:
-                _after_handler_claims.release(deferred.claim)
-                await events.emit(
-                    PAYMENT_FAILED,
-                    {
-                        "challenge": deferred.context.challenge,
-                        "credential": deferred.credential,
-                        "error": error,
-                        "intent": method.intent,
-                        "method": method.name,
-                        "request": deferred.request,
-                    },
-                )
-                if isinstance(error, PaymentError):
-                    failed = await self._failure(error)
-                    if failed is not None:
-                        return _like(response, failed)
-                raise
-            _after_handler_claims.settle(deferred.claim)
+            receipt, _ = await method.settle(deferred.context, before_broadcast=before_broadcast)
+            deferred.match.after_settle(receipt)
+        except Exception as error:
+            _after_handler_claims.release(deferred.claim)
             await events.emit(
-                PAYMENT_SUCCESS,
+                PAYMENT_FAILED,
                 {
                     "challenge": deferred.context.challenge,
                     "credential": deferred.credential,
+                    "error": error,
                     "intent": method.intent,
                     "method": method.name,
-                    "receipt": receipt,
                     "request": deferred.request,
                 },
             )
-        finally:
-            SETTLING_METHOD.reset(token)
+            if isinstance(error, PaymentError):
+                failed = await self._failure(error)
+                if failed is not None:
+                    return _like(response, failed)
+            raise
+        _after_handler_claims.settle(deferred.claim)
+        await events.emit(
+            PAYMENT_SUCCESS,
+            {
+                "challenge": deferred.context.challenge,
+                "credential": deferred.credential,
+                "intent": method.intent,
+                "method": method.name,
+                "receipt": receipt,
+                "request": deferred.request,
+            },
+        )
         return PaymentVerified(credential=deferred.credential, receipt=receipt).with_receipt(
             response
         )
@@ -857,12 +846,7 @@ class _PreparedOffer:
         self, authorization: str | None, x402: X402Input | None = None
     ) -> Challenge | tuple[Credential, Receipt]:
         """Verify this offer using its originating server."""
-        server = self.offer.server
-        token = SETTLING_METHOD.set(self.offer.method)
-        try:
-            return await self._verify(server, authorization, x402)
-        finally:
-            SETTLING_METHOD.reset(token)
+        return await self._verify(self.offer.server, authorization, x402)
 
     async def _verify(
         self, server: Mpp, authorization: str | None, x402: X402Input | None
@@ -1073,58 +1057,6 @@ async def _prepare_offers(
     if unavailable is not None and not prepared and not allow_empty:
         raise OfferUnavailableError(unavailable)
     return prepared
-
-
-_RETRY_CHALLENGE_TIMEOUT = 2.0
-"""Longest wait, in seconds, for a ``rebuild_challenge_on_failure`` rebuild of the retry challenge.
-
-The failed-verification 402 waits on it, so a ``resolve_request`` hook that stays pending can
-delay it by at most this long before the original challenge is used (mppx
-``retryChallengeTimeoutMs``).
-"""
-
-
-async def _rebuild_retry_challenge(
-    offer: _Offer, request: Request, call: _Call
-) -> Challenge | None:
-    """Issue the challenge a fresh 402 would after verification fails, or None when the
-    rebuild fails or outlasts :data:`_RETRY_CHALLENGE_TIMEOUT`.
-
-    Verification can retire what ``resolve_request`` offered (a single-use recipient, a
-    quote), so the rebuild runs it again without the credential. It reuses the call's body,
-    so the challenge keeps the request's body digest.
-    """
-
-    async def rebuild() -> Challenge | None:
-        prepared = await _prepare_offer(offer, request, None, call)
-        result = await _issue(call, prepared, None)
-        return result if isinstance(result, Challenge) else None
-
-    try:
-        # anyio, not asyncio.wait_for, so the bound also holds under trio.
-        with anyio.fail_after(_RETRY_CHALLENGE_TIMEOUT):
-            return await rebuild()
-    except Exception:
-        return None
-
-
-async def _rebuild_failed_retry_challenge(
-    prepared: _PreparedOffer, error: PaymentError, request: Request, call: _Call
-) -> None:
-    """Replace a failed verification's retry challenge when the offer's method opts in.
-
-    Like mppx, only a failure before settlement returned a receipt is rebuilt: after it (the
-    ``respond`` hook), the original challenge stays so the client resends the same payment
-    instead of making a second one.
-    """
-    if (
-        prepared.offer.method.rebuild_challenge_on_failure
-        and isinstance(error.retry_challenge, Challenge)
-        and not prepared.intent.settled
-    ):
-        rebuilt = await _rebuild_retry_challenge(prepared.offer, request, call)
-        if rebuilt is not None:
-            error.retry_challenge = rebuilt
 
 
 def _offer_expires(offer: _Offer) -> str | None:
@@ -1558,11 +1490,7 @@ class ComposedHandler:
                     challenges.append(result)
                 return ComposedChallenges(tuple(challenges))
             if selected_offer is not None:
-                try:
-                    result = await _issue(call, selected_offer, authorization)
-                except PaymentError as error:
-                    await _rebuild_failed_retry_challenge(selected_offer, error, request, call)
-                    raise
+                result = await _issue(call, selected_offer, authorization)
                 if isinstance(result, Challenge):
                     # Like mppx, the 402 names why the credential was rejected.
                     return ComposedChallenges(
@@ -1794,11 +1722,7 @@ class ComposedHandler:
                 if offer.offer.identity.payment is not None:
                     # An x402 payment names no Challenge a proof could bind to.
                     raise IdentityRejectedError("payment", X402_REJECTED)
-                try:
-                    result = await _issue(call, offer, None, x402)
-                except PaymentError as error:
-                    await _rebuild_failed_retry_challenge(offer, error, request, call)
-                    raise
+                result = await _issue(call, offer, None, x402)
                 if isinstance(result, Challenge):
                     return ComposedChallenges((result,))
                 call.settled = offer

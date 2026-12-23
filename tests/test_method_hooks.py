@@ -11,8 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mpp import Challenge, Credential, Receipt
 from mpp._units import parse_units
-from mpp.events import ServerPaymentSuccessPayload
-from mpp.methods import CanOfferFn, Method, PaymentSuccessHandler
+from mpp.methods import CanOfferFn, Method
 from mpp.methods.stripe import server as stripe_server
 from mpp.methods.tempo import server as tempo_server
 from mpp.server import (
@@ -36,9 +35,8 @@ def third_party_method(
     name: str,
     *,
     can_offer: CanOfferFn | None = None,
-    on_payment_success: PaymentSuccessHandler | None = None,
     request_model: type[BaseModel] = Wire,
-    verify: Any = None,
+    broadcast: Any = None,
 ) -> ServerMethod:
     async def settle(_context: VerifyContext) -> Receipt:
         return Receipt.success(name)
@@ -51,10 +49,9 @@ def third_party_method(
 
     return ServerMethod(
         method=Method(name=name, intent="charge", request_model=request_model, payload_model=Wire),
-        verify=verify or settle,
+        broadcast=broadcast or settle,
         resolve_request=resolve_request,
         can_offer=can_offer,
-        on_payment_success=on_payment_success,
         defaults={"currency": f"{name}-currency", "recipient": f"{name}-recipient"},
     )
 
@@ -87,10 +84,10 @@ async def test_generic_preparation_consumes_private_input_without_changing_proto
         seen.append(context.request.get("private_value"))
         return Receipt.success("custom")
 
-    method = third_party_method("custom", request_model=PrivateInput, verify=verify)
+    method = third_party_method("custom", request_model=PrivateInput, broadcast=verify)
     server = create_server(method)
     events = []
-    server.on_payment_success(events.append)
+    server.on("payment.success", events.append)
     for private_value in ("first", "second"):
         handler = server.charge(amount="1.50", private_value=private_value)
         unpaid = challenge(await handler(http_request()))
@@ -123,7 +120,7 @@ async def test_can_offer_filters_normalized_composed_offers_before_challenge_eve
     second = third_party_method("second", can_offer=offer_second)
     server = create_server(first, second)
     challenged: list[str] = []
-    server.on_challenge_created(lambda payload: challenged.append(payload["method"]))
+    server.on("challenge.created", lambda payload: challenged.append(payload["method"]))
 
     result = challenges(
         await server.compose(
@@ -211,89 +208,9 @@ async def test_can_offer_rejects_invalid_results_and_propagates_errors() -> None
         )
 
 
-@pytest.mark.asyncio
-async def test_success_hook_runs_only_for_the_settled_method() -> None:
-    first_calls: list[ServerPaymentSuccessPayload] = []
-    second_calls: list[ServerPaymentSuccessPayload] = []
-
-    async def record_second(payload: ServerPaymentSuccessPayload) -> None:
-        second_calls.append(payload)
-
-    first = third_party_method("first", on_payment_success=first_calls.append)
-    second = third_party_method("second", on_payment_success=record_second)
-    server = create_server(first, second)
-    global_calls: list[ServerPaymentSuccessPayload] = []
-    server.on_payment_success(global_calls.append)
-    configured = server.compose(
-        ("first/charge", {"amount": "1.00"}),
-        ("second/charge", {"amount": "2.00"}),
-    )
-    offered = challenges(await configured(http_request()))
-
-    paid = await configured(http_request(credential(offered[1]).to_authorization()))
-
-    assert isinstance(paid, PaymentVerified)
-    assert first_calls == []
-    assert second_calls == global_calls
-    assert second_calls[0]["method"] == "second"
-    assert second_calls[0]["intent"] == "charge"
-    assert second_calls[0]["request"]["amount"] == "200"
-    assert second_calls[0]["receipt"].reference == "second"
-
-
-@pytest.mark.asyncio
-async def test_static_composition_uses_only_the_owning_method_success_hook() -> None:
-    first_calls: list[ServerPaymentSuccessPayload] = []
-    second_calls: list[ServerPaymentSuccessPayload] = []
-    first_method = third_party_method("shared", on_payment_success=first_calls.append)
-    second_method = third_party_method("shared", on_payment_success=second_calls.append)
-    first = Mpp(
-        methods=first_method,
-        realm="api.example.com",
-        secret_key="first-secret",
-    )
-    second = Mpp(
-        methods=second_method,
-        realm="api.example.com",
-        secret_key="second-secret",
-    )
-    configured = compose(
-        first.compose(("shared/charge", {"amount": "1.00"})),
-        second.compose(("shared/charge", {"amount": "1.00"})),
-    )
-    offered = challenges(await configured(http_request()))
-
-    paid = await configured(http_request(credential(offered[1]).to_authorization()))
-
-    assert isinstance(paid, PaymentVerified)
-    assert first_calls == []
-    assert [payload["receipt"].reference for payload in second_calls] == ["shared"]
-
-
-@pytest.mark.asyncio
-async def test_success_hook_errors_do_not_interrupt_bound_broadcast() -> None:
-    calls: list[str] = []
-
-    def fail(payload: ServerPaymentSuccessPayload) -> None:
-        calls.append(payload["receipt"].reference or "")
-        raise RuntimeError("hook failure")
-
-    method = third_party_method("only", on_payment_success=fail)
-    server = create_server(method)
-    issued = challenge(await server.charge(amount="1.00")(http_request()))
-
-    receipt = await server.broadcast_credential(credential(issued))
-
-    assert receipt.reference == "only"
-    assert calls == ["only"]
-
-
 def test_method_factories_preserve_hooks() -> None:
     def can_offer(_request: dict[str, Any]) -> bool:
         return True
-
-    def on_payment_success(_payload: ServerPaymentSuccessPayload) -> None:
-        pass
 
     stripe_method = stripe_server.charge(
         network_id="profile_123",
@@ -301,22 +218,14 @@ def test_method_factories_preserve_hooks() -> None:
         currency="usd",
         recipient="acct_123",
         can_offer=can_offer,
-        on_payment_success=on_payment_success,
     )
     [tempo_method] = tempo_server.charge(
-        currency="0x20c0000000000000000000000000000000000000",
+        currencies=["0x20c0000000000000000000000000000000000000"],
         recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
         can_offer=can_offer,
-        on_payment_success=on_payment_success,
     )
 
     assert stripe_method.can_offer is tempo_method.can_offer is can_offer
-    assert stripe_method.on_payment_success is tempo_method.on_payment_success is on_payment_success
-
-
-def test_non_callable_success_hook_is_rejected_at_configuration_time() -> None:
-    with pytest.raises(ValueError, match="on_payment_success must be callable"):
-        third_party_method("only", on_payment_success=cast(PaymentSuccessHandler, object()))
 
 
 @pytest.mark.asyncio
@@ -340,7 +249,7 @@ async def test_select_offers_narrows_composed_offers_in_order() -> None:
         select_offers=select,
     )
     challenged: list[str] = []
-    server.on_challenge_created(lambda payload: challenged.append(payload["method"]))
+    server.on("challenge.created", lambda payload: challenged.append(payload["method"]))
     configured = server.compose(
         ("first/charge", {"amount": "1.00"}),
         ("second/charge", {"amount": "1.00"}),
@@ -464,7 +373,7 @@ async def test_settled_receipt_with_invalid_method_still_sends_its_header():
     async def settle(_context: VerifyContext) -> Receipt:
         return Receipt.success("ref", method="vendor-v2")
 
-    server = create_server(third_party_method("vendor", verify=settle))
+    server = create_server(third_party_method("vendor", broadcast=settle))
     issued = challenge(await server.charge(amount="1.00")(http_request()))
 
     paid = await server.charge(amount="1.00")(http_request(credential(issued).to_authorization()))
@@ -498,7 +407,7 @@ async def test_settled_narrow_receipt_subclass_with_invalid_method_still_sends_i
     async def settle(_context: VerifyContext) -> Receipt:
         return original
 
-    server = create_server(third_party_method("vendor", verify=settle))
+    server = create_server(third_party_method("vendor", broadcast=settle))
     issued = challenge(await server.charge(amount="1.00")(http_request()))
 
     paid = await server.charge(amount="1.00")(http_request(credential(issued).to_authorization()))
@@ -523,7 +432,7 @@ async def test_settle_rejects_an_invalid_challenge_method_before_any_hook():
         calls.append("verify")
         return Receipt.success("ref")
 
-    method = third_party_method("vendor", verify=settle)
+    method = third_party_method("vendor", broadcast=settle)
     issued = Challenge(id="id", method="vendor-v2", intent="charge", request={})
     context = VerifyContext(credential=credential(issued), request={}, challenge=issued)
 

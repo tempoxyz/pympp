@@ -325,7 +325,7 @@ class TestPaymentTransport:
         method = MockMethod()
         failed: list[Exception] = []
         transport = PaymentTransport(methods=[method.client], inner=inner)
-        transport.on_payment_failed(lambda payload: failed.append(payload["error"]))
+        transport.on("payment.failed", lambda payload: failed.append(payload["error"]))
 
         async with httpx.AsyncClient(
             transport=transport,
@@ -729,9 +729,9 @@ class TestPaymentTransport:
             await asyncio.Future()
 
         if mode == "success":
-            transport.on_payment_response(observer)
+            transport.on("payment.response", observer)
         else:
-            transport.on_payment_failed(observer)
+            transport.on("payment.failed", observer)
         request = httpx.Request("GET", "https://example.com")
         if mode == "cross_origin":
             from mpp.client.transport import _ORIGINAL_ORIGIN_EXTENSION
@@ -849,14 +849,17 @@ class TestPaymentTransport:
         method = MockMethod()
         transport = PaymentTransport(methods=[method.client], inner=inner)
 
-        transport.on_challenge_received(
-            lambda payload: events.append(f"challenge:{payload['challenge'].id}")
+        transport.on(
+            "challenge.received",
+            lambda payload: events.append(f"challenge:{payload['challenge'].id}"),
         )
-        transport.on_credential_created(
-            lambda payload: events.append(f"credential:{payload['challenge'].id}")
+        transport.on(
+            "credential.created",
+            lambda payload: events.append(f"credential:{payload['challenge'].id}"),
         )
-        transport.on_payment_response(
-            lambda payload: events.append(f"response:{payload['response'].status_code}")
+        transport.on(
+            "payment.response",
+            lambda payload: events.append(f"response:{payload['response'].status_code}"),
         )
         transport.on("*", lambda event: events.append(f"*:{event.name}"))
 
@@ -892,7 +895,7 @@ class TestPaymentTransport:
         method = MockMethod()
         event_credential = make_credential(payload={"hash": "0xevent"}, challenge_id="event-id")
         transport = PaymentTransport(methods=[method.client], inner=inner)
-        transport.on_challenge_received(lambda payload: event_credential)
+        transport.on("challenge.received", lambda payload: event_credential)
 
         request = httpx.Request("GET", "https://example.com")
         response = await transport.handle_async_request(request)
@@ -930,8 +933,8 @@ class TestPaymentTransport:
             events.append("second")
             return second_credential
 
-        transport.on_challenge_received(first)
-        transport.on_challenge_received(second)
+        transport.on("challenge.received", first)
+        transport.on("challenge.received", second)
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -959,7 +962,7 @@ class TestPaymentTransport:
 
         tempo_method = MockMethod()  # Only tempo configured
         transport = PaymentTransport(methods=[tempo_method.client], inner=inner)
-        transport.on_payment_failed(lambda payload: failed_payloads.append(payload))
+        transport.on("payment.failed", lambda payload: failed_payloads.append(payload))
 
         request = httpx.Request("GET", "https://example.com")
         with pytest.raises(NoMethodFoundError) as raised:
@@ -1031,7 +1034,7 @@ class TestPaymentTransport:
         )
         failed: list[object] = []
         transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
-        transport.on_payment_failed(failed.append)
+        transport.on("payment.failed", failed.append)
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -1064,7 +1067,7 @@ class TestPaymentTransport:
         method.create_credential.return_value = credential
         transport = PaymentTransport(methods=[method.client], inner=inner)
         failed: list[dict[str, object]] = []
-        transport.on_payment_failed(failed.append)
+        transport.on("payment.failed", failed.append)
 
         with pytest.raises(PaymentOutcomeUnknownError) as raised:
             await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
@@ -1747,7 +1750,7 @@ class TestPaymentTransport:
         method = MockMethod()
         transport = PaymentTransport(methods=[method.client], inner=inner)
         received: list[Challenge] = []
-        transport.on_challenge_received(lambda payload: received.extend(payload["challenges"]))
+        transport.on("challenge.received", lambda payload: received.extend(payload["challenges"]))
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -1804,10 +1807,11 @@ class TestPaymentTransport:
         method = MockMethod()
         method.create_credential.side_effect = ValueError("no account")
         transport = PaymentTransport(methods=[method.client], inner=inner)
-        transport.on_payment_failed(
+        transport.on(
+            "payment.failed",
             lambda payload: events.append(
                 f"failed:{payload['challenge'].id}:{type(payload['error']).__name__}"
-            )
+            ),
         )
 
         request = httpx.Request("GET", "https://example.com")
@@ -1839,10 +1843,11 @@ class TestPaymentTransport:
 
         method = MockMethod(transaction_hash=lambda credential: "0xhash")
         transport = PaymentTransport(methods=[method.client], inner=FailingRetryTransport([]))
-        transport.on_payment_failed(
+        transport.on(
+            "payment.failed",
             lambda payload: events.append(
                 f"failed:{payload['challenge'].id}:{type(payload['error']).__name__}"
-            )
+            ),
         )
 
         with pytest.raises(PaymentOutcomeUnknownError, match="Do not blindly retry") as raised:
@@ -1946,7 +1951,7 @@ class TestPaymentTransport:
         method = make_method()
         transport = PaymentTransport(methods=[method.client], inner=inner)
         failed: list[ClientPaymentFailedPayload] = []
-        transport.on_payment_failed(failed.append)
+        transport.on("payment.failed", failed.append)
 
         request = httpx.Request("GET", "https://example.com")
         if isinstance(retry, Exception):
@@ -2029,7 +2034,7 @@ class TestPaymentTransport:
             async def reconcile(payload: ClientPaymentFailedPayload) -> None:
                 reconciled.append((await client.get(f"{base_url}/reconcile")).text)
 
-            transport.on_payment_failed(reconcile)
+            transport.on("payment.failed", reconcile)
             response = await asyncio.wait_for(client.get(f"{base_url}/paid"), timeout=5)
 
         assert response.status_code == 500
@@ -2061,8 +2066,8 @@ class TestPaymentTransport:
         )
         transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
         failed: list[tuple[Exception, bool]] = []
-        transport.on_payment_failed(
-            lambda payload: failed.append((payload["error"], stream.closed))
+        transport.on(
+            "payment.failed", lambda payload: failed.append((payload["error"], stream.closed))
         )
 
         with pytest.raises(PaymentOutcomeUnknownError) as raised:
@@ -2094,7 +2099,7 @@ class TestPaymentTransport:
             entered.set()
             await asyncio.Future()
 
-        transport.on_payment_failed(observer)
+        transport.on("payment.failed", observer)
         task = asyncio.create_task(
             transport.handle_async_request(httpx.Request("GET", "https://example.com"))
         )
@@ -2134,7 +2139,7 @@ class TestPaymentTransport:
             inner=CancelledRetryTransport([]),
         )
         failed: list[Exception] = []
-        transport.on_payment_failed(lambda payload: failed.append(payload["error"]))
+        transport.on("payment.failed", lambda payload: failed.append(payload["error"]))
         task = asyncio.create_task(
             transport.handle_async_request(httpx.Request("GET", "https://example.com"))
         )
@@ -2438,13 +2443,13 @@ class TestClient:
         """Client should expose event registration helpers."""
         async with Mpp(methods=[]) as client:
             events: list[str] = []
-            unsubscribe = client.on_payment_failed(lambda payload: events.append("failed"))
+            unsubscribe = client.on("payment.failed", lambda payload: events.append("failed"))
 
             assert callable(unsubscribe)
 
-            assert callable(client.on_challenge_received(lambda payload: None))
-            assert callable(client.on_credential_created(lambda payload: None))
-            assert callable(client.on_payment_response(lambda payload: None))
+            assert callable(client.on("challenge.received", lambda payload: None))
+            assert callable(client.on("credential.created", lambda payload: None))
+            assert callable(client.on("payment.response", lambda payload: None))
 
 
 @pytest.mark.parametrize(
@@ -2973,7 +2978,7 @@ async def test_refuses_legacy_unicode_escaped_challenge(realm: str) -> None:
         [httpx.Response(402, headers={"www-authenticate": _legacy_header(realm)})]
     )
     transport = PaymentTransport(methods=[method.client], inner=inner)
-    transport.on_payment_failed(lambda payload: failed.append(payload))
+    transport.on("payment.failed", lambda payload: failed.append(payload))
 
     with pytest.raises(LegacyUnicodeEscapedChallengeError) as raised:
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
