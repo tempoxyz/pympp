@@ -204,6 +204,21 @@ class _ReplayedUnknown(Exception):
         self.charge_error = charge_error
 
 
+class _IdempotencyMismatch(CredentialReplayedError):
+    """Stripe refused the create with a 400 ``idempotency_error``: its parameters differ from
+    the earlier request's with the same idempotency key (such as PaymentIntent options resolved
+    again), so sending the Credential again gets the same answer. A 409 or
+    ``idempotency_key_in_use`` is a request still in flight instead."""
+
+    type = CredentialReplayedError.type
+    title = CredentialReplayedError.title
+
+
+def _idempotency_mismatch(status_code: object, error_type: object, code: object) -> bool:
+    in_use = code == "idempotency_key_in_use"
+    return status_code == 400 and error_type == "idempotency_error" and not in_use
+
+
 def _now_ms() -> float:
     return time.time() * 1000
 
@@ -594,6 +609,16 @@ class ChargeIntent:
                 if recorded_account == stripe_account and _settles(error):
                     await self._release(key, None)
                     raise
+                # Stripe refused the resend because its parameters differ from the first
+                # create's: every retry gets the same answer, so the charge stays pending and
+                # the answer has no ``retry_after``.
+                if isinstance(error, _IdempotencyMismatch):
+                    unknown = StripeChargeError(
+                        "stripe.outcome_unknown",
+                        stripe={"status_code": 400, "type": "idempotency_error"},
+                    )
+                    unknown.__cause__ = error
+                    raise outcome_unknown(unknown) from error
                 # A replayed Stripe 5xx keeps its answer; any other (such as a 429) says nothing
                 # about the earlier request's charge, which stays pending.
                 if isinstance(error, _ReplayedUnknown):
@@ -981,6 +1006,15 @@ class ChargeIntent:
         except (Exception, asyncio.CancelledError) as err:
             error_body = getattr(err, "json_body", None)
             error_detail = error_body.get("error") if is_dict(error_body) else None
+            detail = error_detail if is_dict(error_detail) else {}
+            if _idempotency_mismatch(
+                getattr(err, "http_status", None),
+                "idempotency_error"
+                if type(err).__name__ == "IdempotencyError"
+                else detail.get("type"),
+                getattr(err, "code", None) or detail.get("code"),
+            ):
+                raise _IdempotencyMismatch("Payment is already being processed") from err
             # The first request with this key may still complete, and a different
             # Challenge uses a different key, so this credential is spent, as in mppx.
             if (
@@ -1094,6 +1128,10 @@ class ChargeIntent:
             except Exception:
                 error_body = None
             stripe_error = error_body.get("error") if is_dict(error_body) else None
+            if is_dict(stripe_error) and _idempotency_mismatch(
+                response.status_code, stripe_error.get("type"), stripe_error.get("code")
+            ):
+                raise _IdempotencyMismatch("Payment is already being processed")
             if is_dict(stripe_error) and (
                 stripe_error.get("type") == "idempotency_error"
                 or stripe_error.get("code") == "idempotency_key_in_use"

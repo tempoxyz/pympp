@@ -231,6 +231,41 @@ async def test_replayed_stripe_5xx_has_no_retry_after() -> None:
     assert caught.value.retry_after is None
 
 
+async def test_resend_with_mismatched_parameters_stays_pending_without_retry_after() -> None:
+    # Stripe refuses a resend whose parameters differ from the first create's (such as
+    # PaymentIntent options resolved again), and would refuse every retry the same way.
+    mismatch = ServerError(400)
+    mismatch.json_body = {"error": {"type": "idempotency_error"}}  # type: ignore[attr-defined]
+    charge = intent(TimeoutError("lost reply"), mismatch, replay("succeeded"))
+    paid = credential()
+    with pytest.raises(PaymentOutcomeUnknownError) as caught:
+        await charge.verify(paid, REQUEST)
+    assert caught.value.retry_after == 2
+    with pytest.raises(PaymentOutcomeUnknownError) as caught:
+        await charge.verify(paid, REQUEST)
+    assert caught.value.retry_after is None
+    # The charge stays pending, so a resend Stripe replays recovers it.
+    assert (await stored_record(charge._store))["type"] == "mppx:stripe:pending"
+    assert (await charge.verify(paid, REQUEST)).reference == "pi_1"
+
+
+async def test_secret_key_resend_with_mismatched_parameters_has_no_retry_after() -> None:
+    http_client = AsyncMock(spec=httpx.AsyncClient)
+    http_client.post.side_effect = [
+        httpx.ReadTimeout("lost reply"),
+        httpx.Response(400, json={"error": {"type": "idempotency_error"}}),
+    ]
+    charge = ChargeIntent(secret_key="sk_test", http_client=http_client)
+    paid = credential()
+    with pytest.raises(PaymentOutcomeUnknownError) as caught:
+        await charge.verify(paid, REQUEST)
+    assert caught.value.retry_after == 2
+    with pytest.raises(PaymentOutcomeUnknownError) as caught:
+        await charge.verify(paid, REQUEST)
+    assert caught.value.retry_after is None
+    assert (await stored_record(charge._store))["type"] == "mppx:stripe:pending"
+
+
 async def test_replayed_refusal_settles_a_pending_charge() -> None:
     refusal = ServerError(402, replayed=True)
     refusal.json_body = {"error": {"type": "card_error", "code": "card_declined"}}  # type: ignore[attr-defined]
