@@ -7,11 +7,12 @@ import gc
 import json
 import time
 import weakref
+from dataclasses import replace
 
 import pytest
 
 from mpp.errors import InternalPaymentError, VerificationError
-from mpp.methods.tempo import SponsorBudget
+from mpp.methods.tempo import SponsorBudget, fee_payer_policy
 from mpp.methods.tempo import sponsor_budget as budget_module
 from mpp.store import AtomicStore, Change, MemoryStore
 
@@ -118,6 +119,17 @@ async def _swap_through_update(store: AtomicStore) -> None:
     assert await store.update("k", swap("a", "c"))
     assert await store.update("k", swap("c", None))
     assert await store.get("k") is None
+
+
+def test_default_covers_a_chain_without_a_policy_when_chain_zero_has_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    small = replace(fee_payer_policy.DEFAULT_POLICY, max_total_fee=1)
+    monkeypatch.setattr(
+        fee_payer_policy, "POLICY_BY_CHAIN_ID", {0: small, fee_payer_policy.CHAIN_ID: small}
+    )
+    unregistered = fee_payer_policy.get_policy(7, has_key_authorization=True)
+    assert fee_payer_policy._max_policy_total_fee() == unregistered.max_total_fee
 
 
 @pytest.mark.asyncio

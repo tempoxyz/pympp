@@ -111,7 +111,8 @@ def _max_policy_total_fee(  # pyright: ignore[reportUnusedFunction]  # used by t
         policy = get_policy(chain_id, overrides, has_key_authorization=True)
         return min(policy.max_gas * policy.max_fee_per_gas, policy.max_total_fee)
 
-    return max(total_fee(chain_id) for chain_id in (0, *POLICY_BY_CHAIN_ID))
+    # No chain has ID -1, so it reads the policy of a chain without an entry.
+    return max(total_fee(chain_id) for chain_id in (-1, *POLICY_BY_CHAIN_ID))
 
 
 def _get_payer_policy(  # pyright: ignore[reportUnusedFunction]  # used by charge and session builders
