@@ -38,6 +38,7 @@ from mpp.methods.tempo.session._protocol import (
     TopUpPayload,
     VoucherPayload,
     create_session_receipt,
+    parse_uint96_amount,
     uint96,
 )
 from mpp.methods.tempo.session._voucher import (
@@ -390,6 +391,14 @@ def _read(value: Any, pattern: re.Pattern[str], field_name: str) -> str:
     raise _invalid(field_name)
 
 
+def _read_raw_amount(value: Any, field_name: str) -> str:
+    raw = _read(value, _RAW_AMOUNT_RE, field_name)
+    # Preserve the wire spelling; only significant digits count toward the uint96 limit.
+    if parse_uint96_amount(raw.lstrip("0") or "0") is None:
+        raise VerificationFailedError(f"session credential {field_name} outside uint96 bounds")
+    return raw
+
+
 def _read_descriptor(value: Any) -> dict[str, str]:
     if value is None:
         raise VerificationFailedError("descriptor required for TIP-1034 session action")
@@ -442,8 +451,8 @@ def require_session_credential_payload(payload: Any) -> SessionCredentialPayload
             "transaction": _read(candidate.get("transaction"), _HEX_RE, "transaction"),
             "signature": _read(candidate.get("signature"), _HEX_RE, "signature"),
             "descriptor": _read_descriptor(candidate.get("descriptor")),
-            "cumulativeAmount": _read(
-                candidate.get("cumulativeAmount"), _RAW_AMOUNT_RE, "cumulativeAmount"
+            "cumulativeAmount": _read_raw_amount(
+                candidate.get("cumulativeAmount"), "cumulativeAmount"
             ),
         }
         if candidate.get("authorizedSigner") is not None:
@@ -461,8 +470,8 @@ def require_session_credential_payload(payload: Any) -> SessionCredentialPayload
                 "channelId": channel_id,
                 "transaction": _read(candidate.get("transaction"), _HEX_RE, "transaction"),
                 "descriptor": _read_descriptor(candidate.get("descriptor")),
-                "additionalDeposit": _read(
-                    candidate.get("additionalDeposit"), _RAW_AMOUNT_RE, "additionalDeposit"
+                "additionalDeposit": _read_raw_amount(
+                    candidate.get("additionalDeposit"), "additionalDeposit"
                 ),
             }
         )
@@ -472,8 +481,8 @@ def require_session_credential_payload(payload: Any) -> SessionCredentialPayload
                 "action": "voucher",
                 "channelId": channel_id,
                 "descriptor": _read_descriptor(candidate.get("descriptor")),
-                "cumulativeAmount": _read(
-                    candidate.get("cumulativeAmount"), _RAW_AMOUNT_RE, "cumulativeAmount"
+                "cumulativeAmount": _read_raw_amount(
+                    candidate.get("cumulativeAmount"), "cumulativeAmount"
                 ),
                 "signature": _read(candidate.get("signature"), _HEX_RE, "signature"),
             }
@@ -483,8 +492,8 @@ def require_session_credential_payload(payload: Any) -> SessionCredentialPayload
             "action": "close",
             "channelId": channel_id,
             "descriptor": _read_descriptor(candidate.get("descriptor")),
-            "cumulativeAmount": _read(
-                candidate.get("cumulativeAmount"), _RAW_AMOUNT_RE, "cumulativeAmount"
+            "cumulativeAmount": _read_raw_amount(
+                candidate.get("cumulativeAmount"), "cumulativeAmount"
             ),
             "signature": _read(candidate.get("signature"), _HEX_RE, "signature"),
             "closeSignature": _read(candidate.get("closeSignature"), _HEX_RE, "closeSignature"),

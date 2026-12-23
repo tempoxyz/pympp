@@ -727,6 +727,21 @@ class TestRequirePayload:
         with pytest.raises(VerificationFailedError, match=match):
             verification.require_session_credential_payload(payload)
 
+    @pytest.mark.parametrize("action", ["open", "topUp", "voucher", "close"])
+    def test_checks_the_uint96_boundary(self, action: str) -> None:
+        field = "additionalDeposit" if action == "topUp" else "cumulativeAmount"
+
+        def parse(value: str) -> Any:
+            parsed = verification.require_session_credential_payload(wire(action, **{field: value}))
+            return parsed.model_dump(by_alias=True)[field]
+
+        maximum = str(2**96 - 1)
+        assert parse(maximum) == maximum
+        # The wire spelling is kept; only significant digits count toward the limit.
+        assert parse("0" + maximum) == "0" + maximum
+        with pytest.raises(VerificationFailedError, match=f"{field} outside uint96 bounds"):
+            parse(str(2**96))
+
 
 # --------------------------------------------------------------------------------------------
 # Request state (RequestState.test.ts)
