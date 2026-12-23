@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -800,3 +800,96 @@ def test_allowed_chain_ids_normalized_at_construction(construct: Callable, value
     if isinstance(value, list):
         value.append(1)
         assert 1 not in method.allowed_chain_ids
+
+
+NON_TIP20_CURRENCY = "0x1111111111111111111111111111111111111111"
+
+
+def _non_tip20(amount: str = "500000", **details: Any) -> Challenge:
+    challenge = make_challenge(
+        amount=amount, currency=NON_TIP20_CURRENCY, chain_id=TESTNET_CHAIN_ID
+    )
+    if details:
+        challenge.request["methodDetails"].update(details)
+    return challenge
+
+
+@pytest.mark.parametrize(
+    ("mode", "fee_payer"),
+    [
+        pytest.param("pull", False, id="pull"),
+        pytest.param("push", False, id="push"),
+        pytest.param("pull", True, id="sponsored-pull"),
+    ],
+)
+async def test_paid_charge_in_a_non_tip20_currency_is_never_signed(
+    mode: Literal["pull", "push"], fee_payer: bool
+) -> None:
+    method = _tempo_method(
+        account=TempoAccount.from_key(TEST_PRIVATE_KEY), chain_id=TESTNET_CHAIN_ID, mode=mode
+    )
+    challenge = _non_tip20(feePayer=fee_payer)
+    tip20 = make_challenge(amount="500000", chain_id=TESTNET_CHAIN_ID)
+    tip20.request["methodDetails"]["feePayer"] = fee_payer
+
+    assert not method.can_handle_challenge(challenge)
+    assert method.can_handle_challenge(tip20)
+    with (
+        patch("mpp.methods.tempo.client._rpc_call", AsyncMock()) as rpc,
+        patch("pytempo.TempoTransaction.create") as create,
+        pytest.raises(
+            ValueError,
+            match=f"^Tempo charge currency is not a TIP-20 token address: {NON_TIP20_CURRENCY}\\.$",
+        ),
+    ):
+        await method.create_credential(challenge)
+    rpc.assert_not_called()
+    create.assert_not_called()
+
+
+def test_non_string_currency_is_not_read() -> None:
+    method = make_method()
+    challenge = make_challenge()
+    challenge.request["currency"] = 0x20C0000000000000000000000000000000000000
+    assert not method.can_handle_challenge(challenge)
+    assert (
+        method._rejection_reason(challenge, origin=None, any_origin=True)
+        == "Tempo charge currency is not a TIP-20 token address."
+    )
+
+
+def test_rejection_names_only_the_start_of_a_long_currency() -> None:
+    method = make_method()
+    challenge = make_challenge(currency="0x" + "1" * 1_000_000)
+    assert method._rejection_reason(challenge, origin=None, any_origin=True) == (
+        f"Tempo charge currency is not a TIP-20 token address: 0x{'1' * 61}...."
+    )
+
+
+def test_tip20_currency_is_accepted_in_any_case() -> None:
+    assert make_method().can_handle_challenge(make_challenge(currency="0x" + PATH_USD[2:].upper()))
+
+
+async def test_zero_amount_proof_is_signed_whatever_its_currency() -> None:
+    method = _tempo_method(
+        account=TempoAccount.from_key(TEST_PRIVATE_KEY), chain_id=TESTNET_CHAIN_ID
+    )
+    challenge = _non_tip20(amount="0")
+    assert method.can_handle_challenge(challenge)
+    with patch("mpp.methods.tempo.client._rpc_call", AsyncMock()) as rpc:
+        credential = await method.create_credential(challenge)
+    assert credential.payload["type"] == "proof"
+    rpc.assert_not_called()
+
+
+def test_selection_skips_to_a_later_tip20_offer() -> None:
+    # No pinned currency, so only the TIP-20 check skips the first offer.
+    method = _client_method(_tempo_method(account=TempoAccount.from_key(TEST_PRIVATE_KEY)))
+    challenges = [
+        make_challenge(challenge_id="offer-0", currency=NON_TIP20_CURRENCY),
+        make_challenge(challenge_id="offer-1"),
+    ]
+    runtime = PaymentRuntime([method])
+    assert runtime.match_challenge(challenges) == (challenges[1], runtime.methods[0])
+    with pytest.raises(NoMethodFoundError, match="No method found for challenges"):
+        runtime.match_challenge(challenges[:1])

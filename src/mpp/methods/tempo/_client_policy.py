@@ -12,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
 from mpp._typing import is_dict, is_list
+from mpp.errors import _printable
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -28,6 +29,7 @@ __all__ = [
     "_check_expected_recipients",
     "_check_recipient_addresses",
     "_has_server_memo",
+    "_is_payable_currency",
     "_parse_max_amount",
     "_parse_max_atomic_amount",
     "_resolve_currencies",
@@ -41,13 +43,40 @@ _ADDRESS_RE = re.compile(r"0x[a-fA-F0-9]{40}")
 _ATOMIC_AMOUNT_RE = re.compile(r"[0-9]+")
 
 
+# Every TIP-20 token address starts with ``0x20c0`` followed by ten zero bytes.
+_TIP20_ADDRESS_RE = re.compile(r"0x20c0{21}[0-9a-f]{16}", re.IGNORECASE)
+
+
+def _is_payable_currency(request: dict[str, Any]) -> bool:
+    """Whether a charge's currency is one the client may pay.
+
+    A paid charge calls its currency to transfer it, at the payer's gas cost unless
+    sponsored, so only a TIP-20 token, whose transfer cost the protocol fixes, may be
+    that call target, as the Tempo charge spec requires. A zero-amount proof calls
+    nothing. Values that aren't strings are never coerced, and the amount is compared
+    as text, so an oversized one is not parsed.
+    """
+    amount = request.get("amount")
+    if isinstance(amount, str) and re.fullmatch(r"0*", amount):
+        return True
+    currency = request.get("currency")
+    return isinstance(currency, str) and _TIP20_ADDRESS_RE.fullmatch(currency) is not None
+
+
 def _check_charge_policy(
     self: TempoMethod, request: dict[str, Any], expected_chain_id: int | None
 ) -> None:
-    """Reject a challenge whose chain, recipients, amount or split memos violate the policy.
+    """Reject a challenge whose currency, chain, recipients, amount or split memos violate the
+    policy.
 
     Runs during challenge selection and again before signing.
     """
+    # Only a TIP-20 currency may be paid, as the Tempo charge spec requires.
+    if not _is_payable_currency(request):
+        currency = request.get("currency")
+        # Selection discards this message, so only the start of the currency is read.
+        shown = f": {_printable(currency[:67], 66)}" if isinstance(currency, str) else ""
+        raise ValueError(f"Tempo charge currency is not a TIP-20 token address{shown}.")
     challenge_chain_id = _challenge_chain_id(request)
     if (
         expected_chain_id is not None
