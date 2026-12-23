@@ -95,9 +95,10 @@ def test_rejects_a_store_without_update() -> None:
 
 
 def test_defaults_to_ten_times_the_policy_fee_cap() -> None:
+    # Ten key authorization transactions at the largest fee budget the policy allows.
     budget = SponsorBudget()
     assert budget.max_in_flight_reservations == 100
-    assert budget.max_in_flight_total_fee == 500_000_000_000_000_000
+    assert budget.max_in_flight_total_fee == 3_750_000_000_000_000_000
 
 
 async def _swap_through_update(store: AtomicStore) -> None:
