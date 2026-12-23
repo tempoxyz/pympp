@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added a new `replaced` field to `AttemptOutcome` to indicate when a transport sends another credential in place of the current one. Fixed the Tempo session client to raise `PaymentOutcomeUnknownError` instead of signing a second open when an unacknowledged session open is replaced by another challenge, preventing duplicate channel opens.
+Fixed the Tempo session client signing a second open when the server answers an unacknowledged open with another Challenge: it now raises `PaymentOutcomeUnknownError`. Added `AttemptOutcome.replaced`, which tells a method that another Credential would replace the one it sent.
