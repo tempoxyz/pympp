@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 from pydantic import BaseModel
 
 from mpp._defaults import DEFAULT_TIMEOUT
+from mpp._time import now_ms as _now_ms
 from mpp.errors import VerificationFailedError
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._channel import compute_channel_id, resolve_authorized_signer
@@ -123,10 +124,6 @@ from mpp.methods.tempo.session.server.sponsorship_limit import (
     reserve_top_up,
 )
 from mpp.store import AtomicStore
-
-
-def _now_ms() -> int:
-    return int(time.time() * 1000)
 
 
 def _same(a: str, b: str) -> bool:

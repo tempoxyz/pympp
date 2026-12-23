@@ -989,7 +989,7 @@ def _has_payment_name(value: str) -> bool:
 
 
 # A complete quoted string; a backslash escapes the next character.
-_QUOTED = r'"[^"\\]*+(?:\\[\s\S][^"\\]*+)*+"'
+_QUOTED = r'"[^"\\]*+(?>(?:\\[\s\S][^"\\]*+)*)"'
 # The first ``Payment <token>`` member (group 1) of a comma-joined credential field value, read
 # member by member from the start, as mppx's ``Credential.paymentSchemes`` reads them: commas
 # inside quoted strings (another scheme's auth-params) don't separate members, an auth-param
@@ -1000,8 +1000,8 @@ _QUOTED = r'"[^"\\]*+(?:\\[\s\S][^"\\]*+)*+"'
 # The start of a ``Payment <token>`` member, as the regex below reads it.
 _PAYMENT_MEMBER_START_RE = re.compile(rf"\s*+{_PAYMENT}\s++[^\s=,]")
 _FIRST_PAYMENT_MEMBER_RE = re.compile(
-    rf'(?:(?!\s*+{_PAYMENT}\s++[^\s=,])(?:[^",]++|{_QUOTED})*+,)*+'
-    rf'\s*+({_PAYMENT}\s++(?=[^\s=,])(?:[^",]++|{_QUOTED})*+)(?=,|\Z)'
+    rf'(?>(?:(?!\s*+{_PAYMENT}\s++[^\s=,])(?>(?:[^",]++|{_QUOTED})*),)*)'
+    rf'\s*+({_PAYMENT}\s++(?=[^\s=,])(?>(?:[^",]++|{_QUOTED})*))(?=,|\Z)'
 )
 
 

@@ -169,6 +169,29 @@ def _is_realm_bound_tempo(challenge: Challenge) -> bool:
     )
 
 
+def _realm_refused(challenge: Challenge, url: httpx.URL, trusted_realm: str | None) -> bool:
+    """Whether a request to ``url`` refuses to pay ``challenge``: a realm-bound Tempo offer whose
+    realm is neither the request host nor the realm trusted for its origin."""
+    return (
+        _is_realm_bound_tempo(challenge)
+        and challenge.realm.lower() != url.host.lower()
+        and challenge.realm.lower() != url.raw_host.decode("ascii").lower()
+        and challenge.realm != trusted_realm
+    )
+
+
+def _realm_refused_prefix(
+    candidates: Sequence[ChallengeCandidate], url: httpx.URL, trusted_realm: str | None
+) -> int:
+    """How many offers at the front the realm check refuses, leaving at least one."""
+    skip = 0
+    while skip < len(candidates) - 1 and _realm_refused(
+        candidates[skip].challenge, url, trusted_realm
+    ):
+        skip += 1
+    return skip
+
+
 def _payment_origins(
     origins: Sequence[str] | None,
     *,
@@ -561,8 +584,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 (:class:`~mpp.client.spend.AssetLimit`), checked for any payment method
                 before a credential is created (mppx ``maxPayment``). A payment in an asset no
                 limit names is refused, and so are intents other than ``charge``. A fee the
-                method pays on top of the amount (such as a Zone withdrawal fee) counts too,
-                and an offer it takes over the limit is skipped for the next one.
+                method pays on top of the amount (such as a Zone withdrawal fee) counts too.
+                The selected offer is checked: when it is refused, the payment fails with
+                :class:`~mpp.errors.PaymentLimitExceededError` rather than paying a later
+                offer, as mppx does.
             authorize: Approves each payment after ``max_payment`` and before its credential
                 is created, given a :class:`~mpp.client.spend.Plan` and
                 :class:`~mpp.client.spend.Context`; raise to refuse it (mppx ``authorize``).
@@ -694,7 +719,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         # again, for the same Challenge (mppx Fetch).
         resend_only = False
         # Offers of this 402 refused when paid, because the fee their method quoted then took
-        # them over max_payment: the 402 is answered again with the next offer.
+        # them over max_payment: the 402 is answered again, and the refusal raised.
         fee_refused: list[tuple[ClientMethod, Challenge, PaymentLimitExceededError]] = []
         # Offers paid again after a refusal under another request's max_payment, which this
         # request joined: each method's offer of a Challenge is paid again once.
@@ -835,33 +860,36 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 # The fee the selected offer's method quoted while it was selected.
                 quoted: tuple[Challenge, int] | None = None
                 if self._max_payment is not None or self._authorize is not None:
-                    # Offers max_payment refuses are skipped, as the realm check below does;
-                    # it reads the request and expiry, never the description.
+                    # The realm check below moves past realm-bound offers this host may not
+                    # pay; move past them first, so the offer checked is the one paid.
+                    trusted_realm = self._trusted_tempo_realms.get(current_origin)
+                    allowed: list[ChallengeCandidate] = list(candidates)
+                    del allowed[: _realm_refused_prefix(allowed, request.url, trusted_realm)]
+                    # The offer selected, which a refusal names.
+                    selected_challenge: Challenge | None = None
+                    selected_method: ClientMethod | None = None
                     refusal: PaymentLimitExceededError | None = None
-                    allowed: list[ChallengeCandidate] = []
-                    for candidate in candidates:
-                        refused = next(
-                            (
-                                error
-                                for method, offered, error in fee_refused
-                                if method is candidate.method
-                                and same_challenge(offered, candidate.challenge)
-                            ),
-                            None,
-                        )
-                        if refused is not None:
-                            refusal = refusal or refused
-                            continue
+                    if fee_refused:
+                        # This 402 is answered again because the fee quoted when the selected
+                        # offer was paid took it over max_payment: that refusal is final, even
+                        # when the offers are now ordered differently.
+                        selected_method, selected_challenge, refusal = fee_refused[0]
+                        allowed.clear()
+                    elif allowed:
+                        # The selected offer is checked and, when refused, the payment fails
+                        # rather than paying a later offer, as mppx does. The check reads the
+                        # request and expiry, never the description.
+                        selected_challenge = allowed[0].challenge
+                        selected_method = allowed[0].method
                         try:
                             spend.limit(
-                                candidate.challenge,
+                                selected_challenge,
                                 max_payment=self._max_payment,
                                 authorize=self._authorize,
                             )
                         except PaymentLimitExceededError as error:
-                            refusal = refusal or error
-                            continue
-                        allowed.append(candidate)
+                            refusal = error
+                            allowed.clear()
                     # A request the checks below refuse to pay is never quoted a fee.
                     payable_request = (
                         replayable
@@ -871,9 +899,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         )
                     )
                     if self._max_payment is not None and payable_request:
-                        # A fee paid on top of the amount (a Zone withdrawal's) counts too: an
-                        # offer it takes over max_payment is skipped for the next one, which
-                        # is quoted only then.
+                        # A fee paid on top of the amount (a Zone withdrawal's) counts too:
+                        # the selected offer it takes over max_payment is refused.
                         released = False
                         while allowed:
                             first = allowed[0]
@@ -906,8 +933,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                                 spend.with_fee(base, offer_fee, max_payment=self._max_payment)
                             except PaymentLimitExceededError as error:
                                 refusal = refusal or error
-                                del allowed[0]
-                                continue
+                                allowed.clear()
+                                break
                             except Exception:
                                 # Such as a negative fee: quoted again, and its failure
                                 # reported, when it is paid.
@@ -922,11 +949,11 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         await self._events.emit(
                             PAYMENT_FAILED,
                             _client_payment_failed_payload(
-                                challenge=candidates[0].challenge,
+                                challenge=selected_challenge,
                                 challenges=challenges,
                                 credential=None,
                                 error=refusal,
-                                method=candidates[0].method,
+                                method=selected_method,
                                 request=request,
                                 response=response,
                             ),
@@ -978,11 +1005,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 # A zero-amount Tempo proof or a Tempo session payment signs for the
                 # challenge realm. Do not let a different host obtain a credential that
                 # it can relay to the server named by that realm.
-                while (
-                    _is_realm_bound_tempo(challenge)
-                    and challenge.realm.lower() != request.url.host.lower()
-                    and challenge.realm.lower() != request.url.raw_host.decode("ascii").lower()
-                    and challenge.realm != self._trusted_tempo_realms.get(current_origin)
+                while _realm_refused(
+                    challenge, request.url, self._trusted_tempo_realms.get(current_origin)
                 ):
                     kind = "Session" if challenge.intent == "session" else "Zero-amount"
                     error = PaymentError(
@@ -1452,8 +1476,9 @@ def _answer_fee_refusal(
         return True
     if max_payment is None:
         return False
-    # Every offer max_payment allows by amount was kept, so this is the fee the method quoted
-    # when paid: the next offer is tried, as when the fee is quoted while offers are selected.
+    # The selected offer was allowed by amount, so this is the fee the method quoted when paid:
+    # the 402 is answered again and the offer refused, as when the fee is quoted while offers
+    # are selected.
     fee_refused.append((method, challenge, error))
     return True
 

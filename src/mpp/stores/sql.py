@@ -31,6 +31,7 @@ import weakref
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, Protocol, TypeVar
 
+from mpp._time import now_ms_float as _now_ms
 from mpp.store import (
     _MAX_UPDATE_ATTEMPTS,
     Change,
@@ -370,8 +371,3 @@ class SQLStore:
             [key, value, expires_at, _now_ms()],
         )
         return len(rows) > 0
-
-
-def _now_ms() -> float:
-    """The current time in milliseconds since the Unix epoch, the unit of ``expires``."""
-    return time.time() * 1000

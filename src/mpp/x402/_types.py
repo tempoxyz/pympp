@@ -229,6 +229,9 @@ def parse_eip3009_payload(value: Any, name: str = "payload") -> dict[str, Any]:
     for key in ("value", "validAfter", "validBefore"):
         _pattern(authorization, key, auth_name, _ATOMIC_AMOUNT_RE)
     _pattern(record, "signature", name, _SIGNATURE_RE)
+    # Salt of the Tempo facilitator's nonce-v1 recipient binding, forwarded to the facilitator.
+    if record.get("tempoSettlementSalt") is not None:
+        _pattern(record, "tempoSettlementSalt", name, _HASH_RE)
     return record
 
 

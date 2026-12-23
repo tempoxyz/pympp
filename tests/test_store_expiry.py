@@ -188,6 +188,84 @@ async def test_redis_update_ignores_the_store_ttl():
     client.eval.assert_awaited_once_with(_SWAP, 1, "mpp:k", "0", "", "1", "v", "")
 
 
+async def test_redis_claim_fails_when_redis_clock_passed_its_expiry():
+    from mpp.stores.redis import _SWAP
+
+    client = AsyncMock()
+    client.get.return_value = None
+    # Redis dropped the marker as soon as it was written: its deadline had passed by Redis's clock.
+    client.eval.return_value = 2
+    store = RedisStore(client)
+    with patch("time.time", return_value=1000):
+        assert not await try_claim(store, "k", 1_000_100, "a")
+        marker = _encode_marker(1_000_100, "a")
+        client.eval.assert_awaited_once_with(_SWAP, 1, "mpp:k", "0", "", "1", marker, "1000100")
+        # Outside a claim, the write landed and expired, as in the other stores.
+        assert await store.update("k", lambda _: Change.set(marker, "done")) == "done"
+
+
+async def test_redis_claim_ignores_other_writes_while_it_runs():
+    client = AsyncMock()
+    client.get.return_value = None
+    # The claim's marker is written; another write in the same call expires at once.
+    client.eval.side_effect = [1, 2]
+    redis = RedisStore(client)
+    other = _encode_marker(1_000_050, None)
+
+    class Wrapper:
+        """A store that writes another key on Redis while it records the claim."""
+
+        async def get(self, key):
+            return await redis.get(key)
+
+        async def put(self, key, value, *, ttl_ms=None):
+            await redis.put(key, value, ttl_ms=ttl_ms)
+
+        async def delete(self, key):
+            await redis.delete(key)
+
+        async def update(self, key, fn):
+            result = await redis.update(key, fn)
+            assert await redis.update("other", lambda _: Change.set(other, "done")) == "done"
+            return result
+
+    with patch("time.time", return_value=1000):
+        assert await try_claim(Wrapper(), "k", 1_000_100, "a")
+    assert client.eval.await_count == 2
+
+
+async def test_redis_claim_fails_when_a_wrapper_writes_its_marker_as_bytes():
+    client = AsyncMock()
+    client.get.return_value = None
+    client.eval.return_value = 2
+    redis = RedisStore(client)
+
+    class BytesWrapper:
+        """A store that hands Redis each written value as UTF-8 bytes."""
+
+        async def get(self, key):
+            return await redis.get(key)
+
+        async def put(self, key, value, *, ttl_ms=None):
+            await redis.put(key, value, ttl_ms=ttl_ms)
+
+        async def delete(self, key):
+            await redis.delete(key)
+
+        async def update(self, key, fn):
+            def encoded(current):
+                change = fn(current)
+                if change.op != "set":
+                    return change
+                return Change.set(change.value.encode(), change.result)
+
+            return await redis.update(key, encoded)
+
+    with patch("time.time", return_value=1000):
+        assert not await try_claim(BytesWrapper(), "k", 1_000_100, "a")
+    client.eval.assert_awaited_once()
+
+
 async def test_redis_update_replaces_an_expired_record():
     from mpp.store import _encode_stored
     from mpp.stores.redis import _SWAP

@@ -21,9 +21,11 @@ from typing import Any, TypeVar
 from mpp.store import (
     _MAX_UPDATE_ATTEMPTS,
     Change,
+    _ClaimExpiredError,
     _compare_and_swap,
     _decode_stored,
     _encode_stored,
+    _is_claim_marker,
     _put_expires_ms,
     _put_stored,
 )
@@ -32,6 +34,9 @@ _T = TypeVar("_T")
 
 # KEYS[1]; ARGV: has_expected, expected, has_value, value, pxat ('' for none).
 # A write replaces the key's expiry: a replay marker's deadline, else none.
+# Returns 1 when written, 0 when the key no longer holds the expected value, and 2 when Redis
+# dropped the replay marker as soon as it was written: its deadline had already passed by
+# Redis's clock, which may run ahead of the caller's.
 _SWAP = """
 local current = redis.call('GET', KEYS[1])
 if ARGV[1] == '0' then
@@ -43,6 +48,7 @@ if ARGV[3] == '0' then
   redis.call('DEL', KEYS[1])
 elseif ARGV[5] ~= '' then
   redis.call('SET', KEYS[1], ARGV[4], 'PXAT', ARGV[5])
+  if not redis.call('GET', KEYS[1]) then return 2 end
 else
   redis.call('SET', KEYS[1], ARGV[4])
 end
@@ -159,7 +165,7 @@ class RedisStore:
             expires_ms = _put_expires_ms(value, None)
             if expires_ms is not None:
                 pxat = str(max(1, math.ceil(expires_ms)))
-        return await self._eval(
+        result = await self._eval(
             _SWAP,
             key,
             "0" if expected is None else "1",
@@ -168,15 +174,20 @@ class RedisStore:
             "" if value is None else value,
             pxat,
         )
+        if result == 2 and _is_claim_marker(value):
+            # Only the claim's own marker fails here: for other writes the write landed and
+            # expired, as in the other stores.
+            raise _ClaimExpiredError(f'Redis store claim of "{key}" expired as it was written.')
+        return bool(result)
 
-    async def _eval(self, script: str, key: str, *args: Any) -> bool:
+    async def _eval(self, script: str, key: str, *args: Any) -> int:
         try:
             result = await self._redis.eval(script, 1, self._key(key), *args)
         except Exception as error:
             if _scripting_unavailable(error):
                 raise NotImplementedError("Redis server refused EVAL") from error
             raise
-        return bool(result)
+        return int(result)
 
     async def delete(self, key: str) -> None:
         await self._redis.delete(self._key(key))

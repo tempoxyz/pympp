@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.33.2 (2026-12-23)
+
+### Patch Changes
+
+- Added `settlement.success` and `settlement.failed` server events, which report a session's settlements and closes on every `Mpp` the session method is configured on. Deprecated the `on_session_settlement` and `on_session_settlement_failure` callbacks of `tempo.session()` in favor of these events. (by @brendanjryan, [#601](https://github.com/tempoxyz/pympp/pull/601))
+- Added support for the Tempo x402 facilitator's `nonce-v1` recipient binding: clients sign the payout commitment, and servers forward its salt to the facilitator on verify and settle. (by @brendanjryan, [#564](https://github.com/tempoxyz/pympp/pull/564))
+- Fixed `PaymentTransport` paying a later offer when `max_payment` or `authorize` refuses the selected one: the request now fails with `PaymentLimitExceededError`, as mppx does. (by @brendanjryan, [#620](https://github.com/tempoxyz/pympp/pull/620))
+- Fixed servers on Python 3.11.0 to 3.11.4 failing to read a `Payment` credential when the `Authorization` header also carries another scheme with a quoted parameter. (by @brendanjryan, [#621](https://github.com/tempoxyz/pympp/pull/621))
+- Added `MppError` with a stable `code`, plus `errors.find` and `errors.code`, and gave the SDK's errors machine-readable codes, which `to_problem_details()` now includes. Added `reason` to `VerificationFailedError` so callers can stop parsing error messages. (by @brendanjryan, [#592](https://github.com/tempoxyz/pympp/pull/592))
+
+## 0.33.1 (2026-12-22)
+
+### Patch Changes
+
+- Extracted duplicate `_now_ms` helper functions into a shared `mpp._time` module. Removed local `_now_ms` definitions from `_schedule.py`, `_store.py`, `_verification.py`, `sponsor_budget.py`, `store.py`, and `stores/sql.py` in favour of the centralised implementations. (by @brendanjryan, [#611](https://github.com/tempoxyz/pympp/pull/611))
+- Split `mpp.methods.tempo.client` into private modules for charge policy, transaction building, Zone payments and Zone withdrawal lookup; the public API and behavior did not change. (by @brendanjryan, [#617](https://github.com/tempoxyz/pympp/pull/617))
+- Removed the unused internal `_match_transfer_calldata` function from `mpp/methods/tempo/intents.py` and deleted its associated test class, completing a cleanup of dead code. (by @brendanjryan, [#610](https://github.com/tempoxyz/pympp/pull/610))
+- Fixed auth-param parsing to accept only SP and HTAB (RFC 9110 OWS) as whitespace, rejecting other Unicode whitespace characters. Extended auth-param key parsing to accept all `tchar` characters (not just alphanumerics, `_`, and `-`) and improved boundary detection between payment challenges and adjacent auth schemes. (by @brendanjryan, [#598](https://github.com/tempoxyz/pympp/pull/598))
+- Fixed `try_claim` on `RedisStore` returning `True` when Redis dropped the replay marker as soon as it was written, which happened when the Redis server's clock had already passed the claim's deadline. The claim now fails instead. (by @brendanjryan, [#616](https://github.com/tempoxyz/pympp/pull/616))
+- Stripe charge failures now raise `StripeChargeError`, whose `code` says why the charge failed and whose `outcome` says whether money may have moved. Added `MppError` with a stable `code`, plus `errors.find` and `errors.code`, and `to_problem_details()` now includes the `code`. (by @brendanjryan, [#595](https://github.com/tempoxyz/pympp/pull/595))
+- Added `x402_offers_network` to `ChargeIntent`, which checks the facilitator's `GET /supported` endpoint before offering x402 payments to ensure the facilitator supports the charge's network. Routes with a custom `settle` hook, no facilitator, or SIWX skip the check, and failed or timed-out checks default to offering rather than withholding. (by @brendanjryan, [#576](https://github.com/tempoxyz/pympp/pull/576))
+- Added an `on_record_error` hook to the Stripe machine payments methods and `record_crypto_payment`, called with the error and a `RecordErrorPayment` when a settled stablecoin payment could not be recorded as a Stripe PaymentIntent. The payment carries the amount, transaction hash, metadata and idempotency key needed to record it again later, such as from a queue. (by @brendanjryan, [#594](https://github.com/tempoxyz/pympp/pull/594))
+
 ## 0.33.0 (2026-12-21)
 
 ### Minor Changes

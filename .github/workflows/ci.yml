@@ -91,8 +91,10 @@ jobs:
       fail-fast: false
       matrix:
         # 3.12 is left out: the integration job runs the whole suite, these
-        # tests included, on 3.12.
-        python-version: ["3.11", "3.13", "3.14"]
+        # tests included, on 3.12. 3.11.4 is pinned because 3.11.0 to 3.11.4
+        # mishandle possessive quantifiers inside groups, so the Payment header
+        # parser must keep working without them.
+        python-version: ["3.11.4", "3.11", "3.13", "3.14"]
 
     # Redis-backed store tests run on every Python version.
     services:

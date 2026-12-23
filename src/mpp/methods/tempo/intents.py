@@ -719,45 +719,6 @@ def _is_ambiguous_broadcast_error(
     return False
 
 
-# Kept for tests/test_tempo.py; nothing in the package calls it.
-def _match_transfer_calldata(  # pyright: ignore[reportUnusedFunction]
-    call_data_hex: str, request: ChargeRequest
-) -> bool:
-    """Check if ABI-encoded calldata matches the expected transfer parameters."""
-    call_data_hex = _strip_0x(call_data_hex)
-    if len(call_data_hex) < TRANSFER_CALL_DATA_HEX_LEN:
-        return False
-
-    selector = call_data_hex[:SELECTOR_HEX_LEN].lower()
-    if selector == TRANSFER_WITH_MEMO_SELECTOR:
-        decoded = _decode_static_call_args(
-            call_data_hex,
-            ("address", "uint256", "bytes32"),
-            TRANSFER_WITH_MEMO_CALL_DATA_HEX_LEN,
-        )
-    elif selector != TRANSFER_SELECTOR:
-        return False
-    else:
-        decoded = _decode_static_call_args(
-            call_data_hex,
-            ("address", "uint256"),
-            TRANSFER_CALL_DATA_HEX_LEN,
-        )
-
-    if decoded is None:
-        return False
-
-    decoded_to = decoded[0]
-    decoded_amount = decoded[1]
-
-    if decoded_to.lower() != request.recipient.lower():
-        return False
-    if decoded_amount != int(request.amount):
-        return False
-
-    return True
-
-
 def _strip_0x(hex_str: str) -> str:
     return hex_str[2:] if hex_str.startswith(("0x", "0X")) else hex_str
 

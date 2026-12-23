@@ -6,11 +6,11 @@ and releases the cross-worker lease that lets one worker run a due settlement.
 
 from __future__ import annotations
 
-import time
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
+from mpp._time import now_ms as _now_ms
 from mpp._units import parse_units
 from mpp.methods.tempo.session.server._store import (
     ChannelState,
@@ -58,10 +58,6 @@ class SettlementProgress:
     """Additional paid units."""
     elapsed_ms: int | None = None
     """Milliseconds elapsed, when the boundary timestamp parses."""
-
-
-def _now_ms() -> int:
-    return int(time.time() * 1000)
 
 
 def _now_iso() -> str:

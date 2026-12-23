@@ -29,6 +29,8 @@ class PaymentEventName(StrEnum):
     CHALLENGE_CREATED = "challenge.created"
     PAYMENT_SUCCESS = "payment.success"
     PAYMENT_FAILED = "payment.failed"
+    SETTLEMENT_SUCCESS = "settlement.success"
+    SETTLEMENT_FAILED = "settlement.failed"
     WILDCARD = "*"
 
 
@@ -40,6 +42,14 @@ PAYMENT_RESPONSE: Final = PaymentEventName.PAYMENT_RESPONSE
 CHALLENGE_CREATED: Final = PaymentEventName.CHALLENGE_CREATED
 PAYMENT_SUCCESS: Final = PaymentEventName.PAYMENT_SUCCESS
 PAYMENT_FAILED: Final = PaymentEventName.PAYMENT_FAILED
+SETTLEMENT_SUCCESS: Final = PaymentEventName.SETTLEMENT_SUCCESS
+"""A payment channel's settlement or close transaction confirmed, such as a Tempo session's.
+It can fire outside any request, such as for a scheduled settlement. It covers settlements a
+configured server method sends; the standalone session helpers (``supervise_closes``,
+``settle``, ``settle_batch``) report only through their own callbacks."""
+SETTLEMENT_FAILED: Final = PaymentEventName.SETTLEMENT_FAILED
+"""A payment channel's scheduled settlement or close transaction failed, for settlements a
+configured server method sends (see ``SETTLEMENT_SUCCESS``)."""
 WILDCARD_EVENT: Final = PaymentEventName.WILDCARD
 
 ClientEventName = Literal[
@@ -52,6 +62,8 @@ ServerEventName = Literal[
     PaymentEventName.CHALLENGE_CREATED,
     PaymentEventName.PAYMENT_SUCCESS,
     PaymentEventName.PAYMENT_FAILED,
+    PaymentEventName.SETTLEMENT_SUCCESS,
+    PaymentEventName.SETTLEMENT_FAILED,
 ]
 KnownEventName = ClientEventName | ServerEventName
 EventName = KnownEventName | Literal[PaymentEventName.WILDCARD]
@@ -105,6 +117,32 @@ class ServerPaymentSuccessPayload(ServerChallengeCreatedPayload):
     receipt: Receipt
 
 
+class ServerEventMethod(TypedDict):
+    name: str
+    intent: str
+
+
+class ServerSettlementSuccessPayload(TypedDict):
+    """``settlement.success``: amounts are raw token units."""
+
+    amount: int
+    channel_id: str
+    delta: int
+    method: ServerEventMethod
+    trigger: Literal["settle", "close", "scheduled"]
+    tx_hash: str
+
+
+class ServerSettlementFailedPayload(TypedDict):
+    """``settlement.failed``: a scheduled settlement or close transaction failed."""
+
+    chain_id: int
+    channel_id: str
+    error: BaseException
+    method: ServerEventMethod
+    trigger: Literal["close", "scheduled"]
+
+
 EventPayload = (
     ClientChallengeReceivedPayload
     | ClientCredentialCreatedPayload
@@ -113,6 +151,8 @@ EventPayload = (
     | ServerChallengeCreatedPayload
     | ServerPaymentFailedPayload
     | ServerPaymentSuccessPayload
+    | ServerSettlementSuccessPayload
+    | ServerSettlementFailedPayload
     | dict[str, Any]
 )
 EventHandler = Callable[[Any], Any | Awaitable[Any]]

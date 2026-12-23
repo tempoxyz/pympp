@@ -751,6 +751,21 @@ def test_the_credential_read_is_the_one_counted(header: str, scheme: str | None)
     assert count_payment_credentials(header) == (scheme is not None)
 
 
+@pytest.mark.parametrize(
+    ("header", "scheme"),
+    [
+        ("Payment abc", "Payment abc"),
+        ('Digest realm="a,b", Payment abc', "Payment abc"),
+        ('Payment abc, Digest realm="a,b"', "Payment abc"),
+    ],
+)
+def test_the_credential_is_read_on_every_supported_python(header: str, scheme: str) -> None:
+    # CPython 3.11.0 to 3.11.4 mishandle a possessive quantifier nested in another, so a
+    # pattern written with nested `*+` never matched these there.
+    assert _extract_payment_scheme(header) == scheme
+    assert count_payment_credentials(header) == 1
+
+
 def test_a_member_an_unterminated_quote_leaves_open_is_not_read() -> None:
     assert _extract_payment_scheme('Payment a"b, Payment c') is None
 
