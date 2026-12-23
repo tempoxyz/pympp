@@ -8,6 +8,7 @@ from typing import Any, cast
 import pytest
 
 from mpp import Challenge, Credential, Receipt
+from mpp import _replay_store as replay_store
 from mpp.errors import CredentialReplayedError, OfferUnavailableError
 from mpp.methods.stripe import MachinePayments, create
 from mpp.methods.stripe import _defaults as stripe_defaults
@@ -166,6 +167,59 @@ async def test_spt_uses_pinned_explicit_request_shape() -> None:
         "max_network_retries": 0,
         "stripe_version": stripe_defaults.MACHINE_PAYMENTS_API_VERSION,
     }
+
+
+def no_store_payments(**overrides: Any) -> MachinePayments:
+    return create(
+        network_id="bn_test",
+        livemode=overrides.pop("livemode", False),
+        client=cast(Any, FakeStripeClient()),
+        **overrides,
+    )
+
+
+def test_spt_and_base_need_no_store_even_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("K_SERVICE", "api")
+    payments = no_store_payments(deposit_addresses={"base": TEMPO_ADDRESS})
+    assert [method.name for method in payments.default_methods()] == ["stripe"]
+    assert payments.base.charge(facilitator="https://facilitator.example") is not None
+
+
+def test_tempo_without_a_store_raises_in_live_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(replay_store, "production_runtime", lambda: None)
+    payments = no_store_payments(livemode=True, deposit_addresses={"tempo": TEMPO_ADDRESS})
+    with pytest.raises(ValueError, match=r"needs a shared atomic `store` .*in live mode"):
+        payments.default_methods()
+    with pytest.raises(ValueError, match="in live mode"):
+        payments.tempo.charge()
+    assert payments.spt.charge().name == "stripe"
+
+
+def test_tempo_without_a_store_raises_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("K_SERVICE", "api")
+    payments = no_store_payments(deposit_addresses={"tempo": TEMPO_ADDRESS})
+    with pytest.raises(RuntimeError, match="stripe.create has no store configured"):
+        payments.tempo.charge()
+
+
+def test_tempo_charges_share_one_in_memory_store_outside_production(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(replay_store, "production_runtime", lambda: None)
+    intents: list[TempoChargeIntent] = []
+
+    class RecordingChargeIntent(TempoChargeIntent):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            intents.append(self)
+
+    monkeypatch.setattr(tempo_server, "ChargeIntent", RecordingChargeIntent)
+    payments = no_store_payments(deposit_addresses={"tempo": TEMPO_ADDRESS})
+    assert [method.name for method in payments.default_methods()] == ["tempo", "stripe"]
+    payments.tempo.charge()
+    first, second = intents
+    assert isinstance(first._store, MemoryStore)
+    assert second._store is first._store
 
 
 @pytest.mark.asyncio
