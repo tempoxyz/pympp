@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from mpp import AUTHORIZATION_HEADER, Challenge
+from mpp import AUTHORIZATION_HEADER, Challenge, Credential
 from mpp._parsing import (
     ParseError,
     assert_not_legacy_unicode_escaped,
@@ -25,6 +25,7 @@ from mpp._parsing import (
 )
 from mpp._typing import is_dict
 from mpp._units import parse_units
+from mpp.errors import PaymentError, PaymentOutcomeUnknownError
 from mpp.methods.tempo.client import (
     _ADDRESS_RE,  # pyright: ignore[reportPrivateUsage]
     _parse_max_amount,  # pyright: ignore[reportPrivateUsage]
@@ -575,7 +576,9 @@ class SessionMethod:
                 if defer and pending:
                     # Only open plans defer, and they always hold the scope lock.
                     assert lock is not None
-                    attempt.settle = self._settle_open(challenge, resolved.key, pending[0], lock)
+                    attempt.settle = self._settle_open(
+                        challenge, resolved.key, pending[0], lock, credential
+                    )
                     held = False
                 else:
                     attempt.settle = _settle_stateless
@@ -597,9 +600,19 @@ class SessionMethod:
         await run_opening_hook(self.store, key, opening.channel_id, run)
 
     def _settle_open(
-        self, challenge: Challenge, key: str, opened: ChannelEntry, lock: asyncio.Lock
+        self,
+        challenge: Challenge,
+        key: str,
+        opened: ChannelEntry,
+        lock: asyncio.Lock,
+        credential: str,
     ) -> Callable[[AttemptOutcome], Awaitable[bool]]:
-        """Store a deferred open once the server accepts or acknowledges it."""
+        """Store a deferred open once the server accepts or acknowledges it.
+
+        An open the server neither accepted nor acknowledged, replaced by another credential,
+        raises :class:`~mpp.errors.PaymentOutcomeUnknownError`: the server can still submit
+        it, so a second open is not signed (mppx Session.ts).
+        """
 
         async def settle(outcome: AttemptOutcome) -> bool:
             try:
@@ -612,6 +625,15 @@ class SessionMethod:
             if not accepted and outcome.status == "pending":
                 return False
             try:
+                if not accepted and outcome.replaced:
+                    # The signed open already reached the server, which can still submit it.
+                    # Paying the replacement Challenge would sign a second open, so stop for
+                    # the caller to reconcile.
+                    raise PaymentOutcomeUnknownError(
+                        challenge,
+                        PaymentError("The server did not acknowledge the session open"),
+                        credential=Credential.from_authorization(credential),
+                    )
                 if accepted:
                     current = await store_get(self.store, key)
                     if (

@@ -3238,6 +3238,46 @@ class TestPaymentExpiredAnswer:
         assert outcomes == ["rejected"]
 
     @pytest.mark.asyncio
+    async def test_marks_an_attempt_replaced_by_another_challenge(self) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
+        fresh = Challenge(id="fresh-id", method="tempo", intent="charge", request={})
+
+        def required(c: Challenge) -> httpx.Response:
+            return httpx.Response(
+                402, headers={"www-authenticate": c.to_www_authenticate("example.com")}
+            )
+
+        inner = MockTransport(
+            [required(challenge), required(challenge), required(fresh), httpx.Response(200)]
+        )
+        outcomes: list[tuple[str, bool]] = []
+
+        async def create(params: CredentialParams) -> str:
+            assert params.attempt is not None
+
+            async def settle(outcome: AttemptOutcome) -> bool:
+                outcomes.append((outcome.status, outcome.replaced))
+                return outcome.status != "pending"
+
+            params.attempt.settle = settle
+            return make_credential(
+                payload={"type": "transaction", "signature": "0x01"},
+                challenge_id=params.challenge.id,
+            ).to_authorization()
+
+        method = ClientMethod(
+            method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
+            create_credential=create,
+        )
+        transport = PaymentTransport(methods=[method], inner=inner)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        # The same Challenge again keeps the attempt; another one replaces its credential.
+        assert response.status_code == 200
+        assert outcomes == [("pending", False), ("rejected", True), ("accepted", False)]
+
+    @pytest.mark.asyncio
     async def test_does_not_resend_a_credential_for_another_challenge(self) -> None:
         challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
         inner = MockTransport(
