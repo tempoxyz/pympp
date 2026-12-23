@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
@@ -135,6 +136,33 @@ async def test_refuses_another_digest_for_a_body_that_is_not_a_json_object(sent:
     with pytest.raises(PaymentError, match=REFUSAL):
         await transport.handle_async_request(httpx.Request("POST", URL, content=sent))
     assert payer.paid == []
+
+
+async def test_pays_a_challenge_binding_the_json_object_with_sorted_keys() -> None:
+    # Earlier pympp releases digest a parsed body with its keys sorted.
+    transport, _, payer = setup(offer("a", colonless(b'{"a":2,"b":1}', padded=True)))
+    request = httpx.Request("POST", URL, content=b'{"b": 1, "a": 2}')
+    response = await transport.handle_async_request(request)
+    assert response.status_code == 200
+    assert payer.paid == ["a"]
+
+
+async def test_parses_the_body_once_for_every_offer(monkeypatch: pytest.MonkeyPatch) -> None:
+    parsed: list[Any] = []
+    loads = json.loads
+
+    def counting(value: Any, **kwargs: Any) -> Any:
+        if value == BODY:
+            parsed.append(value)
+        return loads(value, **kwargs)
+
+    monkeypatch.setattr("mpp.client.transport.json.loads", counting)
+    others = [offer(str(i), compute(str(i))) for i in range(5)]
+    transport, _, payer = setup(*others, offer("b", compute(BODY)))
+    response = await transport.handle_async_request(httpx.Request("POST", URL, content=BODY))
+    assert response.status_code == 200
+    assert payer.paid == ["b"]
+    assert len(parsed) == 1
 
 
 async def test_order_hook_sees_only_offers_binding_the_body() -> None:

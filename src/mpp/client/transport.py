@@ -459,6 +459,8 @@ class _RequestDigest:
     def __init__(self, request: httpx.Request) -> None:
         self._request = request
         self._digest: str | None = None
+        # The digests of the JSON object the body encodes, empty when it encodes none.
+        self._object_digests: frozenset[str] | None = None
 
     def matches(self, digest: str) -> bool:
         """Whether ``digest`` binds the body sent: its bytes, or the JSON object they encode.
@@ -471,13 +473,25 @@ class _RequestDigest:
             self._digest = _body_digest.canonical(_body_digest.compute(self._request.content))
         if digest == self._digest:
             return True
+        if self._object_digests is None:
+            self._object_digests = self._compute_object_digests()
+        return digest in self._object_digests
+
+    def _compute_object_digests(self) -> frozenset[str]:
+        """The digests :func:`mpp._body_digest.verify` accepts for the JSON object sent."""
         try:
-            body = json.loads(self._request.content)
-            return isinstance(body, dict) and _body_digest.verify(
-                digest, cast("dict[str, Any]", body)
+            parsed = json.loads(self._request.content)
+            if not isinstance(parsed, dict):
+                return frozenset()
+            body = cast("dict[str, Any]", parsed)
+            return frozenset(
+                (
+                    _body_digest.canonical(_body_digest.compute(body)),
+                    _body_digest._compute_legacy(body),  # pyright: ignore[reportPrivateUsage]
+                )
             )
         except (ValueError, RecursionError):
-            return False
+            return frozenset()
 
 
 def _binding_request_body(
