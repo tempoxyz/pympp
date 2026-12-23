@@ -22,7 +22,9 @@ from typing import Any, Final, Literal, TypeVar
 from mpp._time import now_ms as _now_ms
 from mpp._typing import is_dict
 from mpp.errors import InternalPaymentError, VerificationError
-from mpp.methods.tempo.fee_payer_policy import DEFAULT_POLICY
+from mpp.methods.tempo.fee_payer_policy import (
+    _max_policy_total_fee,  # pyright: ignore[reportPrivateUsage]
+)
 from mpp.store import AtomicStore, Change, MemoryStore, UpdateConflictError
 
 _INITIAL_POLL_INTERVAL_MS: Final = 10
@@ -73,8 +75,9 @@ class SponsorBudget:
 
     max_in_flight_reservations: int = 100
     """Maximum number of sponsored transactions awaiting a terminal receipt."""
-    max_in_flight_total_fee: int = DEFAULT_POLICY.max_total_fee * 10
-    """Maximum aggregate declared fee, in attodollars, of those transactions."""
+    max_in_flight_total_fee: int = _max_policy_total_fee() * 10
+    """Maximum aggregate declared fee, in attodollars, of those transactions (default: 10
+    times the largest per-transaction fee budget the sponsor policy allows)."""
     store: AtomicStore | None = None
     """Store shared by every process using the sponsor (default: the charge store)."""
 
