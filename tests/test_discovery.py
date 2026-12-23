@@ -248,7 +248,10 @@ def test_validate_semantic_errors() -> None:
         "info": {"title": "t", "version": "1"},
         "paths": {
             "/x": {
-                "put": {"x-payment-info": {"amount": "1"}, "responses": {"200": {}}},
+                "put": {
+                    "x-payment-info": {"amount": "1", "intent": "charge", "method": "tempo"},
+                    "responses": {"200": {}},
+                },
                 "x-custom": {"x-payment-info": {"amount": "-1"}},
                 "get": {"x-payment-info": {}, "responses": {}},
             }
@@ -259,5 +262,35 @@ def test_validate_semantic_errors() -> None:
         ("paths./x.put.responses", "error"),
         ("paths./x.put", "warning"),
         ("paths./x.x-custom.x-payment-info.amount", "error"),
+        ("paths./x.get.x-payment-info.method", "error"),
+        ("paths./x.get.x-payment-info.intent", "error"),
+        ("paths./x.get.x-payment-info.amount", "error"),
         ("paths./x.get.responses", "error"),
     ]
+
+
+def test_validate_requires_offer_fields_but_accepts_dynamic_pricing() -> None:
+    offer: dict[str, Any] = {"amount": None, "intent": "charge", "method": "tempo"}
+
+    def check(info: object) -> list[ValidationIssue]:
+        return validate(
+            {
+                "openapi": "3.1.0",
+                "info": {"title": "t", "version": "1"},
+                "paths": {"/search": {"get": {"x-payment-info": info, "responses": {"402": {}}}}},
+            }
+        )
+
+    assert check(offer) == []
+    assert check({"offers": [offer, {**offer, "amount": "0"}]}) == []
+    for name in ("method", "intent", "amount"):
+        incomplete = {key: value for key, value in offer.items() if key != name}
+        for info, path in (
+            (incomplete, name),
+            ({"offers": [offer, incomplete]}, f"offers.1.{name}"),
+        ):
+            assert ValidationIssue(
+                message=f"Payment offer requires {name}",
+                path=f"paths./search.get.x-payment-info.{path}",
+                severity="error",
+            ) in check(info)
