@@ -17,6 +17,7 @@ import copy
 import functools
 import inspect
 import json
+import re
 import zlib
 from contextlib import suppress
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from mpp import (
     Challenge,
     ChallengeEcho,
     Credential,
+    _body_digest,
     _https,
 )
 from mpp import runtime as _runtime
@@ -434,6 +436,104 @@ def _is_zero_proof(sent: _SentCredential | None) -> bool:
     return sent is not None and _is_zero_tempo_charge(sent.challenge)
 
 
+_COLONLESS_DIGEST = re.compile(r"sha-256=([A-Za-z0-9+/]+)=*")
+
+
+def _normalize_digest(digest: str) -> str:
+    """Spell a body digest the way :func:`mpp._body_digest.canonical` spells a computed one.
+
+    Accepts the RFC 9530 byte-sequence form, padded or not, and the colonless form earlier
+    releases issued; other text is returned unchanged (mppx ``normalize``).
+    """
+    canonical = _body_digest.canonical(digest)
+    match = _COLONLESS_DIGEST.fullmatch(canonical)
+    if match is None:
+        return canonical
+    encoded = match.group(1)
+    return f"sha-256={encoded}{'=' * (-len(encoded) % 4)}"
+
+
+class _RequestDigest:
+    """The digest of a buffered request body, computed when an offer first binds one."""
+
+    def __init__(self, request: httpx.Request) -> None:
+        self._request = request
+        self._digest: str | None = None
+        # The digests of the JSON object the body encodes, empty when it encodes none.
+        self._object_digests: frozenset[str] | None = None
+
+    def matches(self, digest: str) -> bool:
+        """Whether ``digest`` binds the body sent: its bytes, or the JSON object they encode.
+
+        A server given the parsed body digests its compact serialization, which differs from
+        the bytes of a client that writes the same JSON with spaces.
+        """
+        digest = _normalize_digest(digest)
+        if self._digest is None:
+            self._digest = _body_digest.canonical(_body_digest.compute(self._request.content))
+        if digest == self._digest:
+            return True
+        if self._object_digests is None:
+            self._object_digests = self._compute_object_digests()
+        return digest in self._object_digests
+
+    def _compute_object_digests(self) -> frozenset[str]:
+        """The digests :func:`mpp._body_digest.verify` accepts for the JSON object sent."""
+        try:
+            parsed = json.loads(self._request.content)
+            if not isinstance(parsed, dict):
+                return frozenset()
+            body = cast("dict[str, Any]", parsed)
+            return frozenset(
+                (
+                    _body_digest.canonical(_body_digest.compute(body)),
+                    _body_digest._compute_legacy(body),  # pyright: ignore[reportPrivateUsage]
+                )
+            )
+        except (ValueError, RecursionError):
+            return frozenset()
+
+
+def _binding_request_body(
+    candidates: Sequence[ChallengeCandidate], sent: _SentCredential | None, digest: _RequestDigest
+) -> list[ChallengeCandidate]:
+    """The offers that bind no digest, or the digest of the body a paid retry sends.
+
+    The Challenge of the credential sent last is kept, so that credential can be sent again.
+    """
+    return [
+        candidate
+        for candidate in candidates
+        if not candidate.challenge.digest
+        or (
+            sent is not None
+            and sent.method is candidate.method
+            and same_challenge(candidate.challenge, sent.challenge)
+        )
+        or digest.matches(candidate.challenge.digest)
+    ]
+
+
+def _ordering_bound_offers(
+    order: OrderChallenges | None, sent: _SentCredential | None, digest: _RequestDigest | None
+) -> OrderChallenges | None:
+    """``order`` given only the offers that bind the body sent, so a hook that keeps one offer
+    keeps a payable one. It is not called when no offer does: they are refused afterwards.
+
+    ``digest`` is ``None`` for a streamed body, whose offers are not checked.
+    """
+    if order is None or digest is None:
+        return order
+
+    def ordered(
+        candidates: Sequence[ChallengeCandidate],
+    ) -> Sequence[ChallengeCandidate] | Awaitable[Sequence[ChallengeCandidate]]:
+        bound = _binding_request_body(candidates, sent, digest)
+        return order(bound) if bound else candidates
+
+    return ordered
+
+
 def _may_resend(sent: _SentCredential | None, method: ClientMethod, challenge: Challenge) -> bool:
     """Whether the selected offer is the one the sent credential pays, so it may go again.
 
@@ -555,7 +655,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         Args:
             inner: The transport that sends requests. By default a new
                 ``httpx.AsyncHTTPTransport``, or one that honors the environment's proxy
-                settings when ``trust_env`` is true.
+                settings when ``trust_env`` is true. A Challenge's ``digest`` is checked
+                against the request body this transport receives, so a transport that
+                re-encodes request bodies (such as compressing them) belongs in front of
+                this one, not inside it.
             allowed_origins: Exact HTTP(S) origins authorized for automatic payments.
                 Includes scheme and port. An empty sequence denies all payments;
                 ``None`` preserves unrestricted origin selection. Configure method
@@ -719,6 +822,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             request.headers["Accept-Payment"] = accept_payment
 
         replayable = await _buffer_replayable(request)
+        # The digest of the body a paid retry sends, computed once for the offers that bind one.
+        request_digest = _RequestDigest(request)
 
         response, carried = await self._send(request, replayable=replayable)
         # The last credential sent, until the method settles its outcome (mppx Fetch).
@@ -802,11 +907,15 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 if answer == PaymentExpiredError.type and not _is_zero_proof(sent):
                     resend_only = True
 
+                order = _ordering_bound_offers(
+                    self._order_challenges, sent, request_digest if replayable else None
+                )
                 order_options = {"request": request} if self._order_request else {}
                 # Selection sees the request even through an override that does not pass it on.
                 with _Selecting(self._runtime, tuple(challenges), request):
-                    candidates: list[ChallengeCandidate] = await self._runtime.order_challenges(
-                        challenges, self._order_challenges, **order_options
+                    # Copied: offers are dropped below, never from the runtime's own list.
+                    candidates: list[ChallengeCandidate] = list(
+                        await self._runtime.order_challenges(challenges, order, **order_options)
                     )
                     legacy = (
                         None
@@ -860,6 +969,42 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                             credential=sent.credential,
                             error=error,
                             method=sent.method,
+                            request=request,
+                            response=response,
+                        ),
+                    )
+                    raise error
+                # A Challenge that binds another body's digest was issued for another request:
+                # skip it before any hook or credential, so a later offer that matches is paid.
+                # The Challenge of the credential sent last is not checked again, so that
+                # credential can be sent again (mppx Fetch).
+                if replayable:
+                    candidates[:] = _binding_request_body(candidates, sent, request_digest)
+                if not candidates:
+                    # Every offer binds another body's digest.
+                    if sent is not None:
+                        # Cleared first, so the rejection is reported once.
+                        refused_attempt, sent = sent.attempt, None
+                        await _settle_attempt(
+                            refused_attempt,
+                            AttemptOutcome(
+                                status="rejected", response=response, challenges=tuple(challenges)
+                            ),
+                        )
+                    # After a paid request, the 402 is the server's final answer, as above.
+                    if retry > 0:
+                        return response
+                    error = PaymentError(
+                        "Refusing to pay a Challenge whose digest does not match the request body."
+                    )
+                    await self._events.emit(
+                        PAYMENT_FAILED,
+                        _client_payment_failed_payload(
+                            challenge=None,
+                            challenges=challenges,
+                            credential=None,
+                            error=error,
+                            method=None,
                             request=request,
                             response=response,
                         ),
