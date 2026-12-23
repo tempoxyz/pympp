@@ -2350,6 +2350,65 @@ async def test_sponsored_opens_stop_before_broadcast_after_allowance() -> None:
     assert await second.store.get_channel(second.channel_id) is None
 
 
+def _with_key_authorization(raw: str) -> str:
+    """Re-sign a 0x78 envelope's transaction with an inline key authorization."""
+    from pytempo.keychain import KeyAuthorization  # pyright: ignore[reportMissingTypeStubs]
+
+    from mpp.methods.tempo import _fee_payer
+    from mpp.methods.tempo.fee_payer_envelope import encode_fee_payer_envelope
+
+    decoded, *_ = _fee_payer.decode_sponsored_envelope(raw)
+    authorization = KeyAuthorization(key_id=PAYEE.address, chain_id=CHAIN_ID)
+    tx = _fee_payer.envelope_transaction(
+        decoded, key_authorization=authorization.sign(PAYER.private_key)
+    )
+    return "0x" + encode_fee_payer_envelope(tx.sign(PAYER.private_key)).hex()
+
+
+@pytest.mark.parametrize("key_authorization", [False, True])
+@pytest.mark.parametrize("override", [None, 7])
+async def test_sponsored_session_reservations_book_the_fee_budget_of_the_transaction(
+    key_authorization: bool, override: int | None
+) -> None:
+    from mpp.methods.tempo.fee_payer_policy import get_policy
+    from mpp.methods.tempo.session.server import SessionSponsorshipLimit
+
+    overrides = {} if override is None else {"max_total_fee": override * 10**16}
+    expected = get_policy(
+        CHAIN_ID, overrides, has_key_authorization=key_authorization
+    ).max_total_fee
+    budget = MemoryStore()
+    sponsored: dict[str, Any] = {
+        "fee_payer": SPONSOR,
+        "fee_payer_policy": overrides or None,
+        "top_up_sponsorship_limit": SessionSponsorshipLimit(store=budget),
+    }
+    life = await Lifecycle().build(fee_payer=True)
+    if key_authorization:
+        life.transaction = _with_key_authorization(life.transaction)
+        nonce_hash = chain.expiring_nonce_hash(life.transaction, PAYER.address, fee_payer=True)
+        life.descriptor = replace(life.descriptor, expiring_nonce_hash=nonce_hash)
+        life.channel_id = compute_channel_id(
+            life.descriptor, chain_id=CHAIN_ID, escrow=ESCROW_ADDRESS
+        )
+    await life.open(100, **sponsored)
+
+    additional = 500
+    payload = await life.top_up_payload(additional)
+    transaction = await chain.build_top_up_transaction(
+        PAYER, life.descriptor, additional, rpc_url=RPC, fee_payer=True, client=life.rpc.client
+    )
+    if key_authorization:
+        transaction = _with_key_authorization(transaction)
+    life.rpc.logs = [top_up_log(life.descriptor, life.channel_id, additional, DEPOSIT + additional)]
+    life.rpc.states[life.channel_id] = (0, DEPOSIT + additional, 0)
+    await life.accept(payload.model_copy(update={"transaction": transaction}), **sponsored)
+
+    usages = [json.loads(value) for value in budget._data.values()]
+    fees = [entry["fee"] for usage in usages for entry in usage["entries"]]
+    assert fees == [expected, expected]
+
+
 async def test_sponsored_open_reserves_before_signed_simulation_exposure() -> None:
     from mpp.methods.tempo.session.server import SessionSponsorshipLimit
     from tests.test_session_chain import RpcError

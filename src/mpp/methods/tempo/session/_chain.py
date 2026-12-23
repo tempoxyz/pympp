@@ -655,6 +655,7 @@ class ParsedCredentialTransaction:
     chain_id: int
     calls: tuple[tuple[str, int, bytes], ...]
     valid_before: int | None
+    has_key_authorization: bool
 
     @property
     def management_call(self) -> tuple[str, int, bytes]:
@@ -755,6 +756,8 @@ def parse_credential_transaction(
         chain_id=chain_id,
         calls=tuple(calls),
         valid_before=valid_before,
+        # 14 fields without a key authorization, 15 with one.
+        has_key_authorization=len(fields) == 15,
     )
 
 

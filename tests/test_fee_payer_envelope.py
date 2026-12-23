@@ -523,6 +523,21 @@ class TestKeyAuthorizationRoundtrip:
             3_000_000
         )
 
+    def test_custom_chain_fee_budget_binds_key_authorization(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A per-chain policy's own fee budget is not scaled for a key authorization."""
+        import dataclasses
+
+        from mpp.methods.tempo import fee_payer_policy
+        from mpp.methods.tempo.fee_payer_policy import DEFAULT_POLICY, get_policy
+
+        custom = dataclasses.replace(DEFAULT_POLICY, max_total_fee=20_000_000_000_000_000)
+        monkeypatch.setitem(fee_payer_policy.POLICY_BY_CHAIN_ID, 7, custom)
+        policy = get_policy(7, has_key_authorization=True)
+        assert policy.max_gas == 15_000_000
+        assert policy.max_total_fee == 20_000_000_000_000_000
+
     def test_key_authorization_fee_budget_scales_with_its_gas_default(self) -> None:
         """As in mppx, the raised gas cap keeps the base total fee budget per unit of gas."""
         import functools

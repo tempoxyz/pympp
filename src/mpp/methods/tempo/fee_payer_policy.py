@@ -62,8 +62,9 @@ def get_policy(
     override, or a :data:`POLICY_BY_CHAIN_ID` entry with its own ``max_gas``, still
     replaces that default. As in mppx, the raised gas default keeps the base
     ``max_total_fee`` per unit of gas (0.375 USD at 15,000,000 gas) unless
-    ``max_gas`` or ``max_total_fee`` is overridden; ``max_total_fee`` still caps
-    ``gas_limit * max_fee_per_gas``.
+    ``max_gas`` or ``max_total_fee`` is overridden, or the chain's
+    :data:`POLICY_BY_CHAIN_ID` entry has its own ``max_total_fee``; ``max_total_fee``
+    still caps ``gas_limit * max_fee_per_gas``.
     """
     base = POLICY_BY_CHAIN_ID.get(chain_id, DEFAULT_POLICY)
     # A per-chain policy with its own gas ceiling keeps it; only the stock ceiling is raised.
@@ -72,10 +73,13 @@ def get_policy(
     if not overrides and max_gas == base.max_gas:
         return base
     overrides = overrides or {}
-    # A key authorization's larger gas default keeps the base fee budget per unit of gas.
+    # A key authorization's larger gas default keeps the base fee budget per unit of gas. A
+    # per-chain policy with its own fee budget keeps it.
     max_total_fee = (
         base.max_total_fee * DEFAULT_KEY_AUTHORIZATION_MAX_GAS // base.max_gas
-        if raised and "max_gas" not in overrides
+        if raised
+        and "max_gas" not in overrides
+        and base.max_total_fee == DEFAULT_POLICY.max_total_fee
         else base.max_total_fee
     )
 
