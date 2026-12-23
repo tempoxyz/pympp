@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 import httpx
@@ -16,7 +16,7 @@ from mpp.client import PaymentTransport
 from mpp.errors import PaymentError
 from mpp.events import PAYMENT_FAILED
 from mpp.methods import Method
-from mpp.runtime import AttemptOutcome, ClientMethod, CredentialParams
+from mpp.runtime import AttemptOutcome, ChallengeCandidate, ClientMethod, CredentialParams
 from tests import make_credential
 
 BODY = b'{"op":"read"}'
@@ -106,8 +106,9 @@ def colonless(body: bytes, *, padded: bool) -> str:
         colonless(BODY, padded=True),
         colonless(BODY, padded=False),
         None,
+        "",
     ],
-    ids=["byte-sequence", "colonless", "colonless-unpadded", "none"],
+    ids=["byte-sequence", "colonless", "colonless-unpadded", "none", "empty"],
 )
 async def test_pays_a_challenge_binding_the_body(digest: str | None) -> None:
     transport, server, payer = setup(offer("a", digest))
@@ -115,6 +116,72 @@ async def test_pays_a_challenge_binding_the_body(digest: str | None) -> None:
     assert response.status_code == 200
     assert payer.paid == ["a"]
     assert len(server.authorizations) == 1
+
+
+@pytest.mark.parametrize("sent", [b'{"b": 1, "a": "\\u00e9"}', '{ "b":1,\n"a":"é" }'.encode()])
+async def test_pays_a_challenge_binding_the_json_object_sent(sent: bytes) -> None:
+    # A server given the parsed body digests its compact JSON, whatever spacing was sent.
+    transport, _, payer = setup(
+        offer("a", compute({"b": 2, "a": "é"})), offer("b", compute({"b": 1, "a": "é"}))
+    )
+    response = await transport.handle_async_request(httpx.Request("POST", URL, content=sent))
+    assert response.status_code == 200
+    assert payer.paid == ["b"]
+
+
+@pytest.mark.parametrize("sent", [b"[1, 2]", b"not json", b"\xff", b"[" * 100_000])
+async def test_refuses_another_digest_for_a_body_that_is_not_a_json_object(sent: bytes) -> None:
+    transport, _, payer = setup(offer("a", compute(BODY)))
+    with pytest.raises(PaymentError, match=REFUSAL):
+        await transport.handle_async_request(httpx.Request("POST", URL, content=sent))
+    assert payer.paid == []
+
+
+async def test_order_hook_sees_only_offers_binding_the_body() -> None:
+    # A hook that keeps one offer must not keep one the client then refuses.
+    server = Server(offer("a", compute(b"other")), offer("b", compute(BODY)), offer("c"))
+    payer = Payer()
+    seen: list[list[str]] = []
+
+    def order(candidates: Sequence[ChallengeCandidate]) -> Sequence[ChallengeCandidate]:
+        seen.append([c.challenge.request["recipient"] for c in candidates])
+        return candidates[:1]
+
+    transport = PaymentTransport(methods=[payer.method], inner=server, order_challenges=order)
+    response = await transport.handle_async_request(httpx.Request("POST", URL, content=BODY))
+    assert response.status_code == 200
+    assert seen == [["b", "c"]]
+    assert payer.paid == ["b"]
+
+
+async def test_order_hook_is_not_called_when_every_offer_binds_another_body() -> None:
+    server = Server(offer("a", compute(b"other")))
+    payer = Payer()
+
+    def order(_: Sequence[ChallengeCandidate]) -> Sequence[ChallengeCandidate]:
+        raise AssertionError("no offer to order")
+
+    transport = PaymentTransport(methods=[payer.method], inner=server, order_challenges=order)
+    with pytest.raises(PaymentError, match=REFUSAL):
+        await transport.handle_async_request(httpx.Request("POST", URL, content=BODY))
+    assert payer.paid == []
+
+
+async def test_leaves_the_list_a_runtime_returns_unchanged() -> None:
+    transport, _, payer = setup(offer("a", compute(b"other")), offer("b"))
+    runtime = transport._runtime  # pyright: ignore[reportPrivateUsage]
+    returned: list[list[ChallengeCandidate]] = []
+    original = runtime.order_challenges
+
+    async def order_challenges(*args: Any, **kwargs: Any) -> list[ChallengeCandidate]:
+        returned.append(await original(*args, **kwargs))
+        return returned[-1]
+
+    runtime.order_challenges = order_challenges
+    response = await transport.handle_async_request(httpx.Request("POST", URL, content=BODY))
+    assert response.status_code == 200
+    assert payer.paid == ["b"]
+    assert len(returned[0]) == 2
 
 
 async def test_pays_a_challenge_binding_the_empty_body_of_a_request_without_one() -> None:

@@ -460,14 +460,28 @@ class _RequestDigest:
         self._request = request
         self._digest: str | None = None
 
-    def __call__(self) -> str:
+    def matches(self, digest: str) -> bool:
+        """Whether ``digest`` binds the body sent: its bytes, or the JSON object they encode.
+
+        A server given the parsed body digests its compact serialization, which differs from
+        the bytes of a client that writes the same JSON with spaces.
+        """
+        digest = _normalize_digest(digest)
         if self._digest is None:
             self._digest = _body_digest.canonical(_body_digest.compute(self._request.content))
-        return self._digest
+        if digest == self._digest:
+            return True
+        try:
+            body = json.loads(self._request.content)
+            return isinstance(body, dict) and _body_digest.verify(
+                digest, cast("dict[str, Any]", body)
+            )
+        except (ValueError, RecursionError):
+            return False
 
 
 def _binding_request_body(
-    candidates: list[ChallengeCandidate], sent: _SentCredential | None, digest: _RequestDigest
+    candidates: Sequence[ChallengeCandidate], sent: _SentCredential | None, digest: _RequestDigest
 ) -> list[ChallengeCandidate]:
     """The offers that bind no digest, or the digest of the body a paid retry sends.
 
@@ -476,14 +490,34 @@ def _binding_request_body(
     return [
         candidate
         for candidate in candidates
-        if candidate.challenge.digest is None
+        if not candidate.challenge.digest
         or (
             sent is not None
             and sent.method is candidate.method
             and same_challenge(candidate.challenge, sent.challenge)
         )
-        or _normalize_digest(candidate.challenge.digest) == digest()
+        or digest.matches(candidate.challenge.digest)
     ]
+
+
+def _ordering_bound_offers(
+    order: OrderChallenges | None, sent: _SentCredential | None, digest: _RequestDigest | None
+) -> OrderChallenges | None:
+    """``order`` given only the offers that bind the body sent, so a hook that keeps one offer
+    keeps a payable one. It is not called when no offer does: they are refused afterwards.
+
+    ``digest`` is ``None`` for a streamed body, whose offers are not checked.
+    """
+    if order is None or digest is None:
+        return order
+
+    def ordered(
+        candidates: Sequence[ChallengeCandidate],
+    ) -> Sequence[ChallengeCandidate] | Awaitable[Sequence[ChallengeCandidate]]:
+        bound = _binding_request_body(candidates, sent, digest)
+        return order(bound) if bound else candidates
+
+    return ordered
 
 
 def _may_resend(sent: _SentCredential | None, method: ClientMethod, challenge: Challenge) -> bool:
@@ -859,11 +893,15 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 if answer == PaymentExpiredError.type and not _is_zero_proof(sent):
                     resend_only = True
 
+                order = _ordering_bound_offers(
+                    self._order_challenges, sent, request_digest if replayable else None
+                )
                 order_options = {"request": request} if self._order_request else {}
                 # Selection sees the request even through an override that does not pass it on.
                 with _Selecting(self._runtime, tuple(challenges), request):
-                    candidates: list[ChallengeCandidate] = await self._runtime.order_challenges(
-                        challenges, self._order_challenges, **order_options
+                    # Copied: offers are dropped below, never from the runtime's own list.
+                    candidates: list[ChallengeCandidate] = list(
+                        await self._runtime.order_challenges(challenges, order, **order_options)
                     )
                     legacy = (
                         None
