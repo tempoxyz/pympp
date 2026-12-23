@@ -122,7 +122,6 @@ from mpp.methods.tempo._defaults import (
 from mpp.methods.tempo._defaults import MACH as MACH
 from mpp.methods.tempo._defaults import fee_tokens_for_chain as fee_tokens_for_chain
 from mpp.methods.tempo._fee_token import DEFAULT_FEE_BUDGET as DEFAULT_FEE_BUDGET
-from mpp.methods.tempo._fee_token import access_key_fee_token as access_key_fee_token
 from mpp.methods.tempo._fee_token import access_key_fee_tokens as access_key_fee_tokens
 from mpp.methods.tempo._fee_token import decode_user_token as decode_user_token
 from mpp.methods.tempo._fee_token import default_fee_tokens as default_fee_tokens
