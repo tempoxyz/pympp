@@ -1,5 +1,5 @@
 ---
-pympp: major
+pympp: patch
 ---
 
-Raised `DEFAULT_KEY_AUTHORIZATION_MAX_GAS` from 8,000,000 to 15,000,000 to cover real Tempo ID key installs (~9.7M gas on mainnet). Updated `get_policy` to scale `max_total_fee` proportionally with the raised gas default (preserving the base fee budget per unit of gas), and updated `SponsorBudget.max_in_flight_total_fee` default accordingly (now 10× the largest per-transaction fee budget the policy allows).
+Raised the default sponsor gas cap for Tempo transactions with a key authorization from 8,000,000 to 15,000,000, so a Tempo ID key can make its first sponsored payment. Their default fee budget and the default in-flight sponsor budget grew to match.
