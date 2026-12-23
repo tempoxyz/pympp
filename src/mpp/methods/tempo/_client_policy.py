@@ -46,6 +46,9 @@ _ATOMIC_AMOUNT_RE = re.compile(r"[0-9]+")
 # Every TIP-20 token address starts with ``0x20c0`` followed by ten zero bytes.
 _TIP20_ADDRESS_RE = re.compile(r"0x20c0{21}[0-9a-f]{16}", re.IGNORECASE)
 
+# Zero in at most the 78 digits a uint256 amount can have.
+_ZERO_AMOUNT_RE = re.compile(r"0{0,78}")
+
 
 def _is_payable_currency(request: dict[str, Any]) -> bool:
     """Whether a charge's currency is one the client may pay.
@@ -54,13 +57,13 @@ def _is_payable_currency(request: dict[str, Any]) -> bool:
     sponsored, so only a TIP-20 token, whose transfer cost the protocol fixes, may be
     that call target, as the Tempo charge spec requires. A zero-amount proof calls
     nothing. Values that aren't strings are never coerced, and the amount is compared
-    as text, so an oversized one is not parsed.
+    as text, so an oversized one is neither parsed nor scanned.
     """
-    amount = request.get("amount")
-    if isinstance(amount, str) and re.fullmatch(r"0*", amount):
-        return True
     currency = request.get("currency")
-    return isinstance(currency, str) and _TIP20_ADDRESS_RE.fullmatch(currency) is not None
+    if isinstance(currency, str) and _TIP20_ADDRESS_RE.fullmatch(currency):
+        return True
+    amount = request.get("amount")
+    return isinstance(amount, str) and _ZERO_AMOUNT_RE.fullmatch(amount) is not None
 
 
 def _check_charge_policy(

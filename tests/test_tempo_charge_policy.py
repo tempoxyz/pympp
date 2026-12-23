@@ -882,6 +882,13 @@ async def test_zero_amount_proof_is_signed_whatever_its_currency() -> None:
     rpc.assert_not_called()
 
 
+def test_zero_amount_is_read_up_to_the_digits_of_a_uint256() -> None:
+    method = make_method()
+    assert method.can_handle_challenge(_non_tip20(amount="0" * 78))
+    assert not method.can_handle_challenge(_non_tip20(amount="0" * 79))
+    assert not method.can_handle_challenge(_non_tip20(amount="0" * 77 + "1"))
+
+
 def test_selection_skips_to_a_later_tip20_offer() -> None:
     # No pinned currency, so only the TIP-20 check skips the first offer.
     method = _client_method(_tempo_method(account=TempoAccount.from_key(TEST_PRIVATE_KEY)))
