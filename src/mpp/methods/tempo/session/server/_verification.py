@@ -1366,7 +1366,7 @@ async def _handle_open(context: CredentialContext, payload: OpenPayload) -> Sess
         ),
     )
 
-    prepared_open: list[tuple[str, str]] = []
+    prepared_open: list[tuple[str, str, bool]] = []
 
     async def before_broadcast(prepared: chain.ValidatedOpenTransaction) -> None:
         await _check_open_voucher(
@@ -1380,7 +1380,13 @@ async def _handle_open(context: CredentialContext, payload: OpenPayload) -> Sess
             request_amount=request.amount,
             expected_commitment=expected_commitment,
         )
-        prepared_open.append((prepared.descriptor.payer, prepared.expiring_nonce_hash))
+        prepared_open.append(
+            (
+                prepared.descriptor.payer,
+                prepared.expiring_nonce_hash,
+                prepared.transaction.has_key_authorization,
+            )
+        )
 
     await check_atomic_update(context.store, channel_id)
     open_fee_payer = _effective_open_fee_payer(context.fee_payer, payload.transaction)
@@ -1391,14 +1397,18 @@ async def _handle_open(context: CredentialContext, payload: OpenPayload) -> Sess
         sponsor = open_fee_payer.address
 
         async def reserve() -> None:
-            payer, transaction_id = prepared_open[-1]
+            payer, transaction_id, has_key_authorization = prepared_open[-1]
             await reserve_sponsorship(
                 limit=limit,
                 store=budget_store,
                 chain_id=context.chain_id,
                 sponsor=sponsor,
                 payer=payer,
-                maximum_fee=get_policy(context.chain_id, context.fee_payer_policy).max_total_fee,
+                maximum_fee=get_policy(
+                    context.chain_id,
+                    context.fee_payer_policy,
+                    has_key_authorization=has_key_authorization,
+                ).max_total_fee,
                 transaction_id=transaction_id,
                 scope=LIFECYCLE_SPONSORSHIP_SCOPE,
             )
@@ -1530,7 +1540,11 @@ async def _handle_top_up(context: CredentialContext, payload: TopUpPayload) -> S
                 chain_id=context.chain_id,
                 sponsor=sponsor,
                 payer=payer,
-                maximum_fee=get_policy(context.chain_id, context.fee_payer_policy).max_total_fee,
+                maximum_fee=get_policy(
+                    context.chain_id,
+                    context.fee_payer_policy,
+                    has_key_authorization=validated.transaction.has_key_authorization,
+                ).max_total_fee,
                 transaction_id=chain.expiring_nonce_hash(
                     payload.transaction, payer, fee_payer=True
                 ),

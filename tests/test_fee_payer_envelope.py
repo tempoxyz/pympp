@@ -488,14 +488,16 @@ class TestKeyAuthorizationRoundtrip:
         sponsored = build_sponsored()
         assert int(sponsored["gas"], 16) == 4_922_387 + SPONSORED_SIMULATION_GAS_BUFFER
 
-        intent._cosign_as_fee_payer(envelope(8_000_000), CURRENCY)
+        # Mainnet Tempo ID key install: 9,735,096 estimated, 9,742,696 signed by the client.
+        intent._cosign_as_fee_payer(envelope(9_742_696), CURRENCY)
+        intent._cosign_as_fee_payer(envelope(15_000_000), CURRENCY)
         with pytest.raises(VerificationError, match="gas limit exceeds sponsor policy"):
-            intent._cosign_as_fee_payer(envelope(8_000_001), CURRENCY)
+            intent._cosign_as_fee_payer(envelope(15_000_001), CURRENCY)
         with pytest.raises(VerificationError, match="gas limit exceeds sponsor policy"):
             intent._cosign_as_fee_payer(envelope(4_922_387, None), CURRENCY)
 
         # An explicit max_gas override still applies.
-        assert get_policy(42431, has_key_authorization=True).max_gas == 8_000_000
+        assert get_policy(42431, has_key_authorization=True).max_gas == 15_000_000
         assert get_policy(42431, {"max_gas": 2_000_000}, has_key_authorization=True).max_gas == (
             2_000_000
         )
@@ -521,8 +523,23 @@ class TestKeyAuthorizationRoundtrip:
             3_000_000
         )
 
-    def test_key_authorization_gas_is_still_capped_by_the_total_fee(self) -> None:
-        """As in mppx, the raised gas cap keeps the default total fee budget."""
+    def test_custom_chain_fee_budget_binds_key_authorization(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A per-chain policy's own fee budget is not scaled for a key authorization."""
+        import dataclasses
+
+        from mpp.methods.tempo import fee_payer_policy
+        from mpp.methods.tempo.fee_payer_policy import DEFAULT_POLICY, get_policy
+
+        custom = dataclasses.replace(DEFAULT_POLICY, max_total_fee=20_000_000_000_000_000)
+        monkeypatch.setitem(fee_payer_policy.POLICY_BY_CHAIN_ID, 7, custom)
+        policy = get_policy(7, has_key_authorization=True)
+        assert policy.max_gas == 15_000_000
+        assert policy.max_total_fee == 20_000_000_000_000_000
+
+    def test_key_authorization_fee_budget_scales_with_its_gas_default(self) -> None:
+        """As in mppx, the raised gas cap keeps the base total fee budget per unit of gas."""
         import functools
 
         from pytempo.keychain import KeyAuthorization
@@ -535,25 +552,51 @@ class TestKeyAuthorizationRoundtrip:
         access = TempoAccount.from_key("0x" + "cd" * 32)
         auth = KeyAuthorization(key_id=access.address, chain_id=42431).sign(TEST_PRIVATE_KEY)
         fee_payer = TempoAccount.from_key("0x" + "ab" * 32)
-        tx = attrs.evolve(
-            _make_signed_tx(valid_before=int(time.time()) + 300),
-            gas_limit=4_922_387,
-            max_fee_per_gas=20_000_000_000,
-            max_priority_fee_per_gas=1,
-            key_authorization=auth,
-        )
-        raw = "0x" + encode_fee_payer_envelope(tx.sign(root.private_key)).hex()
 
-        with pytest.raises(VerificationError, match="total fee budget exceeds sponsor policy"):
-            cosign_fee_payer_envelope(raw, fee_payer=fee_payer, policy=get_policy)
-        # A max_total_fee override covers the larger transaction.
+        def envelope(gas_limit: int, max_fee_per_gas: int) -> str:
+            tx = attrs.evolve(
+                _make_signed_tx(valid_before=int(time.time()) + 300),
+                gas_limit=gas_limit,
+                max_fee_per_gas=max_fee_per_gas,
+                max_priority_fee_per_gas=1,
+                key_authorization=auth,
+            )
+            return "0x" + encode_fee_payer_envelope(tx.sign(root.private_key)).hex()
+
+        # 15M gas at 25 gwei fits the scaled budget; one wei more per gas does not.
         cosign_fee_payer_envelope(
-            raw,
-            fee_payer=fee_payer,
-            policy=functools.partial(
-                get_policy, overrides={"max_total_fee": 8_000_000 * 20_000_000_000}
-            ),
+            envelope(9_742_696, 24_000_000_000), fee_payer=fee_payer, policy=get_policy
         )
+        cosign_fee_payer_envelope(
+            envelope(15_000_000, 25_000_000_000), fee_payer=fee_payer, policy=get_policy
+        )
+        with pytest.raises(VerificationError, match="total fee budget exceeds sponsor policy"):
+            cosign_fee_payer_envelope(
+                envelope(15_000_000, 25_000_000_001), fee_payer=fee_payer, policy=get_policy
+            )
+        # A max_total_fee override replaces the scaled budget.
+        with pytest.raises(VerificationError, match="total fee budget exceeds sponsor policy"):
+            cosign_fee_payer_envelope(
+                envelope(9_742_696, 24_000_000_000),
+                fee_payer=fee_payer,
+                policy=functools.partial(
+                    get_policy, overrides={"max_total_fee": 50_000_000_000_000_000}
+                ),
+            )
+        # A max_gas override keeps the base budget.
+        assert get_policy(
+            42431, {"max_gas": 3_000_000}, has_key_authorization=True
+        ).max_total_fee == (50_000_000_000_000_000)
+
+    def test_max_policy_total_fee(self) -> None:
+        """The largest per-transaction fee budget the policy allows, as mppx's maxPolicyTotalFee."""
+        from mpp.methods.tempo.fee_payer_policy import _max_policy_total_fee
+
+        assert _max_policy_total_fee() == 375_000_000_000_000_000
+        assert _max_policy_total_fee({"max_gas": 3_000_000}) == 50_000_000_000_000_000
+        assert _max_policy_total_fee({"max_total_fee": 1_000}) == 1_000
+        # 15M gas at 5 gwei: the per-gas ceiling binds before max_total_fee.
+        assert _max_policy_total_fee({"max_fee_per_gas": 5_000_000_000}) == 75_000_000_000_000_000
 
     def test_decode_preserves_payload(self) -> None:
         """The decode wrapper re-encodes the original keyAuthorization verbatim."""

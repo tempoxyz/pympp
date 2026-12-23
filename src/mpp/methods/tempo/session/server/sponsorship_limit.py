@@ -23,6 +23,8 @@ class SessionSponsorshipLimit:
     Reservations consume the maximum permitted envelope fee for the entire window,
     including failed or uncertain attempts. This conservatively bounds fees without
     trusting client-supplied fee estimates or releasing capacity after each success.
+    A transaction with a key authorization reserves its larger fee budget, so fewer of
+    them fit under the default ``max_total_fee``.
     Share the store and policy across every instance using the same sponsor.
     """
 
