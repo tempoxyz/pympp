@@ -2,4 +2,4 @@
 pympp: patch
 ---
 
-Fixed validation of discovery documents to report errors when payment offers are missing required `method`, `intent`, or `amount` fields, supporting both shorthand and nested `offers` array formats.
+Fixed `discovery.validate` accepting payment offers without `method`, `intent` or `amount`, and a null `x-payment-info`.
