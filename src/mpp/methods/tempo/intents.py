@@ -3208,6 +3208,8 @@ class ChargeIntent:
                     except VerificationError as error:
                         raise InternalPaymentError() from error
                     verified = True
+                    # Settled from its receipt: its record is removed as on any settlement (mppx).
+                    own_record_hash = included_hash
                     return receipt
             if request.methodDetails.feePayer and self.fee_payer is not None:
                 # The implicit fallback store is per intent; admission must be

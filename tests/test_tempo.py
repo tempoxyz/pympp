@@ -10119,6 +10119,7 @@ class TestTransactionIncludedBeforeBroadcast:
         result = await intent.verify(credential, request)
         assert result.reference == final_hash
         assert len(chain.sends) == 1
+        assert await store.get(self._broadcast_record_key(final_hash)) is None
         with pytest.raises(CredentialReplayedError):
             await intent.verify(credential, request)
 
