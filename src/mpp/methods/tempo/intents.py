@@ -2895,7 +2895,8 @@ class ChargeIntent:
 
         Before any sponsor admission or broadcast, looks up the transaction's receipt: a
         transaction already included onchain settles only as this server's own earlier
-        broadcast for this challenge, and is otherwise refused as replayed (mppx).
+        broadcast for this challenge, and is otherwise refused as replayed (mppx). That
+        record is written right before each send, and nothing is sent if it can't be.
         """
         bound_memo_required = self._requires_bound_memo(request, digest)
         legs = self._validate_transaction_payload(payload.signature, request)
@@ -3115,6 +3116,12 @@ class ChargeIntent:
         # Set when the node already held the transaction from someone else, so a failed
         # settlement is not remembered as this server's own broadcast.
         duplicate_elsewhere = False
+        # Whether an earlier attempt left this server's broadcast record for this transaction
+        # and challenge, read before this attempt writes its own. A reconciled retry resends
+        # this server's own submission.
+        had_own_record = reconciling
+        # The hash of this attempt's broadcast record, once it may have been written.
+        own_record_hash: str | None = None
         # True while a submitted transaction may still be included. The broadcast
         # marker is then kept: unlike the replay reservation it survives the
         # failure, so a retry of a locally sponsored submission whose outcome is
@@ -3396,6 +3403,25 @@ class ChargeIntent:
                 raise VerificationError(
                     "Sponsor budget reservation ownership was lost before broadcast"
                 )
+            # Remember this server's broadcast for this challenge before sending it, so a retry
+            # after an unknown outcome that finds the transaction included settles it as this
+            # server's own (mppx keeps the same record). A node already holding the transaction
+            # holds someone else's submission only if no earlier attempt left this record, so it
+            # is read first. A record that can't be written aborts the payment with nothing sent.
+            final_hash = reserved_tx_hash or _raw_transaction_hash(raw_tx)
+            if not had_own_record:
+                had_own_record = await self._is_own_broadcast(final_hash, challenge_id)
+            if self._store is not None:
+                own_record_hash = final_hash
+                try:
+                    await self._record_own_broadcast(
+                        final_hash,
+                        challenge_id,
+                        expires=expires,
+                        valid_before=_transaction_valid_before(raw_tx),
+                    )
+                except Exception as error:
+                    raise InternalPaymentError() from error
             broadcast_attempted = True
             outcome_unknown = True
             try:
@@ -3427,11 +3453,8 @@ class ChargeIntent:
                     outcome_unknown = False
                     send_rejected = True
                     raise
-                duplicate_elsewhere = await self._is_duplicate_elsewhere(
-                    send_error,
-                    reserved_tx_hash or _raw_transaction_hash(raw_tx),
-                    challenge_id,
-                    reconciling=reconciling,
+                duplicate_elsewhere = not had_own_record and _is_duplicate_broadcast_error(
+                    send_error
                 )
                 unknown_broadcast = (
                     send_error,
@@ -3475,12 +3498,7 @@ class ChargeIntent:
                     verified = True
                     await self._clear_broadcast_marker(broadcast_key)
                     return receipt
-                duplicate_elsewhere = await self._is_duplicate_elsewhere(
-                    result,
-                    reserved_tx_hash or _raw_transaction_hash(raw_tx),
-                    challenge_id,
-                    reconciling=reconciling,
-                )
+                duplicate_elsewhere = not had_own_record and _is_duplicate_broadcast_error(result)
                 unknown_broadcast = (rpc_error, reserved_tx_hash or _raw_transaction_hash(raw_tx))
                 receipt = await self._recover_broadcast_receipt(
                     client,
@@ -3539,23 +3557,17 @@ class ChargeIntent:
             # Remove admission ownership before reopening transaction replay claims.
             # A same-envelope retry must not adopt a binding we later delete.
             await cleanup_admission()
-            # Remember a broadcast of this server's own that did not settle, for this
-            # challenge only, so a retry that finds it already included recovers it as this
-            # server's own (mppx). It is written before the claims are released, so a
-            # concurrent retry that takes a released claim already sees it. A send the node
-            # rejected, or a duplicate of someone else's submission, leaves no record.
+            # This attempt's broadcast record stays while a transaction it sent may have landed
+            # without settling, so a retry that finds it included recovers it as this server's
+            # own (mppx). Nothing sent, a send the node rejected, or a duplicate of someone
+            # else's submission leaves no record. It is removed before the claims are released,
+            # so it never removes the record of a retry that takes a released claim.
             if (
-                broadcast_attempted
-                and not send_rejected
-                and not duplicate_elsewhere
+                own_record_hash is not None
                 and not verified
+                and (not broadcast_attempted or send_rejected or duplicate_elsewhere)
             ):
-                await self._record_own_broadcast(
-                    reserved_tx_hash or _raw_transaction_hash(raw_tx),
-                    challenge_id,
-                    expires=expires,
-                    valid_before=_transaction_valid_before(raw_tx),
-                )
+                await self._remove_own_broadcast(own_record_hash)
             # Only successful verification consumes a payment. Failed or cancelled
             # attempts must let retries acquire the reservation and verify again.
             if not verified and self._store is not None:
@@ -3604,6 +3616,9 @@ class ChargeIntent:
             raise
         finally:
             await cleanup_admission()
+            if verified and own_record_hash is not None:
+                # The transfer has settled, so its record is no longer needed (mppx).
+                await self._remove_own_broadcast(own_record_hash)
             if reservation is not None and budget_store is not None:
                 try:
                     # A transaction that may still land keeps its fee reserved
@@ -3861,22 +3876,6 @@ class ChargeIntent:
             and expires > time.time() * 1000
         )
 
-    async def _is_duplicate_elsewhere(
-        self,
-        error: Exception | dict[str, Any],
-        tx_hash: str,
-        challenge_id: str,
-        *,
-        reconciling: bool,
-    ) -> bool:
-        """Whether an ambiguous send failure says the node holds a copy of the transaction that
-        this server has no record of sending. A reconciled retry resends this server's own."""
-        return (
-            not reconciling
-            and _is_duplicate_broadcast_error(error)
-            and not await self._is_own_broadcast(tx_hash, challenge_id)
-        )
-
     async def _record_own_broadcast(
         self,
         tx_hash: str,
@@ -3885,9 +3884,9 @@ class ChargeIntent:
         expires: str | None,
         valid_before: int | None,
     ) -> None:
-        """Record that this server broadcast ``tx_hash`` for ``challenge_id`` (mppx's broadcast
+        """Record that this server broadcasts ``tx_hash`` for ``challenge_id`` (mppx's broadcast
         record), until its challenge expires or its transaction can no longer be included, plus
-        a minute. Best effort: the settlement outcome wins."""
+        a minute. It is written before the send, so a store failure raises."""
         if self._store is None:
             return
         challenge_expires_ms = (
@@ -3908,8 +3907,14 @@ class ChargeIntent:
             },
             separators=(",", ":"),
         )
-        with contextlib.suppress(Exception):
-            await self._store.put(self._own_broadcast_store_key(tx_hash), record, ttl_ms=ttl_ms)
+        await self._store.put(self._own_broadcast_store_key(tx_hash), record, ttl_ms=ttl_ms)
+
+    async def _remove_own_broadcast(self, tx_hash: str) -> None:
+        """Remove this server's broadcast record for ``tx_hash``. Best effort: it expires on its
+        own, and the settlement outcome wins."""
+        if self._store is not None:
+            with contextlib.suppress(Exception):
+                await self._store.delete(self._own_broadcast_store_key(tx_hash))
 
     async def _clear_broadcast_marker(self, broadcast_key: str | None) -> None:
         """Drop a broadcast outcome marker once its transaction has settled."""

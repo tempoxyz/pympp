@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -10152,3 +10153,84 @@ class TestTransactionIncludedBeforeBroadcast:
         with pytest.raises(CredentialReplayedError, match="already included onchain"):
             await intent.verify(credential, request)
         assert len(chain.sends) == 1
+
+    @staticmethod
+    def _fail_record_writes(store: Any, when: Callable[[], bool] = lambda: True) -> None:
+        """Make writes of this server's broadcast record fail while ``when()`` holds."""
+        original_put = store.put
+
+        async def put(key: str, value: Any, **kwargs: Any) -> None:
+            if key.startswith("mpp:charge:broadcast:") and when():
+                raise RuntimeError("store unavailable")
+            await original_put(key, value, **kwargs)
+
+        store.put = put
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sponsored", [False, True], ids=["unsponsored", "sponsored"])
+    async def test_broadcast_record_write_failure_sends_nothing(self, sponsored: bool) -> None:
+        """Without its record, a resend after an unknown outcome would be refused as a replay
+        once the transaction lands, so a record that can't be written sends nothing."""
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            sponsored, mock_response(502, {})
+        )
+        chain.send = mock_response(200, {"jsonrpc": "2.0", "result": receipt, "id": 1})
+        self._fail_record_writes(store)
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
+            pytest.raises(InternalPaymentError) as raised,
+        ):
+            await intent.verify(credential, request)
+        assert not isinstance(raised.value, CredentialReplayedError)
+        assert chain.sends == []
+        # The claims and the sponsored recovery marker are released, so the same Credential
+        # can be sent again.
+        assert await store.get(f"mpp:charge:{final_hash.lower()}") is None
+        assert not [key for key in store._data if key.startswith("mpp:charge-broadcast:")]
+        assert await store.get(self._broadcast_record_key(final_hash)) is None
+
+    @pytest.mark.asyncio
+    async def test_resend_after_unknown_outcome_settles_when_the_store_fails_after_the_send(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The record is written before the send, so a store that fails once the transaction is
+        sent can't make the resend of a paid Credential look like a replay."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        self._fail_record_writes(store, when=lambda: bool(chain.sends))
+        with pytest.raises(_BroadcastOutcomeUnknownError):
+            await intent.verify(credential, request)
+        assert len(chain.sends) == 1
+
+        chain.included = receipt
+        result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(chain.sends) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sponsored", [False, True], ids=["unsponsored", "sponsored"])
+    async def test_record_is_written_before_the_send_and_removed_once_settled(
+        self, sponsored: bool
+    ) -> None:
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            sponsored, mock_response(200, {})
+        )
+        chain.send = mock_response(200, {"jsonrpc": "2.0", "result": receipt, "id": 1})
+        record_key = self._broadcast_record_key(final_hash)
+        at_send: list[Any] = []
+        original_post = chain.post
+
+        async def post(url: str, *, json: dict) -> httpx.Response:
+            if json["method"] == "eth_sendRawTransactionSync":
+                at_send.append(await store.get(record_key))
+            return await original_post(url, json=json)
+
+        intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
+        with patch.object(intent, "_simulate_before_broadcast", AsyncMock()):
+            result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(at_send) == 1
+        assert json.loads(at_send[0])["challengeId"] == credential.challenge.id
+        assert await store.get(record_key) is None
