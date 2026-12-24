@@ -3114,6 +3114,9 @@ class ChargeIntent:
         # Set when the node already held the transaction from someone else, so a failed
         # settlement is not remembered as this server's own broadcast.
         duplicate_elsewhere = False
+        # Set when the node definitively rejected this attempt's send, so this server has no
+        # evidence it sent the transaction (mppx).
+        send_rejected = False
         # Whether an earlier attempt left this server's broadcast record for this transaction
         # and challenge, read before this attempt writes its own. A reconciled retry resends
         # this server's own submission.
@@ -3454,6 +3457,7 @@ class ChargeIntent:
                     )
                 if not _is_ambiguous_broadcast_error(send_error, resubmitted=reconciling):
                     outcome_unknown = False
+                    send_rejected = True
                     raise
                 duplicate_elsewhere = not had_own_record and _is_duplicate_broadcast_error(
                     send_error
@@ -3484,6 +3488,7 @@ class ChargeIntent:
                 )
                 if not _is_ambiguous_broadcast_error(result, resubmitted=reconciling):
                     outcome_unknown = False
+                    send_rejected = True
                     # The node answered, so it may have included the transaction
                     # before its reply failed: look for a receipt once.
                     receipt = await self._lookup_broadcast_receipt(
@@ -3558,18 +3563,18 @@ class ChargeIntent:
             # Remove admission ownership before reopening transaction replay claims.
             # A same-envelope retry must not adopt a binding we later delete.
             await cleanup_admission()
-            # This attempt's broadcast record stays once it sent the transaction, even when the
-            # node's reply looked like a rejection: the transaction may still have landed, so a
-            # retry that finds it included recovers it as this server's own (mppx). The record
-            # expires on its own. It is removed only when this attempt created it and either sent
-            # nothing or found the node already holding someone else's submission; a record an
-            # earlier attempt left is never removed here. It is removed before the claims are
-            # released, so it never removes the record of a retry that takes a released claim.
+            # This attempt's broadcast record stays while a transaction it sent may still land,
+            # so a retry that finds it included recovers it as this server's own (mppx). The
+            # record expires on its own. It is removed only when this attempt created it and sent
+            # nothing, had its send rejected, or found the node already holding someone else's
+            # submission; a record an earlier attempt left is never removed here. It is removed
+            # before the claims are released, so it never removes the record of a retry that
+            # takes a released claim.
             if (
                 own_record_hash is not None
                 and not verified
                 and not had_own_record
-                and (not broadcast_attempted or duplicate_elsewhere)
+                and (not broadcast_attempted or send_rejected or duplicate_elsewhere)
             ):
                 await self._remove_own_broadcast(own_record_hash)
             # Only successful verification consumes a payment. Failed or cancelled

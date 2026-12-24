@@ -3694,9 +3694,8 @@ class TestChargeIntent:
 
         assert isinstance(internal_cause(raised.value), (VerificationError, httpx.HTTPError))
         assert await store.get(f"mpp:charge:{tx_hash}") is None
-        # The transaction was sent and may still land, so this server's broadcast record stays
-        # until it expires: a retry that finds it included settles it as this server's own.
-        assert await store.get(f"mpp:charge:broadcast:{tx_hash}") is not None
+        # The node rejected the send, so this server has no evidence it sent the transaction.
+        assert await store.get(f"mpp:charge:broadcast:{tx_hash}") is None
         methods = [call.kwargs["json"]["method"] for call in mock_client.post.await_args_list]
         # Transport failures never reached the node; JSON-RPC errors get one lookup.
         expected = ["eth_getTransactionReceipt", "eth_sendRawTransactionSync"]
@@ -10297,23 +10296,6 @@ class TestTransactionIncludedBeforeBroadcast:
         result = await intent.verify(credential, request)
         assert result.reference == final_hash
         assert len(chain.sends) == 2
-
-    @pytest.mark.asyncio
-    async def test_rejected_looking_send_that_lands_settles_on_retry(self) -> None:
-        """The node answered with an error, but the transaction may have been included before
-        its reply: the retry that finds it included settles it as this server's own."""
-        intent, store, credential, request, final_hash, chain, receipt = self._case(
-            False, mock_response(200, {"error": {"code": -32000, "message": "nonce too high"}})
-        )
-        with pytest.raises(InternalPaymentError):
-            await intent.verify(credential, request)
-        assert len(chain.sends) == 1
-        assert await store.get(self._broadcast_record_key(final_hash)) is not None
-
-        chain.included = receipt
-        result = await intent.verify(credential, request)
-        assert result.reference == final_hash
-        assert len(chain.sends) == 1
 
     @pytest.mark.asyncio
     async def test_own_included_receipt_that_does_not_pay_is_not_payable(
