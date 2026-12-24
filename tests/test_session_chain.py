@@ -6,6 +6,7 @@ broadcast, readback and server contract calls through httpx.MockTransport.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Callable
@@ -1227,6 +1228,11 @@ def sent_call(rpc: FakeRpc, index: int = 0) -> tuple[int, str, str, bool]:
     return int(raw[2:4], 16), "0x" + to.hex(), "0x" + data.hex(), fields[11] != b""
 
 
+def fee_token(rpc: FakeRpc) -> str:
+    """The fee token named by the first transaction sent, "0x" when the chain picks it."""
+    return "0x" + rlp_fields(rpc.sent[0])[10].hex()
+
+
 class TestContractCalls:
     @pytest.mark.parametrize(
         ("send", "expected"),
@@ -1295,6 +1301,107 @@ class TestContractCalls:
         )
         balance_reads = [p[0]["to"] for p in rpc.methods("eth_call")]
         assert balance_reads == [USDC, OUSD, PATH_USD]
+
+    async def test_sponsor_skips_a_balance_too_small_for_the_fee(self, rpc: FakeRpc) -> None:
+        rpc.balances[f"{CURRENCY}:{SPONSOR.address}".lower()] = 1
+        rpc.balances[f"{OTHER_TOKEN}:{SPONSOR.address}".lower()] = 1_000_000
+        await chain.settle_on_chain(
+            RPC,
+            PAYEE,
+            DESCRIPTOR,
+            5,
+            SIGNATURE,
+            fee_payer=SPONSOR,
+            candidate_fee_tokens=[CURRENCY, OTHER_TOKEN],
+            client=rpc.client,
+        )
+        assert fee_token(rpc) == OTHER_TOKEN.lower()
+
+    @pytest.mark.parametrize(
+        ("balances", "preferred", "expected"),
+        [
+            ({"OUSD": 0, "USDC": 0, "PATH_USD": 1_000_000}, None, "PATH_USD"),
+            ({"OUSD": 1_000_000, "USDC": 0, "PATH_USD": 1_000_000}, None, "OUSD"),
+            # The chain's default currency comes before the candidates, as in mppx.
+            ({"OUSD": 1_000_000, "USDC": 1_000_000}, None, "USDC"),
+            ({"OUSD": 1_000_000, "PATH_USD": 1_000_000}, "PATH_USD", "PATH_USD"),
+            # A preference that can't pay the fee loses to a funded candidate.
+            ({"OUSD": 1_000_000, "PATH_USD": 1}, "PATH_USD", "OUSD"),
+            # An unread balance is skipped.
+            ({"USDC": -1, "OUSD": 1_000_000}, None, "OUSD"),
+            # Nothing funded, or an unreadable preference: the chain picks.
+            ({"OUSD": 1, "USDC": 1, "PATH_USD": 1}, None, None),
+            ({"OUSD": 1_000_000}, "unreadable", None),
+        ],
+    )
+    async def test_a_payee_paying_its_own_fee_names_a_funded_stablecoin(
+        self, balances: dict[str, int], preferred: str | None, expected: str | None
+    ) -> None:
+        from mpp.methods.tempo import CHAIN_ID as MAINNET
+        from mpp.methods.tempo import OUSD, PATH_USD, USDC
+        from mpp.methods.tempo._defaults import MACH
+        from mpp.methods.tempo._fee_token import FEE_MANAGER, settlement_fee_tokens
+
+        tokens = {"OUSD": OUSD, "USDC": USDC, "PATH_USD": PATH_USD}
+        rpc = FakeRpc(chain_id=MAINNET)
+        for name, balance in balances.items():
+            rpc.balances[f"{tokens[name]}:{PAYEE.address}".lower()] = balance
+
+        def call(params: list[Any]) -> str:
+            if params[0]["to"] != FEE_MANAGER:
+                return rpc._call(params)
+            if preferred == "unreadable":
+                raise RpcError("preference read failed")
+            token = tokens[preferred] if preferred else "0x0"
+            return "0x" + token.removeprefix("0x").lower().zfill(64)
+
+        rpc.overrides["eth_call"] = call
+        await chain.settle_on_chain(
+            RPC,
+            PAYEE,
+            DESCRIPTOR,
+            5,
+            SIGNATURE,
+            candidate_fee_tokens=settlement_fee_tokens(MAINNET, MACH),
+            client=rpc.client,
+        )
+        assert fee_token(rpc) == (tokens[expected].lower() if expected else "0x")
+
+    async def test_a_payee_paying_its_own_fee_ignores_other_channel_tokens(
+        self, rpc: FakeRpc
+    ) -> None:
+        rpc.balances[f"{OTHER_TOKEN}:{PAYEE.address}".lower()] = 1_000_000
+        await chain.settle_on_chain(
+            RPC,
+            PAYEE,
+            DESCRIPTOR,
+            5,
+            SIGNATURE,
+            candidate_fee_tokens=[OTHER_TOKEN],
+            client=rpc.client,
+        )
+        assert fee_token(rpc) == "0x"
+
+    async def test_a_payee_paying_its_own_fee_does_not_wait_for_slow_balances(
+        self, rpc: FakeRpc, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def stalled(*args: Any, **kwargs: Any) -> int:
+            await asyncio.sleep(60)
+            raise AssertionError("not reached")
+
+        monkeypatch.setattr("mpp.methods.tempo._rpc._tip20_balance", stalled)
+        monkeypatch.setattr(chain, "_OWN_FEE_TOKEN_TIMEOUT_SECONDS", 0.01)
+        rpc.overrides["eth_call"] = lambda params: "0x" + "00" * 32
+        await chain.settle_on_chain(
+            RPC,
+            PAYEE,
+            DESCRIPTOR,
+            5,
+            SIGNATURE,
+            candidate_fee_tokens=[CURRENCY],
+            client=rpc.client,
+        )
+        assert fee_token(rpc) == "0x"
 
     async def test_self_sponsored_send_is_unsponsored(self, rpc: FakeRpc) -> None:
         await chain.settle_on_chain(

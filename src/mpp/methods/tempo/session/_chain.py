@@ -1549,16 +1549,79 @@ async def resolve_fee_token(
     account: str,
     candidates: Sequence[str],
     *,
+    min_balance: int | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> str | None:
-    """The first candidate fee token `account` holds, else the fallback (mppx's resolveFeeToken)."""
+    """The first candidate fee token `account` holds, else the fallback (mppx's resolveFeeToken).
+
+    With `min_balance`, an estimate of the fee, a candidate whose balance covers it comes first.
+    """
     from mpp.methods.tempo._fee_token import resolve_fee_token as _resolve
     from mpp.methods.tempo._rpc import _tip20_balance  # pyright: ignore[reportPrivateUsage]
 
     async def balance_of(token: str) -> int:
         return await _tip20_balance(rpc_url, token, account, client=client)
 
-    return await _resolve(candidates, balance_of)
+    return await _resolve(
+        candidates, balance_of, min_balance, min_balance_is_estimate=min_balance is not None
+    )
+
+
+# How long an account paying its own fee looks for a funded fee token before leaving the choice
+# to the chain: the transaction's ``valid_before`` is already set.
+_OWN_FEE_TOKEN_TIMEOUT_SECONDS = 5.0
+
+
+async def _own_fee_token(
+    rpc_url: str,
+    account: str,
+    candidates: Sequence[str],
+    *,
+    client: httpx.AsyncClient | None,
+) -> str | None:
+    """The fee token named by an account that pays its own fee for a settle or close, as mppx.
+
+    The first of its fee-token preference, the chain's default currency and `candidates` whose
+    balance covers the fee budget. Only the default fee stablecoins among `candidates` count,
+    since another channel token may not pay fees. ``None`` leaves the choice to the chain: when
+    none is funded, or the preference or balances can't be read in time.
+    """
+    from mpp.methods.tempo._defaults import DEFAULT_CURRENCIES
+    from mpp.methods.tempo._fee_token import (
+        DEFAULT_FEE_BUDGET,
+        decode_user_token,
+        default_fee_tokens,
+        user_token_call,
+    )
+    from mpp.methods.tempo._rpc import _tip20_balance  # pyright: ignore[reportPrivateUsage]
+
+    async def find() -> str | None:
+        chain_id = int(await _rpc(rpc_url, "eth_chainId", [], client), 16)
+        supported = {token.lower() for token in default_fee_tokens(chain_id)}
+        own = [token for token in candidates if token.lower() in supported]
+        if not own:
+            return None
+        # Naming a token overrides the preference, so one that can't be read names none.
+        preferred = decode_user_token(
+            await _rpc(rpc_url, "eth_call", [user_token_call(account), "latest"], client)
+        )
+        read: set[str] = set()
+        for token in (preferred, DEFAULT_CURRENCIES.get(chain_id), *own):
+            if token is None or token.lower() in read:
+                continue
+            read.add(token.lower())
+            try:
+                balance = await _tip20_balance(rpc_url, token, account, client=client)
+            except Exception:
+                continue
+            if balance >= DEFAULT_FEE_BUDGET:
+                return token
+        return None
+
+    try:
+        return await asyncio.wait_for(find(), _OWN_FEE_TOKEN_TIMEOUT_SECONDS)
+    except Exception:
+        return None
 
 
 async def _send_precompile_transaction(
@@ -1578,6 +1641,7 @@ async def _send_precompile_transaction(
 ) -> str:
     """Sign and send one escrow call from `account`, sponsored by `fee_payer` when given."""
     from mpp.methods.tempo._defaults import DEFAULT_CURRENCIES, fee_tokens_for_chain
+    from mpp.methods.tempo._fee_token import DEFAULT_FEE_BUDGET
     from mpp.methods.tempo.fee_payer_policy import get_policy
 
     sponsored = fee_payer is not None and not _same_address(fee_payer.address, account.address)
@@ -1590,7 +1654,15 @@ async def _send_precompile_transaction(
             default = DEFAULT_CURRENCIES.get(chain_id)
             candidates = (*((default,) if default else ()), *fee_tokens_for_chain(chain_id))
         resolved_fee_token = await resolve_fee_token(
-            rpc_url, fee_payer.address, candidates, client=client
+            rpc_url,
+            fee_payer.address,
+            candidates,
+            min_balance=DEFAULT_FEE_BUDGET,
+            client=client,
+        )
+    elif resolved_fee_token is None and candidate_fee_tokens:
+        resolved_fee_token = await _own_fee_token(
+            rpc_url, account.address, candidate_fee_tokens, client=client
         )
     signed, chain_id = await _build_signed_transaction(
         account,

@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from mpp._defaults import DEFAULT_TIMEOUT
 from mpp._time import now_ms as _now_ms
 from mpp.errors import VerificationFailedError
+from mpp.methods.tempo._fee_token import settlement_fee_tokens
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._channel import compute_channel_id, resolve_authorized_signer
 from mpp.methods.tempo.session._configurable import is_zero_hash
@@ -2005,7 +2006,7 @@ async def _handle_close(context: CredentialContext, payload: ClosePayload) -> Se
                 fee_payer=close_fee_payer,
                 fee_payer_policy=context.fee_payer_policy,
                 fee_token=context.fee_token,
-                candidate_fee_tokens=[channel.token],
+                candidate_fee_tokens=settlement_fee_tokens(context.chain_id, channel.token),
                 valid_before=valid_before,
                 client=tracked_client,
                 before_sponsor_exposure=before_close_send,
@@ -2022,7 +2023,7 @@ async def _handle_close(context: CredentialContext, payload: ClosePayload) -> Se
                 fee_payer=None,
                 fee_payer_policy=context.fee_payer_policy,
                 fee_token=context.fee_token,
-                candidate_fee_tokens=[channel.token],
+                candidate_fee_tokens=settlement_fee_tokens(context.chain_id, channel.token),
                 valid_before=valid_before,
                 client=tracked_client,
                 before_sponsor_exposure=None,

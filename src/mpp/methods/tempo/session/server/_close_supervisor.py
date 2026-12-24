@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mpp._typing import is_dict, is_list
 from mpp.errors import VerificationFailedError
+from mpp.methods.tempo._fee_token import settlement_fee_tokens
 from mpp.methods.tempo.session import _abi as abi
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._protocol import ZERO_ADDRESS
@@ -396,6 +397,7 @@ async def _settle_due(
         fee_payer=options.fee_payer,
         fee_payer_policy=options.fee_payer_policy,
         fee_token=options.fee_token,
+        candidate_fee_tokens=options.candidate_fee_tokens,
         on_session_settlement=options.on_session_settlement,
         on_session_settlement_failure=options.on_session_settlement_failure,
     )
@@ -467,7 +469,8 @@ async def _close_at_spend(
             fee_payer=options.fee_payer,
             fee_payer_policy=options.fee_payer_policy,
             fee_token=options.fee_token,
-            candidate_fee_tokens=options.candidate_fee_tokens or [channel.token],
+            candidate_fee_tokens=options.candidate_fee_tokens
+            or settlement_fee_tokens(channel.chain_id, channel.token),
             valid_before=valid_before,
             client=cast("httpx.AsyncClient", tracker),
         )
