@@ -71,6 +71,7 @@ from mpp.server.verify import (
     _body_digest_error,
     _challenge_from_echo,
     _secret_keys,
+    _with_normalized_addresses,
 )
 from mpp.store import Store
 
@@ -968,9 +969,11 @@ def _binding_matches(
     """
     expected = _comparable(expected)
     if method.stable_binding is None:
-        return expected == echoed
+        return _with_normalized_addresses(expected) == _with_normalized_addresses(echoed)
     try:
-        return dict(method.stable_binding(expected)) == dict(method.stable_binding(echoed))
+        return _with_normalized_addresses(
+            method.stable_binding(expected)
+        ) == _with_normalized_addresses(method.stable_binding(echoed))
     except Exception:
         return False
 

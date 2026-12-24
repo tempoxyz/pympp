@@ -642,13 +642,44 @@ def _requests_match(
 ) -> bool:
     """Whether an echoed wire request pays for the route's current one."""
     if stable_binding is None:
-        return echoed == expected
+        return _with_normalized_addresses(echoed) == _with_normalized_addresses(expected)
     if echoed.get("_mppx_scope") != expected.get("_mppx_scope"):
         return False
     try:
-        return dict(stable_binding(echoed)) == dict(stable_binding(expected))
+        return _with_normalized_addresses(stable_binding(echoed)) == _with_normalized_addresses(
+            stable_binding(expected)
+        )
     except Exception:
         return False
+
+
+_EVM_ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")
+
+
+def _normalize_address(value: Any) -> Any:
+    """Lowercase an EVM address (0x and 40 hex digits); any other value compares as given."""
+    if isinstance(value, str) and _EVM_ADDRESS_RE.fullmatch(value):
+        return value.lower()
+    return value
+
+
+def _with_normalized_addresses(request: Mapping[str, Any]) -> dict[str, Any]:
+    """A request whose hex ``currency`` and ``recipient`` (top level and in ``methodDetails``)
+    are lowercased, so a Challenge issued with a checksummed address still binds to a request
+    that carries it in lowercase, as mppx does. The Challenge ID still covers the request as sent.
+    """
+    normalized = dict(request)
+    for key in ("currency", "recipient"):
+        if key in normalized:
+            normalized[key] = _normalize_address(normalized[key])
+    details: Any = normalized.get("methodDetails")
+    if isinstance(details, dict):
+        details_map = dict(cast(dict[str, Any], details))
+        for key in ("currency", "recipient"):
+            if key in details_map:
+                details_map[key] = _normalize_address(details_map[key])
+        normalized["methodDetails"] = details_map
+    return normalized
 
 
 def _secret_keys(secret_key: str | Sequence[str]) -> tuple[str, ...]:

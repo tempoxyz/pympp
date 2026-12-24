@@ -171,28 +171,36 @@ class FakeNetwork:
                 reply["error"] = self.simulation_errors[len(self.simulations)]
             else:
                 reply["result"] = "0x"
+        elif method == "eth_getTransactionReceipt":
+            # Only a transaction this network was sent is included.
+            reply["result"] = self._receipt(body["params"][0])
         elif method == "eth_sendRawTransactionSync":
             raw = body["params"][0]
             self.broadcasts.append(raw)
-            reply["result"] = {
-                "status": "0x1",
-                "transactionHash": _raw_transaction_hash(raw),
-                "logs": [
-                    {
-                        "address": CURRENCY,
-                        "topics": [
-                            TRANSFER_WITH_MEMO_TOPIC,
-                            "0x" + self.sender[2:].lower().zfill(64),
-                            "0x" + RECIPIENT[2:].lower().zfill(64),
-                            MEMO,
-                        ],
-                        "data": "0x" + f"{1000:064x}",
-                    }
-                ],
-            }
+            reply["result"] = self._receipt(_raw_transaction_hash(raw))
         else:
             raise AssertionError(f"unexpected RPC method {method}")
         return httpx.Response(200, json=reply)
+
+    def _receipt(self, tx_hash: str) -> dict[str, Any] | None:
+        if all(_raw_transaction_hash(raw).lower() != tx_hash.lower() for raw in self.broadcasts):
+            return None
+        return {
+            "status": "0x1",
+            "transactionHash": tx_hash,
+            "logs": [
+                {
+                    "address": CURRENCY,
+                    "topics": [
+                        TRANSFER_WITH_MEMO_TOPIC,
+                        "0x" + self.sender[2:].lower().zfill(64),
+                        "0x" + RECIPIENT[2:].lower().zfill(64),
+                        MEMO,
+                    ],
+                    "data": "0x" + f"{1000:064x}",
+                }
+            ],
+        }
 
 
 def _credential(raw_tx: str) -> Any:
@@ -255,6 +263,8 @@ async def test_hosted_fee_payer_sponsors_and_server_broadcasts(
     assert network.methods == [
         "eth_call",
         "eth_fillTransaction",
+        # Not yet included before this server broadcasts it.
+        "eth_getTransactionReceipt",
         "eth_call",
         "eth_call",
         "eth_sendRawTransactionSync",
@@ -605,7 +615,13 @@ async def test_hosted_sponsorship_is_not_broadcast_when_final_simulation_reverts
     with pytest.raises(VerificationError, match="pre-broadcast simulation"):
         await _settle(network, raw_tx)
 
-    assert network.methods == ["eth_call", "eth_fillTransaction", "eth_call", "eth_call"]
+    assert network.methods == [
+        "eth_call",
+        "eth_fillTransaction",
+        "eth_getTransactionReceipt",
+        "eth_call",
+        "eth_call",
+    ]
 
 
 async def test_challenge_fee_payer_url_is_ignored() -> None:

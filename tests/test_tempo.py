@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -114,6 +115,32 @@ def with_chain_id(mock_client: AsyncMock) -> AsyncMock:
 
     mock_client.post = AsyncMock(side_effect=post)
     return mock_client
+
+
+def not_yet_included(mock_client: Any) -> Any:
+    """Find no receipt for a transaction until it is sent, then delegate to the existing RPC mock.
+
+    A charge server looks up a transaction Credential's receipt before broadcasting it, and a
+    transaction is not yet included at that point.
+    """
+    original_post = mock_client.post
+    sent: set[str] = set()
+
+    async def post(url: str, **kwargs: Any) -> httpx.Response:
+        method, params = kwargs["json"]["method"], kwargs["json"]["params"]
+        if method == "eth_sendRawTransactionSync":
+            sent.add(_raw_transaction_hash(params[0]).lower())
+        elif method == "eth_getTransactionReceipt" and params[0].lower() not in sent:
+            return mock_response(200, {"jsonrpc": "2.0", "result": None, "id": 1})
+        return await original_post(url, **kwargs)
+
+    mock_client.post = AsyncMock(side_effect=post)
+    return mock_client
+
+
+def rpc_methods(mock_client: Any) -> list[str]:
+    """The JSON-RPC methods an RPC mock was called with, in order."""
+    return [call.kwargs["json"]["method"] for call in mock_client.post.await_args_list]
 
 
 def amount_data(amount: int) -> str:
@@ -1267,6 +1294,7 @@ class TestExpiringNonce:
 
         intent = ChargeIntent(rpc_url="https://rpc.test", store=MemoryStore())
         intent._http_client = with_chain_id(AsyncMock(post=AsyncMock(side_effect=post)))
+        not_yet_included(intent._http_client)
         request = challenge.request
         submitted = make_credential(
             payload={"type": "transaction", "signature": submitted_tx},
@@ -2389,7 +2417,7 @@ class TestChargeIntent:
                 200, {"jsonrpc": "2.0", "result": receipt_with_logs, "id": 1}
             )
         )
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
 
         credential = make_credential(
             payload={"type": "transaction", "signature": "0xabcdef1234567890"},
@@ -2444,7 +2472,7 @@ class TestChargeIntent:
                 200, {"jsonrpc": "2.0", "result": receipt_with_logs, "id": 1}
             )
         )
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
 
         credential = make_credential(
             payload={"type": "transaction", "signature": "0xabcdef1234567890"},
@@ -2495,7 +2523,7 @@ class TestChargeIntent:
                 200, {"jsonrpc": "2.0", "result": receipt_with_logs, "id": 1}
             )
         )
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
 
         credential = make_credential(
             payload={"type": "transaction", "signature": "0xabcdef1234567890"},
@@ -2548,7 +2576,7 @@ class TestChargeIntent:
                 200, {"jsonrpc": "2.0", "result": receipt_with_logs, "id": 1}
             )
         )
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
 
         credential = make_credential(
             payload={"type": "transaction", "signature": "0xabcdef1234567890"},
@@ -2608,7 +2636,7 @@ class TestChargeIntent:
                 mock_response(200, {"jsonrpc": "2.0", "result": receipt_with_logs, "id": 1}),
             ]
         )
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
 
         transaction_credential = make_credential(
             payload={"type": "transaction", "signature": raw_signature},
@@ -2703,6 +2731,7 @@ class TestChargeIntent:
             return mock_response(200, {"jsonrpc": "2.0", "result": receipt_with_logs, "id": 1})
 
         mock_client.post.side_effect = broadcast
+        not_yet_included(mock_client)
         first = asyncio.create_task(intent.verify(credential, request))
         await started.wait()
         try:
@@ -2716,7 +2745,7 @@ class TestChargeIntent:
 
         assert first_receipt.reference == tx_hash
         methods = [call.kwargs["json"]["method"] for call in mock_client.post.await_args_list]
-        assert methods == ["eth_sendRawTransactionSync"]
+        assert methods == ["eth_getTransactionReceipt", "eth_sendRawTransactionSync"]
 
         if not explicit_store:
             assert intent._store is not None
@@ -2867,7 +2896,7 @@ class TestChargeIntent:
                 },
             )
         )
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
         credential = make_credential(
             payload={"type": "transaction", "signature": raw_signature},
             expires=future,
@@ -2882,12 +2911,14 @@ class TestChargeIntent:
             with pytest.raises(RuntimeError, match="fence write failed"):
                 await intent.verify(credential, request)
             # Nothing is broadcast, and the credential stays redeemable.
-            mock_client.post.assert_not_awaited()
+            [lookup] = mock_client.post.await_args_list
+            assert lookup.kwargs["json"]["method"] == "eth_getTransactionReceipt"
             assert await store.get(f"mpp:charge:{tx_hash}") is None
         else:
             with pytest.raises(VerificationError, match="transaction reverted"):
                 await intent.verify(credential, request)
-            [call] = mock_client.post.await_args_list
+            [lookup, call] = mock_client.post.await_args_list
+            assert lookup.kwargs["json"]["method"] == "eth_getTransactionReceipt"
             assert call.kwargs["json"]["method"] == "eth_sendRawTransactionSync"
             assert call.kwargs["json"]["params"][0] == prepared[0]
         assert prepared == [raw_signature]
@@ -2920,7 +2951,7 @@ class TestChargeIntent:
                 {"jsonrpc": "2.0", "error": {"message": "insufficient funds"}, "id": 1},
             )
         )
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
 
         credential = make_credential(
             payload={"type": "transaction", "signature": "0xabcdef1234567890"},
@@ -2954,7 +2985,7 @@ class TestChargeIntent:
                 {"jsonrpc": "2.0", "error": {"message": "insufficient funds"}, "id": 1},
             )
         )
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
 
         credential = make_credential(
             payload={"type": "transaction", "signature": raw_signature},
@@ -2995,7 +3026,7 @@ class TestChargeIntent:
                 },
             )
         )
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
 
         credential = make_credential(
             payload={"type": "transaction", "signature": raw_signature},
@@ -3016,7 +3047,11 @@ class TestChargeIntent:
         assert await store.get(f"mpp:charge:{tx_hash}") is None
         methods = [call.kwargs["json"]["method"] for call in mock_client.post.await_args_list]
         # A definitive error still gets one receipt lookup before giving up.
-        assert methods == ["eth_sendRawTransactionSync", "eth_getTransactionReceipt"]
+        assert methods == [
+            "eth_getTransactionReceipt",
+            "eth_sendRawTransactionSync",
+            "eth_getTransactionReceipt",
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3079,7 +3114,7 @@ class TestChargeIntent:
 
         mock_client = AsyncMock()
         mock_client.post = AsyncMock(side_effect=post)
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
 
         credential = make_credential(
             payload={"type": "transaction", "signature": raw_signature},
@@ -3145,9 +3180,12 @@ class TestChargeIntent:
             ],
         }
 
+        # Each attempt first finds the transaction not yet included.
+        not_included = mock_response(200, {"jsonrpc": "2.0", "result": None, "id": 1})
         mock_client = AsyncMock()
         mock_client.post = AsyncMock(
             side_effect=[
+                not_included,
                 mock_response(
                     200,
                     {"jsonrpc": "2.0", "error": {"message": "already known"}, "id": 1},
@@ -3178,14 +3216,18 @@ class TestChargeIntent:
                 "initial_malformed": mock_response(200, {"result": "invalid"}),
             }[lookup_failure]
             mock_client.post.side_effect = [
+                not_included,
                 mock_response(200, {"error": {"message": "already known"}}),
                 failed_lookup,
+                not_included,
                 mock_response(200, {"error": {"message": "already known"}}),
                 mock_response(200, {"result": receipt_with_logs}),
             ]
             if lookup_failure.startswith("initial_"):
                 mock_client.post.side_effect = [
+                    not_included,
                     failed_lookup,
+                    not_included,
                     mock_response(200, {"error": {"message": "already known"}}),
                     mock_response(200, {"result": receipt_with_logs}),
                 ]
@@ -3200,10 +3242,14 @@ class TestChargeIntent:
         assert receipt.reference == tx_hash
         assert await store.get(f"mpp:charge:{tx_hash}") is not None
         methods = [call.kwargs["json"]["method"] for call in mock_client.post.await_args_list]
-        expected_methods = ["eth_sendRawTransactionSync", "eth_getTransactionReceipt"]
+        expected_methods = [
+            "eth_getTransactionReceipt",
+            "eth_sendRawTransactionSync",
+            "eth_getTransactionReceipt",
+        ]
         if lookup_failure:
             expected_methods = (
-                ["eth_sendRawTransactionSync"]
+                ["eth_getTransactionReceipt", "eth_sendRawTransactionSync"]
                 if lookup_failure.startswith("initial_")
                 else expected_methods
             ) + expected_methods
@@ -3441,7 +3487,7 @@ class TestChargeIntent:
 
         mock_client = AsyncMock()
         mock_client.post = AsyncMock(side_effect=post)
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
 
         credential = make_credential(
             payload={"type": "transaction", "signature": raw_signature},
@@ -3629,7 +3675,7 @@ class TestChargeIntent:
             mock_client.post = AsyncMock(return_value=mock_response(send_result, {}))
         else:
             mock_client.post = AsyncMock(return_value=mock_response(200, send_result))
-        intent._http_client = mock_client
+        intent._http_client = not_yet_included(mock_client)
 
         credential = make_credential(
             payload={"type": "transaction", "signature": raw_signature},
@@ -3648,9 +3694,11 @@ class TestChargeIntent:
 
         assert isinstance(internal_cause(raised.value), (VerificationError, httpx.HTTPError))
         assert await store.get(f"mpp:charge:{tx_hash}") is None
+        # The node rejected the send, so this server has no evidence it sent the transaction.
+        assert await store.get(f"mpp:charge:broadcast:{tx_hash}") is None
         methods = [call.kwargs["json"]["method"] for call in mock_client.post.await_args_list]
         # Transport failures never reached the node; JSON-RPC errors get one lookup.
-        expected = ["eth_sendRawTransactionSync"]
+        expected = ["eth_getTransactionReceipt", "eth_sendRawTransactionSync"]
         if isinstance(send_result, dict):
             expected.append("eth_getTransactionReceipt")
         assert methods == expected
@@ -4664,6 +4712,7 @@ class TestCosignAsFeePayer:
                 receipt = {**receipt, "status": "0x0", "logs": []}
             post = AsyncMock(return_value=mock_response(200, {"result": receipt}))
         intent._http_client = AsyncMock(post=post)
+        not_yet_included(intent._http_client)
         simulation = AsyncMock(
             side_effect=VerificationError("preflight failed") if outcome == "preflight" else None
         )
@@ -4722,6 +4771,7 @@ class TestCosignAsFeePayer:
         intent._prepare_broadcast = prepare_broadcast
         post = AsyncMock(return_value=mock_response(200, {"result": receipt}))
         intent._http_client = AsyncMock(post=post)
+        not_yet_included(intent._http_client)
         with patch.object(intent, "_simulate_before_broadcast", side_effect=simulate):
             result = await intent.verify(credential, request)
 
@@ -4747,6 +4797,7 @@ class TestCosignAsFeePayer:
         intent._prepare_broadcast = prepare_broadcast
         post = AsyncMock(return_value=mock_response(200, {"result": receipt}))
         intent._http_client = AsyncMock(post=post)
+        not_yet_included(intent._http_client)
         with (
             patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
             pytest.raises(RuntimeError, match="fence write failed"),
@@ -4778,6 +4829,7 @@ class TestCosignAsFeePayer:
         intent._prepare_broadcast = prepare_broadcast
         post = AsyncMock(return_value=mock_response(200, {"result": receipt}))
         intent._http_client = AsyncMock(post=post)
+        not_yet_included(intent._http_client)
 
         async def run() -> None:
             try:
@@ -4826,6 +4878,7 @@ class TestCosignAsFeePayer:
         intent._prepare_broadcast = prepare_broadcast
         post = AsyncMock(return_value=mock_response(200, {"result": receipt}))
         intent._http_client = AsyncMock(post=post)
+        not_yet_included(intent._http_client)
 
         async def run() -> None:
             try:
@@ -4910,6 +4963,7 @@ class TestCosignAsFeePayer:
         intent._http_client = AsyncMock(
             post=AsyncMock(return_value=mock_response(200, {"result": receipt}))
         )
+        not_yet_included(intent._http_client)
 
         async def run() -> None:
             try:
@@ -5065,6 +5119,7 @@ class TestCosignAsFeePayer:
         intent._http_client = AsyncMock(
             post=AsyncMock(return_value=mock_response(200, {"result": receipt}))
         )
+        not_yet_included(intent._http_client)
         with patch.object(intent, "_simulate_before_broadcast", AsyncMock()):
             await intent.verify(credential, request)
         key = f"mpp:charge:{receipt['transactionHash']}"
@@ -5104,6 +5159,7 @@ class TestCosignAsFeePayer:
             await original_delete(key)
 
         intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
+        not_yet_included(intent._http_client)
         with (
             patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
             patch.object(store, "delete", side_effect=cancel_cleanup),
@@ -5212,6 +5268,7 @@ class TestCosignAsFeePayer:
             clock[0] += 600
 
         intent._http_client = AsyncMock()
+        not_yet_included(intent._http_client)
         with (
             patch("mpp.methods.tempo.intents.time.time", side_effect=lambda: clock[0]),
             patch.object(intent, "_resolve_fee_token", side_effect=resolve),
@@ -5220,7 +5277,7 @@ class TestCosignAsFeePayer:
         ):
             await intent.verify(credential, request)
         assert await store.get(marker) == signed
-        intent._http_client.post.assert_not_awaited()
+        assert "eth_sendRawTransactionSync" not in rpc_methods(intent._http_client)
 
     @pytest.mark.asyncio
     async def test_invalid_utf8_recovery_record_is_internal(self):
@@ -5288,7 +5345,9 @@ class TestCosignAsFeePayer:
             claim_value = await store.get(key)
             assert isinstance(claim_value, str)
             assert _raw_transaction_hash(raw) in claim_value
-        assert sorted(store._data) == sorted([marker, *budget, *admissions])
+        # This server's broadcast whose outcome is unknown is remembered for its challenge.
+        own = f"mpp:charge:broadcast:{_raw_transaction_hash(sends[0]).lower()}"
+        assert sorted(store._data) == sorted([marker, own, *budget, *admissions])
         assert len(budget) == 1
 
     def _sponsor_budget_key(self, intent: ChargeIntent) -> str:
@@ -5317,6 +5376,7 @@ class TestCosignAsFeePayer:
         expires = (datetime.now(UTC) + timedelta(seconds=0.2)).isoformat()
         credential = replace(credential, challenge=replace(credential.challenge, expires=expires))
         intent._http_client = AsyncMock()
+        not_yet_included(intent._http_client)
         with (
             patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
             pytest.raises(InternalPaymentError) as raised,
@@ -5324,7 +5384,7 @@ class TestCosignAsFeePayer:
             await intent.verify(credential, request)
         # The challenge expired while waiting, so the refusal is not a retryable 402.
         assert "waiting for sponsor budget" in str(internal_cause(raised.value))
-        intent._http_client.post.assert_not_awaited()
+        assert rpc_methods(intent._http_client) == ["eth_getTransactionReceipt"]
         state = await store.get(self._sponsor_budget_key(intent))
         assert state is not None
         assert len(json.loads(state)["reservations"]) == 1
@@ -5339,6 +5399,7 @@ class TestCosignAsFeePayer:
             return mock_response(200, {"result": receipt})
 
         intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
+        not_yet_included(intent._http_client)
         reserve = AsyncMock(side_effect=sponsor_budget.reserve)
         with (
             patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
@@ -5348,6 +5409,63 @@ class TestCosignAsFeePayer:
         assert reserve.await_args is not None
         assert reserve.await_args.kwargs["fee"] > 0
         assert await store.get(self._sponsor_budget_key(intent)) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("server_memo", [True, False], ids=["server-memo", "attribution"])
+    async def test_transfer_paying_a_shared_server_memo_stays_claimed(self, server_memo):
+        """A server memo is shared by every Challenge of a route, so a transfer that paid one
+        would also satisfy a later one: its hash claims never expire (mppx). Without one, they
+        lapse with the Challenge and the transaction's validity."""
+        from mpp.store import _NEVER_EXPIRES_MS, _replay_marker_expires
+
+        intent, store, raw, signed, credential, request, receipt = self._recovery_case()
+        if server_memo:
+            memo = "0x" + "ab" * 32
+            raw = self._build_client_tx(
+                currency=PATH_USD, recipient=request["recipient"], with_memo=memo
+            )
+            signed, _ = intent._cosign_as_fee_payer(raw, PATH_USD)
+            request = {**request, "methodDetails": {**request["methodDetails"], "memo": memo}}
+            credential = make_credential(
+                payload={"type": "transaction", "signature": raw},
+                request=_b64url_encode(json.dumps(request)),
+                expires=credential.challenge.expires,
+            )
+            [log] = receipt["logs"]
+            receipt = {
+                **receipt,
+                "transactionHash": _raw_transaction_hash(signed),
+                "logs": [{**log, "topics": [*log["topics"][:3], memo]}],
+            }
+
+        async def post(url, *, json):
+            return mock_response(200, {"result": receipt})
+
+        intent._http_client = not_yet_included(AsyncMock(post=AsyncMock(side_effect=post)))
+        with patch.object(intent, "_simulate_before_broadcast", AsyncMock()):
+            result = await intent.verify(credential, request)
+        assert result.reference == _raw_transaction_hash(signed)
+        keys = [
+            f"mpp:charge-client:{_raw_transaction_hash(raw).lower()}",
+            f"mpp:charge:{_raw_transaction_hash(signed).lower()}",
+        ]
+        for key in keys:
+            expires = _replay_marker_expires(await store.get(key))
+            assert expires is not None, key
+            assert (expires == _NEVER_EXPIRES_MS) is server_memo, key
+
+    def test_null_server_memo_claims_lapse_with_the_challenge(self):
+        """A null memo is no server memo: the claims lapse like any other Challenge's."""
+        from mpp.store import _NEVER_EXPIRES_MS
+
+        intent, _, _, _, credential, request, _ = self._recovery_case()
+        request = {**request, "methodDetails": {**request["methodDetails"], "memo": None}}
+        credential = make_credential(
+            payload=credential.payload,
+            request=_b64url_encode(json.dumps(request)),
+            expires=credential.challenge.expires,
+        )
+        assert intent._transaction_replay_expires_ms(credential) != _NEVER_EXPIRES_MS
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("enabled", [True, False])
@@ -5472,6 +5590,7 @@ class TestCosignAsFeePayer:
             return mock_response(200, {"result": receipt})
 
         intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
+        not_yet_included(intent._http_client)
         calls: list[str] = []
         real_reserve = sponsor_budget.reserve
 
@@ -5496,6 +5615,7 @@ class TestCosignAsFeePayer:
 
         intent, store, raw, signed, credential, request, receipt = self._recovery_case()
         intent._http_client = AsyncMock()
+        not_yet_included(intent._http_client)
         simulation = PaymentSimulationError("would revert", phase="sponsored")
 
         with (
@@ -5516,6 +5636,7 @@ class TestCosignAsFeePayer:
             return mock_response(200, {"result": receipt})
 
         intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
+        not_yet_included(intent._http_client)
         calls: list[str] = []
         real_reserve = sponsor_budget.reserve
 
@@ -5550,6 +5671,7 @@ class TestCosignAsFeePayer:
             return mock_response(200, {"result": receipt})
 
         intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
+        not_yet_included(intent._http_client)
         reserve = AsyncMock(side_effect=sponsor_budget.reserve)
         started = time.time()
         with (
@@ -5606,6 +5728,7 @@ class TestCosignAsFeePayer:
             return mock_response(200, {"result": receipt})
 
         intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
+        not_yet_included(intent._http_client)
         reserve = AsyncMock(side_effect=sponsor_budget.reserve)
         with (
             patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
@@ -5614,7 +5737,7 @@ class TestCosignAsFeePayer:
             with pytest.raises(InternalPaymentError):
                 await intent.verify(credential, request)
         reserve.assert_not_awaited()
-        intent._http_client.post.assert_not_awaited()
+        assert rpc_methods(intent._http_client) == ["eth_getTransactionReceipt"]
         assert not any(key.startswith("mpp:charge-admission:") for key in store._data)
 
     @pytest.mark.asyncio
@@ -5628,11 +5751,12 @@ class TestCosignAsFeePayer:
         failure = RuntimeError("admission storage unavailable")
         admission_store.update = AsyncMock(side_effect=failure)
         intent._http_client = AsyncMock()
+        not_yet_included(intent._http_client)
         with pytest.raises(InternalPaymentError) as raised:
             await intent.verify(credential, request)
         assert raised.value.__cause__ is failure
         admission_store.update.assert_awaited()
-        intent._http_client.post.assert_not_awaited()
+        assert rpc_methods(intent._http_client) == ["eth_getTransactionReceipt"]
         assert not any(key.startswith("mpp:charge-admission:") for key in store._data)
 
     def _cosign_payload(self, intent: ChargeIntent) -> list[Any]:
@@ -5982,6 +6106,10 @@ class TestCosignAsFeePayer:
             expires=future,
         )
 
+        # Not yet included before the broadcast.
+        httpx_mock.add_response(
+            url="https://rpc.test", json={"jsonrpc": "2.0", "result": None, "id": 1}
+        )
         # eth_call reports the sender's calls would revert.
         httpx_mock.add_response(
             url="https://rpc.test",
@@ -6003,10 +6131,10 @@ class TestCosignAsFeePayer:
                 },
             )
 
-        # Exactly one RPC call (the sender simulation); no broadcast was attempted.
+        # The receipt lookup and the sender simulation; no broadcast was attempted.
         requests = httpx_mock.get_requests()
         methods = [json.loads(r.read().decode())["method"] for r in requests]
-        assert methods == ["eth_call"]
+        assert methods == ["eth_getTransactionReceipt", "eth_call"]
         assert "eth_sendRawTransactionSync" not in methods
 
     # A gas limit too low for the mined tx fails the sender simulation, which runs
@@ -6029,6 +6157,10 @@ class TestCosignAsFeePayer:
         credential = make_credential(
             payload={"type": "transaction", "signature": raw_tx},
             expires=future,
+        )
+        # Not yet included before the broadcast.
+        httpx_mock.add_response(
+            url="https://rpc.test", json={"jsonrpc": "2.0", "result": None, "id": 1}
         )
         # Tempo v1.18.1's reply to an eth_call whose gas runs out.
         httpx_mock.add_response(
@@ -6054,7 +6186,8 @@ class TestCosignAsFeePayer:
                 },
             )
 
-        [request] = httpx_mock.get_requests()
+        [lookup, request] = httpx_mock.get_requests()
+        assert json.loads(lookup.read().decode())["method"] == "eth_getTransactionReceipt"
         body = json.loads(request.read().decode())
         assert body["method"] == "eth_call"
         [sender_simulation, _] = body["params"]
@@ -6089,6 +6222,11 @@ class TestCosignAsFeePayer:
         async def slow_simulation(*_args: object) -> None:
             clock[0] = start + 20
 
+        # Not yet included before the broadcast.
+        httpx_mock.add_response(
+            url="https://rpc.test", json={"jsonrpc": "2.0", "result": None, "id": 1}
+        )
+
         with (
             patch("mpp.methods.tempo.intents.time.time", side_effect=lambda: clock[0]),
             patch.object(intent, "_simulate_before_broadcast", side_effect=slow_simulation),
@@ -6104,7 +6242,9 @@ class TestCosignAsFeePayer:
                 },
             )
 
-        assert httpx_mock.get_requests() == []
+        # Only the receipt lookup before the broadcast ran: nothing was sent.
+        [lookup] = httpx_mock.get_requests()
+        assert json.loads(lookup.read().decode())["method"] == "eth_getTransactionReceipt"
 
     @pytest.mark.asyncio
     async def test_verify_rejects_conflicting_pull_memo_before_broadcast(
@@ -6507,6 +6647,7 @@ class TestCosignAsFeePayer:
         mock_client = AsyncMock()
         mock_client.post = AsyncMock(side_effect=post)
         intent._http_client = mock_client
+        not_yet_included(intent._http_client)
         marker = f"mpp:charge-broadcast:{_raw_transaction_hash(raw_tx).lower()}"
 
         with (
@@ -6831,6 +6972,7 @@ class TestCosignAsFeePayer:
         tx_hash = _raw_transaction_hash(cosigned_raw)
         mock_client = AsyncMock()
         intent._http_client = mock_client
+        not_yet_included(intent._http_client)
         credential = make_credential(
             payload={"type": "transaction", "signature": raw_tx},
             expires=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
@@ -6846,7 +6988,7 @@ class TestCosignAsFeePayer:
                 },
             )
         assert not isinstance(raised.value, CredentialReplayedError)
-        mock_client.post.assert_not_awaited()
+        assert rpc_methods(mock_client) == ["eth_getTransactionReceipt"]
         assert await store.get(f"mpp:charge:{tx_hash.lower()}") is None
 
     # A simulation failure releases the reservation and does not broadcast.
@@ -6878,6 +7020,7 @@ class TestCosignAsFeePayer:
             )
         )
         intent._http_client = mock_client
+        not_yet_included(intent._http_client)
 
         credential = make_credential(
             payload={"type": "transaction", "signature": raw_tx},
@@ -6898,7 +7041,7 @@ class TestCosignAsFeePayer:
 
         assert await store.get(f"mpp:charge:{tx_hash.lower()}") is None
         methods = [call.kwargs["json"]["method"] for call in mock_client.post.await_args_list]
-        assert methods == ["eth_call"]
+        assert methods == ["eth_getTransactionReceipt", "eth_call"]
         assert "eth_sendRawTransactionSync" not in methods
 
 
@@ -9285,6 +9428,7 @@ class TestHashCredentialSourceValidation:
             "logs": [self._memo_log(self.RELAYER, self._bound_memo)],
         }
         intent = self._intent(receipt, validate_sender=boom)
+        not_yet_included(intent._http_client)
         credential = make_credential(
             payload={"type": "transaction", "signature": "0xabcdef1234567890"},
             challenge_id="challenge-123",
@@ -9768,3 +9912,438 @@ class TestChargeHttpClient:
 
         assert {"eth_chainId", "eth_gasPrice"} <= {name for name, _ in seen}
         assert all(key == "test-key" for _, key in seen)
+
+
+class TestTransactionIncludedBeforeBroadcast:
+    """A transaction Credential whose transaction is already onchain before this server
+    broadcasts it settles only as this server's own earlier broadcast for its Challenge (mppx)."""
+
+    RAW = "0xabcdef1234567890"
+    CHALLENGE_ID = "challenge-123"
+    REALM = "api.example.com"
+    ASSET = "0x1234567890123456789012345678901234567890"
+    DESTINATION = "0x4567890123456789012345678901234567890123"
+
+    class Chain:
+        """A Tempo RPC whose receipt for every hash is ``included`` (``None`` while not
+        included) and whose sends answer ``send``."""
+
+        def __init__(self, send: httpx.Response | Exception) -> None:
+            self.included: dict | None = None
+            self.lookup_error: Exception | None = None
+            self.send = send
+            self.sends: list[str] = []
+
+        async def post(self, url: str, *, json: dict) -> httpx.Response:
+            method = json["method"]
+            if method == "eth_getTransactionReceipt":
+                if self.lookup_error is not None:
+                    raise self.lookup_error
+                return mock_response(200, {"jsonrpc": "2.0", "result": self.included, "id": 1})
+            if method == "eth_sendRawTransactionSync":
+                self.sends.append(json["params"][0])
+                if isinstance(self.send, Exception):
+                    raise self.send
+                return self.send
+            if method == "eth_call":
+                return mock_response(200, {"jsonrpc": "2.0", "result": "0x", "id": 1})
+            raise AssertionError(f"unexpected RPC method {method}")
+
+    def _receipt(self, tx_hash: str, *, status: str = "0x1", amount: int = 1000) -> dict:
+        memo = encode_attribution(challenge_id=self.CHALLENGE_ID, server_id=self.REALM)
+        return {
+            "transactionHash": tx_hash,
+            "status": status,
+            "logs": [
+                {
+                    "address": self.ASSET,
+                    "topics": [
+                        TRANSFER_WITH_MEMO_TOPIC,
+                        "0x" + "0" * 24 + "abcd" * 10,
+                        "0x" + "0" * 24 + self.DESTINATION[2:],
+                        memo,
+                    ],
+                    "data": amount_data(amount),
+                }
+            ],
+        }
+
+    def _case(
+        self, sponsored: bool, send: httpx.Response | Exception
+    ) -> tuple[
+        ChargeIntent, Any, Any, dict, str, "TestTransactionIncludedBeforeBroadcast.Chain", dict
+    ]:
+        """The intent, its store, a credential, its request, the final transaction hash, the
+        chain and a receipt that settles the payment."""
+        from mpp.store import MemoryStore
+
+        chain = self.Chain(send)
+        if sponsored:
+            intent, store, _, signed, credential, request, receipt = (
+                TestCosignAsFeePayer()._recovery_case()
+            )
+            final_hash = _raw_transaction_hash(signed)
+        else:
+            store = MemoryStore()
+            intent = ChargeIntent(rpc_url="https://rpc.test", store=store)
+            credential = make_credential(
+                payload={"type": "transaction", "signature": self.RAW},
+                challenge_id=self.CHALLENGE_ID,
+                realm=self.REALM,
+                expires=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+            )
+            request = {"amount": "1000", "currency": self.ASSET, "recipient": self.DESTINATION}
+            final_hash = _raw_transaction_hash(self.RAW)
+            receipt = self._receipt(final_hash)
+        intent._http_client = AsyncMock(post=AsyncMock(side_effect=chain.post))
+        intent._confirmation_timeout = 0.05
+        return intent, store, credential, request, final_hash, chain, receipt
+
+    @staticmethod
+    def _broadcast_record_key(tx_hash: str) -> str:
+        return f"mpp:charge:broadcast:{tx_hash.lower()}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sponsored", [False, True], ids=["unsponsored", "sponsored"])
+    async def test_is_refused_as_a_replay_without_a_broadcast(self, sponsored: bool) -> None:
+        """Another server or an earlier settlement may have counted it already, so an empty
+        store is no evidence it is unpaid."""
+        already_known = mock_response(200, {"error": {"message": "already known"}})
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            sponsored, already_known
+        )
+        chain.included = receipt
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
+            pytest.raises(CredentialReplayedError, match="already included onchain"),
+        ):
+            await intent.verify(credential, request)
+        assert chain.sends == []
+        # The claims are released and no broadcast is remembered.
+        assert await store.get(f"mpp:charge:{final_hash.lower()}") is None
+        assert await store.get(self._broadcast_record_key(final_hash)) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sponsored", [False, True], ids=["unsponsored", "sponsored"])
+    async def test_reverted_before_broadcast_reports_the_reverted_hash(
+        self, sponsored: bool
+    ) -> None:
+        """A reverted transaction can never settle, whoever broadcast it."""
+        already_known = mock_response(200, {"error": {"message": "already known"}})
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            sponsored, already_known
+        )
+        chain.included = {**receipt, "status": "0x0", "logs": []}
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
+            pytest.raises(VerificationError, match="transaction reverted") as raised,
+        ):
+            await intent.verify(credential, request)
+        assert not isinstance(raised.value, (CredentialReplayedError, InternalPaymentError))
+        assert raised.value.details == {"revertedTransaction": final_hash}
+        assert chain.sends == []
+        assert await store.get(f"mpp:charge:{final_hash.lower()}") is None
+
+    @pytest.mark.asyncio
+    async def test_receipt_for_another_transaction_fails_verification_before_sending(
+        self,
+    ) -> None:
+        intent, _, credential, request, _, chain, receipt = self._case(
+            False, mock_response(200, {"error": {"message": "already known"}})
+        )
+        chain.included = {**receipt, "transactionHash": "0x" + "12" * 32}
+        with pytest.raises(VerificationError, match="does not match the signed") as raised:
+            await intent.verify(credential, request)
+        assert not isinstance(raised.value, (CredentialReplayedError, InternalPaymentError))
+        assert chain.sends == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sponsored", [False, True], ids=["unsponsored", "sponsored"])
+    async def test_failed_receipt_lookup_sends_nothing_and_is_not_a_replay(
+        self, sponsored: bool
+    ) -> None:
+        intent, store, credential, request, final_hash, chain, _ = self._case(
+            sponsored, mock_response(200, {"error": {"message": "already known"}})
+        )
+        chain.lookup_error = httpx.ConnectError("lookup unavailable")
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
+            pytest.raises(InternalPaymentError) as raised,
+        ):
+            await intent.verify(credential, request)
+        assert not isinstance(raised.value, CredentialReplayedError)
+        assert chain.sends == []
+        assert await store.get(f"mpp:charge:{final_hash.lower()}") is None
+
+    @pytest.mark.asyncio
+    async def test_failed_broadcast_record_read_is_not_a_replay(self) -> None:
+        intent, store, credential, request, _, chain, receipt = self._case(
+            False, mock_response(200, {"error": {"message": "already known"}})
+        )
+        chain.included = receipt
+        original_get = store.get
+
+        async def get(key: str) -> Any:
+            if ":broadcast:" in key:
+                raise RuntimeError("store unavailable")
+            return await original_get(key)
+
+        store.get = get
+        with pytest.raises(InternalPaymentError) as raised:
+            await intent.verify(credential, request)
+        assert not isinstance(raised.value, CredentialReplayedError)
+        assert chain.sends == []
+
+    @pytest.mark.asyncio
+    async def test_own_broadcast_with_an_unknown_outcome_settles_once_included(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """This server's own broadcast is remembered for its Challenge, so a retry that finds
+        it included settles it, without sending it again; another Challenge cannot."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        with pytest.raises(_BroadcastOutcomeUnknownError):
+            await intent.verify(credential, request)
+        assert len(chain.sends) == 1
+        record = json.loads(await store.get(self._broadcast_record_key(final_hash)))
+        assert record["challengeId"] == self.CHALLENGE_ID
+        assert record["type"] == "mppx:broadcast"
+        assert record["expires"] > time.time() * 1000
+
+        chain.included = receipt
+        other = replace(credential, challenge=replace(credential.challenge, id="other"))
+        with pytest.raises(CredentialReplayedError):
+            await intent.verify(other, request)
+        result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(chain.sends) == 1
+        assert await store.get(self._broadcast_record_key(final_hash)) is None
+        with pytest.raises(CredentialReplayedError):
+            await intent.verify(credential, request)
+
+    @pytest.mark.asyncio
+    async def test_own_broadcast_that_fails_settlement_is_remembered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The transaction is onchain after this server sent it, so a retry recovers it as
+        this server's own rather than refusing it as a replay, whatever made the first
+        settlement fail."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, _ = self._case(
+            False, mock_response(502, {})
+        )
+        original_post = chain.post
+
+        async def post(url: str, *, json: dict) -> httpx.Response:
+            if json["method"] == "eth_sendRawTransactionSync":
+                # Included once sent, with a transfer that does not pay the request.
+                chain.included = self._receipt(final_hash, amount=1)
+            return await original_post(url, json=json)
+
+        intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
+        with pytest.raises(InternalPaymentError):
+            await intent.verify(credential, request)
+        assert len(chain.sends) == 1
+        record = json.loads(await store.get(self._broadcast_record_key(final_hash)))
+        assert record["challengeId"] == self.CHALLENGE_ID
+
+    @pytest.mark.asyncio
+    async def test_duplicate_of_another_submission_is_not_remembered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A first attempt that found the node already holding the transaction has no evidence
+        this server sent it, so its unknown outcome leaves no broadcast record."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(200, {"error": {"message": "already known"}})
+        )
+        with pytest.raises(_BroadcastOutcomeUnknownError):
+            await intent.verify(credential, request)
+        assert await store.get(self._broadcast_record_key(final_hash)) is None
+
+        chain.included = receipt
+        with pytest.raises(CredentialReplayedError, match="already included onchain"):
+            await intent.verify(credential, request)
+        assert len(chain.sends) == 1
+
+    @staticmethod
+    def _fail_record_writes(store: Any, when: Callable[[], bool] = lambda: True) -> None:
+        """Make writes of this server's broadcast record fail while ``when()`` holds."""
+        original_put = store.put
+
+        async def put(key: str, value: Any, **kwargs: Any) -> None:
+            if key.startswith("mpp:charge:broadcast:") and when():
+                raise RuntimeError("store unavailable")
+            await original_put(key, value, **kwargs)
+
+        store.put = put
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sponsored", [False, True], ids=["unsponsored", "sponsored"])
+    async def test_broadcast_record_write_failure_sends_nothing(self, sponsored: bool) -> None:
+        """Without its record, a resend after an unknown outcome would be refused as a replay
+        once the transaction lands, so a record that can't be written sends nothing."""
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            sponsored, mock_response(502, {})
+        )
+        chain.send = mock_response(200, {"jsonrpc": "2.0", "result": receipt, "id": 1})
+        self._fail_record_writes(store)
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
+            pytest.raises(InternalPaymentError) as raised,
+        ):
+            await intent.verify(credential, request)
+        assert not isinstance(raised.value, CredentialReplayedError)
+        assert chain.sends == []
+        # The claims and the sponsored recovery marker are released, so the same Credential
+        # can be sent again.
+        assert await store.get(f"mpp:charge:{final_hash.lower()}") is None
+        assert not [key for key in store._data if key.startswith("mpp:charge-broadcast:")]
+        assert await store.get(self._broadcast_record_key(final_hash)) is None
+
+    @pytest.mark.asyncio
+    async def test_resend_after_unknown_outcome_settles_when_the_store_fails_after_the_send(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The record is written before the send, so a store that fails once the transaction is
+        sent can't make the resend of a paid Credential look like a replay."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        self._fail_record_writes(store, when=lambda: bool(chain.sends))
+        with pytest.raises(_BroadcastOutcomeUnknownError):
+            await intent.verify(credential, request)
+        assert len(chain.sends) == 1
+
+        chain.included = receipt
+        result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(chain.sends) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sponsored", [False, True], ids=["unsponsored", "sponsored"])
+    async def test_record_is_written_before_the_send_and_removed_once_settled(
+        self, sponsored: bool
+    ) -> None:
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            sponsored, mock_response(200, {})
+        )
+        chain.send = mock_response(200, {"jsonrpc": "2.0", "result": receipt, "id": 1})
+        record_key = self._broadcast_record_key(final_hash)
+        at_send: list[Any] = []
+        original_post = chain.post
+
+        async def post(url: str, *, json: dict) -> httpx.Response:
+            if json["method"] == "eth_sendRawTransactionSync":
+                at_send.append(await store.get(record_key))
+            return await original_post(url, json=json)
+
+        intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
+        with patch.object(intent, "_simulate_before_broadcast", AsyncMock()):
+            result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(at_send) == 1
+        assert json.loads(at_send[0])["challengeId"] == credential.challenge.id
+        assert await store.get(record_key) is None
+
+    async def _leave_unknown_outcome(self, intent: Any, credential: Any, request: dict) -> None:
+        with pytest.raises(_BroadcastOutcomeUnknownError):
+            await intent.verify(credential, request)
+
+    @pytest.mark.asyncio
+    async def test_retry_whose_record_read_fails_sends_nothing_and_keeps_the_earlier_record(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A retry that can't read the record an earlier attempt left sends nothing, so a
+        rejected send can't remove that record as if the retry had written it."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        await self._leave_unknown_outcome(intent, credential, request)
+        original_get = store.get
+        failing = [True]
+
+        async def get(key: str, *args: Any, **kwargs: Any) -> Any:
+            if key.startswith("mpp:charge:broadcast:") and failing[0]:
+                raise RuntimeError("store unavailable")
+            return await original_get(key, *args, **kwargs)
+
+        store.get = get
+        chain.send = mock_response(200, {"error": {"code": -32000, "message": "nonce too high"}})
+        with pytest.raises(InternalPaymentError) as raised:
+            await intent.verify(credential, request)
+        assert not isinstance(raised.value, CredentialReplayedError)
+        assert len(chain.sends) == 1
+        failing[0] = False
+        assert await store.get(self._broadcast_record_key(final_hash)) is not None
+
+        chain.included = receipt
+        result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(chain.sends) == 1
+
+    @pytest.mark.asyncio
+    async def test_retry_whose_record_write_fails_keeps_the_earlier_record(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A retry that can't rewrite the record sends nothing and leaves the record an earlier
+        attempt's unknown outcome left, so the next retry still settles once it lands."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        await self._leave_unknown_outcome(intent, credential, request)
+        failing = [True]
+        self._fail_record_writes(store, when=lambda: failing[0])
+        with pytest.raises(InternalPaymentError) as raised:
+            await intent.verify(credential, request)
+        assert not isinstance(raised.value, CredentialReplayedError)
+        assert len(chain.sends) == 1
+        assert await store.get(self._broadcast_record_key(final_hash)) is not None
+
+        failing[0] = False
+        chain.included = receipt
+        result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(chain.sends) == 1
+
+    @pytest.mark.asyncio
+    async def test_retry_whose_send_is_rejected_keeps_the_earlier_record(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        await self._leave_unknown_outcome(intent, credential, request)
+        chain.send = mock_response(200, {"error": {"code": -32000, "message": "nonce too high"}})
+        with pytest.raises(InternalPaymentError):
+            await intent.verify(credential, request)
+        assert len(chain.sends) == 2
+        assert await store.get(self._broadcast_record_key(final_hash)) is not None
+
+        chain.included = receipt
+        result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(chain.sends) == 2
+
+    @pytest.mark.asyncio
+    async def test_own_included_receipt_that_does_not_pay_is_not_payable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The transaction moved funds, so a mismatch never invites a new payment."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, _ = self._case(
+            False, mock_response(502, {})
+        )
+        await self._leave_unknown_outcome(intent, credential, request)
+        chain.included = self._receipt(final_hash, amount=1)
+        with pytest.raises(InternalPaymentError) as raised:
+            await intent.verify(credential, request)
+        assert isinstance(internal_cause(raised.value), VerificationError)
+        assert len(chain.sends) == 1
+        assert await store.get(self._broadcast_record_key(final_hash)) is not None

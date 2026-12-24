@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from mpp import Credential, _payment_stage
@@ -103,14 +104,16 @@ class TestPaymentFailedStage:
 class TestTempoChargeStages:
     async def test_a_rejected_broadcast_reports_send_raw_transaction(self) -> None:
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        intent._http_client = AsyncMock(
-            post=AsyncMock(
-                return_value=mock_response(
-                    200,
-                    {"jsonrpc": "2.0", "error": {"message": "insufficient funds"}, "id": 1},
-                )
+
+        async def post(url: str, *, json: dict) -> httpx.Response:
+            if json["method"] == "eth_getTransactionReceipt":
+                # Not included, before or after the rejected broadcast.
+                return mock_response(200, {"jsonrpc": "2.0", "result": None, "id": 1})
+            return mock_response(
+                200, {"jsonrpc": "2.0", "error": {"message": "insufficient funds"}, "id": 1}
             )
-        )
+
+        intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
         credential = make_credential(
             payload={"type": "transaction", "signature": "0xabcdef1234567890"},
             expires=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),

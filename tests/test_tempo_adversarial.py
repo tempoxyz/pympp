@@ -396,16 +396,20 @@ async def test_hash_replay_across_modes_is_rejected(order: str) -> None:
     intent = make_intent(rpc)
     raw_tx = signed_tx((pay_call(),))
     tx_hash = tx_hash_of(raw_tx)
-    rpc.receipts[tx_hash] = receipt(tx_hash)
     pull, push = _tx_credential(raw_tx), _hash_credential(tx_hash)
     first, second = (pull, push) if order == "pull-then-push" else (push, pull)
+    if first is push:
+        rpc.receipts[tx_hash] = receipt(tx_hash)
 
     assert (await intent.verify(first, _request())).reference == tx_hash
+    # Included now, by the first verification's broadcast or before it.
+    rpc.receipts[tx_hash] = receipt(tx_hash)
     with pytest.raises(CredentialReplayedError):
         await intent.verify(second, _request())
 
     assert len(rpc.sent) == (1 if order == "pull-then-push" else 0)
-    assert rpc.count("eth_getTransactionReceipt") == (0 if order == "pull-then-push" else 1)
+    # One lookup: before the pull's broadcast, or for the push.
+    assert rpc.count("eth_getTransactionReceipt") == 1
 
 
 def _reencode_sender_signature(envelope: str) -> str:
@@ -679,15 +683,17 @@ async def test_broadcast_receipt_hash_must_be_submitted_transaction(
     rpc.send = lambda raw_tx: {"result": {**tx_receipt, **returned}}
     intent = make_intent(rpc)
 
+    raw_tx = signed_tx((pay_call(),))
     with pytest.raises(InternalPaymentError) as raised:
-        await intent.verify(_tx_credential(signed_tx((pay_call(),))), _request())
+        await intent.verify(_tx_credential(raw_tx), _request())
 
     cause = internal_cause(raised.value)
     assert isinstance(cause, VerificationError)
     assert error in str(cause)
     assert len(rpc.sent) == 1
-    # The payment was not confirmed, so its replay reservation is released.
-    assert stored_keys(intent) == []
+    # The payment was not confirmed, so its replay reservation is released. Only the record
+    # of this server's broadcast stays, for a retry.
+    assert stored_keys(intent) == [f"mpp:charge:broadcast:{tx_hash_of(raw_tx).lower()}"]
 
 
 async def _seed_unknown_submission(intent: ChargeIntent, envelope: str) -> str:
