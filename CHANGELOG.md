@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.34.0 (2026-12-24)
+
+### Minor Changes
+
+- Removed the APIs mppx removed in 0.24.0: the `ServerMethod` `verify` hook (`broadcast` is now required), per-method `on_payment_success`, the session settlement callbacks, the client and server `on_*` shortcuts (use `on(name, handler)`), `currency` on server `tempo.charge()`, `zone_credential_grace(_ms)` and `rebuild_challenge_on_failure`. Passing a removed option now raises a `TypeError`, and the README lists the replacement for each. (by @brendanjryan, [#631](https://github.com/tempoxyz/pympp/pull/631))
+- Tempo ID's `create()` required an API-specific `audience` and raised `TypeError` when it was missing, blank, or the issuer's origin or userinfo endpoint. (by @brendanjryan, [#599](https://github.com/tempoxyz/pympp/pull/599))
+
+### Patch Changes
+
+- Changed servers to answer a payment whose outcome is unknown, including a Tempo charge whose broadcast got no receipt, with a 402 `payment-outcome-unknown` problem and no Challenge, instead of an error. The HTTP and MCP clients now send the same Credential again on `payment-outcome-unknown`, and when they stop without a settled payment `PaymentTransport` emits `payment.failed` with a `PaymentOutcomeUnknownError` and `McpClient` raises one carrying the Credential. (by @brendanjryan, [#632](https://github.com/tempoxyz/pympp/pull/632))
+- Fixed `payment-outcome-unknown` answering a push payment to always raise `PaymentOutcomeUnknownError` with the transaction hash, regardless of whether a new Challenge is offered, including in the last round. Previously, when no Challenge was present, the 402 response was returned instead of raising. (by @brendanjryan, [#633](https://github.com/tempoxyz/pympp/pull/633))
+- Fixed session Credentials with a `cumulativeAmount` or `additionalDeposit` above uint96 failing with an unrelated error: they are now refused as verification failures. (by @brendanjryan, [#629](https://github.com/tempoxyz/pympp/pull/629))
+- Fixed `discovery.validate` accepting payment offers without `method`, `intent` or `amount`, and a null `x-payment-info`. (by @brendanjryan, [#624](https://github.com/tempoxyz/pympp/pull/624))
+- Made the `store` argument of the Stripe `create` function optional. Tempo charges still need a shared store in live mode; test mode falls back to an in-memory store. (by @brendanjryan, [#630](https://github.com/tempoxyz/pympp/pull/630))
+- Fixed the Tempo client accepting charges whose currency is not a TIP-20 token. (by @brendanjryan, [#626](https://github.com/tempoxyz/pympp/pull/626))
+- Fixed the Tempo session client signing a second open when the server answers an unacknowledged open with another Challenge: it now raises `PaymentOutcomeUnknownError`, over HTTP and MCP. Added `AttemptOutcome.replaced`, which tells a method that another Credential would replace the one it sent. (by @brendanjryan, [#625](https://github.com/tempoxyz/pympp/pull/625))
+- Added `sdk_identifier()` as a new public function in `mpp.methods.stripe.analytics`. Added an optional `store: AtomicStore` parameter to `ChargeIntent.__init__`, `SptPayments.__init__`, and `server.charge`, enabling atomic charge tracking across instances so that a Credential with an unknown outcome can be recovered when sent again. (by @brendanjryan, [#608](https://github.com/tempoxyz/pympp/pull/608))
+- Fixed hex EVM address comparison to be case-insensitive when binding Challenges, so a Challenge issued with a checksummed address still matches a request carrying it in lowercase. Added pre-broadcast receipt lookup to refuse charge transactions already included onchain unless this server broadcast them for the same Challenge. The server records each broadcast before sending it, sends nothing if that record can't be written, and keeps the record after any attempted send until the payment settles or the record expires. (by @brendanjryan, [#634](https://github.com/tempoxyz/pympp/pull/634))
+- Raised the default sponsor gas cap for Tempo transactions with a key authorization from 8,000,000 to 15,000,000, so a Tempo ID key can make its first sponsored payment. Their default fee budget, the default in-flight sponsor budget and the fee a sponsored session open or top-up reserves grew to match. The default daily fee caps on sponsored session opens and top-ups are unchanged, so they cover fewer transactions with a key authorization. (by @brendanjryan, [#628](https://github.com/tempoxyz/pympp/pull/628))
+- Fixed the client paying a Challenge whose `digest` does not match the request body: it now skips the offer, or raises `PaymentError` when no offer matches. (by @brendanjryan, [#627](https://github.com/tempoxyz/pympp/pull/627))
+- Fixed the client treating a legacy x402 `X-PAYMENT` Credential on a `HEAD` request as unsent, which made it try to pay again. (by @brendanjryan, [#570](https://github.com/tempoxyz/pympp/pull/570))
+- Changed an access key's charge to leave the fee token to the chain, as mppx does, instead of picking one from the key's spending limits. Set `fee_token` on `tempo.charge()` to choose one the key can spend. (by @brendanjryan, [#614](https://github.com/tempoxyz/pympp/pull/614))
+
 ## 0.33.2 (2026-12-23)
 
 ### Patch Changes
