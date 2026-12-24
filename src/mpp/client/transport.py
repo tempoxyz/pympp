@@ -1759,18 +1759,22 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             request=request,
             transaction_hash=_pushed_hash(sent.method, sent.credential),
         )
-        await self._events.emit(
-            PAYMENT_FAILED,
-            _client_payment_failed_payload(
-                challenge=paid,
-                challenges=challenges,
-                credential=sent.credential,
-                error=error,
-                method=sent.method,
-                request=request,
-                response=response,
-            ),
-        )
+        try:
+            await self._events.emit(
+                PAYMENT_FAILED,
+                _client_payment_failed_payload(
+                    challenge=paid,
+                    challenges=challenges,
+                    credential=sent.credential,
+                    error=error,
+                    method=sent.method,
+                    request=request,
+                    response=response,
+                ),
+            )
+        except asyncio.CancelledError as cancelled:
+            # Like a cancelled paid request, surface the credential and its hash.
+            raise error from cancelled
         return error
 
     async def _report_unknown(

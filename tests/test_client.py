@@ -3836,6 +3836,32 @@ class TestPaymentOutcomeUnknownAnswer:
         assert len(inner.requests) == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("retries", [3, 1], ids=["earlier-round", "last-round"])
+    async def test_a_cancelled_observer_surfaces_the_push_hash(self, retries: int) -> None:
+        async def create(params: CredentialParams) -> str:
+            return make_credential(
+                payload={"type": "hash", "hash": "0xabc"}, challenge_id=params.challenge.id
+            ).to_authorization()
+
+        method = ClientMethod(
+            method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
+            create_credential=create,
+        )
+        inner = MockTransport([self._required(self._FIRST), self._unknown()])
+        transport = PaymentTransport(methods=[method], inner=inner, max_payment_retries=retries)
+
+        def cancel(_: object) -> None:
+            raise asyncio.CancelledError
+
+        transport.on(PAYMENT_FAILED, cancel)
+
+        with pytest.raises(PaymentOutcomeUnknownError) as raised:
+            await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert isinstance(raised.value.__cause__, asyncio.CancelledError)
+        assert raised.value.transaction_hash == "0xabc"
+
+    @pytest.mark.asyncio
     async def test_a_stop_reads_nothing_without_observers(self) -> None:
         """Without payment.failed observers, the 402 that stops the request after
         payment-outcome-unknown reaches the caller whole, never buffered and cut."""
