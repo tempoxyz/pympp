@@ -3807,9 +3807,9 @@ class TestPaymentOutcomeUnknownAnswer:
     async def test_a_push_credential_is_not_sent_again(
         self, offered: tuple[Challenge, ...]
     ) -> None:
-        """A push payment already moved funds: payment-outcome-unknown answering it ends the
-        request, as any 402 answering one does, rather than sending it again (mppx Fetch). The
-        402 is returned when it offers no Challenge; one that does raises with the hash."""
+        """A push payment already moved funds: payment-outcome-unknown answering it raises with
+        the transaction hash, as any 402 answering one does, rather than sending it again, with
+        or without a Challenge (mppx Fetch)."""
 
         async def create(params: CredentialParams) -> str:
             return make_credential(
@@ -3827,18 +3827,11 @@ class TestPaymentOutcomeUnknownAnswer:
         failed: list[ClientPaymentFailedPayload] = []
         transport.on(PAYMENT_FAILED, failed.append)
 
-        if offered:
-            with pytest.raises(PaymentOutcomeUnknownError) as raised:
-                await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
-            assert raised.value.transaction_hash == "0xabc"
-            assert len(failed) == 1
-        else:
-            response = await transport.handle_async_request(
-                httpx.Request("GET", "https://example.com")
-            )
-            assert response.status_code == 402
-            assert json.loads(await response.aread())["type"] == self._TYPE
-            assert failed == []
+        with pytest.raises(PaymentOutcomeUnknownError) as raised:
+            await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+        assert raised.value.transaction_hash == "0xabc"
+        assert len(failed) == 1
+        assert failed[0]["error"] is raised.value
         assert len(inner.requests) == 2
 
     @pytest.mark.asyncio

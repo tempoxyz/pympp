@@ -992,7 +992,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     resend_only = True
                 # After payment-outcome-unknown the credential sent goes again as it is, for the
                 # offer it pays, without asking any hook (mppx Fetch). A push payment is not: like
-                # any 402 answering one, this one ends the request below (mppx Fetch).
+                # any 402 answering one, this one raises below with its transaction hash.
                 resend: _SentCredential | None = None
                 if (
                     answer == PaymentOutcomeUnknownError.type
@@ -1011,37 +1011,24 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 )
                 candidates: list[ChallengeCandidate] = list(selection[0])
                 legacy = selection[1]
-                if not candidates:
-                    # A 402 after a paid retry without a payable challenge (such as a
-                    # rejected credential) is the server's final answer (mppx Fetch).
-                    if retry > 0:
-                        await self._report_unknown(unknown, request, response, challenges)
-                        return response
-                    error = legacy or NoMethodFoundError(challenges, self._runtime.methods)
-                    await self._events.emit(
-                        PAYMENT_FAILED,
-                        _client_payment_failed_payload(
-                            challenge=None,
-                            challenges=challenges,
-                            credential=None,
-                            error=error,
-                            method=None,
-                            request=request,
-                            response=response,
-                        ),
-                    )
-                    raise error from parse_error
-                if sent is not None and _is_pushed(sent.credential):
+                if (
+                    sent is not None
+                    and _is_pushed(sent.credential)
+                    and (candidates or answer == PaymentOutcomeUnknownError.type)
+                ):
                     # A push payment moved funds before the server answered: paying the new
                     # Challenge would pay twice, so hand back its transaction hash to
-                    # reconcile instead (mppx Fetch).
+                    # reconcile instead. payment-outcome-unknown offers no Challenge, but
+                    # ends the request the same way (mppx Fetch).
                     with suppress(Exception):
                         await _buffer_error_body(response)
                     paid = _credential_challenge(sent.credential, sent.challenge)
                     error = PaymentOutcomeUnknownError(
                         paid,
                         httpx.HTTPStatusError(
-                            "Paid retry returned HTTP 402 with a new challenge",
+                            "Paid retry returned HTTP 402 with a new challenge"
+                            if candidates
+                            else "Paid retry returned HTTP 402",
                             request=request,
                             response=response,
                         ),
@@ -1062,6 +1049,26 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         ),
                     )
                     raise error
+                if not candidates:
+                    # A 402 after a paid retry without a payable challenge (such as a
+                    # rejected credential) is the server's final answer (mppx Fetch).
+                    if retry > 0:
+                        await self._report_unknown(unknown, request, response, challenges)
+                        return response
+                    error = legacy or NoMethodFoundError(challenges, self._runtime.methods)
+                    await self._events.emit(
+                        PAYMENT_FAILED,
+                        _client_payment_failed_payload(
+                            challenge=None,
+                            challenges=challenges,
+                            credential=None,
+                            error=error,
+                            method=None,
+                            request=request,
+                            response=response,
+                        ),
+                    )
+                    raise error from parse_error
                 # A Challenge that binds another body's digest was issued for another request:
                 # skip it before any hook or credential, so a later offer that matches is paid.
                 # The Challenge of the credential sent last is not checked again, so that
