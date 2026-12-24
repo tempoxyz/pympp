@@ -603,6 +603,24 @@ class InternalPaymentError(PaymentError):
         super().__init__("An internal payment error occurred.")
 
 
+class _BroadcastOutcomeUnknownError(InternalPaymentError):  # pyright: ignore[reportUnusedClass]
+    """A server broadcast a payment transaction, the broadcast failed without saying whether
+    the node accepted it, and no receipt appeared before settlement stopped polling: it may
+    still be included (mppx ``BroadcastOutcomeUnknownError``).
+
+    A server answers it as a :class:`PaymentOutcomeUnknownError` for the credential that
+    carried the transaction, with no Challenge, so the client sends that credential again.
+    """
+
+    type = InternalPaymentError.type
+    title = InternalPaymentError.title
+
+    def __init__(self, transaction_hash: str) -> None:
+        super().__init__()
+        self.transaction_hash = transaction_hash
+        """Hash of the broadcast transaction, as it will appear on chain if it is included."""
+
+
 class PaymentExpiredError(PaymentError):
     """Payment has expired."""
 

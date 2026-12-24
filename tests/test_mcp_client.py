@@ -1552,3 +1552,148 @@ class TestPaymentExpiredMcpAnswer:
         assert first.kwargs["meta"] == second.kwargs["meta"]
         # The resend's outcome still reaches the method that created the Credential.
         assert [outcome.status for outcome in outcomes] == ["accepted"]
+
+
+_OUTCOME_UNKNOWN = "https://paymentauth.org/problems/payment-outcome-unknown"
+
+
+def _outcome_unknown_error(*, key: str = "problem", code: int = -32043) -> Exception:
+    """payment-outcome-unknown answering a Credential: its problem and no Challenge."""
+    exceptions = pytest.importorskip("mcp.shared.exceptions")
+    types = pytest.importorskip("mcp.types")
+    value = (
+        {"type": _OUTCOME_UNKNOWN, "status": 402}
+        if key == "problem"
+        else {"reason": "payment-outcome-unknown"}
+    )
+    return exceptions.McpError(
+        types.ErrorData(
+            code=code,
+            message="Payment Outcome Unknown",
+            data={"httpStatus": 402, "challenges": [], key: value},
+        )
+    )
+
+
+class TestPaymentOutcomeUnknownMcpAnswer:
+    """payment-outcome-unknown offers no Challenge: the same Credential goes again, and a call
+    that stops without a settled payment raises it (mppx#1658)."""
+
+    @staticmethod
+    def _paid(*, is_error: bool = False, receipt: bool = False) -> Any:
+        from unittest.mock import MagicMock
+
+        result = MagicMock()
+        result.meta = _make_receipt_meta() if receipt else None
+        result.isError = is_error
+        return result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["problem", "failure"])
+    async def test_sends_the_same_credential_again(self, key: str) -> None:
+        ordered: list[int] = []
+
+        def order(candidates: Sequence[ChallengeCandidate]) -> Sequence[ChallengeCandidate]:
+            ordered.append(len(candidates))
+            return candidates
+
+        session = AsyncMock()
+        session.call_tool = AsyncMock(
+            side_effect=[_payment_required_error(), _outcome_unknown_error(key=key), self._paid()]
+        )
+        outcomes: list[AttemptOutcome] = []
+        client = McpClient(session, methods=[settling_method(outcomes)], order_challenges=order)
+
+        await client.call_tool("premium_tool", {})
+
+        assert session.call_tool.await_count == 3
+        first, second = session.call_tool.await_args_list[1:]
+        assert first.kwargs["meta"] == second.kwargs["meta"]
+        # No hook is asked again, and the resend's outcome reaches the method.
+        assert ordered == [1]
+        assert [outcome.status for outcome in outcomes] == ["accepted"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("unknown", [False, True], ids=["paid", "after-outcome-unknown"])
+    async def test_a_tool_error_with_a_receipt_is_returned(self, unknown: bool) -> None:
+        answers = [_payment_required_error()]
+        if unknown:
+            answers.append(_outcome_unknown_error())
+        session = AsyncMock()
+        session.call_tool = AsyncMock(
+            side_effect=[*answers, self._paid(is_error=True, receipt=True)]
+        )
+        outcomes: list[AttemptOutcome] = []
+        client = McpClient(session, methods=[settling_method(outcomes)])
+
+        result = await client.call_tool("premium_tool", {})
+
+        assert result.receipt is not None
+        assert [outcome.status for outcome in outcomes] == ["accepted"]
+
+    @pytest.mark.parametrize("code", [-32042, -32043])
+    def test_is_not_a_payment_request(self, code: int) -> None:
+        # A client that pays only an offered Challenge finds nothing to pay.
+        assert not _is_payment_required_error(_outcome_unknown_error(code=code))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("later", "declines", "calls"),
+        [
+            ("unknown", False, 4),
+            ("fresh", True, 3),
+            ("expired", False, 3),
+            ("reset", False, 3),
+            ("tool-error", False, 3),
+        ],
+        ids=[
+            "resends-run-out",
+            "order-declines",
+            "later-payment-expired",
+            "later-call-fails",
+            "later-tool-error-without-receipt",
+        ],
+    )
+    async def test_raises_the_credential_when_the_call_stops(
+        self, later: str, declines: bool, calls: int
+    ) -> None:
+        fresh = {**_make_challenge_dict(), "id": "ch_fresh"}
+        if later == "unknown":
+            answer: Exception = _outcome_unknown_error()
+        elif later == "fresh":
+            answer = _payment_required_error(fresh)
+        elif later == "expired":
+            answer = _payment_required_error(fresh, code=-32043)
+            answer.error.data["problem"] = {  # pyright: ignore[reportAttributeAccessIssue]
+                "type": "https://paymentauth.org/problems/payment-expired"
+            }
+        elif later == "reset":
+            answer = ConnectionError("connection reset")
+        else:
+            answer = self._paid(is_error=True)
+        offered: list[int] = []
+
+        def order(candidates: Sequence[ChallengeCandidate]) -> Sequence[ChallengeCandidate]:
+            offered.append(len(candidates))
+            return candidates if len(offered) == 1 or not declines else []
+
+        session = AsyncMock()
+        session.call_tool = AsyncMock(
+            side_effect=[_payment_required_error(), _outcome_unknown_error(), answer, answer]
+        )
+        outcomes: list[AttemptOutcome] = []
+        client = McpClient(session, methods=[settling_method(outcomes)], order_challenges=order)
+
+        with pytest.raises(PaymentOutcomeUnknownError) as raised:
+            await client.call_tool("premium_tool", {})
+
+        assert session.call_tool.await_count == calls
+        metas = [call.kwargs["meta"] for call in session.call_tool.await_args_list[1:]]
+        assert all(meta == metas[0] for meta in metas)
+        credential = raised.value.credential
+        assert isinstance(credential, Credential)
+        # The Credential sent, for the caller to reconcile.
+        assert metas[0][META_CREDENTIAL]["payload"] == credential.payload == _credential().payload
+        assert raised.value.challenge.id == "ch_test123"
+        # Nothing was paid after the first Credential.
+        assert [outcome.status for outcome in outcomes] == ["rejected"]

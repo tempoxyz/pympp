@@ -24,6 +24,7 @@ from mpp.errors import (
     PaymentExpiredError,
     PaymentSimulationError,
     VerificationError,
+    _BroadcastOutcomeUnknownError,  # pyright: ignore[reportPrivateUsage]
 )
 from mpp.methods.tempo import (
     CHAIN_ID,
@@ -3466,6 +3467,15 @@ class TestChargeIntent:
             assert re.search(error_match or "", str(cause))
             assert len(lookups) >= expected_lookups
             assert await store.get(f"mpp:charge:{tx_hash}") is None
+            # No receipt appeared for an ambiguous broadcast: a server answers
+            # payment-outcome-unknown for this transaction (mppx#1658).
+            definite = error_match in (
+                "ExpiringNonceReplay",
+                "does not match submitted transaction",
+            )
+            assert isinstance(raised.value, _BroadcastOutcomeUnknownError) is not definite
+            if isinstance(raised.value, _BroadcastOutcomeUnknownError):
+                assert raised.value.transaction_hash == tx_hash
         assert time.monotonic() - started < 1
         assert sync_params == [[raw_signature, 200]]
 
@@ -5371,6 +5381,86 @@ class TestCosignAsFeePayer:
         valid_before = _transaction_valid_before(signed)
         assert valid_before is not None
         assert entry["expiresAt"] == (valid_before + VALID_BEFORE_GRACE) * 1000
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lands", [False, True], ids=["unknown-again", "settles"])
+    async def test_resent_credential_resumes_its_sponsor_budget_reservation(self, lands):
+        """The same credential sent again after an unknown outcome takes over the reservation
+        its first broadcast left pending: it stays pending while the outcome is still unknown
+        and is released once the payment settles (mppx#1658)."""
+        intent, store, raw, signed, credential, request, receipt = self._recovery_case()
+        intent._confirmation_timeout = 0.01
+        intent._http_client = AsyncMock(post=AsyncMock(side_effect=httpx.ReadTimeout("unknown")))
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
+            patch.object(intent, "_get_transaction_receipt", AsyncMock(return_value=None)),
+            pytest.raises(_BroadcastOutcomeUnknownError),
+        ):
+            await intent.verify(credential, request)
+        pending = await store.get(self._sponsor_budget_key(intent))
+        assert pending is not None
+        (first,) = json.loads(pending)["reservations"].values()
+        assert first["phase"] == "pending"
+
+        async def post(url, *, json):
+            # The node already holds the first broadcast.
+            return mock_response(200, {"error": {"message": "already known"}})
+
+        intent._http_client = AsyncMock(post=AsyncMock(side_effect=post))
+        lookup = AsyncMock(return_value=receipt if lands else None)
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
+            patch.object(intent, "_get_transaction_receipt", lookup),
+        ):
+            if lands:
+                settled = await intent.verify(credential, request)
+                assert settled.reference == _raw_transaction_hash(signed)
+            else:
+                with pytest.raises(_BroadcastOutcomeUnknownError):
+                    await intent.verify(credential, request)
+        state = await store.get(self._sponsor_budget_key(intent))
+        if lands:
+            assert state is None
+        else:
+            assert state is not None
+            (entry,) = json.loads(state)["reservations"].values()
+            assert entry["phase"] == "pending"
+            assert entry["transactionHash"] == first["transactionHash"]
+            # This attempt took the reservation over.
+            assert entry["owner"] != first["owner"]
+
+    @pytest.mark.asyncio
+    async def test_resumed_sponsor_budget_reservation_stays_pending_when_reconciling_fails(self):
+        """A resent credential whose reconciliation fails before it is broadcast again (the
+        receipt lookup fails) keeps the reservation it took over pending: its first broadcast
+        may still land."""
+        intent, store, raw, signed, credential, request, receipt = self._recovery_case()
+        intent._confirmation_timeout = 0.01
+        intent._http_client = AsyncMock(post=AsyncMock(side_effect=httpx.ReadTimeout("unknown")))
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
+            patch.object(intent, "_get_transaction_receipt", AsyncMock(return_value=None)),
+            pytest.raises(_BroadcastOutcomeUnknownError),
+        ):
+            await intent.verify(credential, request)
+        pending = await store.get(self._sponsor_budget_key(intent))
+        assert pending is not None
+        (first,) = json.loads(pending)["reservations"].values()
+
+        intent._http_client = AsyncMock()
+        lookup = AsyncMock(side_effect=httpx.ConnectError("rpc down"))
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
+            patch.object(intent, "_get_transaction_receipt", lookup),
+            pytest.raises(Exception),  # noqa: B017
+        ):
+            await intent.verify(credential, request)
+        intent._http_client.post.assert_not_awaited()
+        state = await store.get(self._sponsor_budget_key(intent))
+        assert state is not None
+        (entry,) = json.loads(state)["reservations"].values()
+        assert entry["phase"] == "pending"
+        assert entry["transactionHash"] == first["transactionHash"]
 
     @pytest.mark.asyncio
     async def test_simulation_precedes_the_sponsor_budget_reservation(self):

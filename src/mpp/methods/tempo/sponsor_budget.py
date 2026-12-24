@@ -190,6 +190,24 @@ async def release(store: AtomicStore, reservation: Reservation) -> bool:
     return await _mutate_owned(store, reservation, lambda _: None)
 
 
+async def _resume(  # pyright: ignore[reportUnusedFunction]
+    store: AtomicStore, *, chain_id: int, sponsor: str, transaction_hash: str
+) -> Reservation | None:
+    """Take over the pending reservation an earlier broadcast of ``transaction_hash`` left,
+    whose outcome is unknown, for a new owner; ``None`` when there is none (mppx
+    ``SponsorBudget.reserve`` with ``resume``)."""
+    reservation = Reservation(_key(chain_id, sponsor), transaction_hash.lower(), str(uuid.uuid4()))
+
+    def change(current: dict[str, Any] | None) -> tuple[bool, dict[str, Any] | None]:
+        entry = (current or {}).get(reservation.id)
+        if not is_dict(entry) or entry.get("phase") != "pending":
+            return False, None
+        assert current is not None
+        return True, {**current, reservation.id: {**entry, "owner": reservation.owner}}
+
+    return reservation if await _update(store, reservation.key, change) else None
+
+
 def _is_stale(entry: dict[str, Any], now: int) -> bool:
     return entry["expiresAt"] <= now or (
         entry["phase"] == "prepared" and entry["leaseUntil"] <= now
