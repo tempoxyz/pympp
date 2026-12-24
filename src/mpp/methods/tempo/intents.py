@@ -1722,7 +1722,7 @@ class ChargeIntent:
             details = _b64_decode(credential.challenge.request).get("methodDetails")
         except ParseError:
             details = None
-        if is_dict(details) and "memo" in details:
+        if is_dict(details) and details.get("memo") is not None:
             return float(_NEVER_EXPIRES_MS)
         return self._hash_replay_expires_ms(credential)
 
@@ -3111,8 +3111,6 @@ class ChargeIntent:
                 raise InternalPaymentError() from error
 
         broadcast_attempted = False
-        # Set when the node definitively rejected this attempt's send: nothing of ours is pending.
-        send_rejected = False
         # Set when the node already held the transaction from someone else, so a failed
         # settlement is not remembered as this server's own broadcast.
         duplicate_elsewhere = False
@@ -3193,14 +3191,19 @@ class ChargeIntent:
                             "Transaction was already included onchain before this server "
                             "broadcast it"
                         )
-                    receipt = self._verify_recovered_receipt(
-                        included,
-                        included_hash,
-                        request,
-                        challenge_id=challenge_id,
-                        realm=realm,
-                        bound_memo_required=bound_memo_required,
-                    )
+                    # The transaction moved funds, so a receipt that doesn't match this
+                    # Challenge must not invite a new payment.
+                    try:
+                        receipt = self._verify_recovered_receipt(
+                            included,
+                            included_hash,
+                            request,
+                            challenge_id=challenge_id,
+                            realm=realm,
+                            bound_memo_required=bound_memo_required,
+                        )
+                    except VerificationError as error:
+                        raise InternalPaymentError() from error
                     verified = True
                     return receipt
             if request.methodDetails.feePayer and self.fee_payer is not None:
@@ -3451,7 +3454,6 @@ class ChargeIntent:
                     )
                 if not _is_ambiguous_broadcast_error(send_error, resubmitted=reconciling):
                     outcome_unknown = False
-                    send_rejected = True
                     raise
                 duplicate_elsewhere = not had_own_record and _is_duplicate_broadcast_error(
                     send_error
@@ -3482,7 +3484,6 @@ class ChargeIntent:
                 )
                 if not _is_ambiguous_broadcast_error(result, resubmitted=reconciling):
                     outcome_unknown = False
-                    send_rejected = True
                     # The node answered, so it may have included the transaction
                     # before its reply failed: look for a receipt once.
                     receipt = await self._lookup_broadcast_receipt(
@@ -3557,15 +3558,18 @@ class ChargeIntent:
             # Remove admission ownership before reopening transaction replay claims.
             # A same-envelope retry must not adopt a binding we later delete.
             await cleanup_admission()
-            # This attempt's broadcast record stays while a transaction it sent may have landed
-            # without settling, so a retry that finds it included recovers it as this server's
-            # own (mppx). Nothing sent, a send the node rejected, or a duplicate of someone
-            # else's submission leaves no record. It is removed before the claims are released,
-            # so it never removes the record of a retry that takes a released claim.
+            # This attempt's broadcast record stays once it sent the transaction, even when the
+            # node's reply looked like a rejection: the transaction may still have landed, so a
+            # retry that finds it included recovers it as this server's own (mppx). The record
+            # expires on its own. It is removed only when this attempt created it and either sent
+            # nothing or found the node already holding someone else's submission; a record an
+            # earlier attempt left is never removed here. It is removed before the claims are
+            # released, so it never removes the record of a retry that takes a released claim.
             if (
                 own_record_hash is not None
                 and not verified
-                and (not broadcast_attempted or send_rejected or duplicate_elsewhere)
+                and not had_own_record
+                and (not broadcast_attempted or duplicate_elsewhere)
             ):
                 await self._remove_own_broadcast(own_record_hash)
             # Only successful verification consumes a payment. Failed or cancelled

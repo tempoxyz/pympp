@@ -3694,8 +3694,9 @@ class TestChargeIntent:
 
         assert isinstance(internal_cause(raised.value), (VerificationError, httpx.HTTPError))
         assert await store.get(f"mpp:charge:{tx_hash}") is None
-        # The node rejected the send, so nothing of this server's is pending: no broadcast record.
-        assert await store.get(f"mpp:charge:broadcast:{tx_hash}") is None
+        # The transaction was sent and may still land, so this server's broadcast record stays
+        # until it expires: a retry that finds it included settles it as this server's own.
+        assert await store.get(f"mpp:charge:broadcast:{tx_hash}") is not None
         methods = [call.kwargs["json"]["method"] for call in mock_client.post.await_args_list]
         # Transport failures never reached the node; JSON-RPC errors get one lookup.
         expected = ["eth_getTransactionReceipt", "eth_sendRawTransactionSync"]
@@ -5453,6 +5454,19 @@ class TestCosignAsFeePayer:
             expires = _replay_marker_expires(await store.get(key))
             assert expires is not None, key
             assert (expires == _NEVER_EXPIRES_MS) is server_memo, key
+
+    def test_null_server_memo_claims_lapse_with_the_challenge(self):
+        """A null memo is no server memo: the claims lapse like any other Challenge's."""
+        from mpp.store import _NEVER_EXPIRES_MS
+
+        intent, _, _, _, credential, request, _ = self._recovery_case()
+        request = {**request, "methodDetails": {**request["methodDetails"], "memo": None}}
+        credential = make_credential(
+            payload=credential.payload,
+            request=_b64url_encode(json.dumps(request)),
+            expires=credential.challenge.expires,
+        )
+        assert intent._transaction_replay_expires_ms(credential) != _NEVER_EXPIRES_MS
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("enabled", [True, False])
@@ -10234,3 +10248,86 @@ class TestTransactionIncludedBeforeBroadcast:
         assert len(at_send) == 1
         assert json.loads(at_send[0])["challengeId"] == credential.challenge.id
         assert await store.get(record_key) is None
+
+    async def _leave_unknown_outcome(self, intent: Any, credential: Any, request: dict) -> None:
+        with pytest.raises(_BroadcastOutcomeUnknownError):
+            await intent.verify(credential, request)
+
+    @pytest.mark.asyncio
+    async def test_retry_whose_record_write_fails_keeps_the_earlier_record(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A retry that can't rewrite the record sends nothing and leaves the record an earlier
+        attempt's unknown outcome left, so the next retry still settles once it lands."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        await self._leave_unknown_outcome(intent, credential, request)
+        failing = [True]
+        self._fail_record_writes(store, when=lambda: failing[0])
+        with pytest.raises(InternalPaymentError) as raised:
+            await intent.verify(credential, request)
+        assert not isinstance(raised.value, CredentialReplayedError)
+        assert len(chain.sends) == 1
+        assert await store.get(self._broadcast_record_key(final_hash)) is not None
+
+        failing[0] = False
+        chain.included = receipt
+        result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(chain.sends) == 1
+
+    @pytest.mark.asyncio
+    async def test_retry_whose_send_is_rejected_keeps_the_earlier_record(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        await self._leave_unknown_outcome(intent, credential, request)
+        chain.send = mock_response(200, {"error": {"code": -32000, "message": "nonce too high"}})
+        with pytest.raises(InternalPaymentError):
+            await intent.verify(credential, request)
+        assert len(chain.sends) == 2
+        assert await store.get(self._broadcast_record_key(final_hash)) is not None
+
+        chain.included = receipt
+        result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(chain.sends) == 2
+
+    @pytest.mark.asyncio
+    async def test_rejected_looking_send_that_lands_settles_on_retry(self) -> None:
+        """The node answered with an error, but the transaction may have been included before
+        its reply: the retry that finds it included settles it as this server's own."""
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(200, {"error": {"code": -32000, "message": "nonce too high"}})
+        )
+        with pytest.raises(InternalPaymentError):
+            await intent.verify(credential, request)
+        assert len(chain.sends) == 1
+        assert await store.get(self._broadcast_record_key(final_hash)) is not None
+
+        chain.included = receipt
+        result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(chain.sends) == 1
+
+    @pytest.mark.asyncio
+    async def test_own_included_receipt_that_does_not_pay_is_not_payable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The transaction moved funds, so a mismatch never invites a new payment."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, _ = self._case(
+            False, mock_response(502, {})
+        )
+        await self._leave_unknown_outcome(intent, credential, request)
+        chain.included = self._receipt(final_hash, amount=1)
+        with pytest.raises(InternalPaymentError) as raised:
+            await intent.verify(credential, request)
+        assert isinstance(internal_cause(raised.value), VerificationError)
+        assert len(chain.sends) == 1
+        assert await store.get(self._broadcast_record_key(final_hash)) is not None
