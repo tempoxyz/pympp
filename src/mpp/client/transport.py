@@ -992,7 +992,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     resend_only = True
                 # After payment-outcome-unknown the credential sent goes again as it is, for the
                 # offer it pays, without asking any hook (mppx Fetch). A push payment is not: like
-                # any 402 answering one, this one ends the request below (mppx Fetch).
+                # any 402 answering one, this one raises below with its transaction hash.
                 resend: _SentCredential | None = None
                 if (
                     answer == PaymentOutcomeUnknownError.type
@@ -1011,6 +1011,18 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 )
                 candidates: list[ChallengeCandidate] = list(selection[0])
                 legacy = selection[1]
+                if (
+                    sent is not None
+                    and _is_pushed(sent.credential)
+                    and (candidates or answer == PaymentOutcomeUnknownError.type)
+                ):
+                    # A push payment moved funds before the server answered: paying the new
+                    # Challenge would pay twice, so hand back its transaction hash to
+                    # reconcile instead. payment-outcome-unknown offers no Challenge, but
+                    # ends the request the same way (mppx Fetch).
+                    raise await self._pushed_failure(
+                        sent, request, response, challenges, new_challenge=bool(candidates)
+                    )
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
                     # rejected credential) is the server's final answer (mppx Fetch).
@@ -1031,37 +1043,6 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         ),
                     )
                     raise error from parse_error
-                if sent is not None and _is_pushed(sent.credential):
-                    # A push payment moved funds before the server answered: paying the new
-                    # Challenge would pay twice, so hand back its transaction hash to
-                    # reconcile instead (mppx Fetch).
-                    with suppress(Exception):
-                        await _buffer_error_body(response)
-                    paid = _credential_challenge(sent.credential, sent.challenge)
-                    error = PaymentOutcomeUnknownError(
-                        paid,
-                        httpx.HTTPStatusError(
-                            "Paid retry returned HTTP 402 with a new challenge",
-                            request=request,
-                            response=response,
-                        ),
-                        credential=sent.credential,
-                        request=request,
-                        transaction_hash=_pushed_hash(sent.method, sent.credential),
-                    )
-                    await self._events.emit(
-                        PAYMENT_FAILED,
-                        _client_payment_failed_payload(
-                            challenge=paid,
-                            challenges=challenges,
-                            credential=sent.credential,
-                            error=error,
-                            method=sent.method,
-                            request=request,
-                            response=response,
-                        ),
-                    )
-                    raise error
                 # A Challenge that binds another body's digest was issued for another request:
                 # skip it before any hook or credential, so a later offer that matches is paid.
                 # The Challenge of the credential sent last is not checked again, so that
@@ -1651,6 +1632,18 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 retry += 1
                 fee_refused.clear()
 
+            # A push payment moved funds: hand back its transaction hash, as for an earlier
+            # round (mppx Fetch).
+            if (
+                response.status_code == 402
+                and sent is not None
+                and _is_pushed(sent.credential)
+                and await _sent_problem(response, request.method, sent)
+                == PaymentOutcomeUnknownError.type
+            ):
+                raise await self._pushed_failure(
+                    sent, request, response, list(_response_challenges(response))
+                )
             # The last round's 402 is final: its payment may still settle once
             # payment-outcome-unknown answered the credential, or when it answers this round.
             await self._report_last(response, request, sent, unknown)
@@ -1738,6 +1731,51 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         return _SentCredential(
             challenge=challenge, method=method, credential=credential, attempt=attempt
         )
+
+    async def _pushed_failure(
+        self,
+        sent: _SentCredential,
+        request: httpx.Request,
+        response: httpx.Response,
+        challenges: list[Challenge],
+        *,
+        new_challenge: bool = False,
+    ) -> PaymentOutcomeUnknownError:
+        """The :class:`PaymentOutcomeUnknownError` to raise with the transaction hash of the
+        push payment a 402 answered, reported as ``payment.failed`` (mppx Fetch)."""
+        with suppress(Exception):
+            await _buffer_error_body(response)
+        paid = _credential_challenge(sent.credential, sent.challenge)
+        error = PaymentOutcomeUnknownError(
+            paid,
+            httpx.HTTPStatusError(
+                "Paid retry returned HTTP 402 with a new challenge"
+                if new_challenge
+                else "Paid retry returned HTTP 402",
+                request=request,
+                response=response,
+            ),
+            credential=sent.credential,
+            request=request,
+            transaction_hash=_pushed_hash(sent.method, sent.credential),
+        )
+        try:
+            await self._events.emit(
+                PAYMENT_FAILED,
+                _client_payment_failed_payload(
+                    challenge=paid,
+                    challenges=challenges,
+                    credential=sent.credential,
+                    error=error,
+                    method=sent.method,
+                    request=request,
+                    response=response,
+                ),
+            )
+        except asyncio.CancelledError as cancelled:
+            # Like a cancelled paid request, surface the credential and its hash.
+            raise error from cancelled
+        return error
 
     async def _report_unknown(
         self,

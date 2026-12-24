@@ -3804,12 +3804,13 @@ class TestPaymentOutcomeUnknownAnswer:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("offered", [(), (_FRESH,)], ids=["no-challenge", "fresh-challenge"])
+    @pytest.mark.parametrize("retries", [3, 1], ids=["earlier-round", "last-round"])
     async def test_a_push_credential_is_not_sent_again(
-        self, offered: tuple[Challenge, ...]
+        self, offered: tuple[Challenge, ...], retries: int
     ) -> None:
-        """A push payment already moved funds: payment-outcome-unknown answering it ends the
-        request, as any 402 answering one does, rather than sending it again (mppx Fetch). The
-        402 is returned when it offers no Challenge; one that does raises with the hash."""
+        """A push payment already moved funds: payment-outcome-unknown answering it raises with
+        the transaction hash, as any 402 answering one does, rather than sending it again, with
+        or without a Challenge and including in the last round (mppx Fetch)."""
 
         async def create(params: CredentialParams) -> str:
             return make_credential(
@@ -3823,23 +3824,42 @@ class TestPaymentOutcomeUnknownAnswer:
         inner = MockTransport(
             [self._required(self._FIRST), self._unknown(*offered), httpx.Response(200)]
         )
-        transport = PaymentTransport(methods=[method], inner=inner)
+        transport = PaymentTransport(methods=[method], inner=inner, max_payment_retries=retries)
         failed: list[ClientPaymentFailedPayload] = []
         transport.on(PAYMENT_FAILED, failed.append)
 
-        if offered:
-            with pytest.raises(PaymentOutcomeUnknownError) as raised:
-                await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
-            assert raised.value.transaction_hash == "0xabc"
-            assert len(failed) == 1
-        else:
-            response = await transport.handle_async_request(
-                httpx.Request("GET", "https://example.com")
-            )
-            assert response.status_code == 402
-            assert json.loads(await response.aread())["type"] == self._TYPE
-            assert failed == []
+        with pytest.raises(PaymentOutcomeUnknownError) as raised:
+            await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+        assert raised.value.transaction_hash == "0xabc"
+        assert len(failed) == 1
+        assert failed[0]["error"] is raised.value
         assert len(inner.requests) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("retries", [3, 1], ids=["earlier-round", "last-round"])
+    async def test_a_cancelled_observer_surfaces_the_push_hash(self, retries: int) -> None:
+        async def create(params: CredentialParams) -> str:
+            return make_credential(
+                payload={"type": "hash", "hash": "0xabc"}, challenge_id=params.challenge.id
+            ).to_authorization()
+
+        method = ClientMethod(
+            method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
+            create_credential=create,
+        )
+        inner = MockTransport([self._required(self._FIRST), self._unknown()])
+        transport = PaymentTransport(methods=[method], inner=inner, max_payment_retries=retries)
+
+        def cancel(_: object) -> None:
+            raise asyncio.CancelledError
+
+        transport.on(PAYMENT_FAILED, cancel)
+
+        with pytest.raises(PaymentOutcomeUnknownError) as raised:
+            await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert isinstance(raised.value.__cause__, asyncio.CancelledError)
+        assert raised.value.transaction_hash == "0xabc"
 
     @pytest.mark.asyncio
     async def test_a_stop_reads_nothing_without_observers(self) -> None:
