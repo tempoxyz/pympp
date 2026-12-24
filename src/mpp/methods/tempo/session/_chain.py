@@ -1584,7 +1584,7 @@ async def _own_fee_token(
     The first of its fee-token preference, the chain's default currency and `candidates` whose
     balance covers the fee budget. Only the default fee stablecoins among `candidates` count,
     since another channel token may not pay fees. ``None`` leaves the choice to the chain: when
-    none is funded, or the preference or balances can't be read in time.
+    none is funded, the preference or its balance can't be read, or the search takes too long.
     """
     from mpp.methods.tempo._defaults import DEFAULT_CURRENCIES
     from mpp.methods.tempo._fee_token import (
@@ -1613,6 +1613,8 @@ async def _own_fee_token(
             try:
                 balance = await _tip20_balance(rpc_url, token, account, client=client)
             except Exception:
+                if token == preferred:
+                    return None
                 continue
             if balance >= DEFAULT_FEE_BUDGET:
                 return token

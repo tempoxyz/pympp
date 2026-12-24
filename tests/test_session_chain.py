@@ -1327,7 +1327,8 @@ class TestContractCalls:
             ({"OUSD": 1_000_000, "PATH_USD": 1_000_000}, "PATH_USD", "PATH_USD"),
             # A preference that can't pay the fee loses to a funded candidate.
             ({"OUSD": 1_000_000, "PATH_USD": 1}, "PATH_USD", "OUSD"),
-            # An unread balance is skipped.
+            # An unread balance is skipped, but not the preference's.
+            ({"OUSD": 1_000_000, "PATH_USD": -1}, "PATH_USD", None),
             ({"USDC": -1, "OUSD": 1_000_000}, None, "OUSD"),
             # Nothing funded, or an unreadable preference: the chain picks.
             ({"OUSD": 1, "USDC": 1, "PATH_USD": 1}, None, None),

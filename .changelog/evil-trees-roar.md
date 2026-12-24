@@ -1,5 +1,5 @@
 ---
-pympp: minor
+pympp: patch
 ---
 
-Added `settlement_fee_tokens` function to determine appropriate fee tokens for settling or closing MACH channels, using stablecoins instead of the MACH token itself (which cannot pay fees). Added `min_balance` parameter to `resolve_fee_token` and `candidate_fee_tokens` parameter to `maybe_settle_scheduled`, and introduced `_own_fee_token` logic so payees paying their own fees select a funded stablecoin within a timeout.
+Fixed session settles and closes of MACH channels, which now pay fees in a fee stablecoin instead of MACH, which cannot pay fees. A payee paying its own fee now names a stablecoin whose balance covers the fee, and leaves the choice to the chain when it finds none.
