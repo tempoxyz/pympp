@@ -3804,12 +3804,13 @@ class TestPaymentOutcomeUnknownAnswer:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("offered", [(), (_FRESH,)], ids=["no-challenge", "fresh-challenge"])
+    @pytest.mark.parametrize("retries", [3, 1], ids=["earlier-round", "last-round"])
     async def test_a_push_credential_is_not_sent_again(
-        self, offered: tuple[Challenge, ...]
+        self, offered: tuple[Challenge, ...], retries: int
     ) -> None:
         """A push payment already moved funds: payment-outcome-unknown answering it raises with
         the transaction hash, as any 402 answering one does, rather than sending it again, with
-        or without a Challenge (mppx Fetch)."""
+        or without a Challenge and including in the last round (mppx Fetch)."""
 
         async def create(params: CredentialParams) -> str:
             return make_credential(
@@ -3823,7 +3824,7 @@ class TestPaymentOutcomeUnknownAnswer:
         inner = MockTransport(
             [self._required(self._FIRST), self._unknown(*offered), httpx.Response(200)]
         )
-        transport = PaymentTransport(methods=[method], inner=inner)
+        transport = PaymentTransport(methods=[method], inner=inner, max_payment_retries=retries)
         failed: list[ClientPaymentFailedPayload] = []
         transport.on(PAYMENT_FAILED, failed.append)
 

@@ -1020,35 +1020,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     # Challenge would pay twice, so hand back its transaction hash to
                     # reconcile instead. payment-outcome-unknown offers no Challenge, but
                     # ends the request the same way (mppx Fetch).
-                    with suppress(Exception):
-                        await _buffer_error_body(response)
-                    paid = _credential_challenge(sent.credential, sent.challenge)
-                    error = PaymentOutcomeUnknownError(
-                        paid,
-                        httpx.HTTPStatusError(
-                            "Paid retry returned HTTP 402 with a new challenge"
-                            if candidates
-                            else "Paid retry returned HTTP 402",
-                            request=request,
-                            response=response,
-                        ),
-                        credential=sent.credential,
-                        request=request,
-                        transaction_hash=_pushed_hash(sent.method, sent.credential),
+                    raise await self._pushed_failure(
+                        sent, request, response, challenges, new_challenge=bool(candidates)
                     )
-                    await self._events.emit(
-                        PAYMENT_FAILED,
-                        _client_payment_failed_payload(
-                            challenge=paid,
-                            challenges=challenges,
-                            credential=sent.credential,
-                            error=error,
-                            method=sent.method,
-                            request=request,
-                            response=response,
-                        ),
-                    )
-                    raise error
                 if not candidates:
                     # A 402 after a paid retry without a payable challenge (such as a
                     # rejected credential) is the server's final answer (mppx Fetch).
@@ -1658,6 +1632,18 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 retry += 1
                 fee_refused.clear()
 
+            # A push payment moved funds: hand back its transaction hash, as for an earlier
+            # round (mppx Fetch).
+            if (
+                response.status_code == 402
+                and sent is not None
+                and _is_pushed(sent.credential)
+                and await _sent_problem(response, request.method, sent)
+                == PaymentOutcomeUnknownError.type
+            ):
+                raise await self._pushed_failure(
+                    sent, request, response, list(_response_challenges(response))
+                )
             # The last round's 402 is final: its payment may still settle once
             # payment-outcome-unknown answered the credential, or when it answers this round.
             await self._report_last(response, request, sent, unknown)
@@ -1745,6 +1731,47 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         return _SentCredential(
             challenge=challenge, method=method, credential=credential, attempt=attempt
         )
+
+    async def _pushed_failure(
+        self,
+        sent: _SentCredential,
+        request: httpx.Request,
+        response: httpx.Response,
+        challenges: list[Challenge],
+        *,
+        new_challenge: bool = False,
+    ) -> PaymentOutcomeUnknownError:
+        """The :class:`PaymentOutcomeUnknownError` to raise with the transaction hash of the
+        push payment a 402 answered, reported as ``payment.failed`` (mppx Fetch)."""
+        with suppress(Exception):
+            await _buffer_error_body(response)
+        paid = _credential_challenge(sent.credential, sent.challenge)
+        error = PaymentOutcomeUnknownError(
+            paid,
+            httpx.HTTPStatusError(
+                "Paid retry returned HTTP 402 with a new challenge"
+                if new_challenge
+                else "Paid retry returned HTTP 402",
+                request=request,
+                response=response,
+            ),
+            credential=sent.credential,
+            request=request,
+            transaction_hash=_pushed_hash(sent.method, sent.credential),
+        )
+        await self._events.emit(
+            PAYMENT_FAILED,
+            _client_payment_failed_payload(
+                challenge=paid,
+                challenges=challenges,
+                credential=sent.credential,
+                error=error,
+                method=sent.method,
+                request=request,
+                response=response,
+            ),
+        )
+        return error
 
     async def _report_unknown(
         self,
