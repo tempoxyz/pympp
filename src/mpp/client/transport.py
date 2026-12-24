@@ -596,10 +596,43 @@ def _may_resend(sent: _SentCredential | None, method: ClientMethod, challenge: C
     )
 
 
+def _echoes(echo: ChallengeEcho, challenge: Challenge) -> bool:
+    """Whether ``echo`` echoes ``challenge``: its id and every term the id binds."""
+    offered = challenge.to_echo()
+    return (
+        (echo.id, echo.realm, echo.method, echo.intent, echo.expires, echo.digest)
+        == (
+            offered.id,
+            offered.realm,
+            offered.method,
+            offered.intent,
+            offered.expires,
+            offered.digest,
+        )
+        and _decoded(echo.request) == challenge.request
+        and _decoded(echo.opaque) == challenge.opaque
+    )
+
+
+def _decoded(value: str | None) -> object:
+    """A base64url JSON echo parameter, decoded; ``None`` when absent or unreadable."""
+    if value is None:
+        return None
+    try:
+        return _b64_decode(value)
+    except (ParseError, ValueError, TypeError):
+        return None
+
+
 def _is_pushed(credential: Credential) -> bool:
     """Whether the credential reports a payment the client already broadcast."""
     payload = credential.payload
     return is_dict(payload) and payload.get("type") in ("hash", "zone")
+
+
+def _sent_push(sent: _SentCredential | None) -> bool:
+    """Whether the credential sent reports a payment the client already broadcast."""
+    return sent is not None and _is_pushed(sent.credential)
 
 
 def _pushed_hash(method: ClientMethod, credential: Credential) -> str | None:
@@ -776,6 +809,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         )
         self._order_request = _runtime._binds_request(  # pyright: ignore[reportPrivateUsage]
             self._runtime.order_challenges, 2
+        )
+        self._candidates_request = _runtime._binds_request(  # pyright: ignore[reportPrivateUsage]
+            self._runtime.challenge_candidates, 1
         )
         self._identity = IdentityClient(identity) if identity else None
         self._require_https = _https.required() if require_https is None else require_https
@@ -955,9 +991,14 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 ) and not _is_zero_proof(sent):
                     resend_only = True
                 # After payment-outcome-unknown the credential sent goes again as it is, for the
-                # offer it pays, without asking any hook (mppx Fetch).
+                # offer it pays, without asking any hook (mppx Fetch). A push payment is not: like
+                # any 402 answering one, this one ends the request below (mppx Fetch).
                 resend: _SentCredential | None = None
-                if answer == PaymentOutcomeUnknownError.type and resend_only:
+                if (
+                    answer == PaymentOutcomeUnknownError.type
+                    and resend_only
+                    and not _sent_push(sent)
+                ):
                     resend = unknown = sent
 
                 selection = await self._select(
@@ -1681,8 +1722,17 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         payment-outcome-unknown sends it again for that offer (mppx Fetch)."""
         echo = getattr(credential, "challenge", None)
         if isinstance(echo, ChallengeEcho) and echo.id != challenge.id:
-            for candidate in self._runtime.challenge_candidates(challenges, request=request):
-                if candidate.challenge.id == echo.id:
+            # Called as order_challenges calls it, so an older override without ``request``
+            # still works and still selects for the request.
+            options: dict[str, httpx.Request] = (
+                {"request": request} if self._candidates_request else {}
+            )
+            with _Selecting(self._runtime, tuple(challenges), request):
+                candidates = self._runtime.challenge_candidates(challenges, **options)
+            # The whole offer, not only its id: another offer under the same id (such as a
+            # zero-amount one) must not stand in for the one the credential pays.
+            for candidate in candidates:
+                if _echoes(echo, candidate.challenge):
                     challenge, method = candidate.challenge, candidate.method
                     break
         return _SentCredential(
@@ -1698,8 +1748,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
     ) -> None:
         """Report ``paid``, a credential whose payment may still settle, as ``payment.failed``
         with a :class:`PaymentOutcomeUnknownError`, for reconciliation; the caller gets the 402
-        (mppx Fetch). Reports nothing without one."""
-        if paid is None:
+        (mppx Fetch). Reports nothing without one, and reads nothing without observers."""
+        if paid is None or not self._events._observes(PAYMENT_FAILED):  # pyright: ignore[reportPrivateUsage]
             return
         # Release the connection before observers can make requests through it.
         with suppress(Exception):

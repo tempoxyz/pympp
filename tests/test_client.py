@@ -17,6 +17,7 @@ from pytest_httpx import HTTPXMock
 
 from mpp import (
     Challenge,
+    ChallengeEcho,
     Credential,
     LegacyUnicodeEscapedChallengeError,
     NoMethodFoundError,
@@ -3362,6 +3363,13 @@ class TestPaymentOutcomeUnknownAnswer:
         )
 
     @staticmethod
+    def _echo(challenge: Challenge) -> ChallengeEcho:
+        """The echo of ``challenge`` as the client receives it, offered for example.com."""
+        return Challenge.from_www_authenticate(
+            challenge.to_www_authenticate("example.com")
+        ).to_echo()
+
+    @staticmethod
     def _setup(
         responses: Sequence[httpx.Response | Exception], **options: object
     ) -> tuple[PaymentTransport, MockTransport, list[str], list[ClientPaymentFailedPayload]]:
@@ -3593,8 +3601,8 @@ class TestPaymentOutcomeUnknownAnswer:
         """A challenge.received handler's Credential for another offer than the one selected is
         the one sent again after payment-outcome-unknown, and the one reported (mppx#1658)."""
         second = Challenge(id="second", method="tempo", intent="charge", request={"amount": "3"})
-        handed = make_credential(
-            payload={"type": "transaction", "signature": "0xhook"}, challenge_id="second"
+        handed = Credential(
+            challenge=self._echo(second), payload={"type": "transaction", "signature": "0xhook"}
         )
         offers = httpx.Response(
             402,
@@ -3721,3 +3729,137 @@ class TestPaymentOutcomeUnknownAnswer:
 
         assert isinstance(raised.value.__cause__, asyncio.CancelledError)
         assert raised.value.challenge.id == ("attached" if attached else "first")
+
+    @pytest.mark.asyncio
+    async def test_a_handler_credential_with_an_older_challenge_candidates_override(
+        self,
+    ) -> None:
+        """A runtime overriding challenge_candidates with the older signature, without
+        ``request``, still keys a handler's Credential for another offer by that offer."""
+
+        class OlderRuntime(PaymentRuntime):
+            def challenge_candidates(  # type: ignore[override]
+                self, challenges: Sequence[Challenge]
+            ) -> list[ChallengeCandidate]:
+                return super().challenge_candidates(challenges)
+
+        second = Challenge(id="second", method="tempo", intent="charge", request={"amount": "3"})
+        handed = Credential(
+            challenge=self._echo(second), payload={"type": "transaction", "signature": "0xhook"}
+        )
+        offers = httpx.Response(
+            402,
+            headers=[
+                ("www-authenticate", self._FIRST.to_www_authenticate("example.com")),
+                ("www-authenticate", second.to_www_authenticate("example.com")),
+            ],
+        )
+        method = ClientMethod(
+            method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
+            create_credential=AsyncMock(),
+        )
+        inner = MockTransport([offers, self._unknown(), httpx.Response(200, content=b"ok")])
+        transport = PaymentTransport(runtime=OlderRuntime([method]), inner=inner)
+        transport.on(CHALLENGE_RECEIVED, lambda _: handed)  # type: ignore[arg-type,return-value]
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 200
+        assert len(inner.requests) == 3
+        assert {r.headers["authorization"] for r in inner.requests[1:]} == {
+            handed.to_authorization()
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_handler_credential_is_keyed_by_the_whole_offer_it_pays(self) -> None:
+        """A zero-amount offer listed first under the same id as the paid offer a handler's
+        Credential echoes doesn't make that Credential a zero-amount proof: it is sent again
+        after payment-outcome-unknown, never replaced by a fresh payment."""
+        zero = Challenge(id="dup", method="tempo", intent="charge", request={"amount": "0"})
+        paid = Challenge(id="dup", method="tempo", intent="charge", request={"amount": "5"})
+        handed = Credential(
+            challenge=self._echo(paid), payload={"type": "transaction", "signature": "0xhook"}
+        )
+        offers = httpx.Response(
+            402,
+            headers=[
+                ("www-authenticate", c.to_www_authenticate("example.com"))
+                for c in (self._FIRST, zero, paid)
+            ],
+        )
+        transport, inner, created, failed = self._setup(
+            [offers, self._unknown(), httpx.Response(200, content=b"ok")]
+        )
+        transport.on(CHALLENGE_RECEIVED, lambda _: handed)  # type: ignore[arg-type,return-value]
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 200
+        assert created == []
+        assert len(inner.requests) == 3
+        assert {r.headers["authorization"] for r in inner.requests[1:]} == {
+            handed.to_authorization()
+        }
+        assert failed == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("offered", [(), (_FRESH,)], ids=["no-challenge", "fresh-challenge"])
+    async def test_a_push_credential_is_not_sent_again(
+        self, offered: tuple[Challenge, ...]
+    ) -> None:
+        """A push payment already moved funds: payment-outcome-unknown answering it ends the
+        request, as any 402 answering one does, rather than sending it again (mppx Fetch). The
+        402 is returned when it offers no Challenge; one that does raises with the hash."""
+
+        async def create(params: CredentialParams) -> str:
+            return make_credential(
+                payload={"type": "hash", "hash": "0xabc"}, challenge_id=params.challenge.id
+            ).to_authorization()
+
+        method = ClientMethod(
+            method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
+            create_credential=create,
+        )
+        inner = MockTransport(
+            [self._required(self._FIRST), self._unknown(*offered), httpx.Response(200)]
+        )
+        transport = PaymentTransport(methods=[method], inner=inner)
+        failed: list[ClientPaymentFailedPayload] = []
+        transport.on(PAYMENT_FAILED, failed.append)
+
+        if offered:
+            with pytest.raises(PaymentOutcomeUnknownError) as raised:
+                await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+            assert raised.value.transaction_hash == "0xabc"
+            assert len(failed) == 1
+        else:
+            response = await transport.handle_async_request(
+                httpx.Request("GET", "https://example.com")
+            )
+            assert response.status_code == 402
+            assert json.loads(await response.aread())["type"] == self._TYPE
+            assert failed == []
+        assert len(inner.requests) == 2
+
+    @pytest.mark.asyncio
+    async def test_a_stop_reads_nothing_without_observers(self) -> None:
+        """Without payment.failed observers, the 402 that stops the request after
+        payment-outcome-unknown reaches the caller whole, never buffered and cut."""
+        body = b"x" * 100_000
+        later = httpx.Response(
+            402,
+            headers={"www-authenticate": self._FRESH.to_www_authenticate("example.com")},
+            stream=ChunkedStream([body]),
+        )
+        transport, inner, _, failed = self._setup(
+            [self._required(self._FIRST), self._unknown(), later],
+            order_challenges=lambda cs: [c for c in cs if c.challenge.id != "fresh"],
+        )
+        transport._events._handlers.clear()  # pyright: ignore[reportPrivateUsage]
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 402
+        assert len(inner.requests) == 3
+        assert "mpp.body_truncated" not in response.extensions
+        assert await response.aread() == body

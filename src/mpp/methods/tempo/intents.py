@@ -2874,6 +2874,8 @@ class ChargeIntent:
         sponsor: str | None = None
         reservation: _sponsor_budget.Reservation | None = None
         budget_store: AtomicStore | None = None
+        # Set when the reservation is one an earlier broadcast of this transaction left pending.
+        resumed = False
         client_store_key: str | None = None
         recovery_expires_at = (
             datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp()
@@ -3168,6 +3170,7 @@ class ChargeIntent:
                 budget_store, reservation = await self._resume_sponsor_budget(
                     raw_tx, request, sponsor
                 )
+                resumed = reservation is not None
                 prior = await self._check_sponsored_validity(
                     client,
                     raw_tx,
@@ -3479,8 +3482,12 @@ class ChargeIntent:
             if reservation is not None and budget_store is not None:
                 try:
                     # A transaction that may still land keeps its fee reserved
-                    # until a receipt is observed or it expires.
-                    if outcome_unknown and not verified:
+                    # until a receipt is observed or it expires. So does the earlier
+                    # broadcast of a resumed reservation that reconciliation neither
+                    # settled nor proved excluded before broadcasting it again.
+                    if not verified and (
+                        outcome_unknown or (resumed and reconciling and not broadcast_attempted)
+                    ):
                         await _sponsor_budget.transition(budget_store, reservation, "pending")
                     else:
                         await _sponsor_budget.release(budget_store, reservation)

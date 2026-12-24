@@ -5430,6 +5430,39 @@ class TestCosignAsFeePayer:
             assert entry["owner"] != first["owner"]
 
     @pytest.mark.asyncio
+    async def test_resumed_sponsor_budget_reservation_stays_pending_when_reconciling_fails(self):
+        """A resent credential whose reconciliation fails before it is broadcast again (the
+        receipt lookup fails) keeps the reservation it took over pending: its first broadcast
+        may still land."""
+        intent, store, raw, signed, credential, request, receipt = self._recovery_case()
+        intent._confirmation_timeout = 0.01
+        intent._http_client = AsyncMock(post=AsyncMock(side_effect=httpx.ReadTimeout("unknown")))
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
+            patch.object(intent, "_get_transaction_receipt", AsyncMock(return_value=None)),
+            pytest.raises(_BroadcastOutcomeUnknownError),
+        ):
+            await intent.verify(credential, request)
+        pending = await store.get(self._sponsor_budget_key(intent))
+        assert pending is not None
+        (first,) = json.loads(pending)["reservations"].values()
+
+        intent._http_client = AsyncMock()
+        lookup = AsyncMock(side_effect=httpx.ConnectError("rpc down"))
+        with (
+            patch.object(intent, "_simulate_before_broadcast", AsyncMock()),
+            patch.object(intent, "_get_transaction_receipt", lookup),
+            pytest.raises(Exception),  # noqa: B017
+        ):
+            await intent.verify(credential, request)
+        intent._http_client.post.assert_not_awaited()
+        state = await store.get(self._sponsor_budget_key(intent))
+        assert state is not None
+        (entry,) = json.loads(state)["reservations"].values()
+        assert entry["phase"] == "pending"
+        assert entry["transactionHash"] == first["transactionHash"]
+
+    @pytest.mark.asyncio
     async def test_simulation_precedes_the_sponsor_budget_reservation(self):
         from mpp.methods.tempo import sponsor_budget
 
