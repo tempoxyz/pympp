@@ -1568,8 +1568,10 @@ async def resolve_fee_token(
 
 
 # How long an account paying its own fee looks for a funded fee token before leaving the choice
-# to the chain: the transaction's ``valid_before`` is already set.
+# to the chain, and how much of the transaction's validity, already running, it leaves to prepare
+# and send it.
 _OWN_FEE_TOKEN_TIMEOUT_SECONDS = 5.0
+_OWN_FEE_TOKEN_RESERVE_SECONDS = 15.0
 
 
 async def _own_fee_token(
@@ -1577,18 +1579,20 @@ async def _own_fee_token(
     account: str,
     candidates: Sequence[str],
     *,
+    min_balance: int,
+    valid_before: int | None,
     client: httpx.AsyncClient | None,
 ) -> str | None:
     """The fee token named by an account that pays its own fee for a settle or close, as mppx.
 
     The first of its fee-token preference, the chain's default currency and `candidates` whose
-    balance covers the fee budget. Only the default fee stablecoins among `candidates` count,
+    balance covers `min_balance`. Only the default fee stablecoins among `candidates` count,
     since another channel token may not pay fees. ``None`` leaves the choice to the chain: when
-    none is funded, the preference or its balance can't be read, or the search takes too long.
+    none is funded, the preference or its balance can't be read, or the search takes too long for
+    `valid_before`.
     """
     from mpp.methods.tempo._defaults import DEFAULT_CURRENCIES
     from mpp.methods.tempo._fee_token import (
-        DEFAULT_FEE_BUDGET,
         decode_user_token,
         default_fee_tokens,
         user_token_call,
@@ -1616,12 +1620,17 @@ async def _own_fee_token(
                 if token == preferred:
                     return None
                 continue
-            if balance >= DEFAULT_FEE_BUDGET:
+            if balance >= min_balance:
                 return token
         return None
 
+    timeout = _OWN_FEE_TOKEN_TIMEOUT_SECONDS
+    if valid_before is not None:
+        timeout = min(timeout, valid_before - time.time() - _OWN_FEE_TOKEN_RESERVE_SECONDS)
+    if timeout <= 0:
+        return None
     try:
-        return await asyncio.wait_for(find(), _OWN_FEE_TOKEN_TIMEOUT_SECONDS)
+        return await asyncio.wait_for(find(), timeout)
     except Exception:
         return None
 
@@ -1643,7 +1652,7 @@ async def _send_precompile_transaction(
 ) -> str:
     """Sign and send one escrow call from `account`, sponsored by `fee_payer` when given."""
     from mpp.methods.tempo._defaults import DEFAULT_CURRENCIES, fee_tokens_for_chain
-    from mpp.methods.tempo._fee_token import DEFAULT_FEE_BUDGET
+    from mpp.methods.tempo._fee_token import DEFAULT_FEE_BUDGET, fee_budget
     from mpp.methods.tempo.fee_payer_policy import get_policy
 
     sponsored = fee_payer is not None and not _same_address(fee_payer.address, account.address)
@@ -1662,25 +1671,47 @@ async def _send_precompile_transaction(
             min_balance=DEFAULT_FEE_BUDGET,
             client=client,
         )
-    elif resolved_fee_token is None and candidate_fee_tokens:
-        resolved_fee_token = await _own_fee_token(
-            rpc_url, account.address, candidate_fee_tokens, client=client
+
+    async def own_fee_token(min_balance: int) -> str | None:
+        return await _own_fee_token(
+            rpc_url,
+            account.address,
+            candidate_fee_tokens or (),
+            min_balance=min_balance,
+            valid_before=valid_before,
+            client=client,
         )
-    signed, chain_id = await _build_signed_transaction(
-        account,
-        [(escrow, data)],
-        rpc_url=rpc_url,
-        chain_id=None,
-        fee_token=resolved_fee_token,
-        awaiting_fee_payer=sponsored,
-        root_account=None,
-        valid_before=valid_before,
-        valid_after=None,
-        client=client,
-        # Like viem, a call whose gas estimate fails (it would revert) is never sent.
-        estimate_required=True,
-        payer_fee_policy=fee_payer_policy,
-    )
+
+    names_own_token = fee_payer is None and fee_token is None and bool(candidate_fee_tokens)
+    if names_own_token:
+        resolved_fee_token = await own_fee_token(DEFAULT_FEE_BUDGET)
+
+    async def build() -> tuple[Any, int]:
+        return await _build_signed_transaction(
+            account,
+            [(escrow, data)],
+            rpc_url=rpc_url,
+            chain_id=None,
+            fee_token=resolved_fee_token,
+            awaiting_fee_payer=sponsored,
+            root_account=None,
+            valid_before=valid_before,
+            valid_after=None,
+            client=client,
+            # Like viem, a call whose gas estimate fails (it would revert) is never sent.
+            estimate_required=True,
+            payer_fee_policy=fee_payer_policy,
+        )
+
+    signed, chain_id = await build()
+    if names_own_token and resolved_fee_token is not None:
+        # The token was picked for an assumed fee. When this transaction can cost more, it must
+        # cover that instead.
+        fee = fee_budget(signed.gas_limit, signed.max_fee_per_gas)
+        if fee is not None and fee > DEFAULT_FEE_BUDGET:
+            picked, resolved_fee_token = resolved_fee_token, await own_fee_token(fee)
+            if resolved_fee_token != picked:
+                signed, chain_id = await build()
     if sponsored:
         assert fee_payer is not None
         policy = get_policy(chain_id, fee_payer_policy)

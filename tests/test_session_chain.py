@@ -1368,6 +1368,52 @@ class TestContractCalls:
         )
         assert fee_token(rpc) == (tokens[expected].lower() if expected else "0x")
 
+    async def test_a_payee_names_a_token_that_covers_the_prepared_fee(self) -> None:
+        from mpp.methods.tempo import CHAIN_ID as MAINNET
+        from mpp.methods.tempo import OUSD, USDC
+
+        rpc = FakeRpc(chain_id=MAINNET)
+        # 1.5M gas at 50 gwei can cost 0.075 USD.
+        rpc.overrides["eth_gasPrice"] = lambda params: hex(50_000_000_000)
+        rpc.overrides["eth_estimateGas"] = lambda params: hex(1_500_000)
+
+        def call(params: list[Any]) -> str:
+            # No fee-token preference is set.
+            if params[0]["data"].startswith("0xed498fa8"):
+                return "0x" + "00" * 32
+            return rpc._call(params)
+
+        rpc.overrides["eth_call"] = call
+        rpc.balances[f"{USDC}:{PAYEE.address}".lower()] = 60_000
+        rpc.balances[f"{OUSD}:{PAYEE.address}".lower()] = 10_000_000
+        await chain.settle_on_chain(
+            RPC,
+            PAYEE,
+            DESCRIPTOR,
+            5,
+            SIGNATURE,
+            candidate_fee_tokens=[OUSD],
+            client=rpc.client,
+        )
+        assert fee_token(rpc) == OUSD.lower()
+
+    async def test_a_payee_leaves_the_fee_token_to_the_chain_when_validity_runs_out(
+        self, rpc: FakeRpc
+    ) -> None:
+        rpc.balances[f"{CURRENCY}:{PAYEE.address}".lower()] = 1_000_000
+        await chain.settle_on_chain(
+            RPC,
+            PAYEE,
+            DESCRIPTOR,
+            5,
+            SIGNATURE,
+            candidate_fee_tokens=[CURRENCY],
+            valid_before=int(time.time()) + 10,
+            client=rpc.client,
+        )
+        assert fee_token(rpc) == "0x"
+        assert not rpc.methods("eth_call")
+
     async def test_a_payee_paying_its_own_fee_ignores_other_channel_tokens(
         self, rpc: FakeRpc
     ) -> None:
