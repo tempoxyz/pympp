@@ -10253,6 +10253,39 @@ class TestTransactionIncludedBeforeBroadcast:
             await intent.verify(credential, request)
 
     @pytest.mark.asyncio
+    async def test_retry_whose_record_read_fails_sends_nothing_and_keeps_the_earlier_record(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A retry that can't read the record an earlier attempt left sends nothing, so a
+        rejected send can't remove that record as if the retry had written it."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        await self._leave_unknown_outcome(intent, credential, request)
+        original_get = store.get
+        failing = [True]
+
+        async def get(key: str, *args: Any, **kwargs: Any) -> Any:
+            if key.startswith("mpp:charge:broadcast:") and failing[0]:
+                raise RuntimeError("store unavailable")
+            return await original_get(key, *args, **kwargs)
+
+        store.get = get
+        chain.send = mock_response(200, {"error": {"code": -32000, "message": "nonce too high"}})
+        with pytest.raises(InternalPaymentError) as raised:
+            await intent.verify(credential, request)
+        assert not isinstance(raised.value, CredentialReplayedError)
+        assert len(chain.sends) == 1
+        failing[0] = False
+        assert await store.get(self._broadcast_record_key(final_hash)) is not None
+
+        chain.included = receipt
+        result = await intent.verify(credential, request)
+        assert result.reference == final_hash
+        assert len(chain.sends) == 1
+
+    @pytest.mark.asyncio
     async def test_retry_whose_record_write_fails_keeps_the_earlier_record(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

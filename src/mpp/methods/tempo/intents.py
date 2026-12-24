@@ -3416,7 +3416,9 @@ class ChargeIntent:
             # is read first. A record that can't be written aborts the payment with nothing sent.
             final_hash = reserved_tx_hash or _raw_transaction_hash(raw_tx)
             if not had_own_record:
-                had_own_record = await self._is_own_broadcast(final_hash, challenge_id)
+                # A failed read aborts with nothing sent, so this attempt never mistakes an
+                # earlier attempt's record for its own and removes it.
+                had_own_record = await self._is_own_broadcast(final_hash, challenge_id, strict=True)
             if self._store is not None:
                 own_record_hash = final_hash
                 try:
