@@ -3359,12 +3359,6 @@ class ChargeIntent:
                         await self._clear_broadcast_marker(broadcast_key)
                         return prior
 
-            # The send and any receipt recovery share one confirmation deadline.
-            # The send may use at most two thirds of it, leaving the rest for
-            # receipt recovery.
-            deadline = time.monotonic() + self._confirmation_timeout
-            send_timeout_ms = round(self._confirmation_timeout * 1000) * 2 // 3
-            send_timeout = send_timeout_ms / 1000
             if self._store is not None and broadcast_key is not None and not reconciling:
                 # Persist the marker before sending, and fail closed: a submission
                 # whose outcome could be lost must not be broadcast at all.
@@ -3432,6 +3426,12 @@ class ChargeIntent:
                     )
                 except Exception as error:
                     raise InternalPaymentError() from error
+            # The send and any receipt recovery share one confirmation deadline, which starts
+            # once the store writes are done. The send may use at most two thirds of it,
+            # leaving the rest for receipt recovery.
+            deadline = time.monotonic() + self._confirmation_timeout
+            send_timeout_ms = round(self._confirmation_timeout * 1000) * 2 // 3
+            send_timeout = send_timeout_ms / 1000
             broadcast_attempted = True
             outcome_unknown = True
             try:
