@@ -45,7 +45,9 @@ from mpp.errors import (
     MalformedCredentialError,
     PaymentError,
     PaymentMethodUnsupportedError,
+    PaymentOutcomeUnknownError,
     VerificationFailedError,
+    _BroadcastOutcomeUnknownError,  # pyright: ignore[reportPrivateUsage]
 )
 from mpp.methods import Method
 from mpp.runtime import ClientMethod, CredentialParams
@@ -1412,3 +1414,115 @@ class TestMcpToolIdentity:
             await verify_or_challenge(handler, meta=None, tool="")
         with pytest.raises(ValueError, match="tool must be"):
             mcp_pay(handler, tool="")
+
+
+UNKNOWN_HASH = "0x" + "ab" * 32
+
+
+class UnknownOutcomeMethod(ContractMethod):
+    """A contract method whose first ``unknown`` settlements broadcast with an unknown outcome."""
+
+    def __init__(self, unknown: int) -> None:
+        self.unknown = unknown
+        # The Challenge and token of every credential the server settled, and how many
+        # credentials the client created.
+        self.verified: list[tuple[str, str]] = []
+        self.created = 0
+        super().__init__()
+
+    async def _verify(self, context: VerifyContext) -> Receipt:
+        payload = cast(ContractPayload, context.credential.payload)
+        self.verified.append((context.credential.challenge.id, payload.token))
+        if len(self.verified) <= self.unknown:
+            raise _BroadcastOutcomeUnknownError(UNKNOWN_HASH) from TimeoutError("lost")
+        return await super()._verify(context)
+
+    async def _credential(self, params: CredentialParams) -> str:
+        self.created += 1
+        return await super()._credential(params)
+
+
+class TestPaymentOutcomeUnknown:
+    """An unknown broadcast outcome is answered with payment-outcome-unknown and no Challenge,
+    and the client sends the same credential again (mppx#1658)."""
+
+    async def test_answers_402_without_a_challenge(self) -> None:
+        method = UnknownOutcomeMethod(unknown=1)
+        server = make_server(method)
+        server_events = record(server)
+        async with http(app({"/paid": server.charge(amount="1")})) as client:
+            [challenge] = offers(await client.get("/paid"))
+            credential = Credential(challenge=challenge.to_echo(), payload={"token": "ok"})
+            response = await client.get(
+                "/paid", headers={"Authorization": credential.to_authorization()}
+            )
+
+        assert response.status_code == 402
+        assert "www-authenticate" not in response.headers
+        assert response.headers["content-type"].startswith("application/problem+json")
+        problem = response.json()
+        assert problem["type"] == f"{PROBLEMS}/payment-outcome-unknown"
+        assert challenge.id in problem["detail"]
+        # No Challenge is issued for the answer.
+        assert [name for name, _ in server_events] == ["challenge.created", "payment.failed"]
+        error = server_events[1][1]["error"]
+        assert isinstance(error, PaymentOutcomeUnknownError)
+        assert error.transaction_hash == UNKNOWN_HASH
+        assert error.credential.challenge.id == challenge.id
+        assert isinstance(error.cause, TimeoutError)
+
+    async def test_a_client_that_pays_only_offered_challenges_pays_once(self) -> None:
+        server = make_server(UnknownOutcomeMethod(unknown=99))
+        signed = 0
+        async with http(app({"/paid": server.charge(amount="1")})) as client:
+            response = await client.get("/paid")
+            for _ in range(3):
+                offered = offers(response)
+                if response.status_code != 402 or not offered:
+                    break
+                signed += 1
+                credential = Credential(challenge=offered[0].to_echo(), payload={"token": "ok"})
+                response = await client.get(
+                    "/paid", headers={"Authorization": credential.to_authorization()}
+                )
+
+        assert response.status_code == 402
+        assert signed == 1
+
+    async def test_client_sends_the_same_credential_again(self) -> None:
+        method = UnknownOutcomeMethod(unknown=1)
+        server = make_server(method)
+        client, transport = paying(app({"/paid": server.charge(amount="1")}), method)
+        failed: list[Any] = []
+        transport.on("payment.failed", failed.append)
+
+        async with client:
+            response = await client.get("/paid")
+
+        assert response.status_code == 200
+        assert method.created == 1
+        assert len(method.verified) == 2
+        assert method.verified[0] == method.verified[1]
+        assert method.settled == ["ok"]
+        assert failed == []
+
+    async def test_client_reports_the_credential_when_resends_run_out(self) -> None:
+        method = UnknownOutcomeMethod(unknown=99)
+        server = make_server(method)
+        client, transport = paying(app({"/paid": server.charge(amount="1")}), method)
+        failed: list[Any] = []
+        transport.on("payment.failed", failed.append)
+
+        async with client:
+            response = await client.get("/paid")
+
+        assert response.status_code == 402
+        assert response.json()["type"] == f"{PROBLEMS}/payment-outcome-unknown"
+        assert method.created == 1
+        assert len(method.verified) == 3
+        assert len(set(method.verified)) == 1
+        [payload] = failed
+        error = payload["error"]
+        assert isinstance(error, PaymentOutcomeUnknownError)
+        assert isinstance(error.credential, Credential)
+        assert error.credential.challenge.id == method.verified[0][0]

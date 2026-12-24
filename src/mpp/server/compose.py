@@ -622,7 +622,7 @@ class _AfterHandlerSettlement:
         """The response replacing the handler's when settlement failed, as before the handler.
 
         A payment that may have landed (``InternalPaymentError``, ``PaymentOutcomeUnknownError``)
-        is raised, as it is on a route that settles first, rather than invite a second payment.
+        is raised rather than invite a second payment.
         """
         if isinstance(error, (InternalPaymentError, PaymentOutcomeUnknownError)):
             return None
@@ -1241,7 +1241,10 @@ class ComposedHandler:
                 return PaymentRequired(
                     await self._challenge_response(request, (error.retry_challenge,), error, call)
                 )
-            if error.status == 403:
+            # A 403 means the payment was valid but cannot pay for this request; an unknown
+            # payment outcome may still settle, so the client may only send the same credential
+            # again. Neither gets a Challenge, so a client does not pay again (mppx).
+            if error.status == 403 or isinstance(error, PaymentOutcomeUnknownError):
                 headers = {
                     "Cache-Control": "no-store",
                     "Content-Type": "application/problem+json",

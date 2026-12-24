@@ -48,6 +48,7 @@ from mpp.errors import (
     PaymentOutcomeUnknownError,
     VerificationError,
     VerificationFailedError,
+    _BroadcastOutcomeUnknownError,
 )
 from mpp.events import CHALLENGE_CREATED, PAYMENT_FAILED, PAYMENT_SUCCESS, EventDispatcher
 from mpp.x402._server import X402Input, X402Intent, x402_credential
@@ -65,22 +66,35 @@ async def _settle(intent: Any, credential: Credential, request: dict[str, Any]) 
     """Run ``validate`` then ``broadcast`` when the intent has them, else ``verify``.
 
     The validation's ``payer`` is copied to the receipt unless it already has one, and an
-    invalid receipt ``method`` is replaced by the credential's.
+    invalid receipt ``method`` is replaced by the credential's. A broadcast whose outcome is
+    unknown raises :class:`PaymentOutcomeUnknownError` for the credential.
     """
     # Imported here so this module's import list stays as on main.
     from mpp._parsing import receipt_with_valid_method
 
-    if hasattr(intent, "broadcast"):
-        validation = await intent.validate(credential, request)
-        if not isinstance(validation, Validation):
-            raise VerificationFailedError("Intent returned an invalid validation result")
-        receipt: Receipt = await intent.broadcast(credential, request)
-        if validation.payer is not None and receipt.payer is None:
-            receipt = replace(receipt, payer=validation.payer)
-        return receipt_with_valid_method(receipt, credential.challenge.method)
-    return receipt_with_valid_method(
-        await intent.verify(credential, request), credential.challenge.method
-    )
+    try:
+        if hasattr(intent, "broadcast"):
+            validation = await intent.validate(credential, request)
+            if not isinstance(validation, Validation):
+                raise VerificationFailedError("Intent returned an invalid validation result")
+            receipt: Receipt = await intent.broadcast(credential, request)
+            if validation.payer is not None and receipt.payer is None:
+                receipt = replace(receipt, payer=validation.payer)
+            return receipt_with_valid_method(receipt, credential.challenge.method)
+        return receipt_with_valid_method(
+            await intent.verify(credential, request), credential.challenge.method
+        )
+    except _BroadcastOutcomeUnknownError as error:
+        # The payment may still settle: the server answers without a Challenge, so the client
+        # sends this credential again, which settles the same transaction (mppx).
+        cause = error.__cause__ or error
+        raise PaymentOutcomeUnknownError(
+            credential.challenge,
+            cause,
+            credential=credential,
+            request=request,
+            transaction_hash=error.transaction_hash,
+        ) from cause
 
 
 def _settles_later(intent: Any) -> bool:

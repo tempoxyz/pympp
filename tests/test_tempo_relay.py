@@ -342,14 +342,16 @@ async def test_ambiguous_broadcast_does_not_issue_fresh_challenge(failure: str) 
             challenge=challenge.to_echo(),
             payload={"type": "transaction", "signature": "0x1234"},
         )
-        with pytest.raises(PaymentOutcomeUnknownError) as raised:
-            await handler(MockRequest(payment.to_authorization()))
+        result: Any = await handler(MockRequest(payment.to_authorization()))
 
     assert paths == ["/v1/mpp/validate", "/v1/mpp/broadcast"]
-    assert raised.value.challenge.id == challenge.id
-    assert raised.value.credential == payment
-    assert raised.value.request == challenge.request
-    assert raised.value.retry_challenge is None
+    # The payment may still settle: a 402 with the problem and no Challenge, so a client may
+    # only send the same credential again (mppx#1658).
+    assert result.status_code == 402
+    assert "www-authenticate" not in result.headers
+    problem = json.loads(result.body)
+    assert problem["type"] == PaymentOutcomeUnknownError.type
+    assert challenge.id in problem["detail"]
 
 
 @pytest.mark.asyncio

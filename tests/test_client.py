@@ -1,6 +1,7 @@
 """Tests for client-side transport."""
 
 import asyncio
+import base64
 import gzip
 import json
 import random
@@ -3332,3 +3333,391 @@ class TestPaymentExpiredAnswer:
         # A zero-amount proof settles nothing, so the fresh Challenge is signed.
         assert response.status_code == 200
         assert method.create_credential.await_count == 2
+
+
+class TestPaymentOutcomeUnknownAnswer:
+    """payment-outcome-unknown offers no Challenge: the same credential goes again, and a request
+    that stops without a settled payment reports it (mppx#1658)."""
+
+    _TYPE = "https://paymentauth.org/problems/payment-outcome-unknown"
+    _BODY = json.dumps({"type": _TYPE, "status": 402, "title": "Payment Outcome Unknown"}).encode()
+    _FIRST = Challenge(id="first", method="tempo", intent="charge", request={"amount": "1"})
+    _FRESH = Challenge(id="fresh", method="tempo", intent="charge", request={"amount": "2"})
+
+    @classmethod
+    def _unknown(cls, *challenges: Challenge) -> httpx.Response:
+        return httpx.Response(
+            402,
+            headers=[
+                *(("www-authenticate", c.to_www_authenticate("example.com")) for c in challenges),
+                ("content-type", "application/problem+json"),
+            ],
+            content=cls._BODY,
+        )
+
+    @staticmethod
+    def _required(challenge: Challenge) -> httpx.Response:
+        return httpx.Response(
+            402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+        )
+
+    @staticmethod
+    def _setup(
+        responses: Sequence[httpx.Response | Exception], **options: object
+    ) -> tuple[PaymentTransport, MockTransport, list[str], list[ClientPaymentFailedPayload]]:
+        created: list[str] = []
+
+        async def create(params: CredentialParams) -> str:
+            created.append(params.challenge.id)
+            return make_credential(
+                payload={"type": "transaction", "signature": "0x01"},
+                challenge_id=params.challenge.id,
+            ).to_authorization()
+
+        method = ClientMethod(
+            method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
+            create_credential=create,
+        )
+        inner = MockTransport(responses)
+        transport = PaymentTransport(methods=[method], inner=inner, **options)  # type: ignore[arg-type]
+        failed: list[ClientPaymentFailedPayload] = []
+        transport.on(PAYMENT_FAILED, failed.append)
+        return transport, inner, created, failed
+
+    @staticmethod
+    def _reported(failed: list[ClientPaymentFailedPayload]) -> PaymentOutcomeUnknownError:
+        assert len(failed) == 1
+        error = failed[0]["error"]
+        assert isinstance(error, PaymentOutcomeUnknownError)
+        return error
+
+    @pytest.mark.asyncio
+    async def test_sends_the_same_credential_again_without_a_challenge(self) -> None:
+        ordered: list[int] = []
+
+        def order(candidates: Sequence[ChallengeCandidate]) -> Sequence[ChallengeCandidate]:
+            ordered.append(len(candidates))
+            return candidates
+
+        transport, inner, created, failed = self._setup(
+            [self._required(self._FIRST), self._unknown(), httpx.Response(200, content=b"ok")],
+            order_challenges=order,
+        )
+        received: list[object] = []
+        transport.on(CHALLENGE_RECEIVED, received.append)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 200
+        assert created == ["first"]
+        # No hook is asked again: once, for the first Challenge.
+        assert ordered == [1]
+        assert len(received) == 1
+        assert len(inner.requests) == 3
+        assert "authorization" not in inner.requests[0].headers
+        assert (
+            inner.requests[1].headers["authorization"] == inner.requests[2].headers["authorization"]
+        )
+        assert failed == []
+
+    @pytest.mark.asyncio
+    async def test_ignores_a_challenge_the_answer_offers(self) -> None:
+        transport, inner, created, failed = self._setup(
+            [
+                self._required(self._FIRST),
+                self._unknown(self._FRESH),
+                httpx.Response(200, content=b"ok"),
+            ]
+        )
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 200
+        assert created == ["first"]
+        assert (
+            inner.requests[1].headers["authorization"] == inner.requests[2].headers["authorization"]
+        )
+        assert failed == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("later", "options", "requests"),
+        [
+            (
+                _required(_FRESH),
+                {"order_challenges": lambda cs: [c for c in cs if c.challenge.id != "fresh"]},
+                3,
+            ),
+            (
+                httpx.Response(
+                    402,
+                    headers=[
+                        ("www-authenticate", _FRESH.to_www_authenticate("example.com")),
+                        ("content-type", "application/problem+json"),
+                    ],
+                    content=json.dumps(
+                        {"type": "https://paymentauth.org/problems/payment-expired"}
+                    ).encode(),
+                ),
+                {},
+                3,
+            ),
+            (None, {}, 4),
+            (httpx.Response(403, content=b"Forbidden"), {}, 3),
+        ],
+        ids=["order-declines", "later-payment-expired", "resends-run-out", "later-error"],
+    )
+    async def test_reports_the_credential_when_the_request_stops(
+        self, later: httpx.Response | None, options: dict[str, object], requests: int
+    ) -> None:
+        answers = [self._unknown() if later is None else later for _ in range(3)]
+        transport, inner, created, failed = self._setup(
+            [self._required(self._FIRST), self._unknown(), *answers], **options
+        )
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code != 200
+        assert created == ["first"]
+        assert len(inner.requests) == requests
+        sent = {request.headers["authorization"] for request in inner.requests[1:]}
+        assert len(sent) == 1
+        error = self._reported(failed)
+        assert isinstance(error.credential, Credential)
+        assert error.credential.to_authorization() == sent.pop()
+        assert error.challenge.id == "first"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("offered", [(), (_FRESH,)], ids=["no-challenge", "fresh-challenge"])
+    async def test_reports_the_credential_when_it_answers_the_last_round(
+        self, offered: tuple[Challenge, ...]
+    ) -> None:
+        transport, inner, created, failed = self._setup(
+            [self._required(self._FIRST), self._unknown(*offered)], max_payment_retries=1
+        )
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 402
+        assert created == ["first"]
+        assert len(inner.requests) == 2
+        assert self._reported(failed).challenge.id == "first"
+        # The caller still gets the problem body.
+        assert json.loads(await response.aread())["type"] == self._TYPE
+
+    @pytest.mark.asyncio
+    async def test_reads_the_last_answer_only_for_observers(self) -> None:
+        transport, _, _, failed = self._setup(
+            [self._required(self._FIRST), self._unknown()], max_payment_retries=1
+        )
+        transport._events._handlers.clear()  # pyright: ignore[reportPrivateUsage]
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert response.status_code == 402
+        assert failed == []
+        assert json.loads(await response.aread())["type"] == self._TYPE
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("header", ["Authorization", "Payment-Authorization"])
+    async def test_reports_a_credential_the_caller_attached(self, header: str) -> None:
+        attached = make_credential(
+            payload={"type": "transaction", "signature": "0x1234"}, challenge_id="attached"
+        )
+        transport, inner, created, failed = self._setup([self._unknown()])
+
+        response = await transport.handle_async_request(
+            httpx.Request(
+                "GET", "https://example.com", headers={header: attached.to_authorization()}
+            )
+        )
+
+        assert response.status_code == 402
+        assert created == []
+        assert len(inner.requests) == 1
+        error = self._reported(failed)
+        assert error.credential == attached
+        assert error.challenge.id == "attached"
+        assert json.loads(await response.aread())["type"] == self._TYPE
+
+    @pytest.mark.asyncio
+    async def test_reports_nothing_for_another_answer_to_an_attached_credential(self) -> None:
+        attached = make_credential(
+            payload={"type": "transaction", "signature": "0x1234"}, challenge_id="attached"
+        )
+        transport, _, _, failed = self._setup([self._required(self._FRESH)])
+
+        response = await transport.handle_async_request(
+            httpx.Request(
+                "GET", "https://example.com", headers={"Authorization": attached.to_authorization()}
+            )
+        )
+
+        assert response.status_code == 402
+        assert failed == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("offered", [(), (_FRESH,)], ids=["no-challenge", "fresh-challenge"])
+    async def test_reports_the_credential_after_a_bodiless_402_to_a_paid_head(
+        self, offered: tuple[Challenge, ...]
+    ) -> None:
+        transport, inner, created, failed = self._setup(
+            [
+                self._required(self._FIRST),
+                httpx.Response(
+                    402,
+                    headers=[
+                        ("www-authenticate", c.to_www_authenticate("example.com")) for c in offered
+                    ],
+                ),
+                httpx.Response(200),
+            ]
+        )
+
+        response = await transport.handle_async_request(
+            httpx.Request("HEAD", "https://example.com")
+        )
+
+        assert response.status_code == 402
+        assert created == ["first"]
+        assert len(inner.requests) == 2
+        assert self._reported(failed).challenge.id == "first"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("paid", "requests"), [(True, 3), (False, 4)], ids=["resent", "reported"]
+    )
+    async def test_a_credential_a_handler_returns_for_another_offer(
+        self, paid: bool, requests: int
+    ) -> None:
+        """A challenge.received handler's Credential for another offer than the one selected is
+        the one sent again after payment-outcome-unknown, and the one reported (mppx#1658)."""
+        second = Challenge(id="second", method="tempo", intent="charge", request={"amount": "3"})
+        handed = make_credential(
+            payload={"type": "transaction", "signature": "0xhook"}, challenge_id="second"
+        )
+        offers = httpx.Response(
+            402,
+            headers=[
+                ("www-authenticate", self._FIRST.to_www_authenticate("example.com")),
+                ("www-authenticate", second.to_www_authenticate("example.com")),
+            ],
+        )
+        later = httpx.Response(200, content=b"ok") if paid else self._unknown()
+        transport, inner, created, failed = self._setup(
+            [offers, self._unknown(), later, self._unknown()]
+        )
+        selected: list[str] = []
+
+        def hand(payload: dict[str, object]) -> Credential:
+            selected.append(cast(Challenge, payload["challenge"]).id)
+            return handed
+
+        transport.on(CHALLENGE_RECEIVED, hand)  # type: ignore[arg-type]
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        assert selected == ["first"]
+        assert created == []
+        assert len(inner.requests) == requests
+        assert {r.headers["authorization"] for r in inner.requests[1:]} == {
+            handed.to_authorization()
+        }
+        if paid:
+            assert response.status_code == 200
+            assert failed == []
+        else:
+            error = self._reported(failed)
+            assert error.credential == handed
+            assert error.challenge.id == "second"
+
+    @staticmethod
+    def _attached(amount: str = "1", *, intent: str = "charge") -> Credential:
+        request = json.dumps({"amount": amount}).encode()
+        return make_credential(
+            payload={"type": "transaction", "signature": "0x1234"},
+            challenge_id="attached",
+            intent=intent,
+            request=base64.urlsafe_b64encode(request).rstrip(b"=").decode(),
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("amount", "reported"), [("1", True), ("0", False), ("x", True)])
+    async def test_reports_a_credential_attached_to_a_paid_head(
+        self, amount: str, reported: bool
+    ) -> None:
+        attached = self._attached(amount)
+        transport, _, created, failed = self._setup([httpx.Response(402)])
+
+        response = await transport.handle_async_request(
+            httpx.Request(
+                "HEAD",
+                "https://example.com",
+                headers={"Authorization": attached.to_authorization()},
+            )
+        )
+
+        assert response.status_code == 402
+        assert created == []
+        # A zero-amount Tempo proof settles nothing.
+        assert len(failed) == (1 if reported else 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "case", ["unreadable", "session", "oversized", "malformed", "unobserved"]
+    )
+    async def test_reports_nothing_it_cannot_read_from_an_attached_credential(
+        self, case: str
+    ) -> None:
+        authorization = (
+            "Payment not-a-credential"
+            if case == "unreadable"
+            else self._attached(
+                intent="session" if case == "session" else "charge"
+            ).to_authorization()
+        )
+        body = {
+            "oversized": json.dumps({"type": self._TYPE, "pad": "x" * 70_000}).encode(),
+            "malformed": b"{not json",
+        }.get(case, self._BODY)
+        transport, _, _, failed = self._setup(
+            [
+                httpx.Response(
+                    402, headers={"content-type": "application/problem+json"}, content=body
+                )
+            ]
+        )
+        if case == "unobserved":
+            transport._events._handlers.clear()  # pyright: ignore[reportPrivateUsage]
+
+        response = await transport.handle_async_request(
+            httpx.Request("GET", "https://example.com", headers={"Authorization": authorization})
+        )
+
+        assert response.status_code == 402
+        assert failed == []
+        # The caller still gets the whole body.
+        assert await response.aread() == body
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("attached", [False, True])
+    async def test_a_cancelled_observer_surfaces_the_credential(self, attached: bool) -> None:
+        credential = self._attached()
+        transport, _, _, _ = self._setup(
+            [self._unknown()] if attached else [self._required(self._FIRST), self._unknown()],
+            max_payment_retries=1,
+        )
+
+        def cancel(_: object) -> None:
+            raise asyncio.CancelledError
+
+        transport.on(PAYMENT_FAILED, cancel)
+        headers = {"Authorization": credential.to_authorization()} if attached else {}
+
+        with pytest.raises(PaymentOutcomeUnknownError) as raised:
+            await transport.handle_async_request(
+                httpx.Request("GET", "https://example.com", headers=headers)
+            )
+
+        assert isinstance(raised.value.__cause__, asyncio.CancelledError)
+        assert raised.value.challenge.id == ("attached" if attached else "first")

@@ -305,9 +305,12 @@ class McpClient:
         sends = 0
         # The Credential last sent and the server's refusal of it, once a round has ended.
         refused: tuple[MCPChallenge, BaseException] | None = None
-        # Set once payment-expired answers a sent Credential: from then on only it may be
-        # sent again, for the same Challenge (mppx McpClient).
+        # Set once payment-expired or payment-outcome-unknown answers a sent Credential: from
+        # then on only it may be sent again, for the same Challenge (mppx McpClient).
         resend_only = False
+        # Set once payment-outcome-unknown answers the Credential: its payment may still settle,
+        # so a call that stops without a settled payment raises it for reconciliation.
+        unknown = False
         while True:
             attempt = PaymentAttempt()
             try:
@@ -360,6 +363,18 @@ class McpClient:
                 try:
                     retry_result = await self._session.call_tool(name, arguments, **retry_kwargs)
                 except (Exception, get_cancelled_exc_class()) as exc:
+                    # payment-outcome-unknown offers no Challenge, and the payment may still
+                    # settle: the same Credential goes again as it is, without asking any hook,
+                    # while the call has sends left. Its attempt stays unsettled, so the
+                    # resend's outcome still reaches the method (mppx McpClient).
+                    if (
+                        isinstance(exc, Exception)
+                        and _is_outcome_unknown(exc)
+                        and not _is_zero_tempo_charge(core_challenge)
+                    ):
+                        unknown = resend_only = True
+                        if sends < _MAX_PAYMENT_ATTEMPTS:
+                            continue
                     # A replacement challenge may still acknowledge what the credential opened.
                     replacements = _error_challenges(exc)
                     selected: tuple[MCPChallenge, ClientMethod] | None = None
@@ -394,11 +409,13 @@ class McpClient:
                                     AttemptOutcome(status="rejected", challenges=replacements),
                                 )
                             raise
-                    # A push payment moved funds before the server answered: its transaction
-                    # hash is what the caller reconciles (mppx McpClient).
+                    # A push payment moved funds before the server answered, and a payment whose
+                    # outcome went unknown may still settle: the Credential and its transaction
+                    # hash are what the caller reconciles (mppx McpClient).
                     pushed = _is_pushed(core_credential)
-                    pushed_credential = core_credential if pushed else None
-                    pushed_hash = _pushed_hash(method, core_credential) if pushed else None
+                    reported = pushed or unknown
+                    reported_credential = core_credential if reported else None
+                    reported_hash = _pushed_hash(method, core_credential) if reported else None
                     if selected is None:
                         # No payable challenge: the server's final answer to this credential.
                         await _settle_attempt(
@@ -407,8 +424,8 @@ class McpClient:
                         raise PaymentOutcomeUnknownError(
                             challenge,
                             exc,
-                            credential=pushed_credential,
-                            transaction_hash=pushed_hash,
+                            credential=reported_credential,
+                            transaction_hash=reported_hash,
                         ) from exc
                     same = selected[1] is method and same_challenge(
                         selected[0].to_core(), core_challenge
@@ -429,8 +446,8 @@ class McpClient:
                         raise PaymentOutcomeUnknownError(
                             challenge,
                             exc,
-                            credential=pushed_credential,
-                            transaction_hash=pushed_hash,
+                            credential=reported_credential,
+                            transaction_hash=reported_hash,
                         ) from exc
                     if resend_only:
                         # After payment-expired, the same Credential goes again as it is. Its
@@ -459,15 +476,25 @@ class McpClient:
                         raise PaymentOutcomeUnknownError(
                             challenge,
                             exc,
-                            credential=pushed_credential,
-                            transaction_hash=pushed_hash,
+                            credential=reported_credential,
+                            transaction_hash=reported_hash,
                         ) from exc
                     refused = (challenge, exc)
                     challenge, method = selected
                     break
 
-                await _settle_attempt(attempt, AttemptOutcome(status="accepted"))
                 receipt = self._extract_receipt(retry_result)
+                if unknown and receipt is None and getattr(retry_result, "isError", False) is True:
+                    # A tool error without a Receipt settles nothing: after
+                    # payment-outcome-unknown, the payment may still settle (mppx McpClient).
+                    await _settle_attempt(attempt, AttemptOutcome(status="rejected"))
+                    raise PaymentOutcomeUnknownError(
+                        challenge,
+                        RuntimeError("Paid tool call returned a tool error without a Receipt"),
+                        credential=core_credential,
+                        transaction_hash=_pushed_hash(method, core_credential),
+                    )
+                await _settle_attempt(attempt, AttemptOutcome(status="accepted"))
                 return McpToolResult(result=retry_result, receipt=receipt)
 
     async def _select_challenge(self, error: Exception) -> tuple[MCPChallenge, ClientMethod]:
@@ -591,10 +618,26 @@ def _is_invalid_challenge(error: Exception) -> bool:
 def _is_payment_expired(error: Exception) -> bool:
     """Whether a refusal carries a ``payment-expired`` problem, as ``problem.type`` or as the
     ``failure.reason`` slug."""
+    return _has_problem(error, PaymentExpiredError.type)
+
+
+def _is_outcome_unknown(error: Exception) -> bool:
+    """Whether a ``-32042`` or ``-32043`` refusal carries a ``payment-outcome-unknown``
+    problem, which answers a Credential whose payment may still settle with no Challenge, as
+    ``problem.type`` (mppx) or as the ``failure.reason`` slug (pympp)."""
+    return _error_code(error) in (
+        CODE_PAYMENT_REQUIRED,
+        CODE_PAYMENT_VERIFICATION_FAILED,
+    ) and _has_problem(error, PaymentOutcomeUnknownError.type)
+
+
+def _has_problem(error: Exception, problem_type: str) -> bool:
+    """Whether a refusal carries ``problem_type``, as ``problem.type`` or as the
+    ``failure.reason`` slug."""
     data = _error_data(error)
     problem, failure = (data.get("problem"), data.get("failure")) if is_dict(data) else (None, None)
-    return (is_dict(problem) and problem.get("type") == PaymentExpiredError.type) or (
-        is_dict(failure) and failure.get("reason") == PaymentExpiredError.type.rsplit("/", 1)[-1]
+    return (is_dict(problem) and problem.get("type") == problem_type) or (
+        is_dict(failure) and failure.get("reason") == problem_type.rsplit("/", 1)[-1]
     )
 
 

@@ -233,6 +233,11 @@ class EventDispatcher:
 
         return unsubscribe
 
+    def _observes(self, name: str) -> bool:
+        """Whether emitting ``name`` reaches a handler, named or wildcard: a client reads a
+        response only to report it when one does (mppx ``hasEventObservers``)."""
+        return bool(self._handlers.get(name) or self._handlers.get("*"))
+
     async def emit(
         self,
         name: str,

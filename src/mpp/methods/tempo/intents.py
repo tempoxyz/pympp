@@ -34,6 +34,7 @@ from mpp.errors import (
     PaymentExpiredError,
     PaymentSimulationError,
     VerificationError,
+    _BroadcastOutcomeUnknownError,
 )
 from mpp.methods.tempo import _fee_payer, _machine_token, _sponsored_admission
 from mpp.methods.tempo import sponsor_budget as _sponsor_budget
@@ -1519,7 +1520,9 @@ class ChargeIntent:
                 transaction hash is already claimed or its transfer is bound
                 to another challenge).
             InternalPaymentError: If settlement cannot be confirmed, including
-                any other failure after the transaction was broadcast.
+                any other failure after the transaction was broadcast. A server answers a
+                broadcast whose outcome is unknown (no receipt appeared) with
+                :class:`~mpp.errors.PaymentOutcomeUnknownError`.
         """
         # Defer the default so Mpp can inject its configured shared store.
         if self._store is None:
@@ -3061,6 +3064,9 @@ class ChargeIntent:
         # unknown is reconciled instead of refused as unpaid. Definitive
         # rejections and unsponsored submissions retain nothing.
         outcome_unknown = False
+        # The broadcast error receipt recovery raises again when no receipt appeared, with the
+        # hash of the transaction it polled for.
+        unknown_broadcast: tuple[Exception, str] | None = None
         # True when this attempt created the broadcast marker, so a definitive
         # outcome removes it again.
         marker_created = False
@@ -3157,6 +3163,11 @@ class ChargeIntent:
                 )
             admitting = False
             if reconciling:
+                # The same credential sent again after an unknown outcome takes over the
+                # reservation its earlier broadcast left pending, so settling releases it (mppx).
+                budget_store, reservation = await self._resume_sponsor_budget(
+                    raw_tx, request, sponsor
+                )
                 prior = await self._check_sponsored_validity(
                     client,
                     raw_tx,
@@ -3318,6 +3329,10 @@ class ChargeIntent:
                 if not _is_ambiguous_broadcast_error(send_error, resubmitted=reconciling):
                     outcome_unknown = False
                     raise
+                unknown_broadcast = (
+                    send_error,
+                    reserved_tx_hash or _raw_transaction_hash(raw_tx),
+                )
                 receipt = await self._recover_broadcast_receipt(
                     client,
                     raw_tx,
@@ -3355,6 +3370,7 @@ class ChargeIntent:
                     verified = True
                     await self._clear_broadcast_marker(broadcast_key)
                     return receipt
+                unknown_broadcast = (rpc_error, reserved_tx_hash or _raw_transaction_hash(raw_tx))
                 receipt = await self._recover_broadcast_receipt(
                     client,
                     raw_tx,
@@ -3431,6 +3447,15 @@ class ChargeIntent:
                 and not _is_reverted_broadcast(err)
             ):
                 raise InternalPaymentError() from err
+            # No receipt appeared for a broadcast whose outcome is unknown: the transaction
+            # may still be included, so only this credential may be sent again (mppx).
+            if (
+                broadcast_attempted
+                and outcome_unknown
+                and unknown_broadcast is not None
+                and err is unknown_broadcast[0]
+            ):
+                raise _BroadcastOutcomeUnknownError(unknown_broadcast[1]) from err
             # Once broadcast, the transaction may have landed: never report a
             # retryable verification failure that would invite a second payment.
             # A reverted receipt for the signed hash is final: that transaction can never
@@ -3479,6 +3504,27 @@ class ChargeIntent:
                 "scoped to this process. Pass SponsorBudget(store=...) with a shared store."
             )
         return _sponsor_budget.process_store()
+
+    async def _resume_sponsor_budget(
+        self, raw_tx: str, request: ChargeRequest, sponsor: str | None
+    ) -> tuple[AtomicStore | None, _sponsor_budget.Reservation | None]:
+        """Take over the pending reservation of ``raw_tx`` an earlier attempt left after an
+        unknown outcome, when the sponsor budget is enforced and the sponsor is known."""
+        store = self._sponsor_budget_store()
+        if self._sponsor_budget is None or store is None or sponsor is None:
+            return None, None
+        try:
+            reservation = await _sponsor_budget._resume(  # pyright: ignore[reportPrivateUsage]
+                store,
+                chain_id=request.methodDetails.chainId,
+                sponsor=sponsor,
+                transaction_hash=_raw_transaction_hash(raw_tx),
+            )
+        except NotImplementedError:
+            # A store without compare-and-set holds no reservation (the budget fell back to a
+            # process-scoped one), so there is nothing to take over.
+            return None, None
+        return (store, reservation) if reservation is not None else (None, None)
 
     async def _reserve_sponsor_budget(
         self,
