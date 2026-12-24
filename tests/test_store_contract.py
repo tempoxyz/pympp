@@ -406,6 +406,13 @@ class TestReplayClaims:
 
         assert sum(results) == 1
 
+    async def test_claim_that_never_expires_stays_held(self, backend: Backend, store: Any) -> None:
+        # mppx's never-expiring claim, as a Tempo charge takes for a shared server memo.
+        assert await try_claim(store, "k", _MPPX_NEVER, "owner") is True
+        await backend.advance(EXPIRE_AFTER)
+        assert await try_claim(store, "k", (backend.now() + LIVE_SECONDS) * 1000) is False
+        assert json.loads(await store.get("k"))["expires"] == _MPPX_NEVER
+
     async def test_expired_claim_can_be_claimed_again(self, backend: Backend, store: Any) -> None:
         assert await try_claim(store, "k", (backend.now() + LIVE_SECONDS) * 1000)
         await backend.advance(EXPIRE_AFTER)
