@@ -59,9 +59,6 @@ def with_payment_intent_input(
         await record_payment(credential, request, receipt, options, metadata)
         return receipt
 
-    async def verify(context: VerifyContext) -> Receipt:
-        return await settle(context, method.verify)
-
     async def broadcast(context: VerifyContext) -> Receipt:
         return await settle(context, method.broadcast)
 
@@ -69,8 +66,7 @@ def with_payment_intent_input(
         method,
         method=replace(definition, request_model=request_model),
         resolve_request=_without_options(method.resolve_request, definition),
-        verify=verify if method.verify is not None else None,
-        broadcast=broadcast if method.broadcast is not None else None,
+        broadcast=broadcast,
         credential_options=(*method.credential_options, "payment_intent_options"),
     )
 

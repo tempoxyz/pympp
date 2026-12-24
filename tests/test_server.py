@@ -1050,7 +1050,7 @@ def _intent_server(payment_intent, *, name: str = "tempo", requires_auth: bool =
     """Serve a raw intent with a fixed amount request."""
     return Mpp(
         methods=server_method(
-            name=name, request={"amount": "1000"}, verify=_verify_hook(payment_intent)
+            name=name, request={"amount": "1000"}, broadcast=_verify_hook(payment_intent)
         ),
         realm="api.example.com",
         secret_key="test-secret",
@@ -1519,7 +1519,7 @@ def _make_server(test_intent, *, requires_auth: bool = False, **defaults: Any) -
             method=_TempoCharge(
                 name="tempo", intent="charge", request_model=ChargeInput, payload_model=ChargeInput
             ),
-            verify=_verify_hook(test_intent),
+            broadcast=_verify_hook(test_intent),
             defaults={key: value for key, value in defaults.items() if value is not None},
         ),
         realm="api.example.com",
@@ -1533,7 +1533,7 @@ def _transform_server(test_intent, transform: Callable[[RequestContext], dict]) 
     return Mpp(
         methods=server_method(
             request={"currency": USD, "recipient": RECIPIENT},
-            verify=_verify_hook(test_intent),
+            broadcast=_verify_hook(test_intent),
             resolve_request=transform,
         ),
         realm="api.example.com",
@@ -1579,13 +1579,15 @@ class TestMppPay:
             return Receipt.success("tx-ref-456")
 
         server = _make_server(test_intent)
-        server.on_challenge_created(
-            lambda payload: events.append(f"challenge:{payload['request']['amount']}")
+        server.on(
+            "challenge.created",
+            lambda payload: events.append(f"challenge:{payload['request']['amount']}"),
         )
-        server.on_payment_success(
-            lambda payload: events.append(f"success:{payload['receipt'].reference}")
+        server.on(
+            "payment.success",
+            lambda payload: events.append(f"success:{payload['receipt'].reference}"),
         )
-        assert callable(server.on_payment_failed(lambda payload: events.append("failed")))
+        assert callable(server.on("payment.failed", lambda payload: events.append("failed")))
         server.on("*", lambda event: events.append(f"*:{event.name}"))
 
         @pay(server.charge(amount="0.50"))
@@ -1941,7 +1943,7 @@ class TestMppPay:
             methods=server_method(
                 intent="session",
                 request={"currency": USD, "recipient": RECIPIENT},
-                verify=_verify_hook(session_intent),
+                broadcast=_verify_hook(session_intent),
             ),
             realm="api.example.com",
             secret_key="test-secret",

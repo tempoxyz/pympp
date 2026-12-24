@@ -141,7 +141,7 @@ class TempoRoute:
             realm=REALM,
             secret_key=SECRET,
         )
-        server.on_payment_success(self.successes.append)
+        server.on("payment.success", self.successes.append)
         self.handler = server.charge(amount="0.001")
 
     async def credential(self, tx_hash: str) -> str:
@@ -334,7 +334,7 @@ class EngineServer(httpx.AsyncBaseTransport):
         self.crossed: list[str] = []
         self.settled: list[str] = []
         self.server = Mpp(
-            methods=server_method(verify=self._verify), realm=REALM, secret_key=SECRET
+            methods=server_method(broadcast=self._verify), realm=REALM, secret_key=SECRET
         )
 
     async def _verify(self, context: Any) -> Receipt:

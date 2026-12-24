@@ -86,7 +86,7 @@ class Route:
     def __init__(self, config: dict[str, Any]) -> None:
         self.settled: list[dict[str, Any]] = []
         self.server = Mpp(
-            methods=server_method(verify=self._verify), realm=REALM, secret_key=SECRET
+            methods=server_method(broadcast=self._verify), realm=REALM, secret_key=SECRET
         )
         self.handler = self.server.charge(**_options(config))
 
@@ -381,7 +381,7 @@ class TestComposeSelectsOneOffer:
                 status="success", timestamp=datetime.now(UTC), reference="ref", method="tempo"
             )
 
-        server = Mpp(methods=server_method(verify=verify), realm=REALM, secret_key=SECRET)
+        server = Mpp(methods=server_method(broadcast=verify), realm=REALM, secret_key=SECRET)
         handler = compose(*(server.charge(**_options(config)) for config in configs))
         chosen = data.draw(st.integers(min_value=0, max_value=len(configs) - 1))
 

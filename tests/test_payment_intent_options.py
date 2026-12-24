@@ -60,7 +60,7 @@ def settle_tempo_with(monkeypatch: pytest.MonkeyPatch, **hooks: Any) -> None:
     wrap = payment_intent_method.with_payment_intent_input
 
     def wrapped(method: Any, *args: Any, **kwargs: Any) -> Any:
-        settle = {"verify": None, "validate": None, "broadcast": None, **hooks}
+        settle = {"validate": None, "broadcast": None, **hooks}
         method = wrap(replace(method, **settle), *args, **kwargs)
         definition = {
             field.name: getattr(method.method, field.name) for field in fields(method.method)
@@ -289,7 +289,7 @@ async def test_legacy_crypto_rail_remains_supported(monkeypatch):
         calls.append("verify")
         return Receipt.success("0xlegacy", method="tempo")
 
-    settle_tempo_with(monkeypatch, verify=verify)
+    settle_tempo_with(monkeypatch, broadcast=verify)
     client, payments = make_payments(deposit_addresses={"tempo": TEMPO_ADDRESS})
     method = payments.tempo.charge()
     server = Mpp(methods=method, realm="example.com", secret_key="secret")
@@ -301,20 +301,3 @@ async def test_legacy_crypto_rail_remains_supported(monkeypatch):
     challenge = await issue(server, resolver)
     await pay(server, credential(challenge).to_authorization(), resolver)
     assert calls == ["resolve", "verify"] and len(client.payment_intents.calls) == 1
-
-
-async def test_replacing_the_existing_tempo_callback_preserves_event_behavior(monkeypatch):
-    # The actual rail rejects this malformed transaction before either callback;
-    # use a verify-only rail to isolate callback registration behavior.
-    async def verify(context):
-        return Receipt.success("0xcallback", method="tempo")
-
-    settle_tempo_with(monkeypatch, verify=verify)
-    client, payments = make_payments(deposit_addresses={"tempo": TEMPO_ADDRESS})
-    method, callback = payments.tempo.charge(), AsyncMock()
-    method = replace(method, on_payment_success=callback)
-    server = Mpp(methods=method, realm="example.com", secret_key="secret")
-    challenge = await issue(server, {"metadata": {"order": "123"}})
-    await pay(server, credential(challenge).to_authorization(), {"metadata": {"order": "123"}})
-    callback.assert_awaited_once()
-    assert client.payment_intents.calls[0][0]["metadata"]["order"] == "123"

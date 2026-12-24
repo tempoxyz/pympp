@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from pydantic import AliasChoices, ValidationError
 from pydantic.fields import FieldInfo
@@ -42,7 +42,6 @@ from mpp.errors import (
     VerificationFailedError,
 )
 from mpp.events import (
-    CHALLENGE_CREATED,
     PAYMENT_FAILED,
     PAYMENT_SUCCESS,
     EventDispatcher,
@@ -60,7 +59,6 @@ from mpp.server.compose import (
 )
 from mpp.server.http import Request
 from mpp.server.method import (
-    SETTLING_METHOD,
     RequestContext,
     ServerMethod,
     ValidateContext,
@@ -75,9 +73,6 @@ from mpp.server.verify import (
     _secret_keys,
 )
 from mpp.store import Store
-
-if TYPE_CHECKING:
-    from mpp.events import ServerPaymentSuccessPayload
 
 
 class _ContextUnset:
@@ -210,7 +205,6 @@ def _settle_option(options: dict[str, Any], methods: Sequence[ServerMethod]) -> 
         or method.intent != "charge"
         or not method._verifies_before_settle
         or method.validate is None
-        or method.broadcast is None
         or method.respond is not None
     ):
         raise TypeError(
@@ -502,9 +496,7 @@ class Mpp:
         self.credential_header = PAYMENT_AUTHORIZATION_HEADER if requires_auth else None
         # Like mppx, listeners get snapshots they can't use to alter the payment.
         self._events: EventDispatcher = _SnapshotEventDispatcher()
-        self._payment_success_hooks: set[tuple[str, str, int]] = set()
         for method in self.methods:
-            self._register_payment_success_handler(method)
             if method._events is not None:
                 # Events the method emits outside a request, such as session settlements.
                 method._events.subscribe(
@@ -570,18 +562,6 @@ class Mpp:
         """Register a server payment event handler."""
         return self._events.on(name, handler)
 
-    def on_challenge_created(self, handler: EventHandler) -> Unsubscribe:
-        """Register a handler for issued payment challenges."""
-        return self.on(CHALLENGE_CREATED, handler)
-
-    def on_payment_success(self, handler: EventHandler) -> Unsubscribe:
-        """Register a handler for successful payment verification."""
-        return self.on(PAYMENT_SUCCESS, handler)
-
-    def on_payment_failed(self, handler: EventHandler) -> Unsubscribe:
-        """Register a handler for failed payment verification."""
-        return self.on(PAYMENT_FAILED, handler)
-
     def compose(self, *entries: tuple[Any, Mapping[str, Any]]) -> ComposedHandler:
         """Combine configured offers into one route handler.
 
@@ -622,28 +602,6 @@ class Mpp:
             ],
             composed=True,
         )
-
-    def _register_payment_success_handler(self, method: ServerMethod) -> None:
-        """Forward successful payments to a method's optional callback."""
-        handler = method.on_payment_success
-        if handler is None:
-            return
-        # Copies of one configured method (such as one per accepted currency) share
-        # their callback: register it once so each payment calls it once.
-        hook = (method.name, method.intent, id(handler))
-        if hook in self._payment_success_hooks:
-            return
-        self._payment_success_hooks.add(hook)
-
-        def dispatch(payload: ServerPaymentSuccessPayload) -> Any:
-            if payload["method"] != method.name or payload["intent"] != method.intent:
-                return None
-            settling = SETTLING_METHOD.get()
-            if settling is not None and settling.on_payment_success is not handler:
-                return None
-            return handler(payload)
-
-        self._events.on(PAYMENT_SUCCESS, dispatch)
 
     async def _prepare_credential(
         self,
@@ -982,11 +940,7 @@ class Mpp:
                 {**context, "error": error, **_payment_stage.failure_fields(error)},
             )
             raise
-        token = SETTLING_METHOD.set(method)
-        try:
-            await self._events.emit(PAYMENT_SUCCESS, {**context, "receipt": receipt})
-        finally:
-            SETTLING_METHOD.reset(token)
+        await self._events.emit(PAYMENT_SUCCESS, {**context, "receipt": receipt})
         return receipt
 
 
@@ -1062,13 +1016,12 @@ def _settle_alike(methods: Sequence[ServerMethod]) -> bool:
 
     Copies one configuration produces, such as one per accepted currency, share their
     hooks and so their verifier and replay store; separately configured methods don't.
-    Hooks compare with ``==``, so bound methods of one object (``intent.verify``) count as shared.
+    Hooks compare with ``==``, so bound methods of one object (``intent.broadcast``) count as
+    shared.
     """
     first = methods[0]
     return all(
-        method.verify == first.verify
-        and method.validate == first.validate
-        and method.broadcast == first.broadcast
+        method.validate == first.validate and method.broadcast == first.broadcast
         for method in methods[1:]
     )
 

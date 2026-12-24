@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from mpp._parsing import receipt_with_valid_method, validate_payment_method_id
 from mpp._validation import Validation
 from mpp.errors import VerificationFailedError
-from mpp.methods import CanOfferFn, Method, PaymentSuccessHandler
+from mpp.methods import CanOfferFn, Method
 
 if TYPE_CHECKING:
     from mpp import Challenge, Credential, Receipt
@@ -22,9 +21,6 @@ if TYPE_CHECKING:
     from mpp.x402._server import X402Intent
 
 T = TypeVar("T")
-
-# The configured method settling the current payment, so success callbacks reach only it.
-SETTLING_METHOD: ContextVar[ServerMethod | None] = ContextVar("mpp_settling_method", default=None)
 
 
 async def resolve(value: T | Awaitable[T]) -> T:
@@ -48,7 +44,7 @@ class RequestContext:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class VerifyContext:
-    """Arguments for `verify` and `broadcast`.
+    """Arguments for `broadcast`.
 
     `credential.payload` is parsed by the method's payload model. `request` is the
     resolved route input; `challenge` is the authenticated challenge the credential
@@ -101,7 +97,7 @@ class PreflightContext:
     secret_keys: tuple[str, ...] = ()
 
 
-VerifyFn = Callable[[VerifyContext], Awaitable["Receipt"]]
+BroadcastFn = Callable[[VerifyContext], Awaitable["Receipt"]]
 ValidateFn = Callable[[ValidateContext], Awaitable[Validation]]
 RespondFn = Callable[[RespondContext], "Response | None | Awaitable[Response | None]"]
 StableBindingFn = Callable[[Mapping[str, Any]], Mapping[str, Any]]
@@ -112,17 +108,15 @@ PreflightFn = Callable[[PreflightContext], "Response | None | Awaitable[Response
 class ServerMethod:
     """A payment method configured for servers.
 
-    Provide either `verify` (validation and settlement in one hook) or `broadcast`
-    (terminal settlement) with an optional non-mutating `validate`.
+    Provide `broadcast` (terminal settlement) with an optional non-mutating `validate`,
+    which runs again right before `broadcast`.
 
     Attributes:
         method: The method definition.
-        verify: Validates and settles a credential, returning its receipt.
         validate: Confirms a credential is acceptable without settling or reserving it.
         broadcast: Performs the terminal payment operation and returns its receipt.
         resolve_request: Returns the route input to normalize, given the merged input.
         can_offer: Decides whether to advertise an offer for a wire request.
-        on_payment_success: Called with the `payment.success` event of this method.
         defaults: Route input merged under every route's options.
         x402: Lets x402 `exact` clients pay this method's offers.
         use_store: Adopts the `Mpp(store=...)` replay store when the method was
@@ -145,24 +139,15 @@ class ServerMethod:
             ``preflight``). A returned :class:`~mpp.server.Response` fully handles the request:
             the route handler returns it as :class:`~mpp.server.PaymentRequired`, so the route
             doesn't run. ``None`` continues with the normal payment flow.
-        rebuild_challenge_on_failure: Runs `resolve_request` again, without the credential, to
-            build the retry challenge after verification fails, so the retry reflects state
-            that verification changed (such as a retired single-use recipient), as mppx's
-            ``rebuildChallengeOnFailure`` does. A rebuild that fails or takes longer than 2
-            seconds falls back to the original challenge, which methods that leave it unset
-            always reuse. A failure after settlement returned a receipt (in ``respond``) keeps
-            the original challenge, so the client resends the same payment.
     """
 
     method: Method[Any, Any]
-    verify: VerifyFn | None = None
     validate: ValidateFn | None = None
-    broadcast: VerifyFn | None = None
+    broadcast: BroadcastFn
     resolve_request: (
         Callable[[RequestContext], dict[str, Any] | Awaitable[dict[str, Any]]] | None
     ) = None
     can_offer: CanOfferFn | None = None
-    on_payment_success: PaymentSuccessHandler | None = None
     defaults: Mapping[str, Any] | None = None
     x402: X402Intent | None = None
     use_store: Callable[[Store], None] | None = None
@@ -199,17 +184,12 @@ class ServerMethod:
     respond: RespondFn | None = None
     stable_binding: StableBindingFn | None = None
     preflight: PreflightFn | None = None
-    rebuild_challenge_on_failure: bool = False
 
     def __post_init__(self) -> None:
-        if self.verify is None and self.broadcast is None:
-            raise TypeError("ServerMethod requires verify or broadcast")
-        if self.verify is not None and (self.broadcast is not None or self.validate is not None):
-            raise TypeError("ServerMethod accepts either verify or validate/broadcast")
+        if not callable(self.broadcast):
+            raise TypeError(f"{self.method.key} has no broadcast function.")
         if self.can_offer is not None and not callable(self.can_offer):
             raise ValueError("can_offer must be callable")
-        if self.on_payment_success is not None and not callable(self.on_payment_success):
-            raise ValueError("on_payment_success must be callable")
         if self.respond is not None and not callable(self.respond):
             raise ValueError("respond must be callable")
         if self.stable_binding is not None and not callable(self.stable_binding):
@@ -236,7 +216,7 @@ class ServerMethod:
         *,
         before_broadcast: Callable[[Validation], None] | None = None,
     ) -> tuple[Receipt, Validation | None]:
-        """Run `validate` then `broadcast`, or `verify`.
+        """Run `validate`, when set, then `broadcast`.
 
         The validation's `payer` is copied to the receipt unless it already has one, and an
         invalid receipt `method` is replaced by the challenge's, so a settled payment can
@@ -248,11 +228,6 @@ class ServerMethod:
                 hook runs, since its receipt could not be sent once the payment settled.
         """
         validate_payment_method_id(context.challenge.method)
-        if self.verify is not None:
-            return receipt_with_valid_method(
-                await self.verify(context), context.challenge.method
-            ), None
-        assert self.broadcast is not None
         validation = None
         if self.validate is not None:
             validation = await self.validate(

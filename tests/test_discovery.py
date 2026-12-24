@@ -46,7 +46,7 @@ def _session() -> ServerMethod:
         method=Method(
             name="tempo", intent="session", request_model=SessionInput, payload_model=_Payload
         ),
-        verify=_verify,
+        broadcast=_verify,
         defaults={"recipient": RECIPIENT},
     )
 

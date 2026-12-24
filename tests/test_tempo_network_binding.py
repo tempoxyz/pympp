@@ -48,7 +48,7 @@ async def test_charge_rejects_settlement_on_other_chain(credential_type: str) ->
             methods=tempo.charge(
                 chain_id=TESTNET_CHAIN_ID,
                 rpc_url=RPC_URL,
-                currency=PATH_USD,
+                currencies=[PATH_USD],
                 recipient=RECIPIENT,
                 http_client=client,
             ),

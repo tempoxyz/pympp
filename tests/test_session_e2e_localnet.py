@@ -58,6 +58,28 @@ from mpp.stores.sqlite import SQLiteStore
 from tests import INTEGRATION
 from tests.conftest import _fund_account  # pyright: ignore[reportPrivateUsage]
 
+
+def _settlement(payload: dict[str, Any]) -> SessionSettlementContext:
+    """A ``settlement.success`` event as the settlement context ``supervise_closes`` reports."""
+    return SessionSettlementContext(
+        tx_hash=payload["tx_hash"],
+        channel_id=payload["channel_id"],
+        trigger=payload["trigger"],
+        amount=payload["amount"],
+        delta=payload["delta"],
+    )
+
+
+def _settlement_failure(payload: dict[str, Any]) -> SessionSettlementFailureContext:
+    """A ``settlement.failed`` event as a settlement failure context."""
+    return SessionSettlementFailureContext(
+        chain_id=payload["chain_id"],
+        channel_id=payload["channel_id"],
+        error=payload["error"],
+        trigger=payload["trigger"],
+    )
+
+
 pytestmark = [pytest.mark.integration, INTEGRATION]
 
 SECRET_KEY = "session-e2e-localnet-secret"
@@ -163,13 +185,13 @@ async def _serve(
                 store=store,
                 fee_payer=fee_payer,
                 settlement_schedule=settlement_schedule,
-                on_session_settlement=state.settlements.append,
-                on_session_settlement_failure=state.failures.append,
             )
         ],
         realm=REALM,
         secret_key=SECRET_KEY,
     )
+    mpp.on("settlement.success", lambda payload: state.settlements.append(_settlement(payload)))
+    mpp.on("settlement.failed", lambda payload: state.failures.append(_settlement_failure(payload)))
     options: dict[str, Any] = {"amount": amount, "unit_type": "request"}
     if suggested_deposit is not None:
         options["suggested_deposit"] = suggested_deposit

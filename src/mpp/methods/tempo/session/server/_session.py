@@ -51,16 +51,12 @@ from mpp.methods.tempo.session.server._schedule import (
     resolve_settlement_schedule,
 )
 from mpp.methods.tempo.session.server._settlement import (
-    OnSessionSettlement,
-    OnSessionSettlementFailure,
     SessionSettlementContext,
     SessionSettlementFailureContext,
     apply_verified_http_accounting,
     charge_session_channel,
-    emit_session_settlement,
     ignore_retryable_settlement_failure,
     maybe_settle_scheduled,
-    report_session_settlement_failure,
     resolve_channel_store,
     should_apply_verified_http_accounting,
     should_charge_voucher_on_acceptance,
@@ -94,7 +90,7 @@ from mpp.store import AtomicStore
 if TYPE_CHECKING:
     import httpx
 
-    from mpp.methods import CanOfferFn, PaymentSuccessHandler
+    from mpp.methods import CanOfferFn
     from mpp.methods.tempo.account import TempoAccount
     from mpp.methods.tempo.session.server._request_state import ResolveSessionChannelId
     from mpp.server.http import Response
@@ -237,8 +233,6 @@ def session(
     fee_token: str | None = None,
     min_voucher_delta: str | None = None,
     settlement_schedule: SettlementSchedule | None = None,
-    on_session_settlement: OnSessionSettlement | None = None,
-    on_session_settlement_failure: OnSessionSettlementFailure | None = None,
     channel_state_ttl: int = 5_000,
     reusable_challenges: bool = False,
     voucher_state_max_age: int = 0,
@@ -249,7 +243,6 @@ def session(
     suggested_deposit: str | None = None,
     operator: str | None = None,
     can_offer: CanOfferFn | None = None,
-    on_payment_success: PaymentSuccessHandler | None = None,
     resolve_channel_id: ResolveSessionChannelId | None = None,
     bootstrap: bool = False,
     configurable_vouchers: bool = False,
@@ -286,12 +279,6 @@ def session(
         fee_token: Fee token clients use for open/top-up and the server for settle/close.
         min_voucher_delta: Minimum voucher increase (decimal string, default "0").
         settlement_schedule: Server-owned automatic settlement cadence.
-        on_session_settlement: Called after a settlement or close transaction confirms.
-            Deprecated: use ``mpp.on("settlement.success", handler)`` on the server ``Mpp``.
-        on_session_settlement_failure: Called when a scheduled settlement or close fails.
-            Deprecated: use ``mpp.on("settlement.failed", handler)`` on the server ``Mpp``.
-            The events cover settlements this method sends; ``supervise_closes``, ``settle``
-            and ``settle_batch`` still report only through the callbacks passed to them.
         channel_state_ttl: Milliseconds validation trusts a cached on-chain read (default 5000).
         reusable_challenges: Let a challenge pay later requests to the same route until it
             expires: it is bound to the route and channel terms, not the amount it quoted,
@@ -317,7 +304,6 @@ def session(
         suggested_deposit: Default suggested deposit (decimal string).
         operator: Default channel operator clients encode in new channels.
         can_offer: Decides whether to advertise an offer for a wire request.
-        on_payment_success: Called with each successful session payment event.
         resolve_channel_id: Maps authenticated application identity and payment scope to an
             existing channel ID; called with a
             :class:`~mpp.methods.tempo.session.server.ResolveSessionChannelIdParameters` when the
@@ -352,13 +338,10 @@ def session(
     schedule = resolve_settlement_schedule(settlement_schedule, decimals)
 
     # Settlements reach `mpp.on("settlement.success" | "settlement.failed")` on every `Mpp` this
-    # method is configured on, after the deprecated callbacks.
+    # method is configured on.
     events = MethodEvents()
-    settlement_callback = on_session_settlement
-    failure_callback = on_session_settlement_failure
 
     async def emit_settlement(context: SessionSettlementContext) -> None:
-        await emit_session_settlement(settlement_callback, context)
         await events.emit(
             SETTLEMENT_SUCCESS,
             {
@@ -371,7 +354,6 @@ def session(
         )
 
     async def emit_settlement_failure(context: SessionSettlementFailureContext) -> None:
-        await report_session_settlement_failure(failure_callback, context)
         await events.emit(
             SETTLEMENT_FAILED,
             {
@@ -709,7 +691,6 @@ def session(
         broadcast=broadcast,
         resolve_request=resolve_request,
         can_offer=can_offer,
-        on_payment_success=on_payment_success,
         defaults=defaults,
         respond=respond,
         use_store=use_store,

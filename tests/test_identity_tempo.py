@@ -810,7 +810,7 @@ async def test_a_tempo_id_user_pays_with_their_own_account(issuer: Issuer) -> No
 
     tempo_ids = tempo_id(issuer, store=MemoryStore())
     server = Server(
-        methods=server_method(request={"amount": "1"}, verify=settle),
+        methods=server_method(request={"amount": "1"}, broadcast=settle),
         realm="api.example",
         secret_key="secret",
         requires_auth=True,

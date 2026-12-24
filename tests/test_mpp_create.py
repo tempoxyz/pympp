@@ -17,7 +17,7 @@ from tests import challenge, http_request, server_method
 class TestMppCreate:
     def test_create_with_explicit_args(self) -> None:
         method = tempo_server.charge(
-            currency="0x20c0000000000000000000000000000000000000",
+            currencies=["0x20c0000000000000000000000000000000000000"],
             recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
         )
         srv = Mpp(
@@ -108,7 +108,7 @@ class TestMppCreate:
 
     def test_create_rejects_intent_above_latin1(self) -> None:
         method = server_method(
-            name="custom", intent="charge\u2014premium", verify=lambda *_args: None
+            name="custom", intent="charge\u2014premium", broadcast=lambda *_args: None
         )
         with pytest.raises(ValueError, match="Invalid payment intent"):
             Mpp(methods=method, realm="api.example.com", secret_key="test-secret")
@@ -164,7 +164,7 @@ class TestMppCharge:
     async def test_charge_returns_challenge(self) -> None:
         srv = Mpp(
             methods=tempo_server.charge(
-                currency="0x20c0000000000000000000000000000000000000",
+                currencies=["0x20c0000000000000000000000000000000000000"],
                 recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
             ),
             realm="test.com",
@@ -183,7 +183,7 @@ class TestMppCharge:
     async def test_charge_auto_expires_5_minutes(self) -> None:
         srv = Mpp(
             methods=tempo_server.charge(
-                currency="0x20c0000000000000000000000000000000000000",
+                currencies=["0x20c0000000000000000000000000000000000000"],
                 recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
             ),
             realm="test.com",
@@ -203,7 +203,7 @@ class TestMppCharge:
     async def test_charge_explicit_expires(self) -> None:
         srv = Mpp(
             methods=tempo_server.charge(
-                currency="0x20c0000000000000000000000000000000000000",
+                currencies=["0x20c0000000000000000000000000000000000000"],
                 recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
             ),
             realm="test.com",
@@ -219,7 +219,7 @@ class TestMppCharge:
         """Non-string runtime expires values should not crash challenge creation."""
         srv = Mpp(
             methods=tempo_server.charge(
-                currency="0x20c0000000000000000000000000000000000000",
+                currencies=["0x20c0000000000000000000000000000000000000"],
                 recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
             ),
             realm="test.com",
@@ -238,7 +238,7 @@ class TestMppCharge:
     async def test_charge_amount_conversion(self) -> None:
         srv = Mpp(
             methods=tempo_server.charge(
-                currency="0x20c0000000000000000000000000000000000000",
+                currencies=["0x20c0000000000000000000000000000000000000"],
                 recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
             ),
             realm="test.com",
@@ -252,7 +252,7 @@ class TestMppCharge:
     async def test_charge_whole_dollar_amount(self) -> None:
         srv = Mpp(
             methods=tempo_server.charge(
-                currency="0x20c0000000000000000000000000000000000000",
+                currencies=["0x20c0000000000000000000000000000000000000"],
                 recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
             ),
             realm="test.com",
@@ -266,7 +266,7 @@ class TestMppCharge:
     async def test_charge_override_currency_recipient(self) -> None:
         srv = Mpp(
             methods=tempo_server.charge(
-                currency="0x20c0000000000000000000000000000000000000",
+                currencies=["0x20c0000000000000000000000000000000000000"],
                 recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
             ),
             realm="test.com",
@@ -300,7 +300,7 @@ class TestMppCharge:
     @pytest.mark.asyncio
     async def test_charge_missing_recipient_raises(self) -> None:
         srv = Mpp(
-            methods=tempo_server.charge(currency="0xabc"),
+            methods=tempo_server.charge(currencies=["0x20c0000000000000000000000000000000000000"]),
             realm="test.com",
             secret_key="test-secret",
         )
@@ -310,7 +310,7 @@ class TestMppCharge:
     @pytest.mark.asyncio
     async def test_charge_missing_currency_raises(self) -> None:
         [method] = tempo_server.charge(
-            currency="0x20c0000000000000000000000000000000000000",
+            currencies=["0x20c0000000000000000000000000000000000000"],
             recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
         )
         srv = Mpp(
@@ -328,7 +328,7 @@ class TestMppCharge:
     async def test_charge_rejects_non_string_extra_values(self) -> None:
         srv = Mpp(
             methods=tempo_server.charge(
-                currency="0x20c0000000000000000000000000000000000000",
+                currencies=["0x20c0000000000000000000000000000000000000"],
                 recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
             ),
             realm="test.com",
@@ -347,7 +347,7 @@ class TestMppCharge:
 
         srv = Mpp(
             methods=tempo_server.charge(
-                currency="0x20c0000000000000000000000000000000000000",
+                currencies=["0x20c0000000000000000000000000000000000000"],
                 recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
                 fee_payer=TempoAccount.from_key("0x" + "ab" * 32),
             ),

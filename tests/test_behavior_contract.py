@@ -9,7 +9,7 @@ order) rather than internals.
 
 Behaviour already pinned elsewhere is not repeated here:
 - realm and secret detection: tests/test_mpp_create.py
-- can_offer and on_payment_success hooks: tests/test_method_hooks.py
+- can_offer hooks: tests/test_method_hooks.py
 - store wiring and replay stores: tests/test_stores_wiring.py, tests/test_store.py,
   tests/test_store_expiry.py, tests/test_replay_store_ttl.py
 - client retry limits, redirects and origin allowlists: tests/test_client.py
@@ -168,7 +168,7 @@ class ContractMethod:
             self.server.append(
                 ServerMethod(
                     method=self.definition,
-                    verify=self._verify,
+                    broadcast=self._verify,
                     defaults=defaults,
                     can_offer=can_offer,
                 )

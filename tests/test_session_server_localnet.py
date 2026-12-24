@@ -46,6 +46,28 @@ from tests import INTEGRATION
 from tests.conftest import _fund_account  # pyright: ignore[reportPrivateUsage]
 from tests.session_interop import run_mppx_session_client
 
+
+def _settlement(payload: dict[str, Any]) -> SessionSettlementContext:
+    """A ``settlement.success`` event as the settlement context ``supervise_closes`` reports."""
+    return SessionSettlementContext(
+        tx_hash=payload["tx_hash"],
+        channel_id=payload["channel_id"],
+        trigger=payload["trigger"],
+        amount=payload["amount"],
+        delta=payload["delta"],
+    )
+
+
+def _settlement_failure(payload: dict[str, Any]) -> SessionSettlementFailureContext:
+    """A ``settlement.failed`` event as a settlement failure context."""
+    return SessionSettlementFailureContext(
+        chain_id=payload["chain_id"],
+        channel_id=payload["channel_id"],
+        error=payload["error"],
+        trigger=payload["trigger"],
+    )
+
+
 pytestmark = [pytest.mark.integration, INTEGRATION]
 
 SECRET_KEY = "session-server-localnet-secret"
@@ -113,12 +135,17 @@ async def _serve(
                 store=store,
                 fee_payer=fee_payer,
                 settlement_schedule=settlement_schedule,
-                on_session_settlement=server_state.settlements.append,
-                on_session_settlement_failure=server_state.failures.append,
             )
         ],
         realm=REALM,
         secret_key=SECRET_KEY,
+    )
+    mpp.on(
+        "settlement.success", lambda payload: server_state.settlements.append(_settlement(payload))
+    )
+    mpp.on(
+        "settlement.failed",
+        lambda payload: server_state.failures.append(_settlement_failure(payload)),
     )
     options: dict[str, Any] = {"amount": amount, "unit_type": "request"}
     if suggested_deposit is not None:

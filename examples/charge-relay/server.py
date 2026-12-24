@@ -29,7 +29,7 @@ relay = Relay(
 payments = Mpp(
     methods=tempo.charge(
         chain_id=TESTNET_CHAIN_ID,
-        currency=PATH_USD,
+        currencies=[PATH_USD],
         recipient=recipient,
         relay=relay,
     ),

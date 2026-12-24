@@ -542,7 +542,7 @@ class TestTransport:
         server = Server(required("%%%"))
         failures: list[dict[str, Any]] = []
         async with mpp(server) as client:
-            client.on_payment_failed(failures.append)
+            client.on("payment.failed", failures.append)
             with pytest.raises(NoMethodFoundError) as raised:
                 await client.fetch(URL)
         assert len(server.requests) == 1
@@ -553,7 +553,7 @@ class TestTransport:
         server = Server(required(header(requirements(amount="1000001"))))
         failures: list[dict[str, Any]] = []
         async with mpp(server, methods=[method(max_amount="1")]) as client:
-            client.on_payment_failed(failures.append)
+            client.on("payment.failed", failures.append)
             with pytest.raises(NoMethodFoundError, match="for challenges: evm.charge"):
                 await client.fetch(URL)
         assert len(server.requests) == 1
@@ -605,7 +605,7 @@ class TestTransport:
         server = Server(required(), httpx.Response(500, text="boom"))
         failures: list[dict[str, Any]] = []
         async with mpp(server) as client:
-            client.on_payment_failed(failures.append)
+            client.on("payment.failed", failures.append)
             response = await client.fetch(URL)
         assert response.status_code == 500
         assert len(server.requests) == 2

@@ -81,7 +81,7 @@ class MockMethod:
                 request_model=self.request_model,
                 payload_model=MockPayload,
             ),
-            verify=self.verify,
+            broadcast=self.verify,
             resolve_request=self.resolve_request,
             defaults={"currency": f"{name}-currency", "recipient": f"{name}-recipient"},
         )
@@ -166,7 +166,7 @@ async def test_explicit_compose_renders_all_offers_and_dispatches_one_payment() 
         secret_key="secret",
     )
     successes: list[dict[str, Any]] = []
-    server.on_payment_success(successes.append)
+    server.on("payment.success", successes.append)
     configured = server.compose(
         (server.methods[0], {"amount": "1.50"}),
         ("second/charge", {"amount": "2.00"}),
@@ -363,8 +363,8 @@ async def test_static_nested_compose_preserves_cross_instance_ownership(
     )
     first_events: list[dict[str, Any]] = []
     second_events: list[dict[str, Any]] = []
-    first.on_payment_success(first_events.append)
-    second.on_payment_success(second_events.append)
+    first.on("payment.success", first_events.append)
+    second.on("payment.success", second_events.append)
     first_offer = first.compose(("shared/charge", {"amount": "1.00", "body": b"first"}))
     second_offer = second.compose(("shared/charge", {"amount": "1.00", "body": second_body}))
     configured = compose(first_offer, compose(second_offer))
@@ -495,7 +495,7 @@ async def test_stable_binding_offers_prefer_the_signed_offer_then_the_first() ->
     server = Mpp(
         methods=replace(
             method.server,
-            verify=verify,
+            broadcast=verify,
             stable_binding=lambda request: {
                 "currency": request.get("currency"),
                 "recipient": request.get("recipient"),
@@ -613,7 +613,7 @@ async def test_repeated_offers_keep_body_hmac_and_route_scope_bindings() -> None
     method = MockMethod("first")
     server = Mpp(methods=method.server, realm="api.example.com", secret_key="secret")
     failures: list[dict[str, Any]] = []
-    server.on_payment_failed(failures.append)
+    server.on("payment.failed", failures.append)
     body_calls = 0
 
     def body(request: Any) -> bytes:

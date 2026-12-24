@@ -1091,7 +1091,6 @@ class ChargeIntent:
         fee_token: str | None = None,
         allowed_fee_tokens: Sequence[str] | None = None,
         sponsor_budget: _sponsor_budget.SponsorBudget | Literal[False] | None = None,
-        zone_credential_grace: float | None = None,
         credential_grace: float | None = None,
         prepare_broadcast: PrepareBroadcast | None = None,
     ) -> None:
@@ -1134,8 +1133,6 @@ class ChargeIntent:
             sponsor_budget: Caps the fees ``fee_payer`` has in flight (default:
                 :class:`~mpp.methods.tempo.sponsor_budget.SponsorBudget` on the
                 replay store). Pass ``False`` only when it is enforced elsewhere.
-            zone_credential_grace: Deprecated; use ``credential_grace``, which this sets
-                when ``credential_grace`` is not given.
             credential_grace: Seconds after its challenge expires that a ``hash`` or
                 ``zone`` credential is still accepted (default: 0, at most 300), when its
                 transaction or withdrawal settled on Tempo before the expiry: a client whose
@@ -1156,7 +1153,7 @@ class ChargeIntent:
         from mpp.methods.tempo._zone import REDEMPTION_GRACE
 
         if credential_grace is None:
-            credential_grace = 0.0 if zone_credential_grace is None else zone_credential_grace
+            credential_grace = 0.0
         if (
             isinstance(credential_grace, bool)
             or not isinstance(credential_grace, (int, float))
