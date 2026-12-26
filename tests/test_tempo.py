@@ -10188,25 +10188,52 @@ class TestTransactionIncludedBeforeBroadcast:
         assert await store.get(key) is not None
 
     @pytest.mark.asyncio
-    async def test_hash_payment_settles_when_its_counted_record_cannot_be_written(self) -> None:
-        """The counted record is best effort: the hash claim still blocks reuse."""
+    async def test_ordinary_hash_payment_takes_one_store_entry(self) -> None:
+        """Only a hash this server broadcast needs a counted record."""
+        from mpp.store import MemoryStore
+
+        intent, _, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        store = MemoryStore(max_entries=1)
+        intent._store = store
+        chain.included = receipt
+        intent._assert_rpc_chain_id = AsyncMock()
+        pushed = replace(credential, payload={"type": "hash", "hash": final_hash})
+        assert (await intent.verify(pushed, request)).reference == final_hash
+        assert await store.get(f"mpp:charge:{final_hash.lower()}") is not None
+        assert await store.get(f"mpp:charge:counted:{final_hash.lower()}") is None
+
+    @pytest.mark.asyncio
+    async def test_hash_payment_settles_when_its_counted_record_cannot_be_written(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The counted record is best effort: the hash claim still blocks reuse, and a retry of
+        the transaction is a replay."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
         intent, store, credential, request, final_hash, chain, receipt = self._case(
             False, mock_response(502, {})
         )
+        with pytest.raises(_BroadcastOutcomeUnknownError):
+            await intent.verify(credential, request)
         chain.included = receipt
         intent._assert_rpc_chain_id = AsyncMock()
         original = store.try_claim
+        failed: list[str] = []
 
         def claim(key: str, expires: float, owner: str | None = None) -> bool:
             if ":counted:" in key:
+                failed.append(key)
                 raise RuntimeError("store unavailable")
             return original(key, expires, owner)
 
         store.try_claim = claim
         pushed = replace(credential, payload={"type": "hash", "hash": final_hash})
         assert (await intent.verify(pushed, request)).reference == final_hash
-        with pytest.raises(CredentialReplayedError):
-            await intent.verify(pushed, request)
+        assert len(failed) == 1
+        for again in (pushed, credential):
+            with pytest.raises(CredentialReplayedError):
+                await intent.verify(again, request)
 
     @pytest.mark.asyncio
     async def test_transaction_claim_that_expires_reports_payment_expired(

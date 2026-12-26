@@ -1611,7 +1611,11 @@ class ChargeIntent:
             except (Exception, asyncio.CancelledError):
                 await self._release_replay(store_key, owner)
                 raise
-            await self._record_counted_hash(payload.hash, self._hash_replay_expires_ms(credential))
+            await self._record_counted_hash(
+                payload.hash,
+                credential.challenge.id,
+                self._hash_replay_expires_ms(credential),
+            )
             # Only final hash receipts need this lookup; validation stays receipt-only.
             if sender is None:
                 return receipt
@@ -1697,15 +1701,19 @@ class ChargeIntent:
         if owner is not None and self._store is not None:
             await release_claim(_require_atomic(self._store, "tempo.charge"), key, owner)
 
-    async def _record_counted_hash(self, tx_hash: str, expires_ms: float) -> None:
-        """Record that a verified hash payment counted ``tx_hash``, for as long as its claim.
+    async def _record_counted_hash(
+        self, tx_hash: str, challenge_id: str, expires_ms: float
+    ) -> None:
+        """Record that a verified hash payment counted ``tx_hash``, which this server broadcast
+        for ``challenge_id``, for as long as its claim. Nothing else needs the record, so an
+        ordinary hash payment takes no second entry in the store.
 
         mppx tells a hash payment's claim from a transaction attempt's by its missing owner,
         since it claims a hash only once verified. This server claims it first, with an owner,
         so it records the verified payment apart. Best effort: without the record, a retry of the
         transaction is answered as a replay.
         """
-        if self._store is not None:
+        if self._store is not None and await self._is_own_broadcast(tx_hash, challenge_id):
             with contextlib.suppress(Exception):
                 store = _require_atomic(self._store, "tempo.charge")
                 await try_claim(store, self._counted_hash_store_key(tx_hash), expires_ms)
