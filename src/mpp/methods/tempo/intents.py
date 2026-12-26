@@ -1611,6 +1611,11 @@ class ChargeIntent:
             except (Exception, asyncio.CancelledError):
                 await self._release_replay(store_key, owner)
                 raise
+            await self._record_counted_hash(
+                payload.hash,
+                credential.challenge.id,
+                self._hash_replay_expires_ms(credential),
+            )
             # Only final hash receipts need this lookup; validation stays receipt-only.
             if sender is None:
                 return receipt
@@ -1696,6 +1701,48 @@ class ChargeIntent:
         if owner is not None and self._store is not None:
             await release_claim(_require_atomic(self._store, "tempo.charge"), key, owner)
 
+    async def _record_counted_hash(
+        self, tx_hash: str, challenge_id: str, expires_ms: float
+    ) -> None:
+        """Record that a verified hash payment counted ``tx_hash``, which this server broadcast
+        for ``challenge_id``, for as long as its claim. Nothing else needs the record, so an
+        ordinary hash payment takes no second entry in the store.
+
+        mppx tells a hash payment's claim from a transaction attempt's by its missing owner,
+        since it claims a hash only once verified. This server claims it first, with an owner,
+        so it records the verified payment apart. Best effort: without the record, a retry of the
+        transaction is answered as a replay.
+        """
+        if self._store is not None and await self._is_own_broadcast(tx_hash, challenge_id):
+            with contextlib.suppress(Exception):
+                store = _require_atomic(self._store, "tempo.charge")
+                await try_claim(store, self._counted_hash_store_key(tx_hash), expires_ms)
+
+    async def _transaction_replay_error(
+        self, client: Any, tx_hash: str, challenge_id: str
+    ) -> VerificationError:
+        """The error for a transaction Credential whose hash is already claimed (mppx
+        ``transactionReplayError``).
+
+        A retry of a transaction this server broadcast for this challenge, which is onchain but
+        whose transfer a hash payment already counted, fails verification. Anything else, a
+        failed lookup included, is a replay: a transaction attempt in flight or already settled
+        stays one even when its broadcast record could not be deleted.
+        """
+        reason = "Transaction hash already used"
+        with contextlib.suppress(Exception):
+            if await self._is_claimed(
+                self._counted_hash_store_key(tx_hash)
+            ) and await self._is_own_broadcast(tx_hash, challenge_id):
+                receipt = await self._get_transaction_receipt(client, tx_hash)
+                if (
+                    receipt is not None
+                    and receipt.get("status") == "0x1"
+                    and str(receipt.get("transactionHash")).lower() == tx_hash.lower()
+                ):
+                    return VerificationError(reason)
+        return CredentialReplayedError(reason)
+
     async def _is_claimed(self, key: str) -> bool:
         """Whether replay ``key`` holds a live claim, read without claiming it (mppx
         ``isHashUsed``)."""
@@ -1733,6 +1780,10 @@ class ChargeIntent:
     @staticmethod
     def _hash_store_key(tx_hash: str) -> str:
         return f"mpp:charge:{tx_hash.lower()}"
+
+    @staticmethod
+    def _counted_hash_store_key(tx_hash: str) -> str:
+        return f"mpp:charge:counted:{tx_hash.lower()}"
 
     @staticmethod
     def _zone_withdrawal_store_key(payload: ZoneCredentialPayload) -> str:
@@ -3099,13 +3150,17 @@ class ChargeIntent:
                     if not claimed:
                         if expires is not None and claim_until <= time.time() * 1000:
                             raise PaymentExpiredError(expires)
-                        raise CredentialReplayedError("Transaction hash already used")
+                        if key == client_store_key:
+                            raise CredentialReplayedError("Transaction hash already used")
+                        raise await self._transaction_replay_error(
+                            client, reserved_tx_hash, challenge_id
+                        )
                     store_keys.append(key)
             except (Exception, asyncio.CancelledError) as error:
                 for key in store_keys:
                     await release_claim(replay_store, key, replay_owner)
                 if isinstance(
-                    error, (CredentialReplayedError, PaymentExpiredError, asyncio.CancelledError)
+                    error, (VerificationError, PaymentExpiredError, asyncio.CancelledError)
                 ):
                     raise
                 raise InternalPaymentError() from error
