@@ -10157,15 +10157,17 @@ class TestTransactionIncludedBeforeBroadcast:
         pushed = replace(credential, payload={"type": "hash", "hash": final_hash})
         assert (await intent.verify(pushed, request)).reference == final_hash
         key = f"mpp:charge:{final_hash.lower()}"
+        counted_key = f"mpp:charge:counted:{final_hash.lower()}"
         claim = json.loads(await store.get(key))
-        assert claim["type"] == "mppx:replay"
-        assert "owner" not in claim
+        assert json.loads(await store.get(counted_key))["expires"] == claim["expires"]
 
         broadcast_key = self._broadcast_record_key(final_hash)
         if record == "transaction attempt":
+            await store.delete(counted_key)
             await store.delete(key)
             assert await try_claim(store, key, claim["expires"], "attempt")
         elif record == "earlier release":
+            await store.delete(counted_key)
             await store.put(key, final_hash)
         elif record == "other challenge":
             broadcast = json.loads(await store.get(broadcast_key))
@@ -10186,18 +10188,46 @@ class TestTransactionIncludedBeforeBroadcast:
         assert await store.get(key) is not None
 
     @pytest.mark.asyncio
-    async def test_hash_payment_settles_when_its_claim_cannot_be_disowned(self) -> None:
-        """Dropping the claim's owner is best effort: the claim still blocks reuse."""
+    async def test_hash_payment_settles_when_its_counted_record_cannot_be_written(self) -> None:
+        """The counted record is best effort: the hash claim still blocks reuse."""
         intent, store, credential, request, final_hash, chain, receipt = self._case(
             False, mock_response(502, {})
         )
         chain.included = receipt
         intent._assert_rpc_chain_id = AsyncMock()
-        store.update = AsyncMock(side_effect=RuntimeError("store unavailable"))
+        original = store.try_claim
+
+        def claim(key: str, expires: float, owner: str | None = None) -> bool:
+            if ":counted:" in key:
+                raise RuntimeError("store unavailable")
+            return original(key, expires, owner)
+
+        store.try_claim = claim
         pushed = replace(credential, payload={"type": "hash", "hash": final_hash})
         assert (await intent.verify(pushed, request)).reference == final_hash
         with pytest.raises(CredentialReplayedError):
             await intent.verify(pushed, request)
+
+    @pytest.mark.asyncio
+    async def test_transaction_claim_that_expires_reports_payment_expired(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A Challenge that expires before its hash is claimed is an expired payment, not an
+        internal error, and nothing is sent."""
+        intent, _, credential, request, _, chain, _ = self._case(False, mock_response(502, {}))
+        expires = datetime.now(UTC) + timedelta(seconds=0.5)
+        credential = replace(
+            credential, challenge=replace(credential.challenge, expires=expires.isoformat())
+        )
+
+        async def late_claim(*_: Any) -> bool:
+            await asyncio.sleep((expires - datetime.now(UTC)).total_seconds() + 0.05)
+            return False
+
+        monkeypatch.setattr("mpp.methods.tempo.intents.try_claim", late_claim)
+        with pytest.raises(PaymentExpiredError):
+            await intent.verify(credential, request)
+        assert chain.sends == []
 
     @pytest.mark.asyncio
     async def test_own_broadcast_that_fails_settlement_is_remembered(
