@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 
 from mpp.methods.tempo._defaults import DEFAULT_CURRENCIES, OUSD, PATH_USD
+from mpp.methods.tempo._machine_token import DEPLOYMENTS
 
 # Reads a token's balance for the account; raises when it cannot be read.
 BalanceOf = Callable[[str], Awaitable[int]]
@@ -48,6 +49,18 @@ def fee_budget(gas: int | None, max_fee_per_gas: int | None) -> int | None:
 def default_fee_tokens(chain_id: int | None) -> tuple[str, ...]:
     """Supported fee tokens in priority order: OUSD, the chain's default currency, then pathUSD."""
     return _unique((OUSD, DEFAULT_CURRENCIES.get(chain_id or 0), PATH_USD))
+
+
+def settlement_fee_tokens(chain_id: int | None, token: str) -> tuple[str, ...]:
+    """Candidate fee tokens for a payee's settle or close of a channel in ``token``, as mppx.
+
+    The channel token, except for the chain's machine token (MACH), which cannot pay fees: its
+    channels pay in :func:`default_fee_tokens`.
+    """
+    deployment = DEPLOYMENTS.get(chain_id or 0)
+    if deployment is None or token.lower() != deployment.token.lower():
+        return (token,)
+    return default_fee_tokens(chain_id)
 
 
 def access_key_fee_tokens(chain_id: int | None) -> tuple[str, ...]:

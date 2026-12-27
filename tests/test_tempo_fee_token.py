@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from mpp.methods.tempo import CHAIN_ID, OUSD, PATH_USD, TESTNET_CHAIN_ID, USDC
+from mpp.methods.tempo._defaults import MACH
 from mpp.methods.tempo._fee_payer import (
     SPONSORED_SIMULATION_GAS_BUFFER,
     sponsored_preflight_gas,
@@ -17,6 +18,7 @@ from mpp.methods.tempo._fee_token import (
     fee_budget,
     payer_fee_token,
     resolve_fee_token,
+    settlement_fee_tokens,
 )
 from mpp.methods.tempo.fee_payer_policy import get_policy
 
@@ -58,6 +60,16 @@ class TestDefaults:
         assert default_fee_tokens(CHAIN_ID) == (OUSD, USDC, PATH_USD)
         assert default_fee_tokens(TESTNET_CHAIN_ID) == (OUSD, PATH_USD)
         assert default_fee_tokens(31337) == (OUSD, PATH_USD)
+
+    def test_settlements_of_machine_token_channels_pay_in_the_default_fee_tokens(self) -> None:
+        for chain_id in (CHAIN_ID, TESTNET_CHAIN_ID):
+            assert settlement_fee_tokens(chain_id, MACH) == default_fee_tokens(chain_id)
+            assert settlement_fee_tokens(chain_id, MACH.lower()) == default_fee_tokens(chain_id)
+            for token in (OUSD, USDC, PATH_USD):
+                assert settlement_fee_tokens(chain_id, token) == (token,)
+        # A chain without a deployment has no machine token.
+        assert settlement_fee_tokens(31337, MACH) == (MACH,)
+        assert settlement_fee_tokens(None, MACH) == (MACH,)
 
     def test_access_key_fee_tokens_leave_ousd_out_and_keep_path_usd_first(self) -> None:
         assert access_key_fee_tokens(CHAIN_ID) == (PATH_USD, USDC)
