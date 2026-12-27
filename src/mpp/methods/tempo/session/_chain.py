@@ -1347,6 +1347,7 @@ async def _build_signed_transaction(
     client: httpx.AsyncClient | None,
     estimate_required: bool = False,
     payer_fee_policy: Mapping[str, int] | None = None,
+    own_fee_candidates: Sequence[str] = (),
     payment: bool = False,
 ) -> tuple[Any, int]:
     """Build and sender-sign an expiring-nonce Tempo transaction; returns (tx, chain_id)."""
@@ -1389,6 +1390,22 @@ async def _build_signed_transaction(
         raise FeePolicyError("Transaction exceeds payer total-fee budget")
     if not awaiting_fee_payer and gas_limit > policy.max_gas:
         raise FeePolicyError("Transaction exceeds payer gas budget")
+    if own_fee_candidates and fee_token is None and not awaiting_fee_payer:
+        from mpp.methods.tempo._fee_token import fee_budget
+
+        # Pick against the exact quote we sign. Rebuilding to change the token would
+        # fetch a different quote and could invalidate the balance check.
+        budget = fee_budget(gas_limit, gas_price)
+        if budget is not None:
+            fee_token = await _own_fee_token(
+                rpc_url,
+                sender,
+                own_fee_candidates,
+                chain_id=rpc_chain_id,
+                min_balance=budget,
+                valid_before=valid_before,
+                client=client,
+            )
     tx = TempoTransaction.create(
         chain_id=rpc_chain_id,
         gas_limit=gas_limit,
@@ -1579,6 +1596,7 @@ async def _own_fee_token(
     account: str,
     candidates: Sequence[str],
     *,
+    chain_id: int,
     min_balance: int,
     valid_before: int | None,
     client: httpx.AsyncClient | None,
@@ -1600,7 +1618,6 @@ async def _own_fee_token(
     from mpp.methods.tempo._rpc import _tip20_balance  # pyright: ignore[reportPrivateUsage]
 
     async def find() -> str | None:
-        chain_id = int(await _rpc(rpc_url, "eth_chainId", [], client), 16)
         supported = {token.lower() for token in default_fee_tokens(chain_id)}
         own = [token for token in candidates if token.lower() in supported]
         if not own:
@@ -1652,7 +1669,7 @@ async def _send_precompile_transaction(
 ) -> str:
     """Sign and send one escrow call from `account`, sponsored by `fee_payer` when given."""
     from mpp.methods.tempo._defaults import DEFAULT_CURRENCIES, fee_tokens_for_chain
-    from mpp.methods.tempo._fee_token import DEFAULT_FEE_BUDGET, fee_budget
+    from mpp.methods.tempo._fee_token import DEFAULT_FEE_BUDGET
     from mpp.methods.tempo.fee_payer_policy import get_policy
 
     sponsored = fee_payer is not None and not _same_address(fee_payer.address, account.address)
@@ -1672,56 +1689,21 @@ async def _send_precompile_transaction(
             client=client,
         )
 
-    async def own_fee_token(min_balance: int) -> str | None:
-        return await _own_fee_token(
-            rpc_url,
-            account.address,
-            candidate_fee_tokens or (),
-            min_balance=min_balance,
-            valid_before=valid_before,
-            client=client,
-        )
-
-    names_own_token = fee_payer is None and fee_token is None and bool(candidate_fee_tokens)
-    if names_own_token:
-        resolved_fee_token = await own_fee_token(DEFAULT_FEE_BUDGET)
-
-    async def build() -> tuple[Any, int]:
-        return await _build_signed_transaction(
-            account,
-            [(escrow, data)],
-            rpc_url=rpc_url,
-            chain_id=None,
-            fee_token=resolved_fee_token,
-            awaiting_fee_payer=sponsored,
-            root_account=None,
-            valid_before=valid_before,
-            valid_after=None,
-            client=client,
-            # Like viem, a call whose gas estimate fails (it would revert) is never sent.
-            estimate_required=True,
-            payer_fee_policy=fee_payer_policy,
-        )
-
-    signed, chain_id = await build()
-    if names_own_token and resolved_fee_token is not None:
-        # The token was picked for an assumed fee. When this transaction can cost more, it must
-        # cover that instead.
-        fee = fee_budget(signed.gas_limit, signed.max_fee_per_gas)
-        if fee is not None and fee > DEFAULT_FEE_BUDGET:
-            picked, resolved_fee_token = resolved_fee_token, await own_fee_token(fee)
-            if resolved_fee_token != picked:
-                signed, chain_id = await build()
-                # Rebuilding fetches a fresh gas price and estimate. Never broadcast a
-                # named replacement on a higher quote it was not checked against.
-                rebuilt_fee = fee_budget(signed.gas_limit, signed.max_fee_per_gas)
-                if (
-                    resolved_fee_token is not None
-                    and rebuilt_fee is not None
-                    and rebuilt_fee > fee
-                    and await own_fee_token(rebuilt_fee) != resolved_fee_token
-                ):
-                    raise VerificationFailedError("Unconfirmed funds for rebuilt fee")
+    signed, chain_id = await _build_signed_transaction(
+        account,
+        [(escrow, data)],
+        rpc_url=rpc_url,
+        chain_id=None,
+        fee_token=resolved_fee_token,
+        own_fee_candidates=(candidate_fee_tokens or ()) if fee_payer is None else (),
+        awaiting_fee_payer=sponsored,
+        root_account=None,
+        valid_before=valid_before,
+        valid_after=None,
+        client=client,
+        estimate_required=True,
+        payer_fee_policy=fee_payer_policy,
+    )
     if sponsored:
         assert fee_payer is not None
         policy = get_policy(chain_id, fee_payer_policy)

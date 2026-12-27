@@ -1330,6 +1330,8 @@ class TestContractCalls:
             # An unread balance is skipped, but not the preference's.
             ({"OUSD": 1_000_000, "PATH_USD": -1}, "PATH_USD", None),
             ({"USDC": -1, "OUSD": 1_000_000}, None, "OUSD"),
+            # 145,000 gas at 20 gwei costs 2,900 base units, not the default 50,000.
+            ({"OUSD": 2_900}, None, "OUSD"),
             # Nothing funded, or an unreadable preference: the chain picks.
             ({"OUSD": 1, "USDC": 1, "PATH_USD": 1}, None, None),
             ({"OUSD": 1_000_000}, "unreadable", None),
@@ -1368,14 +1370,13 @@ class TestContractCalls:
         )
         assert fee_token(rpc) == (tokens[expected].lower() if expected else "0x")
 
-    @pytest.mark.parametrize("reprice", [False, True])
-    async def test_a_payee_names_a_token_that_covers_the_prepared_fee(self, reprice: bool) -> None:
+    async def test_a_payee_names_a_token_that_covers_the_prepared_fee(self) -> None:
         from mpp.methods.tempo import CHAIN_ID as MAINNET
         from mpp.methods.tempo import OUSD, USDC
 
         rpc = FakeRpc(chain_id=MAINNET)
         # With headroom the fee rises from 91,250 to 98,550 base units at 54 gwei.
-        prices = iter([50, 54 if reprice else 50])
+        prices = iter([50, 54])
         rpc.overrides["eth_gasPrice"] = lambda params: hex(next(prices) * 10**9)
         rpc.overrides["eth_estimateGas"] = lambda params: hex(1_500_000)
 
@@ -1388,7 +1389,7 @@ class TestContractCalls:
         rpc.overrides["eth_call"] = call
         rpc.balances[f"{USDC}:{PAYEE.address}".lower()] = 60_000
         rpc.balances[f"{OUSD}:{PAYEE.address}".lower()] = 95_000
-        settle = chain.settle_on_chain(
+        await chain.settle_on_chain(
             RPC,
             PAYEE,
             DESCRIPTOR,
@@ -1397,12 +1398,8 @@ class TestContractCalls:
             candidate_fee_tokens=[OUSD],
             client=rpc.client,
         )
-        if reprice:
-            with pytest.raises(VerificationFailedError, match="rebuilt"):
-                await settle
-            assert not rpc.methods("eth_sendRawTransaction")
-            return
-        await settle
+        assert len(rpc.methods("eth_gasPrice")) == 1
+        assert len(rpc.methods("eth_estimateGas")) == 1
         assert fee_token(rpc) == OUSD.lower()
 
     async def test_a_payee_leaves_the_fee_token_to_the_chain_when_validity_runs_out(
