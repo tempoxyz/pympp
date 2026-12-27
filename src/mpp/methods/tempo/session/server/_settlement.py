@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 import httpx
 
 from mpp.errors import BadRequestError, VerificationFailedError
+from mpp.methods.tempo._fee_token import settlement_fee_tokens
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._protocol import ZERO_ADDRESS, SessionReceipt, uint96
 from mpp.methods.tempo.session.server._request_state import (
@@ -435,7 +436,8 @@ async def settle(
                 fee_payer=fee_payer,
                 fee_payer_policy=fee_payer_policy,
                 fee_token=fee_token,
-                candidate_fee_tokens=candidate_fee_tokens or [channel.token],
+                candidate_fee_tokens=candidate_fee_tokens
+                or settlement_fee_tokens(channel.chain_id, channel.token),
                 valid_before=valid_before,
                 client=http_client,
             ),
@@ -561,6 +563,7 @@ async def maybe_settle_scheduled(
     fee_payer: TempoAccount | None = None,
     fee_payer_policy: Mapping[str, int] | None = None,
     fee_token: str | None = None,
+    candidate_fee_tokens: Sequence[str] | None = None,
     on_session_settlement: OnSessionSettlement | None = None,
     on_session_settlement_failure: OnSessionSettlementFailure | None = None,
     lease_ms: int = SCHEDULED_SETTLEMENT_LEASE_MS,
@@ -628,6 +631,7 @@ async def maybe_settle_scheduled(
             fee_payer=fee_payer,
             fee_payer_policy=fee_payer_policy,
             fee_token=fee_token,
+            candidate_fee_tokens=candidate_fee_tokens,
             on_session_settlement=scheduled if on_session_settlement is not None else None,
         )
     except Exception as error:
@@ -673,6 +677,7 @@ async def maybe_settle_scheduled(
                 fee_payer=fee_payer,
                 fee_payer_policy=fee_payer_policy,
                 fee_token=fee_token,
+                candidate_fee_tokens=candidate_fee_tokens,
                 on_session_settlement=on_session_settlement,
                 on_session_settlement_failure=on_session_settlement_failure,
                 lease_ms=lease_ms,
