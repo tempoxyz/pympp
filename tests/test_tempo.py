@@ -10124,6 +10124,139 @@ class TestTransactionIncludedBeforeBroadcast:
             await intent.verify(credential, request)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "record",
+        [
+            "hash payment",
+            "transaction attempt",
+            "earlier release",
+            "other challenge",
+            "no record",
+            "pending",
+            "reverted",
+        ],
+    )
+    async def test_own_broadcast_counted_by_a_hash_payment_fails_verification(
+        self, monkeypatch: pytest.MonkeyPatch, record: str
+    ) -> None:
+        """A retry of this server's own broadcast fails verification once a hash payment counted
+        its transfer (mppx's "a claimed transfer during recovery"). Any other claim, record or
+        receipt leaves it a replay."""
+        from mpp.store import try_claim
+
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        with pytest.raises(_BroadcastOutcomeUnknownError):
+            await intent.verify(credential, request)
+
+        # The payer presents the hash of the included transaction instead.
+        chain.included = receipt
+        intent._assert_rpc_chain_id = AsyncMock()
+        pushed = replace(credential, payload={"type": "hash", "hash": final_hash})
+        assert (await intent.verify(pushed, request)).reference == final_hash
+        key = f"mpp:charge:{final_hash.lower()}"
+        counted_key = f"mpp:charge:counted:{final_hash.lower()}"
+        claim = json.loads(await store.get(key))
+        assert json.loads(await store.get(counted_key))["expires"] == claim["expires"]
+
+        broadcast_key = self._broadcast_record_key(final_hash)
+        if record == "transaction attempt":
+            await store.delete(counted_key)
+            await store.delete(key)
+            assert await try_claim(store, key, claim["expires"], "attempt")
+        elif record == "earlier release":
+            await store.delete(counted_key)
+            await store.put(key, final_hash)
+        elif record == "other challenge":
+            broadcast = json.loads(await store.get(broadcast_key))
+            await store.put(broadcast_key, json.dumps({**broadcast, "challengeId": "other"}))
+        elif record == "no record":
+            await store.delete(broadcast_key)
+        elif record == "pending":
+            chain.included = None
+        elif record == "reverted":
+            chain.included = {**receipt, "status": "0x0", "logs": []}
+
+        with pytest.raises(VerificationError, match="already used") as raised:
+            await intent.verify(credential, request)
+        assert isinstance(raised.value, CredentialReplayedError) is (record != "hash payment")
+        problem = "verification-failed" if record == "hash payment" else "invalid-challenge"
+        assert raised.value.type == f"https://paymentauth.org/problems/{problem}"
+        assert len(chain.sends) == 1
+        assert await store.get(key) is not None
+
+    @pytest.mark.asyncio
+    async def test_ordinary_hash_payment_takes_one_store_entry(self) -> None:
+        """Only a hash this server broadcast needs a counted record."""
+        from mpp.store import MemoryStore
+
+        intent, _, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        store = MemoryStore(max_entries=1)
+        intent._store = store
+        chain.included = receipt
+        intent._assert_rpc_chain_id = AsyncMock()
+        pushed = replace(credential, payload={"type": "hash", "hash": final_hash})
+        assert (await intent.verify(pushed, request)).reference == final_hash
+        assert await store.get(f"mpp:charge:{final_hash.lower()}") is not None
+        assert await store.get(f"mpp:charge:counted:{final_hash.lower()}") is None
+
+    @pytest.mark.asyncio
+    async def test_hash_payment_settles_when_its_counted_record_cannot_be_written(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The counted record is best effort: the hash claim still blocks reuse, and a retry of
+        the transaction is a replay."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        with pytest.raises(_BroadcastOutcomeUnknownError):
+            await intent.verify(credential, request)
+        chain.included = receipt
+        intent._assert_rpc_chain_id = AsyncMock()
+        original = store.try_claim
+        failed: list[str] = []
+
+        def claim(key: str, expires: float, owner: str | None = None) -> bool:
+            if ":counted:" in key:
+                failed.append(key)
+                raise RuntimeError("store unavailable")
+            return original(key, expires, owner)
+
+        store.try_claim = claim
+        pushed = replace(credential, payload={"type": "hash", "hash": final_hash})
+        assert (await intent.verify(pushed, request)).reference == final_hash
+        assert len(failed) == 1
+        for again in (pushed, credential):
+            with pytest.raises(CredentialReplayedError):
+                await intent.verify(again, request)
+
+    @pytest.mark.asyncio
+    async def test_transaction_claim_that_expires_reports_payment_expired(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A Challenge that expires before its hash is claimed is an expired payment, not an
+        internal error, and nothing is sent."""
+        intent, _, credential, request, _, chain, _ = self._case(False, mock_response(502, {}))
+        expires = datetime.now(UTC) + timedelta(seconds=0.5)
+        credential = replace(
+            credential, challenge=replace(credential.challenge, expires=expires.isoformat())
+        )
+
+        async def late_claim(*_: Any) -> bool:
+            await asyncio.sleep((expires - datetime.now(UTC)).total_seconds() + 0.05)
+            return False
+
+        monkeypatch.setattr("mpp.methods.tempo.intents.try_claim", late_claim)
+        with pytest.raises(PaymentExpiredError):
+            await intent.verify(credential, request)
+        assert chain.sends == []
+
+    @pytest.mark.asyncio
     async def test_own_broadcast_that_fails_settlement_is_remembered(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
