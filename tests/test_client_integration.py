@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from mpp import Challenge, NoMethodFoundError, Receipt
-from mpp.client import PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentTransport
 from mpp.errors import InternalPaymentError
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import client as tempo_client
@@ -114,7 +114,9 @@ class TestClientServerIntegration:
             chain_id=chain_id,
             rpc_url=rpc_url,
         )
-        payment_transport = PaymentTransport(methods=[method], inner=server_transport)
+        payment_transport = PaymentTransport(
+            methods=[method], inner=server_transport, allowed_origins=ANY_ORIGIN
+        )
 
         async with httpx.AsyncClient(transport=payment_transport, base_url="http://test") as client:
             response = await client.get("/paid")
@@ -132,7 +134,9 @@ class TestClientServerIntegration:
             assert len(receipt.reference) >= 66
 
     async def test_payment_roundtrip_no_matching_method(self, server_transport):
-        payment_transport = PaymentTransport(methods=[], inner=server_transport)
+        payment_transport = PaymentTransport(
+            methods=[], inner=server_transport, allowed_origins=ANY_ORIGIN
+        )
 
         async with httpx.AsyncClient(transport=payment_transport, base_url="http://test") as client:
             with pytest.raises(NoMethodFoundError, match="for challenges: tempo.charge"):
@@ -169,7 +173,9 @@ class TestClientServerIntegration:
                 chain_id=chain_id,
                 rpc_url=rpc_url,
             )
-            payment_transport = PaymentTransport(methods=[method], inner=transport)
+            payment_transport = PaymentTransport(
+                methods=[method], inner=transport, allowed_origins=ANY_ORIGIN
+            )
             async with httpx.AsyncClient(
                 transport=payment_transport, base_url="http://test"
             ) as client:
@@ -193,7 +199,9 @@ class TestClientServerIntegration:
             chain_id=chain_id,
             rpc_url=rpc_url,
         )
-        payment_transport = PaymentTransport(methods=[method], inner=server_transport)
+        payment_transport = PaymentTransport(
+            methods=[method], inner=server_transport, allowed_origins=ANY_ORIGIN
+        )
 
         async with httpx.AsyncClient(transport=payment_transport, base_url="http://test") as client:
             response = await client.get("/paid")
@@ -214,7 +222,9 @@ class TestClientServerIntegration:
             chain_id=chain_id,
             rpc_url=rpc_url,
         )
-        payment_transport = PaymentTransport(methods=[method], inner=fee_payer_transport)
+        payment_transport = PaymentTransport(
+            methods=[method], inner=fee_payer_transport, allowed_origins=ANY_ORIGIN
+        )
 
         async with httpx.AsyncClient(transport=payment_transport, base_url="http://test") as client:
             response = await client.get("/paid")
@@ -289,7 +299,9 @@ class TestClientServerIntegration:
             chain_id=chain_id,
             rpc_url=rpc_url,
         )
-        payment_transport = PaymentTransport(methods=[method], inner=transport)
+        payment_transport = PaymentTransport(
+            methods=[method], inner=transport, allowed_origins=ANY_ORIGIN
+        )
 
         async with httpx.AsyncClient(transport=payment_transport, base_url="http://test") as client:
             response = await client.get("/paid")
@@ -324,7 +336,9 @@ class TestClientServerIntegration:
             chain_id=chain_id,
             rpc_url=rpc_url,
         )
-        payment_transport = PaymentTransport(methods=[method], inner=transport)
+        payment_transport = PaymentTransport(
+            methods=[method], inner=transport, allowed_origins=ANY_ORIGIN
+        )
 
         async with httpx.AsyncClient(transport=payment_transport, base_url="http://test") as client:
             response = await client.get("/paid")

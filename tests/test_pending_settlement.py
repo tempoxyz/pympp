@@ -13,6 +13,7 @@ import pytest
 
 from mpp import Challenge
 from mpp._pending_settlement import resume
+from mpp.client import ANY_ORIGIN
 from mpp.client.transport import PaymentTransport
 from mpp.errors import PaymentExpiredError, ZoneSettlementPendingError
 from mpp.extensions.mcp.client import McpClient
@@ -111,7 +112,7 @@ class TestTransportRetriesTheSameChallenge:
             method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
             create_credential=create,
         )
-        transport = PaymentTransport(methods=[method], inner=inner)
+        transport = PaymentTransport(methods=[method], inner=inner, allowed_origins=ANY_ORIGIN)
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -134,7 +135,9 @@ class TestTransportRetriesTheSameChallenge:
             method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
             create_credential=create,
         )
-        transport = PaymentTransport(methods=[method], inner=inner, max_payment_retries=2)
+        transport = PaymentTransport(
+            methods=[method], inner=inner, max_payment_retries=2, allowed_origins=ANY_ORIGIN
+        )
 
         with pytest.raises(ZoneSettlementPendingError):
             await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
@@ -163,7 +166,7 @@ class TestTransportRetriesTheSameChallenge:
             method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
             create_credential=AsyncMock(),
         )
-        transport = PaymentTransport(methods=[method], inner=inner)
+        transport = PaymentTransport(methods=[method], inner=inner, allowed_origins=ANY_ORIGIN)
 
         async def create_credential(*args: Any, check_expiry: bool = True, **kwargs: Any) -> Any:
             runtime_checks.append(check_expiry)
@@ -202,7 +205,7 @@ class TestTransportRetriesTheSameChallenge:
             method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
             create_credential=create,
         )
-        transport = PaymentTransport(methods=[method], inner=inner)
+        transport = PaymentTransport(methods=[method], inner=inner, allowed_origins=ANY_ORIGIN)
 
         # An expired Challenge is never paid: it is refused before the method runs.
         with suppress(PaymentExpiredError):
