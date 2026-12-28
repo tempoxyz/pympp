@@ -6,7 +6,7 @@ import asyncio
 import os
 import sys
 
-from mpp.client import Mpp
+from mpp.client import PaymentClient
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import client as tempo
 
@@ -62,7 +62,7 @@ async def run(args: argparse.Namespace) -> int:
         key, _, value = h.partition(":")
         headers[key.strip()] = value.strip()
 
-    async with Mpp(methods=[method]) as mpp, mpp.client() as client:
+    async with PaymentClient(methods=[method]) as mpp, mpp.client() as client:
         response = await client.request(
             args.method,
             args.url,

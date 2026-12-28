@@ -1,8 +1,8 @@
 """The pympp session client paying an mppx session server on a Tempo localnet.
 
 Runs tests/interop/mppx_session/server.mjs (mppx ``tempo.session``) against the localnet and
-pays it with ``tempo.session`` through :class:`mpp.client.Mpp` and with the session manager,
-then checks deposits, settlement and balances on chain.
+pays it with ``tempo.session`` through :class:`mpp.client.PaymentClient` and with the session
+manager, then checks deposits, settlement and balances on chain.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import os
 
 import pytest
 
-from mpp.client import Mpp
+from mpp.client import PaymentClient
 from mpp.methods.tempo.account import TempoAccount
 from mpp.methods.tempo.client import session, session_manager
 from mpp.methods.tempo.session import _chain as chain
@@ -45,7 +45,7 @@ async def test_many_sub_cent_calls_on_one_suggested_deposit(
         rpc_url=rpc_url, chain_id=chain_id, currency=currency, suggested_deposit="0.01"
     ) as server:
         method = session(account=payer, max_deposit="1", rpc_url=rpc_url)
-        async with Mpp(methods=[method]) as mpp:
+        async with PaymentClient(methods=[method]) as mpp:
             for _ in range(20):
                 response = await mpp.fetch(server.url)
                 assert response.status_code == 200, response.text
@@ -66,7 +66,7 @@ async def test_tops_up_exact_shortfall_without_suggested_deposit(
     payer = _new_account(rpc_url, currency)
     async with mppx_session_server(rpc_url=rpc_url, chain_id=chain_id, currency=currency) as server:
         method = session(account=payer, max_deposit="1", rpc_url=rpc_url)
-        async with Mpp(methods=[method]) as mpp:
+        async with PaymentClient(methods=[method]) as mpp:
             for _ in range(3):
                 assert (await mpp.fetch(server.url)).status_code == 200
         assert [(m, a, s) for m, a, s in _actions(server) if a] == [

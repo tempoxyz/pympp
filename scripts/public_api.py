@@ -26,6 +26,7 @@ import re
 import sys
 import types
 import typing
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -74,13 +75,16 @@ def _bound_names(body: list[ast.stmt], module: str, is_package: bool) -> list[st
 
 
 def exported_names(module: types.ModuleType) -> list[str]:
+    # Deprecated aliases a module serves from `__getattr__`, kept out of `__all__`.
+    deprecated = list(getattr(module, "_DEPRECATED_ALIASES", {}))
     if hasattr(module, "__all__"):
-        return list(dict.fromkeys(module.__all__))
+        return list(dict.fromkeys([*module.__all__, *deprecated]))
     is_package = hasattr(module, "__path__")
     tree = ast.parse(Path(inspect.getfile(module)).read_text())
     names = _bound_names(tree.body, module.__name__, is_package)
     for lazy in getattr(module, "_LAZY_EXPORTS", {}).values():
         names += list(lazy)
+    names += deprecated
     public = [n for n in dict.fromkeys(names) if not n.startswith("_")]
     return [n for n in public if not isinstance(getattr(module, n), types.ModuleType)]
 
@@ -231,12 +235,16 @@ def render_module(name: str, exports: dict[str, list[str]]) -> list[str]:
     for export in exports[name]:
         obj = getattr(module, export)
         origin = getattr(obj, "__module__", None)
-        if (
+        deprecated = export in getattr(module, "_DEPRECATED_ALIASES", {})
+        if deprecated or (
             (inspect.isclass(obj) or inspect.isfunction(obj))
             and origin != name
             and export in exports.get(origin or "", [])
         ):
-            lines.append(f"    {export} -> {origin}.{obj.__qualname__}")
+            lines.append(
+                f"    {export} -> {origin}.{obj.__qualname__}"
+                + (" (deprecated)" if deprecated else "")
+            )
         elif inspect.isclass(obj):
             lines += render_class(export, obj, "    ")
         elif inspect.isfunction(obj) or inspect.isbuiltin(obj):
@@ -266,7 +274,9 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="fail if the snapshot is stale")
     args = parser.parse_args()
 
-    current = dump()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # reading a deprecated alias warns
+        current = dump()
     if not args.check:
         SNAPSHOT.parent.mkdir(exist_ok=True)
         SNAPSHOT.write_text(current)

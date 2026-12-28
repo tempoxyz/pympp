@@ -13,7 +13,7 @@ import os
 import pytest
 from pytempo import Call, TempoTransaction
 
-from mpp.client import Mpp
+from mpp.client import PaymentClient
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import client as tempo_client
 from mpp.methods.tempo._rpc import _rpc_call, get_tx_params  # pyright: ignore[reportPrivateUsage]
@@ -117,7 +117,7 @@ async def test_mppx_server_accepts_the_swap_prefix(
         method = tempo_client.session(
             account=payer, max_deposit="1", rpc_url=rpc_url, auto_swap=AUTO_SWAP
         )
-        async with Mpp(methods=[method]) as mpp:
+        async with PaymentClient(methods=[method]) as mpp:
             for _ in range(3):
                 response = await mpp.fetch(server.url)
                 assert response.status_code == 200, response.text

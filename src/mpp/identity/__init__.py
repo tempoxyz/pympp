@@ -19,7 +19,7 @@ Outcomes are :class:`Valid` or :class:`Rejected`, whose fixed status decides the
 (:data:`STATUS_CODES`) and, when several reject, which one wins (:data:`PRECEDENCE`).
 
 Client side, a :class:`Prover` adds one protocol's proof to every request to its ``scope``;
-pass provers to ``mpp.client.Mpp(identity=[...])``.
+pass provers to ``mpp.client.PaymentClient(identity=[...])``.
 
 Every type here is immutable. Verifiers and payment checks compare by identity, so the same
 object looks up its verified value in :class:`Results`.

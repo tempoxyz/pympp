@@ -5,6 +5,7 @@ import base64
 import gzip
 import json
 import random
+import warnings
 import zlib
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -25,7 +26,7 @@ from mpp import (
     PaymentError,
     PaymentOutcomeUnknownError,
 )
-from mpp.client import Mpp, PaymentTransport
+from mpp.client import PaymentClient, PaymentTransport
 from mpp.errors import PaymentExpiredError
 from mpp.events import (
     CHALLENGE_RECEIVED,
@@ -452,12 +453,12 @@ class TestPaymentTransport:
 
     @pytest.mark.asyncio
     async def test_fetch_uses_httpx_default_timeout(self) -> None:
-        """Mpp.fetch() times out like httpx, and the paid retry gets the read floor."""
+        """PaymentClient.fetch() times out like httpx, and the paid retry gets the read floor."""
         challenge = Challenge(
             id="test-id", method="tempo", intent="charge", request={"amount": "1000"}
         )
         www_auth = challenge.to_www_authenticate("example.com")
-        async with Mpp(methods=[MockMethod().client]) as mpp:
+        async with PaymentClient(methods=[MockMethod().client]) as mpp:
             inner = MockTransport(
                 [
                     httpx.Response(402, headers={"www-authenticate": www_auth}),
@@ -1540,7 +1541,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        async with Mpp(methods=[method.client], order_challenges=lambda candidates: []) as mpp:
+        async with PaymentClient(
+            methods=[method.client], order_challenges=lambda candidates: []
+        ) as mpp:
             mpp.payment_transport._inner = inner
             with pytest.raises(
                 NoMethodFoundError, match="No method found for challenges: tempo.charge"
@@ -2269,7 +2272,7 @@ class TestPaymentTransport:
 
 class TestClient:
     def test_passes_payment_retry_limit_to_transport(self) -> None:
-        client = Mpp(methods=[], max_payment_retries=1)
+        client = PaymentClient(methods=[], max_payment_retries=1)
 
         assert client.payment_transport._max_payment_retries == 1
 
@@ -2288,7 +2291,7 @@ class TestClient:
         httpx_mock.add_response(status_code=200)
         runtime = PaymentRuntime([MockMethod().client])
 
-        async with Mpp(runtime=runtime) as client:
+        async with PaymentClient(runtime=runtime) as client:
             response = await client.fetch("https://example.com")
 
         assert response.status_code == 200
@@ -2331,7 +2334,7 @@ class TestClient:
         url = "https://example.com/paid"
 
         async with (
-            Mpp(methods=[MockMethod().client], **paid_retry_kwargs) as mpp,
+            PaymentClient(methods=[MockMethod().client], **paid_retry_kwargs) as mpp,
             mpp.client() as client,
         ):
             await client.get(url, **request_kwargs)
@@ -2371,7 +2374,7 @@ class TestClient:
             content=b'{"paid":true}',
         )
 
-        async with Mpp(methods=[MockMethod().client]) as client:
+        async with PaymentClient(methods=[MockMethod().client]) as client:
             response = await client.fetch(
                 "https://example.com/paid",
                 method=method,
@@ -2395,7 +2398,7 @@ class TestClient:
     @pytest.mark.asyncio
     async def test_context_manager(self) -> None:
         """Should work as async context manager."""
-        async with Mpp(methods=[]) as client:
+        async with PaymentClient(methods=[]) as client:
             assert client is not None
 
     @pytest.mark.asyncio
@@ -2403,7 +2406,7 @@ class TestClient:
         """Should send GET request."""
         httpx_mock.add_response(url="https://example.com/test", json={"ok": True})
 
-        async with Mpp(methods=[]) as client:
+        async with PaymentClient(methods=[]) as client:
             response = await client.fetch("https://example.com/test", method="GET")
             assert response.status_code == 200
 
@@ -2414,7 +2417,7 @@ class TestClient:
             url="https://example.com/test", method="POST", json={"created": True}
         )
 
-        async with Mpp(methods=[]) as client:
+        async with PaymentClient(methods=[]) as client:
             response = await client.fetch("https://example.com/test", method="POST")
             assert response.status_code == 200
 
@@ -2425,7 +2428,7 @@ class TestClient:
             url="https://example.com/test", method="PUT", json={"updated": True}
         )
 
-        async with Mpp(methods=[]) as client:
+        async with PaymentClient(methods=[]) as client:
             response = await client.fetch("https://example.com/test", method="PUT")
             assert response.status_code == 200
 
@@ -2436,14 +2439,14 @@ class TestClient:
             url="https://example.com/test", method="DELETE", json={"deleted": True}
         )
 
-        async with Mpp(methods=[]) as client:
+        async with PaymentClient(methods=[]) as client:
             response = await client.fetch("https://example.com/test", method="DELETE")
             assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_on_delegates_to_transport(self) -> None:
         """Client should expose event registration helpers."""
-        async with Mpp(methods=[]) as client:
+        async with PaymentClient(methods=[]) as client:
             events: list[str] = []
             unsubscribe = client.on("payment.failed", lambda payload: events.append("failed"))
 
@@ -3883,3 +3886,28 @@ class TestPaymentOutcomeUnknownAnswer:
         assert len(inner.requests) == 3
         assert "mpp.body_truncated" not in response.extensions
         assert await response.aread() == body
+
+
+def test_mpp_is_a_deprecated_alias_of_payment_client():
+    import mpp.client
+    import mpp.client.transport
+
+    for module in (mpp.client, mpp.client.transport):
+        with pytest.warns(DeprecationWarning, match=r"mpp.client.PaymentClient"):
+            alias = module.Mpp
+        assert alias is PaymentClient
+    assert "Mpp" not in mpp.client.__all__
+    assert "PaymentClient" in mpp.client.__all__
+    with pytest.raises(AttributeError):
+        mpp.client.Unknown  # noqa: B018
+
+    # The names clash only on the server: `mpp.server.Mpp` is untouched.
+    from mpp.server import Mpp as Server
+
+    assert Server is not PaymentClient
+    namespace: dict[str, object] = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        exec("from mpp.client import *", namespace)
+    assert namespace["PaymentClient"] is PaymentClient
+    assert "Mpp" not in namespace

@@ -20,7 +20,7 @@ from eth_account import Account
 from eth_utils.crypto import keccak
 
 from mpp import Challenge, Credential
-from mpp.client import Mpp, PaymentTransport
+from mpp.client import PaymentClient, PaymentTransport
 from mpp.errors import NoMethodFoundError, PaymentError, PaymentOutcomeUnknownError
 from mpp.events import CREDENTIAL_CREATED
 from mpp.methods.evm import BASE_SEPOLIA_USDC, BASE_USDC, EvmAsset
@@ -457,9 +457,11 @@ def required(value: str | None = None, **headers: str) -> httpx.Response:
     )
 
 
-def mpp(server: Server, *, methods: list[ClientMethod] | None = None, **options: Any) -> Mpp:
+def mpp(
+    server: Server, *, methods: list[ClientMethod] | None = None, **options: Any
+) -> PaymentClient:
     """A client engine whose transport talks to a scripted server."""
-    client = Mpp(methods=methods or [method()], **options)
+    client = PaymentClient(methods=methods or [method()], **options)
     client.payment_transport._inner = httpx.MockTransport(server)  # pyright: ignore[reportPrivateUsage]
     return client
 

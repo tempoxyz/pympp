@@ -514,7 +514,7 @@ class TestClientRuntime:
         )
 
     def test_nested_methods_are_flattened(self) -> None:
-        from mpp.client import Mpp as ClientMpp
+        from mpp.client import PaymentClient as ClientMpp
 
         first, second = self._method(), self._method()
         assert PaymentRuntime(cast(Any, [[first], [[second]]])).methods == (first, second)
