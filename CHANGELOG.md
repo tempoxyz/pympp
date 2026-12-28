@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.34.1 (2026-12-28)
+
+### Patch Changes
+
+- Fixed session settles and closes of MACH channels, which now pay fees in a fee stablecoin instead of MACH, which cannot pay fees. A payee paying its own fee now names a stablecoin whose balance covers the fee, and leaves the choice to the chain when it finds none. (by @brendanjryan, [#639](https://github.com/tempoxyz/pympp/pull/639))
+- Fixed Tempo charge recovery to return `verification-failed` when a hash payment already counted the mined transfer, as mppx does. Ordinary replays still return `invalid-challenge`. (by @brendanjryan, [#638](https://github.com/tempoxyz/pympp/pull/638))
+
 ## 0.34.0 (2026-12-24)
 
 ### Minor Changes
