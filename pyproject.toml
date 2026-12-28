@@ -88,7 +88,7 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "hypothesis>=6.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
     "starlette>=0.37",
 ]
 
@@ -98,7 +98,7 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "hypothesis>=6.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
     "pytest-cov>=7.0.0",
     "coverage==7.18.0",
     "pytest-httpx>=0.36.0",
@@ -107,7 +107,7 @@ dev = [
     "eth-abi>=5.0,<7",
     "build==1.6.1",
     "twine>=6.0",
-    "urllib3==2.8.0",
+    "urllib3==2.8.1",
     "aiosqlite>=0.20",
     "asyncpg>=0.30",
     "redis>=5.0",
