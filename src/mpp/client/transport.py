@@ -22,7 +22,7 @@ import zlib
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, cast
 
 import anyio
 import httpx
@@ -35,6 +35,7 @@ from mpp import (
     Credential,
     _body_digest,
     _https,
+    _x402,
 )
 from mpp import _payment_lifecycle as _lifecycle
 from mpp import runtime as _runtime
@@ -51,6 +52,16 @@ from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._proxy import EnvironmentProxyTransport, async_transport
 from mpp._spend_fee import limit_fee
 from mpp._typing import is_dict
+from mpp._x402 import (
+    CREDENTIAL_HEADERS as X402_CREDENTIAL_HEADERS,
+)
+from mpp._x402 import (
+    LEGACY_PAYMENT_SIGNATURE_HEADER,
+    PAYMENT_REQUIRED_HEADER,
+    PAYMENT_SIGNATURE_HEADER,
+    X402FormatError,
+    is_x402_challenge,
+)
 from mpp.client import spend
 from mpp.client._identity import IdentityClient
 from mpp.client.spend import AssetLimit, Authorize
@@ -78,22 +89,19 @@ from mpp.runtime import (
     PaymentAttempt,
     PaymentRuntime,
 )
-from mpp.x402._client import CREDENTIAL_HEADERS as X402_CREDENTIAL_HEADERS
-from mpp.x402._client import is_x402_challenge, x402_challenges
-from mpp.x402._header import encode_payment_signature
-from mpp.x402._types import (
-    LEGACY_PAYMENT_SIGNATURE_HEADER,
-    PAYMENT_REQUIRED_HEADER,
-    PAYMENT_SIGNATURE_HEADER,
-    PaymentPayload,
-    X402FormatError,
-)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     from mpp.identity import HeaderPairs, Prover
+    from mpp.x402._types import PaymentPayload
 
+
+ANY_ORIGIN: Final = "*"
+"""Pass as ``allowed_origins`` to pay a Challenge from whichever origin a request goes to.
+
+Without ``allowed_origins`` a client pays no origin. Use this only when every URL the client
+requests is trusted, as a URL chosen by someone else can then spend from your account."""
 
 _DEFAULT_MAX_PAYMENT_RETRIES = 3
 # Problems that don't say whether a payment settled, so only its credential may be sent again.
@@ -197,12 +205,21 @@ def _realm_refused_prefix(
 
 
 def _payment_origins(
-    origins: Sequence[str] | None,
+    origins: Sequence[str] | Literal["*"] | None,
     *,
     parameter: str = "allowed_origins",
 ) -> frozenset[tuple[str, str, int | None]] | None:
-    if origins is None:
+    """Parse an origin allowlist into a set; the result ``None`` stands for any origin.
+
+    ``ANY_ORIGIN`` gives that; an unset option or an empty sequence gives an empty set."""
+    if origins == ANY_ORIGIN:
         return None
+    if origins is None:
+        return frozenset()
+    if isinstance(origins, str):
+        raise ValueError(
+            f"{parameter} must be a sequence of HTTP(S) origins or ANY_ORIGIN, not {origins!r}"
+        )
     result: set[tuple[str, str, int | None]] = set()
     for value in origins:
         url = httpx.URL(value)
@@ -619,7 +636,7 @@ def _offered_challenges(
     payment_required = response.headers.get(PAYMENT_REQUIRED_HEADER)
     if payment_required is not None:
         try:
-            challenges.extend(x402_challenges(payment_required))
+            challenges.extend(_x402.client.x402_challenges(payment_required))
         except X402FormatError as error:
             parse_error = parse_error or error
     return challenges, parse_error
@@ -767,6 +784,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         transport = PaymentTransport(
             methods=[tempo.charge(account=account)],
             inner=httpx.AsyncHTTPTransport(),
+            allowed_origins=["https://api.example.com"],
         )
 
         async with httpx.AsyncClient(transport=transport) as client:
@@ -780,7 +798,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         events: EventDispatcher | None = None,
         *,
         runtime: PaymentRuntime | None = None,
-        allowed_origins: Sequence[str] | None = None,
+        allowed_origins: Sequence[str] | Literal["*"] | None = None,
         trusted_tempo_realms: Mapping[str, str] | None = None,
         max_payment_retries: int = _DEFAULT_MAX_PAYMENT_RETRIES,
         paid_retry_timeout: float | None = _PAID_RETRY_TIMEOUT_UNSET,
@@ -801,10 +819,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 re-encodes request bodies (such as compressing them) belongs in front of
                 this one, not inside it.
             allowed_origins: Exact HTTP(S) origins authorized for automatic payments.
-                Includes scheme and port. An empty sequence denies all payments;
-                ``None`` preserves unrestricted origin selection. Configure method
-                amount and recipient limits separately. Challenge realms are not
-                authenticated origins and are not compared with this allowlist.
+                Includes scheme and port. Without it (``None``, the default) or with an empty
+                sequence, no payment is made: the ``402`` raises a
+                :class:`~mpp.errors.PaymentError`.
+                Pass :data:`ANY_ORIGIN` (``"*"``) to pay any origin, only when every URL
+                you request is trusted. Configure method amount and recipient limits
+                separately. Challenge realms are not authenticated origins and are not
+                compared with this allowlist.
             trusted_tempo_realms: Explicit origin-to-realm pins for zero-amount
                 Tempo charges and Tempo session payments when a server uses a realm
                 other than its hostname.
@@ -1256,7 +1277,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     self._allowed_origins is not None
                     and current_origin not in self._allowed_origins
                 ):
-                    error = PaymentError("Payment origin is not allowed")
+                    error = PaymentError(
+                        "Payment origin is not allowed; add it to allowed_origins "
+                        "(or pass ANY_ORIGIN to pay any origin)"
+                    )
                     await self._events.emit(
                         PAYMENT_FAILED,
                         _client_payment_failed_payload(
@@ -1504,7 +1528,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         )
                     if is_x402_challenge(challenge):
                         credential_header = PAYMENT_SIGNATURE_HEADER
-                        credential_value = encode_payment_signature(
+                        credential_value = _x402.header.encode_payment_signature(
                             cast("PaymentPayload", credential.payload)
                         )
                     else:
@@ -2235,8 +2259,14 @@ class Mpp:
     ``trust_env`` is false.
 
     Example:
-        async with Mpp(methods=[tempo.charge(account=account)]) as mpp:
+        async with Mpp(
+            methods=[tempo.charge(account=account)],
+            allowed_origins=["https://api.example.com"],
+        ) as mpp:
             response = await mpp.fetch("https://api.example.com/resource")
+
+    Without ``allowed_origins`` (or :data:`ANY_ORIGIN`) it pays no origin; see
+    ``PaymentTransport``.
     """
 
     def __init__(
@@ -2244,7 +2274,7 @@ class Mpp:
         methods: Sequence[ClientMethod | Any] | None = None,
         *,
         runtime: PaymentRuntime | None = None,
-        allowed_origins: Sequence[str] | None = None,
+        allowed_origins: Sequence[str] | Literal["*"] | None = None,
         trusted_tempo_realms: Mapping[str, str] | None = None,
         max_payment_retries: int = _DEFAULT_MAX_PAYMENT_RETRIES,
         paid_retry_timeout: float | None = _PAID_RETRY_TIMEOUT_UNSET,

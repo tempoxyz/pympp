@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
-from mpp import Challenge, Credential
+from mpp import Challenge, Credential, _x402
 from mpp._parsing import (
     is_legacy_unicode_escaped,
     is_valid_payment_method_id,
@@ -18,6 +18,7 @@ from mpp._parsing import (
     validate_payment_method_id,
 )
 from mpp._payment_lifecycle import assert_unexpired
+from mpp._x402 import is_x402_challenge
 from mpp.errors import (
     LegacyUnicodeEscapedChallengeError,
     NoMethodFoundError,
@@ -25,7 +26,6 @@ from mpp.errors import (
 )
 from mpp.events import CHALLENGE_RECEIVED, CREDENTIAL_CREATED, EventDispatcher
 from mpp.methods import Method as MethodDefinition
-from mpp.x402._client import is_x402_challenge, x402_credential
 
 # The runtime, offered challenges and request of the selection a transport is running, so a
 # runtime override that does not forward ``request`` still selects for the real request.
@@ -337,7 +337,7 @@ class PaymentRuntime:
             )
             if is_x402_challenge(challenge):
                 # x402 methods return the PAYMENT-SIGNATURE header value.
-                credential = x402_credential(challenge, serialized)
+                credential = _x402.client.x402_credential(challenge, serialized)
             else:
                 # A custom method may already have paid before returning legacy padding.
                 credential = parse_received_authorization(serialized)

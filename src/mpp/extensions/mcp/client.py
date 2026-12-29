@@ -39,6 +39,7 @@ from mpp._challenge_identity import payment_key
 from mpp._parsing import is_payment_authorization_header
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict, is_list
+from mpp._x402 import is_x402_challenge
 from mpp.client.transport import _is_zero_tempo_charge
 from mpp.errors import (
     InvalidChallengeError,
@@ -65,7 +66,6 @@ from mpp.runtime import (
     PaymentAttempt,
     PaymentRuntime,
 )
-from mpp.x402._client import is_x402_challenge
 
 logger = logging.getLogger(__name__)
 

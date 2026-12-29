@@ -33,7 +33,7 @@ from mpp._payment_lifecycle import (
     State,
     TransitionError,
 )
-from mpp.client import PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentTransport
 from mpp.errors import InvalidChallengeError, PaymentExpiredError
 from mpp.runtime import ClientMethod, CredentialParams
 from tests.test_mcp_client import (
@@ -549,7 +549,9 @@ class TestOnePaymentPath:
             )
 
         transport = PaymentTransport(
-            methods=[recording_method(stacks)], inner=httpx.MockTransport(handler)
+            methods=[recording_method(stacks)],
+            inner=httpx.MockTransport(handler),
+            allowed_origins=ANY_ORIGIN,
         )
         async with httpx.AsyncClient(transport=transport) as client:
             response = await client.get("https://api.example.com/resource")

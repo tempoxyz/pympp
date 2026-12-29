@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from mpp import Challenge, Credential
+from mpp.client import ANY_ORIGIN
 from mpp.methods.tempo import OUSD, PATH_USD, USDC, TempoAccount
 from mpp.methods.tempo import client as tempo_client
 from mpp.methods.tempo.client import AutoSwap, InsufficientFundsError, TransactionError
@@ -264,10 +265,10 @@ def test_factories_accept_auto_swap() -> None:
     method: Any = session(account=ACCOUNT, auto_swap=True).create_credential
     assert method.__self__.auto_swap == AutoSwap()
     options = AutoSwap(slippage=3)
-    manager = session_manager(account=ACCOUNT, auto_swap=options)
+    manager = session_manager(account=ACCOUNT, auto_swap=options, allowed_origins=ANY_ORIGIN)
     assert isinstance(manager, SessionManager)
     assert manager._method.auto_swap is options  # pyright: ignore[reportPrivateUsage]
-    assert session_manager(account=ACCOUNT)._method.auto_swap is None  # pyright: ignore[reportPrivateUsage]
+    assert session_manager(account=ACCOUNT, allowed_origins=ANY_ORIGIN)._method.auto_swap is None  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_expected_recipients_only_swap_into_chosen_currencies(fake: FakeChain) -> None:
