@@ -9,7 +9,7 @@ A pympp client paying an x402 server built only from Coinbase's official
   which settles payments on-chain, behind `/verify`, `/settle` and `/supported`.
 - `server.py` protects `GET /weather` with Coinbase's FastAPI
   `payment_middleware`, priced at 0.0001 USDC.
-- `client.py` pays it with `mpp.client.Mpp` and `evm.charge`, then prints the
+- `client.py` pays it with `mpp.client.PaymentClient` and `evm.charge`, then prints the
   response, the decoded `PAYMENT-RESPONSE` and both balances.
 
 Accounts are Anvil's defaults: payer 0, recipient 1, facilitator 2.

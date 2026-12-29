@@ -1,7 +1,7 @@
 """End-to-end payments over real HTTP against a Tempo localnet.
 
 A Starlette app protected with `mpp.server.pay` runs on uvicorn, and
-`mpp.client.Mpp` pays it. Every payment settles on chain: pull (signed
+`mpp.client.PaymentClient` pays it. Every payment settles on chain: pull (signed
 transaction), push (transaction hash), fee-sponsored, splits, a zero-amount
 charge paid with a proof, a two-currency offer paid by a pinned client, requires_auth with
 Payment-Authorization, replay rejection, and replay rejection across two
@@ -34,7 +34,7 @@ from starlette.routing import Route
 
 from mpp import Challenge, Credential, Receipt
 from mpp.client import ANY_ORIGIN
-from mpp.client import Mpp as Client
+from mpp.client import PaymentClient as Client
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import client as tempo_client
 from mpp.methods.tempo import server as tempo_server

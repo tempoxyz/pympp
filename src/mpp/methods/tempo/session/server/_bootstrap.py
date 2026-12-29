@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any, cast
 from mpp.errors import (
     CredentialReplayedError,
     InternalPaymentError,
-    InvalidChallengeError,
     InvalidPayloadError,
     PaymentError,
     PaymentExpiredError,
@@ -45,7 +44,7 @@ from mpp.server.http import Response
 if TYPE_CHECKING:
     import httpx
 
-    from mpp import Challenge, ChallengeEcho, Credential
+    from mpp import Challenge, Credential
     from mpp.server.method import PreflightContext
     from mpp.store import Store
 
@@ -67,30 +66,6 @@ def _respond_challenge(challenge: Challenge, error: PaymentError | None = None) 
 def _method_detail(request: Mapping[str, Any], key: str) -> Any:
     details: Any = request.get("methodDetails")
     return cast(Mapping[str, Any], details).get(key) if isinstance(details, Mapping) else None
-
-
-def _assert_matches(
-    expected: Mapping[str, Any], echo: ChallengeEcho, actual: Mapping[str, Any]
-) -> None:
-    """Like mppx, the echoed challenge must quote this route's zero-amount terms."""
-    for field in ("amount", "currency", "recipient"):
-        if expected.get(field) != actual.get(field):
-            raise InvalidChallengeError(echo.id, f"bootstrap {field} mismatch")
-    if _method_detail(expected, "chainId") != _method_detail(actual, "chainId"):
-        raise InvalidChallengeError(echo.id, "bootstrap chain mismatch")
-
-
-def _assert_not_expired(echo: ChallengeEcho) -> None:
-    if not echo.expires:
-        raise InvalidChallengeError(echo.id, "missing expires")
-    try:
-        expires = datetime.fromisoformat(echo.expires.replace("Z", "+00:00"))
-    except ValueError as error:
-        raise InvalidChallengeError(echo.id, "invalid expires") from error
-    if expires.tzinfo is None:
-        raise InvalidChallengeError(echo.id, "invalid expires")
-    if expires <= datetime.now(UTC):
-        raise PaymentExpiredError(echo.expires)
 
 
 async def _claim_proof(store: Store, challenge_id: str, expires: str) -> bool:
@@ -121,16 +96,22 @@ async def _verify_proof_credential(
     (a nonzero config commitment) has retired, so the source's commitment must be zero.
     """
     from mpp.server.verify import (
-        _authenticate_echo,  # pyright: ignore[reportPrivateUsage]
+        _bind_credential,  # pyright: ignore[reportPrivateUsage]
     )
 
     echo = credential.challenge
-    actual, _ = _authenticate_echo(credential, secret_key=secret_key)
-    # Realms sharing a secret must not accept each other's proofs.
-    if echo.realm != realm:
-        raise InvalidChallengeError(echo.id, "bootstrap realm mismatch")
-    _assert_not_expired(echo)
-    _assert_matches(expected, echo, actual)
+    # The echoed Challenge must be this route's zero-amount one, on this realm, before any proof
+    # is checked. Realms sharing a secret must not accept each other's proofs.
+    bound = _bind_credential(
+        credential,
+        realm=realm,
+        method="tempo",
+        intent="charge",
+        request=dict(expected),
+        secret_key=secret_key,
+    )
+    if bound.expires_at <= datetime.now(UTC):
+        raise PaymentExpiredError(echo.expires or "")
     payload = credential.payload
     signature = payload.get("signature") if isinstance(payload, Mapping) else None
     if (
@@ -142,7 +123,7 @@ async def _verify_proof_credential(
     if not credential.source:
         raise VerificationFailedError("Proof credential must include a source")
     source = parse_pkh_source(credential.source)
-    chain_id = _method_detail(actual, "chainId")
+    chain_id = _method_detail(bound.request, "chainId")
     if source is None or source[1] != chain_id:
         raise VerificationFailedError("Proof credential source is invalid")
     if not verify_proof(

@@ -1,7 +1,10 @@
 """Real ASGI requests exercise FastAPI signature inspection and response handling."""
 
+import inspect
 import sys
-from typing import Annotated, Any, Optional
+import typing
+from collections import abc
+from typing import Annotated, Any, Generic, Optional, TypeVar
 
 import httpx
 import pytest
@@ -11,8 +14,13 @@ from fastapi.responses import JSONResponse
 
 from mpp import Challenge, Receipt
 from mpp.server import Mpp, pay
-from mpp.server.fastapi import pay as paid
 from tests.test_compose import MockMethod, credential
+
+# FastAPI endpoints use the one `pay` decorator; the old module's alias is tested apart.
+paid = pay
+_A = TypeVar("_A")
+_B = TypeVar("_B")
+_DEPRECATED = "ignore:mpp.server.fastapi.pay is deprecated:DeprecationWarning"
 
 
 @pytest.mark.asyncio
@@ -117,7 +125,10 @@ async def test_decorator_keeps_positional_parameters_without_payment_arguments()
     assert response.headers["payment-receipt"]
 
 
+@pytest.mark.filterwarnings(_DEPRECATED)
 def test_named_parameter_contract():
+    from mpp.server.fastapi import pay as paid
+
     handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
 
     async def variadic(*args):
@@ -209,8 +220,11 @@ async def test_positional_receipt_after_default():
     assert (await endpoint(request)).body == b'["ok","first"]'
 
 
+@pytest.mark.filterwarnings(_DEPRECATED)
 def test_fastapi_rejects_incompatible_endpoints_at_registration():
     from typing import Any
+
+    from mpp.server.fastapi import pay as paid
 
     handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
 
@@ -378,13 +392,17 @@ async def test_legacy_receipt_annotations(annotation):
 def test_missing_fastapi_names_the_extra(monkeypatch):
     import importlib
 
+    importlib.import_module("mpp.server.fastapi")
     monkeypatch.delitem(sys.modules, "mpp.server.fastapi")
     monkeypatch.setitem(sys.modules, "fastapi", None)
     with pytest.raises(ImportError, match=r"pympp\[fastapi\]"):
         importlib.import_module("mpp.server.fastapi")
 
 
+@pytest.mark.filterwarnings(_DEPRECATED)
 def test_unknown_application_annotation_is_not_a_payment_type():
+    from mpp.server.fastapi import pay as paid
+
     namespace = {}
     exec("async def view(item: 'UnknownItem', receipt): pass", namespace)
     handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
@@ -480,3 +498,350 @@ async def test_annotated_framework_parameters():
     assert response.json() == "/paid"
     assert response.headers["x-handler"] == "called"
     assert response.headers["payment-receipt"]
+
+
+def _parameters(endpoint) -> list[str]:
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+    return list(inspect.signature(pay(handler)(endpoint)).parameters)
+
+
+def test_pay_selects_fastapi_endpoints_by_signature():
+    from enum import Enum
+    from uuid import UUID
+
+    from fastapi import Depends, Query
+    from pydantic import BaseModel
+
+    class CustomRequest:
+        pass
+
+    class Kind(Enum):
+        one = 1
+
+    class OrderRequest(BaseModel):
+        item: int
+
+    http_request = type("HttpRequest", (), {"__module__": "django.http"})
+
+    async def no_parameters():
+        return {}
+
+    async def only_payment(receipt: Receipt, credential):
+        return {}
+
+    async def route_parameters(item: int, receipt: Receipt):
+        return {}
+
+    async def body_named_request(order: OrderRequest, receipt: Receipt):
+        return {}
+
+    async def values(kind: Kind, ids: list[int], key: UUID | None, receipt: Receipt):
+        return {}
+
+    dependency, query = Depends(lambda: 1), Query(None)
+
+    async def marked(user=dependency, q=query, *, receipt: Receipt):
+        return {}
+
+    async def annotated_marker(q: Annotated[str, Query()], receipt: Receipt):
+        return {}
+
+    async def response_parameter(request: Request, response: FrameworkResponse):
+        return {}
+
+    async def starlette_request_first(request: Request, item: int, receipt: Receipt):
+        return {}
+
+    async def django_request_first(request: http_request, pk: int, receipt: Receipt):
+        return {}
+
+    async def untyped_request_first(request, receipt):
+        return {}
+
+    async def custom_request_first(_request: CustomRequest, receipt: Receipt):
+        return {}
+
+    async def untyped_first(item, receipt: Receipt):
+        return {}
+
+    def sync_view(item: int, receipt: Receipt):
+        return {}
+
+    # FastAPI endpoints gain the request and response the wrapper reads.
+    for fastapi_endpoint, public in (
+        (no_parameters, ["_mpp_request", "_mpp_response"]),
+        (only_payment, ["_mpp_request", "_mpp_response"]),
+        (route_parameters, ["item", "_mpp_request", "_mpp_response"]),
+        (body_named_request, ["order", "_mpp_request", "_mpp_response"]),
+        (values, ["kind", "ids", "key", "_mpp_request", "_mpp_response"]),
+        (marked, ["user", "q", "_mpp_request", "_mpp_response"]),
+        (annotated_marker, ["q", "_mpp_request", "_mpp_response"]),
+        (response_parameter, ["request", "response"]),
+    ):
+        assert _parameters(fastapi_endpoint) == public
+    # Endpoints that take the request first keep it, and gain nothing.
+    assert _parameters(starlette_request_first) == ["request", "item"]
+    assert _parameters(django_request_first) == ["request", "pk"]
+    assert _parameters(untyped_request_first) == ["request"]
+    assert _parameters(custom_request_first) == ["_request"]
+    assert _parameters(untyped_first) == ["item"]
+    assert _parameters(sync_view) == ["item"]
+
+
+def test_pay_without_fastapi_keeps_the_request_first_contract(monkeypatch):
+    async def paid_item(item: int, receipt: Receipt):
+        return {}
+
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    assert _parameters(paid_item) == ["item"]
+
+
+@pytest.mark.asyncio
+async def test_deprecated_fastapi_pay_forwards():
+    from mpp.server.fastapi import pay as deprecated
+
+    app = FastAPI()
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+    with pytest.warns(DeprecationWarning, match=r"use mpp.server.pay"):
+        decorate = deprecated(handler)
+
+    @app.get("/status")
+    @decorate
+    async def status(receipt: Receipt):
+        return {"ref": receipt.reference}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        url = "https://example.com/status"
+        unpaid = await client.get(url)
+        offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+        response = await client.get(
+            url, headers={"Authorization": credential(offer).to_authorization()}
+        )
+    assert response.json() == {"ref": "first"}
+    assert response.headers["payment-receipt"]
+
+
+def test_missing_fastapi_names_the_extra_for_payment_endpoints(monkeypatch):
+    import importlib
+
+    importlib.import_module("mpp.server._fastapi")
+    monkeypatch.delitem(sys.modules, "mpp.server._fastapi")
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    with pytest.raises(ImportError, match=r"pympp\[fastapi\]"):
+        importlib.import_module("mpp.server._fastapi")
+
+
+def test_pay_classifies_optional_and_parameterized_first_parameters():
+    class CustomRequest:
+        pass
+
+    async def optional_value(item: int | None, receipt: Receipt):
+        return {}
+
+    async def optional_legacy(item: Optional[int], receipt: Receipt):  # noqa: UP045
+        return {}
+
+    async def optional_request(request: Request | None, receipt: Receipt):
+        return {}
+
+    async def optional_custom(request: CustomRequest | None, receipt: Receipt):
+        return {}
+
+    async def parameterized(items: list[int], receipt: Receipt):
+        return {}
+
+    fastapi_public = ["_mpp_request", "_mpp_response"]
+    assert _parameters(optional_value) == ["item", *fastapi_public]
+    assert _parameters(optional_legacy) == ["item", *fastapi_public]
+    assert _parameters(parameterized) == ["items", *fastapi_public]
+    assert _parameters(optional_request) == ["request"]
+    assert _parameters(optional_custom) == ["request"]
+
+
+def test_pay_keeps_the_request_first_contract_for_legacy_payment_aliases():
+    async def aliased(request: Request, response: FrameworkResponse, _credential, _receipt):
+        return {}
+
+    assert _parameters(aliased) == ["request", "response"]
+
+
+def test_pay_classifies_generic_dataclass_and_typeddict_first_parameters():
+    from dataclasses import dataclass
+    from typing import TypedDict
+
+    class GenericRequest(Generic[_A, _B]):
+        pass
+
+    @dataclass
+    class Item:
+        name: str
+
+    class Payload(TypedDict):
+        name: str
+
+    async def generic_request(request: GenericRequest[int, str], receipt: Receipt):
+        return {}
+
+    async def dataclass_body(item: Item, receipt: Receipt):
+        return {}
+
+    async def typeddict_body(payload: Payload, receipt: Receipt):
+        return {}
+
+    assert _parameters(generic_request) == ["request"]
+    fastapi_public = ["_mpp_request", "_mpp_response"]
+    assert _parameters(dataclass_body) == ["item", *fastapi_public]
+    assert _parameters(typeddict_body) == ["payload", *fastapi_public]
+
+
+@pytest.mark.asyncio
+async def test_fastapi_response_subclass_parameter_is_the_response():
+    app = FastAPI()
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+
+    @app.get("/paid")
+    @paid(handler)
+    async def subclass(response: JSONResponse, receipt: Receipt):
+        response.headers["x-seen"] = "1"
+        return {"ref": receipt.reference}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        url = "https://example.com/paid"
+        unpaid = await client.get(url)
+        offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+        response = await client.get(
+            url, headers={"Authorization": credential(offer).to_authorization()}
+        )
+    assert response.json() == {"ref": "first"}
+    assert response.headers["x-seen"] == "1"
+    assert response.headers["payment-receipt"]
+
+
+def test_pay_keeps_request_first_endpoints_the_fastapi_decorator_rejects():
+    async def variadic(request: Request, *receipt, response: FrameworkResponse):
+        return {}
+
+    async def session_view(request: Request, response: FrameworkResponse):
+        return {}
+
+    assert _parameters(variadic) == ["request", "response"]
+    sessions = Mpp(methods=MockMethod("first", intent="session").server, secret_key="test")
+    wrapped = pay(sessions.session(amount="1"))(session_view)
+    assert list(inspect.signature(wrapped).parameters) == ["request", "response"]
+
+
+def test_pay_classifies_untyped_defaults_and_dependency_subclasses():
+    from fastapi.params import Depends
+
+    class Dependency(Depends):
+        pass
+
+    marker = Dependency(dependency=lambda: 1)
+
+    async def untyped_query(q=None, *, receipt: Receipt):
+        return {}
+
+    async def custom_dependency(user=marker, *, receipt: Receipt):
+        return {}
+
+    fastapi_public = ["_mpp_request", "_mpp_response"]
+    assert _parameters(untyped_query) == ["q", *fastapi_public]
+    assert _parameters(custom_dependency) == ["user", *fastapi_public]
+
+
+def test_fastapi_endpoints_ignore_type_only_return_and_quoted_response_annotations():
+    namespace: dict[str, Any] = {}
+    exec(
+        "from __future__ import annotations\n"
+        "from fastapi import Request, Response\n"
+        "async def returns(item: int, receipt: Receipt) -> Missing: pass\n"
+        'async def quoted(request: Request, response: "Response"): pass',
+        namespace,
+    )
+    assert _parameters(namespace["returns"]) == ["item", "_mpp_request", "_mpp_response"]
+    assert _parameters(namespace["quoted"]) == ["request", "response"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        abc.Mapping,
+        abc.Mapping[str, float],
+        typing.Mapping[str, float],
+        abc.Mapping[str, float] | None,
+    ],
+)
+async def test_fastapi_mapping_body_is_not_the_request(annotation):
+    app = FastAPI()
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+
+    async def total(payload, receipt: Receipt):
+        return {"total": sum(payload.values()), "ref": receipt.reference}
+
+    total.__annotations__["payload"] = annotation
+    app.post("/total")(pay(handler)(total))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        url = "https://example.com/total"
+        unpaid = await client.post(url, json={"a": 1, "b": 2})
+        assert unpaid.status_code == 402
+        offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+        response = await client.post(
+            url,
+            json={"a": 1, "b": 2},
+            headers={"Authorization": credential(offer).to_authorization()},
+        )
+    assert response.status_code == 200
+    assert response.json() == {"total": 3, "ref": "first"}
+
+
+def test_pay_classifies_abstract_collections_but_not_mapping_requests():
+    class MappingRequest(abc.Mapping[str, Any]):
+        """A framework request that is also a mapping, as aiohttp's is."""
+
+    async def sequence(tags: abc.Sequence[str], receipt: Receipt):
+        return {}
+
+    async def mapping_request(request: MappingRequest, receipt: Receipt):
+        return {}
+
+    assert _parameters(sequence) == ["tags", "_mpp_request", "_mpp_response"]
+    assert _parameters(mapping_request) == ["request"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", ["charge", "session"])
+async def test_pay_keeps_an_untyped_request_with_a_default_request_first(intent):
+    async def view(request=None, *, receipt):
+        assert request is not None
+        return JSONResponse({"ref": receipt.reference})
+
+    server = Mpp(methods=MockMethod("first", intent=intent).server, secret_key="test")
+    wrapped = pay(getattr(server, intent)(amount="1"))(view)
+    request = httpx.Request("GET", "https://example.com/paid")
+    unpaid = await wrapped(request)
+    assert unpaid.status_code == 402
+    offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+    request.headers["Authorization"] = credential(offer).to_authorization()
+    response = await wrapped(request)
+    assert response.status_code == 200
+    assert response.headers["payment-receipt"]
+
+
+def test_pay_keeps_conventional_request_names_with_defaults_request_first():
+    from fastapi import Depends
+
+    async def private(_request=None, *, receipt):
+        return {}
+
+    async def short(req=None, *, receipt):
+        return {}
+
+    marker = Depends(lambda: 1)
+
+    async def dependency(request=marker, *, receipt: Receipt):
+        return {}
+
+    assert _parameters(private) == ["_request"]
+    assert _parameters(short) == ["req"]
+    assert _parameters(dependency) == ["request", "_mpp_request", "_mpp_response"]

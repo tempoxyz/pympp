@@ -21,6 +21,7 @@ from mpp.errors import (
 from mpp.methods.tempo import ChargeIntent, Relay
 from mpp.methods.tempo import server as tempo_server
 from mpp.server import Mpp, pay
+from mpp.server.verify import verify_or_challenge
 from mpp.store import MemoryStore
 from tests import (
     MockRequest,
@@ -203,6 +204,78 @@ async def test_relay_rejects_mismatched_request(hook_name: str) -> None:
         with pytest.raises(VerificationFailedError):
             await hook(credential(), {"amount": "2000"})
 
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_relay_does_not_settle_an_echoed_amount_a_stable_binding_ignores() -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return response({"success": True})
+
+    def binding(request: Any) -> dict[str, Any]:
+        return {key: value for key, value in request.items() if key != "amount"}
+
+    def route(amount: str) -> dict[str, Any]:
+        return {"amount": amount, "currency": "0x" + "22" * 20, "recipient": "0x" + "11" * 20}
+
+    async with mock_relay(handler) as relay:
+        common: dict[str, Any] = {
+            "intent": relay.configure(ChargeIntent()),
+            "realm": "api.example.com",
+            "secret_key": "test-secret",
+            "stable_binding": binding,
+        }
+        quote = await verify_or_challenge(authorization=None, request=route("1000"), **common)
+        assert isinstance(quote, Challenge)
+        authorization = Credential(
+            challenge=quote.to_echo(),
+            payload={"type": "transaction", "signature": "0x1234"},
+        ).to_authorization()
+        try:
+            result = await verify_or_challenge(
+                authorization=authorization, request=route("5000"), **common
+            )
+        except VerificationFailedError:
+            result = None
+
+    assert not isinstance(result, tuple)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_relay_route_rejects_a_credential_for_another_amount() -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return response({"success": True})
+
+    async with mock_relay(handler) as relay:
+        server = Mpp(
+            methods=tempo_server.charge(relay=relay, recipient="0x" + "11" * 20),
+            realm="api.example.com",
+            secret_key="test-secret",
+        )
+
+        async def submit(amount: str, authorization: str | None = None) -> Any:
+            @pay(server.charge(amount=amount))
+            async def route(request: MockRequest, credential: Credential, receipt: Receipt) -> Any:
+                return {"paid": True}
+
+            return await route(MockRequest(authorization))
+
+        issued = challenge_from_402(await submit("0.001"))
+        authorization = Credential(
+            challenge=issued.to_echo(),
+            payload={"type": "transaction", "signature": "0x1234"},
+        ).to_authorization()
+        rejected = await submit("0.002", authorization)
+
+    assert rejected.status_code == 402
+    # The route's binding stops it before the relay sees the credential.
     assert calls == []
 
 

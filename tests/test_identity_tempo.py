@@ -798,7 +798,7 @@ def test_dpop_keys_must_be_p256() -> None:
 
 
 async def test_a_tempo_id_user_pays_with_their_own_account(issuer: Issuer) -> None:
-    from mpp.client import Mpp
+    from mpp.client import PaymentClient
     from mpp.server import Mpp as Server
     from mpp.server import VerifyContext
     from tests import server_method
@@ -826,7 +826,7 @@ async def test_a_tempo_id_user_pays_with_their_own_account(issuer: Issuer) -> No
         (f"did:pkh:eip155:4217:{BOB}", 403),
     ]:
         transport = ServerTransport(handler)
-        client = Mpp(
+        client = PaymentClient(
             methods=[paying_method(source)], identity=[tempo_prover], allowed_origins=ANY_ORIGIN
         )
         client.payment_transport._inner = transport

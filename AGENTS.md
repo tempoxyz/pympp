@@ -20,7 +20,7 @@ Without services, `integration`, `redis` and `x402_localnet` tests skip. CI's in
 
 ## Layout
 
-- `src/mpp/__init__.py`: Challenge, Credential and Receipt types and Challenge ID binding (`generate_challenge_id`, constant-time comparison); `_parsing.py` parses and formats the headers, `_canonical.py` does JCS, `_body_digest.py` the body digest.
+- `src/mpp/__init__.py`: Challenge, Credential and Receipt types and Challenge ID binding (`generate_challenge_id`, constant-time comparison); `_auth_params.py` is the RFC 9110 auth-param tokenizer every header parser reads through; `_parsing.py` parses and formats the headers, `_canonical.py` does JCS, `_body_digest.py` the body digest.
 - `src/mpp/client/`: the httpx client and transport that pay `402` responses. `_payment_lifecycle.py` is mppx's `PaymentLifecycle`, the one place that decides whether a request may create a Credential, send the last one again or stop; `client/transport.py` and `extensions/mcp/client.py` dispatch its events and create Credentials only through it.
 - `src/mpp/server/`: `Mpp`, Challenge issuance and verification (`verify.py`), method composition, ASGI and decorator integration.
 - `src/mpp/methods/{tempo,stripe,evm}/`: payment methods; Tempo sessions are in `methods/tempo/session/`.
@@ -49,7 +49,7 @@ Without services, `integration`, `redis` and `x402_localnet` tests skip. CI's in
   ```
 
 - Commits and pull request titles use Conventional Commits (`feat: ...`, `fix: ...`); the release workflow reads them.
-- mpp-tools' daily SDK Conformance Monitor runs the cross-SDK conformance suite against `main` with the `python` adapter and opens a `conformance-failure` issue in tempoxyz/mpp-tools when it fails; this repository's CI does not run it. Protocol changes add or update vectors there.
+- mpp-tools' daily SDK Conformance Monitor runs the cross-SDK conformance suite against `main` with the `python` adapter and opens a `conformance-failure` issue in tempoxyz/mpp-tools when it fails. `.github/workflows/conformance-daily.yml` runs the same suites daily against this repository's `main` (the adapter installs the checkout, not the pinned release) and keeps one open `conformance` issue here while they fail; pull request CI does not run them. Protocol changes add or update vectors in mpp-tools.
 
 ## Stores
 
