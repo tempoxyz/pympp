@@ -37,7 +37,9 @@ _OWS_RE = re.compile(r"[ \t]*")
 # per-iteration state. The `end` group is empty when the string is unterminated.
 QUOTED_STRING_RE = re.compile(r'"[^"\\]*+(?:\\[\s\S]?[^"\\]*+)*+(?P<end>"|\Z)')
 _QUOTED_PAIR_RE = re.compile(r"\\([\s\S]?)")
-_UNICODE_ESCAPE_RE = re.compile(r"(?:[^\\]|\\(?!u[0-9a-fA-F]{4})[\s\S]?)*+\\u[0-9a-fA-F]{4}")
+# One quoted-pair per match, so a \\uXXXX is seen only where a pair begins (group `u`). Spelled
+# without a possessive repeat around a lookahead, which CPython 3.11.4 matches wrongly.
+_UNICODE_ESCAPE_RE = re.compile(r"\\(?:(?P<u>u[0-9a-fA-F]{4})|[\s\S]?)")
 
 
 def _end(pattern: re.Pattern[str], text: str, index: int) -> int:
@@ -63,7 +65,7 @@ def has_unicode_escape(raw: str) -> bool:
     Walks the quoted-pairs, so an escaped backslash followed by `uXXXX` (a literal
     backslash in the value) is not one.
     """
-    return _UNICODE_ESCAPE_RE.match(raw) is not None
+    return any(match.group("u") for match in _UNICODE_ESCAPE_RE.finditer(raw))
 
 
 def parse_auth_params(
