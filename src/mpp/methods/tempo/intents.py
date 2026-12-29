@@ -957,23 +957,10 @@ def _match_machine_token_route(
     )
 
 
-def _has_server_memo(request: Mapping[str, Any], credential: Credential) -> bool:
-    """Return whether the route's request or the Challenge's sets ``methodDetails.memo``.
-
-    The request the Challenge signed can differ from the route's current one.
-    """
-    from mpp._parsing import ParseError, _b64_decode
-
-    requests: list[Mapping[str, Any]] = [request]
-    try:
-        requests.append(_b64_decode(credential.challenge.request))
-    except ParseError:
-        pass
-    for candidate in requests:
-        details = candidate.get("methodDetails")
-        if is_dict(details) and details.get("memo") is not None:
-            return True
-    return False
+def _has_server_memo(request: Mapping[str, Any]) -> bool:
+    """Return whether the route's request sets a methodDetails memo."""
+    details = request.get("methodDetails")
+    return is_dict(details) and details.get("memo") is not None
 
 
 def _settlement_senders(request: ChargeRequest) -> tuple[str, ...]:
@@ -1378,13 +1365,13 @@ class ChargeIntent:
                 )
         # A server memo is shared by every payer of a route, so it can't bind a pushed
         # transfer to the client that claims it (mppx), whatever supportedModes says.
-        if isinstance(payload, HashCredentialPayload) and _has_server_memo(request, credential):
+        if isinstance(payload, HashCredentialPayload) and _has_server_memo(request):
             raise VerificationError(
                 "Hash credentials are not supported for a challenge with a memo."
             )
         # A Zone withdrawal carries the challenge-bound attribution memo, so it can't
         # carry the server memo either.
-        if isinstance(payload, ZoneCredentialPayload) and _has_server_memo(request, credential):
+        if isinstance(payload, ZoneCredentialPayload) and _has_server_memo(request):
             raise VerificationError(
                 "Zone credentials are not supported for a challenge with a memo."
             )
@@ -1631,7 +1618,7 @@ class ChargeIntent:
             source=credential.source,
             expires=credential.challenge.expires,
             digest=credential.challenge.digest,
-            replay_expires_ms=self._transaction_replay_expires_ms(credential),
+            replay_expires_ms=self._transaction_replay_expires_ms(credential, request),
         )
         funding_currency = _funding_currency(payload.signature, req)
         if funding_currency is None:
@@ -1758,18 +1745,14 @@ class ChargeIntent:
         grace = REDEMPTION_GRACE if has_hash_expiry_grace(credential.challenge) else 0.0
         return _replay_expires_ms(credential.challenge.expires, grace)
 
-    def _transaction_replay_expires_ms(self, credential: Credential) -> float:
-        """When a transaction Credential's hash claims lapse. A server ``methodDetails.memo`` is
+    def _transaction_replay_expires_ms(
+        self, credential: Credential, request: Mapping[str, Any]
+    ) -> float:
+        """When a transaction Credential's hash claims lapse. A server methodDetails.memo is
         shared by every Challenge of a route, so a transfer that paid this one would also satisfy
-        a later one: its claims never expire (mppx). Otherwise as :meth:`_hash_replay_expires_ms`.
+        a later one: its claims never expire (mppx). Otherwise as _hash_replay_expires_ms.
         """
-        from mpp._parsing import ParseError, _b64_decode
-
-        try:
-            details = _b64_decode(credential.challenge.request).get("methodDetails")
-        except ParseError:
-            details = None
-        if is_dict(details) and details.get("memo") is not None:
+        if _has_server_memo(request):
             return float(_NEVER_EXPIRES_MS)
         return self._hash_replay_expires_ms(credential)
 
