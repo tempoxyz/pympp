@@ -3500,6 +3500,46 @@ class TestPaymentExpiredAnswer:
         assert outcomes == [("pending", False), ("rejected", True), ("accepted", False)]
 
     @pytest.mark.asyncio
+    async def test_resends_after_a_settle_hook_edits_the_offer_in_place(self) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={"a": "1"})
+        required = httpx.Response(
+            402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+        )
+        inner = MockTransport([required, required, httpx.Response(200, content=b"ok")])
+        outcomes: list[str] = []
+        created: list[str] = []
+
+        async def create(params: CredentialParams) -> str:
+            assert params.attempt is not None
+
+            async def settle(outcome: AttemptOutcome) -> bool:
+                outcomes.append(outcome.status)
+                if outcome.status == "pending":
+                    for offered in outcome.challenges:
+                        offered.request["a"] = "2"
+                return False
+
+            params.attempt.settle = settle
+            created.append(params.challenge.id)
+            return make_credential(
+                payload={"type": "transaction", "signature": "0x01"},
+                challenge_id=params.challenge.id,
+            ).to_authorization()
+
+        method = ClientMethod(
+            method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
+            create_credential=create,
+        )
+        transport = PaymentTransport(methods=[method], inner=inner, allowed_origins=ANY_ORIGIN)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        # The credential is sent again as it is, not signed again, and its outcome is reported.
+        assert response.status_code == 200
+        assert created == ["test-id"]
+        assert outcomes[:2] == ["pending", "accepted"]
+
+    @pytest.mark.asyncio
     async def test_does_not_resend_a_credential_for_another_challenge(self) -> None:
         challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
         inner = MockTransport(
