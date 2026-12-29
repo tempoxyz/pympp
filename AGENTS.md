@@ -49,7 +49,7 @@ Without services, `integration`, `redis` and `x402_localnet` tests skip. CI's in
   ```
 
 - Commits and pull request titles use Conventional Commits (`feat: ...`, `fix: ...`); the release workflow reads them.
-- mpp-tools' daily SDK Conformance Monitor runs the cross-SDK conformance suite against `main` with the `python` adapter and opens a `conformance-failure` issue in tempoxyz/mpp-tools when it fails; this repository's CI does not run it. Protocol changes add or update vectors there.
+- mpp-tools' daily SDK Conformance Monitor runs the cross-SDK conformance suite against `main` with the `python` adapter and opens a `conformance-failure` issue in tempoxyz/mpp-tools when it fails. `.github/workflows/conformance-daily.yml` runs the same suites daily against this repository's `main` (the adapter installs the checkout, not the pinned release) and keeps one open `conformance` issue here while they fail; pull request CI does not run them. Protocol changes add or update vectors in mpp-tools.
 
 ## Stores
 

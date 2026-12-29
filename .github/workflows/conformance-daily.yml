@@ -1,0 +1,251 @@
+name: Conformance daily
+
+# Runs the cross-SDK conformance suite from tempoxyz/mpp-tools against this
+# repository's main branch once a day. The suite's Python adapter normally
+# installs a pinned pympp release; here it installs the checkout instead
+# (mpp-tools' use_local_sdk.py), so the run tests the code that ships next.
+#
+# One open issue, "Daily conformance check failing on main", tracks the state:
+# a failing run opens it or comments on it, a passing run comments and closes
+# it. The suites run in a job with read-only access and the issue is written by
+# a separate job, so the mpp-tools code never runs next to a token that can write.
+
+on:
+  schedule:
+    - cron: "17 13 * * *" # daily at 13:17 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  SDK_PATH: ${{ github.workspace }}/sdk
+  REPORT_DIR: ${{ github.workspace }}/conformance-report
+
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: mpp-tools/conformance
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+
+      - name: Check out pympp
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: sdk
+          persist-credentials: false
+
+      # The suite's current main, not a pinned commit: the run exists to catch
+      # a protocol change in the suite or a regression in pympp as soon as
+      # either lands.
+      - name: Check out the conformance suite
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tempoxyz/mpp-tools
+          ref: main
+          path: mpp-tools
+          persist-credentials: false
+
+      - name: Set up the conformance toolchain
+        uses: ./mpp-tools/.github/actions/setup-conformance # zizmor: ignore[self-repository] This action runs from the conformance suite checkout.
+        with:
+          adapter: python
+          conformance-directory: mpp-tools/conformance
+          # The pair suite drives pympp against the TypeScript reference.
+          setup-node: "true"
+
+      - name: Install conformance runner dependencies
+        run: make install-runner
+
+      - name: Point the Python adapter at the pympp checkout
+        run: uv run --locked python scripts/use_local_sdk.py --adapter python --sdk-path "$SDK_PATH"
+
+      # Pointing the adapter at the checkout makes uv resolve pympp's own
+      # dependencies and build backend again, so apply the same 7 day cooldown
+      # as ci.yml here. The runner's locked `uv run` steps stay without it,
+      # because their lock files record no cutoff.
+      - name: Install adapter dependencies
+        env:
+          UV_EXCLUDE_NEWER: "7 days"
+        run: uv sync --project adapters/python --python 3.12
+
+      # The adapter must run the checkout, not the pinned release.
+      - name: Check the adapter uses the checkout
+        run: |
+          uv run --project adapters/python --python 3.12 python - <<'PY'
+          import json
+          import os
+          import tomllib
+          from importlib import metadata
+          from pathlib import Path
+
+          sdk = Path(os.environ["SDK_PATH"]).resolve()
+          dist = metadata.distribution("pympp")
+          source = json.loads(dist.read_text("direct_url.json") or "{}").get("url")
+          expected = sdk.as_uri()
+          if source != expected:
+              raise SystemExit(f"pympp installed from {source!r}, expected {expected!r}")
+          version = tomllib.loads((sdk / "pyproject.toml").read_text())["project"]["version"]
+          if dist.version != version:
+              raise SystemExit(f"pympp {dist.version} installed, checkout is {version}")
+          print(f"pympp {dist.version} installed from {source}")
+          PY
+
+      # Every suite runs even when an earlier one fails, so one report lists
+      # all failures. --allow-xpass: a pair that starts matching a recorded
+      # expected failure is mpp-tools housekeeping, not a pympp regression.
+      - name: Run conformance suites
+        run: |
+          set +e
+          mkdir -p "$REPORT_DIR"
+          failed=0
+          run_suite() {
+            local name="$1"
+            shift
+            echo "::group::$name"
+            "$@" 2>&1 | tee "$REPORT_DIR/$name.log"
+            local status="${PIPESTATUS[0]}"
+            echo "::endgroup::"
+            echo "$status" > "$REPORT_DIR/$name.status"
+            [ "$status" -eq 0 ] || failed=1
+          }
+          run_suite vectors uv run --locked python scripts/vector_runner.py --adapter python --tempo-node
+          run_suite flows uv run --locked python scripts/flow_runner.py --adapter python
+          run_suite server-verify uv run --locked python scripts/server_verify_runner.py --adapter python
+          run_suite pair uv run --locked python scripts/pair_runner.py --adapter python --allow-xpass
+          exit "$failed"
+
+      - name: Summarize results
+        if: always()
+        run: |
+          sdk_sha=$(git -C "$SDK_PATH" rev-parse HEAD)
+          tools_sha=$(git -C .. rev-parse HEAD)
+          mkdir -p "$REPORT_DIR"
+          {
+            echo "pympp \`${sdk_sha:0:12}\` on main, mpp-tools \`${tools_sha:0:12}\`, adapter \`python\`."
+            echo
+            echo "| Suite | Result | Totals |"
+            echo "| --- | --- | --- |"
+            for name in vectors flows server-verify pair; do
+              if [ ! -f "$REPORT_DIR/$name.status" ]; then
+                echo "| $name | not run | - |"
+                continue
+              fi
+              status=$(cat "$REPORT_DIR/$name.status")
+              sed 's/\x1b\[[0-9;]*m//g' "$REPORT_DIR/$name.log" > "$REPORT_DIR/$name.plain"
+              totals=$(grep -E '^(PASSED|FAILED):|^Pair scenarios:' "$REPORT_DIR/$name.plain" | tail -n 1 || true)
+              if [ "$status" -eq 0 ]; then result=passed; else result="FAILED (exit $status)"; fi
+              echo "| $name | $result | ${totals:--} |"
+            done
+            for name in vectors flows server-verify pair; do
+              [ -f "$REPORT_DIR/$name.status" ] || continue
+              [ "$(cat "$REPORT_DIR/$name.status")" -ne 0 ] || continue
+              # The runners list failures after a "Failures:" line; a run that
+              # crashed before that has none, so show the end of its log.
+              if grep -q '^Failures:' "$REPORT_DIR/$name.plain"; then
+                sed -n '/^Failures:/,$p' "$REPORT_DIR/$name.plain" | head -n 80 || true
+              else
+                tail -n 60 "$REPORT_DIR/$name.plain"
+              fi > "$REPORT_DIR/$name.excerpt"
+              echo
+              echo "### $name"
+              echo
+              echo '~~~~text'
+              head -c 12000 "$REPORT_DIR/$name.excerpt"
+              echo
+              echo '~~~~'
+            done
+          } > "$REPORT_DIR/summary.md"
+          { echo "## Conformance daily"; echo; cat "$REPORT_DIR/summary.md"; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-report
+          path: |
+            ${{ env.REPORT_DIR }}/summary.md
+            ${{ env.REPORT_DIR }}/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  report:
+    name: Report to issue
+    needs: conformance
+    # A cancelled run says nothing about main, so it leaves the issue alone.
+    if: always() && needs.conformance.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@950044104088d130ec45d773d3fab41f9f0240b5 # 2026-12-24T10-00-34Z-95004410
+
+      - name: Download report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conformance-report
+          path: report
+        continue-on-error: true
+
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULT: ${{ needs.conformance.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TITLE: Daily conformance check failing on main
+          LABEL: conformance
+        run: |
+          set -euo pipefail
+
+          if [ -s report/summary.md ]; then
+            summary=$(head -c 50000 report/summary.md)
+          else
+            summary="The conformance job ended before it wrote a summary. See the run for details."
+          fi
+
+          existing=$(gh issue list --label "$LABEL" --state open --limit 100 \
+            --json number,title --jq '[.[] | select(.title == env.TITLE)] | sort_by(.number) | .[].number')
+
+          if [ "$RESULT" = "success" ]; then
+            for number in $existing; do
+              printf 'Daily conformance check passing again on main: %s\n\n%s\n' "$RUN_URL" "$summary" > comment.md
+              gh issue comment "$number" --body-file comment.md
+              gh issue close "$number"
+            done
+            exit 0
+          fi
+
+          printf 'Run: %s\n\n%s\n' "$RUN_URL" "$summary" > comment.md
+          if [ -n "$existing" ]; then
+            gh issue comment "$(printf '%s\n' "$existing" | sed -n 1p)" --body-file comment.md
+            exit 0
+          fi
+
+          if ! gh label list --limit 200 --json name --jq '.[].name' | grep -qx "$LABEL"; then
+            gh label create "$LABEL" --color B60205 --description "Cross-SDK conformance checks"
+          fi
+          {
+            echo "The daily conformance check of main against tempoxyz/mpp-tools failed."
+            echo
+            cat comment.md
+            echo
+            echo "To reproduce, check out main next to tempoxyz/mpp-tools, run \`make use-local-sdk ADAPTER=python SDK_PATH=<path to pympp>\` in \`mpp-tools/conformance\`, then the vector, flow, server-verify and pair runners with \`--adapter python\`."
+            echo "This issue closes itself when a later run passes."
+          } > body.md
+          gh issue create --title "$TITLE" --label "$LABEL" --body-file body.md
