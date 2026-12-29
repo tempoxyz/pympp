@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from mpp import Challenge, Credential
+from mpp.client import ANY_ORIGIN
 from mpp.errors import PaymentError, PaymentOutcomeUnknownError
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo.session import _chain as chain
@@ -99,6 +100,7 @@ def action_of(request: httpx.Request) -> str | None:
 
 
 def manager_for(handler: Any, **kwargs: Any) -> SessionManager:
+    kwargs.setdefault("allowed_origins", ANY_ORIGIN)
     return SessionManager(account=ACCOUNT, transport=httpx.MockTransport(handler), **kwargs)
 
 
@@ -746,12 +748,33 @@ class TestClose:
             assert manager.spent == 1
 
 
+async def test_manager_pays_no_origin_by_default(fake_chain: dict[str, list[Any]]) -> None:
+    server = FakeSessionServer()
+    async with manager_for(server.handler, allowed_origins=None) as manager:
+        with pytest.raises(PaymentError, match="allowed_origins"):
+            await manager.fetch(URL)
+        assert manager.channel is None
+
+
+async def test_manager_pays_only_allowed_origins(fake_chain: dict[str, list[Any]]) -> None:
+    origin = str(httpx.URL(URL).copy_with(path="/", query=None))[:-1]
+    async with manager_for(FakeSessionServer().handler, allowed_origins=[origin]) as manager:
+        assert (await manager.fetch(URL)).status_code == 200
+    async with manager_for(
+        FakeSessionServer().handler, allowed_origins=["https://elsewhere.example"]
+    ) as manager:
+        with pytest.raises(PaymentError, match="origin is not allowed"):
+            await manager.fetch(URL)
+
+
 async def test_manager_for_other_account_opens_its_own_channel(
     fake_chain: dict[str, list[Any]],
 ) -> None:
     other = TempoAccount.from_key("0x" + "cd" * 32)
     async with SessionManager(
-        account=other, transport=httpx.MockTransport(FakeSessionServer().handler)
+        account=other,
+        transport=httpx.MockTransport(FakeSessionServer().handler),
+        allowed_origins=ANY_ORIGIN,
     ) as manager:
         response = await manager.fetch(URL)
         assert response.status_code == 200

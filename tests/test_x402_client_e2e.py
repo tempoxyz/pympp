@@ -32,6 +32,7 @@ from x402.mechanisms.evm.exact.server import ExactEvmScheme
 from x402.server import x402ResourceServer
 
 from mpp import Challenge, Credential, NoMethodFoundError, Receipt
+from mpp.client import ANY_ORIGIN
 from mpp.client import Mpp as Client
 from mpp.methods.evm import BASE_SEPOLIA_USDC, BASE_USDC
 from mpp.methods.evm import client as evm_client
@@ -164,7 +165,7 @@ async def paying_client(
         account=options.pop("account", payer),
         max_amount=options.pop("max_amount", None),
     )
-    client = Client(methods=[method], **options)
+    client = Client(methods=[method], allowed_origins=ANY_ORIGIN, **options)
     client.payment_transport._inner = recorder  # pyright: ignore[reportPrivateUsage]
     async with client:
         yield client, recorder

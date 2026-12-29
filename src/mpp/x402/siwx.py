@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from mpp._proxy import async_transport
+from mpp._x402 import SIWX_HEADER
 from mpp.identity import ProveContext, Prover, ProverScope, RetryContext
 from mpp.store import _require_atomic, try_claim
 from mpp.x402._header import MAX_HEADER_SIZE, decode_payment_required
@@ -65,7 +66,7 @@ __all__ = [
 EXTENSION_KEY = "sign-in-with-x"
 """Key of the x402 ``sign-in-with-x`` (SIWX) extension in a 402's ``extensions``."""
 
-HEADER = "SIGN-IN-WITH-X"
+HEADER = SIWX_HEADER
 """Request header that carries a signed SIWX proof as base64-encoded JSON."""
 
 TTL_SECONDS = 5 * 60

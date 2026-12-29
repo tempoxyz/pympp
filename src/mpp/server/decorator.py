@@ -14,9 +14,8 @@ import httpx
 import mpp
 from mpp import Credential, Receipt
 from mpp._typing import is_dict, is_list
+from mpp._x402 import PAYMENT_SIGNATURE_HEADER, X402Input
 from mpp.server.http import PaymentRequired, Request, Response
-from mpp.x402._server import X402Input
-from mpp.x402._types import PAYMENT_SIGNATURE_HEADER
 
 if TYPE_CHECKING:
     from mpp.server.compose import ComposedHandler

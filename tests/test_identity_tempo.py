@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from mpp import Challenge, Credential, Receipt
+from mpp.client import ANY_ORIGIN
 from mpp.extensions.identity import tempo
 from mpp.extensions.identity.tempo import _jwt as jwt
 from mpp.extensions.identity.tempo import server as tempo_server
@@ -825,7 +826,9 @@ async def test_a_tempo_id_user_pays_with_their_own_account(issuer: Issuer) -> No
         (f"did:pkh:eip155:4217:{BOB}", 403),
     ]:
         transport = ServerTransport(handler)
-        client = Mpp(methods=[paying_method(source)], identity=[tempo_prover])
+        client = Mpp(
+            methods=[paying_method(source)], identity=[tempo_prover], allowed_origins=ANY_ORIGIN
+        )
         client.payment_transport._inner = transport
         async with client:
             response = await client.fetch(API)
@@ -983,7 +986,7 @@ async def test_the_key_set_is_fetched_without_payment_through_a_paying_client() 
             402, headers={"WWW-Authenticate": offer.to_www_authenticate("id.tempo.xyz")}
         )
 
-    transport = PaymentTransport([method])
+    transport = PaymentTransport([method], allowed_origins=ANY_ORIGIN)
     transport._inner = httpx.MockTransport(handle)  # pyright: ignore[reportPrivateUsage]
     keys = jwt.KeySet(ISSUER, httpx.AsyncClient(transport=transport))
     with pytest.raises(RuntimeError, match="402"):

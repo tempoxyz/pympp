@@ -33,6 +33,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mpp import Challenge, Credential, Receipt
+from mpp.client import ANY_ORIGIN
 from mpp.client import Mpp as ClientMpp
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import client as tempo_client
@@ -240,6 +241,7 @@ def _manager(payer: TempoAccount, rpc_url: str, url: str, **options: Any) -> Ses
         rpc_url=rpc_url,
         trusted_tempo_realms=_trusted(url),
         **options,
+        allowed_origins=ANY_ORIGIN,
     )
 
 
@@ -337,7 +339,9 @@ async def test_mpp_client_tops_up_mid_session(rpc_url: str, chain_id: int, curre
             account=payer, max_deposit="1", top_up_amount="0.0001", rpc_url=rpc_url
         )
         channel_ids: set[str] = set()
-        async with ClientMpp(methods=[method], trusted_tempo_realms=_trusted(server.url)) as mpp:
+        async with ClientMpp(
+            methods=[method], trusted_tempo_realms=_trusted(server.url), allowed_origins=ANY_ORIGIN
+        ) as mpp:
             for n in range(1, 13):
                 response = await mpp.fetch(server.url)
                 assert response.status_code == 200, response.text

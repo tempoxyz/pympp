@@ -29,7 +29,7 @@ import httpx
 import pytest
 
 from mpp import Challenge, Credential, Receipt
-from mpp.client import PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentTransport
 from mpp.methods import Method
 from mpp.methods.tempo import CHAIN_ID
 from mpp.methods.tempo import server as tempo
@@ -397,7 +397,9 @@ class TestClientTransport:
         self, backend: str, requests: int
     ) -> None:
         server = EngineServer(seed=requests)
-        transport = PaymentTransport(methods=[_client_method(requests)], inner=server)
+        transport = PaymentTransport(
+            methods=[_client_method(requests)], inner=server, allowed_origins=ANY_ORIGIN
+        )
 
         async def run() -> list[httpx.Response]:
             async with httpx.AsyncClient(

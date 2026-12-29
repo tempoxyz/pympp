@@ -13,7 +13,7 @@ import pytest
 
 from mpp import Challenge
 from mpp._body_digest import compute
-from mpp.client import PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentTransport
 from mpp.errors import PaymentError
 from mpp.events import PAYMENT_FAILED
 from mpp.methods import Method
@@ -92,7 +92,11 @@ class Payer:
 def setup(*challenges: Challenge, **kwargs: Any) -> tuple[PaymentTransport, Server, Payer]:
     server = Server(*challenges, **kwargs)
     payer = Payer()
-    return PaymentTransport(methods=[payer.method], inner=server), server, payer
+    return (
+        PaymentTransport(methods=[payer.method], inner=server, allowed_origins=ANY_ORIGIN),
+        server,
+        payer,
+    )
 
 
 def colonless(body: bytes, *, padded: bool) -> str:
@@ -175,7 +179,9 @@ async def test_order_hook_sees_only_offers_binding_the_body() -> None:
         seen.append([c.challenge.request["recipient"] for c in candidates])
         return candidates[:1]
 
-    transport = PaymentTransport(methods=[payer.method], inner=server, order_challenges=order)
+    transport = PaymentTransport(
+        methods=[payer.method], inner=server, order_challenges=order, allowed_origins=ANY_ORIGIN
+    )
     response = await transport.handle_async_request(httpx.Request("POST", URL, content=BODY))
     assert response.status_code == 200
     assert seen == [["b", "c"]]
@@ -189,7 +195,9 @@ async def test_order_hook_is_not_called_when_every_offer_binds_another_body() ->
     def order(_: Sequence[ChallengeCandidate]) -> Sequence[ChallengeCandidate]:
         raise AssertionError("no offer to order")
 
-    transport = PaymentTransport(methods=[payer.method], inner=server, order_challenges=order)
+    transport = PaymentTransport(
+        methods=[payer.method], inner=server, order_challenges=order, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentError, match=REFUSAL):
         await transport.handle_async_request(httpx.Request("POST", URL, content=BODY))
     assert payer.paid == []

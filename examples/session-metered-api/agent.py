@@ -14,7 +14,8 @@ from mpp.methods.tempo.session import _chain as chain
 
 RPC_URL = os.environ.get("TEMPO_RPC_URL", "http://localhost:18645")
 CURRENCY = os.environ.get("TEMPO_CURRENCY", PATH_USD)
-URL = os.environ.get("SERVER_URL", "http://localhost:8000") + "/api/quote"
+SERVER = os.environ.get("SERVER_URL", "http://localhost:8000")
+URL = SERVER + "/api/quote"
 CALLS = int(os.environ.get("CALLS", "500"))
 MAX_DEPOSIT = os.environ.get("MAX_DEPOSIT", "0.05")
 
@@ -31,7 +32,7 @@ async def main() -> None:
 
     started = time.monotonic()
     async with tempo.session_manager(
-        account=payer, max_deposit=MAX_DEPOSIT, rpc_url=RPC_URL
+        account=payer, max_deposit=MAX_DEPOSIT, rpc_url=RPC_URL, allowed_origins=[SERVER]
     ) as manager:
         deposit = 0
         payee = ""

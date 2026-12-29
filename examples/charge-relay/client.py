@@ -38,8 +38,10 @@ async def main() -> None:
     await fund(account)
 
     method = tempo.charge(account=account, chain_id=TESTNET_CHAIN_ID, rpc_url=TESTNET_RPC_URL)
-    async with Mpp(methods=[method]) as mpp:
-        response = await mpp.fetch(os.environ.get("PAYMENT_URL", "http://127.0.0.1:8000/photo"))
+    url = httpx.URL(os.environ.get("PAYMENT_URL", "http://127.0.0.1:8000/photo"))
+    origin = f"{url.scheme}://{url.netloc.decode()}"
+    async with Mpp(methods=[method], allowed_origins=[origin]) as mpp:
+        response = await mpp.fetch(url)
     response.raise_for_status()
 
     receipt = Receipt.from_payment_receipt(response.headers["Payment-Receipt"])

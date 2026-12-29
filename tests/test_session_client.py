@@ -23,7 +23,7 @@ import httpx
 import pytest
 
 from mpp import Challenge, Credential
-from mpp.client import Mpp
+from mpp.client import ANY_ORIGIN, Mpp
 from mpp.client.transport import (
     PaymentTransport,
     _accepted_keywords,  # pyright: ignore[reportPrivateUsage]
@@ -488,6 +488,7 @@ class Server:
         return handler, started
 
     def manager(self, handler: Any = None, **kwargs: Any) -> SessionManager:
+        kwargs.setdefault("allowed_origins", ANY_ORIGIN)
         return SessionManager(
             account=ACCOUNT, transport=httpx.MockTransport(handler or self.handler), **kwargs
         )
@@ -499,7 +500,9 @@ class Server:
 
 def transport_for(server: Server, method: SessionMethod) -> PaymentTransport:
     return PaymentTransport(
-        methods=[method.client_method()], inner=httpx.MockTransport(server.handler)
+        methods=[method.client_method()],
+        inner=httpx.MockTransport(server.handler),
+        allowed_origins=ANY_ORIGIN,
     )
 
 
@@ -2119,6 +2122,7 @@ class TestMcpSelectionFailure:
             methods=[method.client_method()],
             inner=httpx.MockTransport(server.handler),
             order_challenges=self._failing_on_second_call(fail),
+            allowed_origins=ANY_ORIGIN,
         )
 
         # Over HTTP the open is settled on every exit too, and the hook's error propagates.
@@ -2149,6 +2153,7 @@ class TestTransportCompatibility:
         transport = PaymentTransport(
             runtime=OldRuntime([method.client_method()]),
             inner=httpx.MockTransport(Server().handler),
+            allowed_origins=ANY_ORIGIN,
         )
         assert (await get(transport)).status_code == 200
         # Without an attempt the open is stored as soon as it is signed.
@@ -2165,6 +2170,7 @@ class TestTransportCompatibility:
         transport = PaymentTransport(
             runtime=OldRuntime([method.client_method()]),
             inner=httpx.MockTransport(Server().handler),
+            allowed_origins=ANY_ORIGIN,
         )
         assert (await get(transport)).status_code == 200
 
@@ -2185,6 +2191,7 @@ class TestTransportCompatibility:
         transport = PaymentTransport(
             runtime=OldRuntime([replace(method.client_method(), can_handle_request=handles)]),
             inner=httpx.MockTransport(Server().handler),
+            allowed_origins=ANY_ORIGIN,
         )
         assert (await get(transport)).status_code == 200
         assert seen
@@ -2213,6 +2220,7 @@ class TestTransportCompatibility:
         transport = PaymentTransport(
             runtime=OldRuntime([replace(method.client_method(), can_handle_request=handles)]),
             inner=httpx.MockTransport(Server().handler),
+            allowed_origins=ANY_ORIGIN,
         )
         assert (await get(transport)).status_code == 200
         assert len(seen) >= 2
@@ -2232,6 +2240,7 @@ class TestTransportCompatibility:
         transport = PaymentTransport(
             runtime=OldRuntime([method.client_method()]),
             inner=httpx.MockTransport(Server().handler),
+            allowed_origins=ANY_ORIGIN,
         )
         assert (await get(transport)).status_code == 200
         assert hooks == [None]
@@ -2253,6 +2262,7 @@ class TestTransportCompatibility:
         transport = PaymentTransport(
             runtime=OldRuntime([replace(method.client_method(), can_handle_request=handles)]),
             inner=httpx.MockTransport(Server().handler),
+            allowed_origins=ANY_ORIGIN,
         )
         assert (await get(transport)).status_code == 200
         assert seen
@@ -2289,6 +2299,7 @@ class TestTransportCompatibility:
             runtime=runtime,
             inner=httpx.MockTransport(Server().handler),
             order_challenges=order,
+            allowed_origins=ANY_ORIGIN,
         )
         assert (await get(transport)).status_code == 200
         assert other_seen == [None]
@@ -2307,6 +2318,7 @@ class TestTransportCompatibility:
         transport = PaymentTransport(
             methods=[replace(client, can_handle_request=handles)],
             inner=httpx.MockTransport(Server().handler),
+            allowed_origins=ANY_ORIGIN,
         )
         assert (await get(transport)).status_code == 200
         assert seen
@@ -2343,7 +2355,9 @@ class TestTransportCompatibility:
 class TestHttp:
     async def test_mpp_pays_session_challenges_with_top_ups(self) -> None:
         server = FakeSessionServer()
-        async with Mpp(methods=[session(account=ACCOUNT, max_deposit="1")]) as mpp:
+        async with Mpp(
+            methods=[session(account=ACCOUNT, max_deposit="1")], allowed_origins=ANY_ORIGIN
+        ) as mpp:
             mpp.payment_transport._inner = httpx.MockTransport(server.handler)  # pyright: ignore[reportPrivateUsage]
             for _ in range(3):
                 assert (await mpp.fetch(URL)).status_code == 200
@@ -2368,7 +2382,10 @@ class TestHttp:
     async def test_manager_fetch_top_up_close(self) -> None:
         server = FakeSessionServer(suggested_deposit="1000")
         async with SessionManager(
-            account=ACCOUNT, max_deposit="1", transport=httpx.MockTransport(server.handler)
+            account=ACCOUNT,
+            max_deposit="1",
+            transport=httpx.MockTransport(server.handler),
+            allowed_origins=ANY_ORIGIN,
         ) as manager:
             with pytest.raises(ValueError, match="no open channel"):
                 await manager.top_up("1")
@@ -2401,7 +2418,9 @@ class TestHttp:
             await gate.wait()
             return server.handler(request)
 
-        manager = session_manager(account=ACCOUNT, transport=httpx.MockTransport(handler))
+        manager = session_manager(
+            account=ACCOUNT, transport=httpx.MockTransport(handler), allowed_origins=ANY_ORIGIN
+        )
         first = asyncio.create_task(manager.fetch(URL))
         await asyncio.sleep(0)
         with pytest.raises(RuntimeError, match="already in flight"):
@@ -2532,7 +2551,11 @@ class TestOriginBinding:
             return required(make_challenge())
 
         return (
-            PaymentTransport(methods=[method.client_method()], inner=httpx.MockTransport(handler)),
+            PaymentTransport(
+                methods=[method.client_method()],
+                inner=httpx.MockTransport(handler),
+                allowed_origins=ANY_ORIGIN,
+            ),
             seen,
         )
 
@@ -2694,7 +2717,9 @@ class TestSessionChallengeCurrency:
         assert len(sent) == 1
 
     async def test_session_manager_passes_currencies_to_the_session_method(self) -> None:
-        manager = session_manager(account=ACCOUNT, max_deposit="10", currencies=[TOKEN])
+        manager = session_manager(
+            account=ACCOUNT, max_deposit="10", currencies=[TOKEN], allowed_origins=ANY_ORIGIN
+        )
         try:
             method = manager._method  # pyright: ignore[reportPrivateUsage]
             assert method.can_handle_challenge(make_challenge())
