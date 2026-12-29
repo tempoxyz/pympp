@@ -215,9 +215,11 @@ asyncio.run(main())
 To pay the server above, fetch `http://localhost:3000/resource` and allow
 `http://localhost:3000`.
 
-`allowed_origins` authorizes automatic payment only to exact HTTP origins. An empty list
-disables automatic payment, and `allowed_origins=None` (the default) pays any origin you
-request directly. `max_amount` caps each payment and requires `currency` or `currencies`.
+`allowed_origins` authorizes automatic payment only to exact HTTP origins. Without it, or
+with an empty list, a client pays nothing: the `402` raises a `PaymentError`. Pass
+`allowed_origins=ANY_ORIGIN` (`from mpp.client import ANY_ORIGIN`, the string `"*"`) to pay
+any origin, only when every URL you request is trusted. `max_amount` caps each payment and
+requires `currency` or `currencies`.
 
 For a Tempo charge, `receipt.reference` is the transaction hash: look it up with
 `eth_getTransactionReceipt` on the chain's RPC. The `Payment-Receipt` header doesn't name
@@ -238,6 +240,7 @@ from mpp.client import Mpp
 
 mpp = Mpp(
     methods=[tempo.charge(account=account)],
+    allowed_origins=["https://api.example.com"],
     order_challenges=lambda candidates: [
         c for c in candidates if c.challenge.request.get("currency") == OUSD
     ],
@@ -300,7 +303,11 @@ prover = tempo.client.prover(
     dpop=tempo.client.DpopKey(session_key),  # omit to send a Bearer token
     scope=["https://api.example.com"],
 )
-async with Mpp(methods=[tempo_client_method], identity=[prover]) as mpp:
+async with Mpp(
+    methods=[tempo_client_method],
+    identity=[prover],
+    allowed_origins=["https://api.example.com"],
+) as mpp:
     response = await mpp.fetch("https://api.example.com/paid")
 ```
 
@@ -319,7 +326,7 @@ from mpp.methods.evm import client as evm
 from mpp.x402 import payment_response
 
 method = evm.charge(currency=BASE_USDC, account=account, max_amount="0.01")
-async with Mpp(methods=[method]) as mpp:
+async with Mpp(methods=[method], allowed_origins=["https://api.example.com"]) as mpp:
     response = await mpp.fetch("https://api.example.com/x402/paid")
     receipt = payment_response(response)  # PAYMENT-RESPONSE: transaction, payer, network
 ```
@@ -337,7 +344,7 @@ payments = PaymentRuntime([method])
 challenge, method = payments.match_challenge(challenges)
 credential = await payments.create_credential(challenge, method)
 
-transport = PaymentTransport(runtime=payments)
+transport = PaymentTransport(runtime=payments, allowed_origins=["https://api.example.com"])
 ```
 
 ## Examples
@@ -412,10 +419,11 @@ These APIs were removed, as in mppx 0.24.0. Passing a removed option now raises 
 
 ### Restrict automatic payment origins
 
-When fetching URLs from untrusted sources, configure exact origins before enabling
-payments. Origins include the scheme and port; paths and credentials are rejected.
-An empty allowlist disables automatic payments. Omitting it preserves the default
-of allowing payments to any directly requested origin.
+A client pays only the origins you list. Origins include the scheme and port; paths and
+credentials are rejected. An empty allowlist, or none, disables automatic payments. To pay
+any directly requested origin, pass `allowed_origins=ANY_ORIGIN` (`"*"`); do this only when
+every URL you request is trusted, because a URL chosen by someone else can then spend from
+your account.
 
 ```python
 async with Mpp(

@@ -1,6 +1,7 @@
 """Atomic admission serializes payer spending before transaction simulation."""
 
 import asyncio
+import dataclasses
 import json
 import time
 
@@ -334,9 +335,27 @@ async def test_binding_with_a_padded_amount_matches_its_canonical_retry():
     initial = await challenge(store)
     await store.put(initial.key, json.dumps({**json.loads(initial.value), "amount": "01"}))
     retry = await challenge(store)
-    assert json.loads(retry.value)["amount"] == "1"
+    assert json.loads(retry.value)["amount"] == "01"
     with pytest.raises(CredentialReplayedError):
         await challenge(store, "0x02")
+
+
+@pytest.mark.asyncio
+async def test_adopting_a_padded_amount_binding_keeps_the_legacy_attempt_releasable():
+    import json
+
+    store = MemoryStore()
+    initial = await challenge(store)
+    legacy = {**json.loads(initial.value), "amount": "01"}
+    await store.put(initial.key, json.dumps(legacy))
+    adopted = await challenge(store)
+    bound = json.loads(adopted.value)
+    assert bound["amount"] == "01"
+    assert bound["attempts"] == [*legacy["attempts"], adopted.attempt]
+    # The attempt that wrote the binding releases it against the amount it wrote.
+    await admission.release(store, dataclasses.replace(initial, value=json.dumps(legacy)))
+    left = json.loads(await store.get(initial.key) or "")
+    assert left["attempts"] == [adopted.attempt]
 
 
 @pytest.mark.asyncio

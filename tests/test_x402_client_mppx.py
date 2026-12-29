@@ -41,7 +41,7 @@ from x402.mechanisms.evm.exact import register_exact_evm_facilitator
 from x402.schemas import PaymentPayload, PaymentRequirements
 
 from mpp import NoMethodFoundError
-from mpp.client import PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentTransport
 from mpp.methods.evm import EvmAsset
 from mpp.methods.evm import client as evm
 from mpp.methods.evm._eip3009 import authorization_domain, sign_authorization
@@ -175,7 +175,9 @@ async def pympp_client(
     It pays once per request: a rejected payment comes back as the 402.
     """
     method = evm.charge(currency=asset, account=account, max_amount=max_amount)
-    transport = PaymentTransport([method], inner=tap, max_payment_retries=1)
+    transport = PaymentTransport(
+        [method], inner=tap, max_payment_retries=1, allowed_origins=ANY_ORIGIN
+    )
     async with httpx.AsyncClient(transport=transport, timeout=30) as client:
         yield client, transport
 

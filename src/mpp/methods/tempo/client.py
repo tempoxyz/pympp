@@ -1260,7 +1260,9 @@ def charge(
         from mpp.methods.tempo import client as tempo
 
         account = TempoAccount.from_key("0x...")
-        async with Mpp(methods=[tempo.charge(account=account)]) as client:
+        async with Mpp(
+            methods=[tempo.charge(account=account)], allowed_origins=["https://api.example.com"]
+        ) as client:
             response = await client.get("https://api.example.com/resource")
     """
     return _client_method(

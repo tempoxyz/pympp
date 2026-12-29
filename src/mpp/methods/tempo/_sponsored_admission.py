@@ -88,7 +88,8 @@ async def claim_challenge(
         if not is_dict(parsed):
             raise InternalPaymentError() from ValueError("Malformed challenge binding")
         bound = dict(parsed)
-        stored = _binding(bound)
+        written = _binding(bound)
+        stored = dict(written)
         stored_amount = stored.get("amount")
         if isinstance(stored_amount, str) and stored_amount.isascii() and stored_amount.isdigit():
             # A binding written before amounts were canonical may keep leading zeros.
@@ -99,7 +100,10 @@ async def claim_challenge(
         # Legacy bindings cannot prove that every pre-upgrade attempt failed before submission.
         retained = bound.get("retained", True)
         adopted = json.dumps(
-            {**binding, "attempts": [*attempts, attempt], "retained": retained}, sort_keys=True
+            # Keep the amount as written, so a release by an attempt from the version that
+            # wrote it still matches the binding.
+            {**written, "attempts": [*attempts, attempt], "retained": retained},
+            sort_keys=True,
         )
         return Change.set(adopted, Claim(key, adopted, False, attempt, expires_at))
 

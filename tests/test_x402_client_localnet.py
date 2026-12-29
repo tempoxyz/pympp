@@ -31,7 +31,7 @@ from x402.schemas import AssetAmount
 from x402.server import x402ResourceServer
 
 from mpp import Receipt
-from mpp.client import PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentTransport
 from mpp.methods.evm import client as evm_client
 from mpp.methods.evm import evm
 from mpp.server import Mpp
@@ -141,7 +141,10 @@ def pympp_client(
 ) -> httpx.AsyncClient:
     method = evm_client.charge(currency=chain.asset, account=account, max_amount="1")
     transport = PaymentTransport(
-        methods=[method], inner=tap, max_payment_retries=max_payment_retries
+        methods=[method],
+        inner=tap,
+        max_payment_retries=max_payment_retries,
+        allowed_origins=ANY_ORIGIN,
     )
     return httpx.AsyncClient(transport=transport, timeout=30)
 

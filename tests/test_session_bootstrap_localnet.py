@@ -26,6 +26,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mpp import Challenge, Credential, Receipt
+from mpp.client import ANY_ORIGIN
 from mpp.errors import PaymentError
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import client as tempo_client
@@ -119,7 +120,11 @@ async def test_fresh_client_recovers_its_channel_via_head_bootstrap(
     channels: dict[str, str] = {}
     async with _serve(rpc_url, chain_id, currency, payee, channels) as url:
         async with tempo_client.session_manager(
-            account=payer, max_deposit="1", rpc_url=rpc_url, trusted_tempo_realms=_trusted(url)
+            account=payer,
+            max_deposit="1",
+            rpc_url=rpc_url,
+            trusted_tempo_realms=_trusted(url),
+            allowed_origins=ANY_ORIGIN,
         ) as first:
             for n in range(1, 4):
                 response = await first.fetch(url)
@@ -144,6 +149,7 @@ async def test_fresh_client_recovers_its_channel_via_head_bootstrap(
             rpc_url=rpc_url,
             bootstrap=True,
             trusted_tempo_realms=_trusted(url),
+            allowed_origins=ANY_ORIGIN,
         ) as fresh:
             response = await fresh.fetch(url)
             assert response.status_code == 200, response.text
@@ -172,14 +178,22 @@ async def test_bootstrap_without_a_trusted_realm_is_refused(
     channels: dict[str, str] = {}
     async with _serve(rpc_url, chain_id, currency, payee, channels) as url:
         async with tempo_client.session_manager(
-            account=payer, max_deposit="1", rpc_url=rpc_url, trusted_tempo_realms=_trusted(url)
+            account=payer,
+            max_deposit="1",
+            rpc_url=rpc_url,
+            trusted_tempo_realms=_trusted(url),
+            allowed_origins=ANY_ORIGIN,
         ) as first:
             assert (await first.fetch(url)).status_code == 200
             assert first.channel_id is not None
             channels[f"did:pkh:eip155:{chain_id}:{payer.address}".lower()] = first.channel_id
         state = await chain.get_channel_state(rpc_url, first.channel_id)
         async with tempo_client.session_manager(
-            account=payer, max_deposit="1", rpc_url=rpc_url, bootstrap=True
+            account=payer,
+            max_deposit="1",
+            rpc_url=rpc_url,
+            bootstrap=True,
+            allowed_origins=ANY_ORIGIN,
         ) as fresh:
             with pytest.raises(PaymentError, match="trusted_tempo_realms"):
                 await fresh.fetch(url)
@@ -198,7 +212,11 @@ async def test_bootstrap_snapshot_header_matches_the_server_channel(
     channels: dict[str, str] = {}
     async with _serve(rpc_url, chain_id, currency, payee, channels) as url:
         async with tempo_client.session_manager(
-            account=payer, max_deposit="1", rpc_url=rpc_url, trusted_tempo_realms=_trusted(url)
+            account=payer,
+            max_deposit="1",
+            rpc_url=rpc_url,
+            trusted_tempo_realms=_trusted(url),
+            allowed_origins=ANY_ORIGIN,
         ) as first:
             assert (await first.fetch(url)).status_code == 200
             assert first.channel_id is not None
@@ -244,7 +262,11 @@ async def test_mppx_client_recovers_a_pympp_channel_via_head_bootstrap(
     channels: dict[str, str] = {}
     async with _serve(rpc_url, chain_id, currency, payee, channels) as url:
         async with tempo_client.session_manager(
-            account=payer, max_deposit="1", rpc_url=rpc_url, trusted_tempo_realms=_trusted(url)
+            account=payer,
+            max_deposit="1",
+            rpc_url=rpc_url,
+            trusted_tempo_realms=_trusted(url),
+            allowed_origins=ANY_ORIGIN,
         ) as first:
             for _ in range(2):
                 assert (await first.fetch(url)).status_code == 200
@@ -293,7 +315,11 @@ async def test_pympp_client_recovers_an_mppx_channel_via_head_bootstrap(
         assert opened.returncode == 0, opened.stderr
         channel_id = opened.calls[-1]["receipt"]["channelId"]
         async with tempo_client.session_manager(
-            account=payer, max_deposit="1", rpc_url=rpc_url, bootstrap=True
+            account=payer,
+            max_deposit="1",
+            rpc_url=rpc_url,
+            bootstrap=True,
+            allowed_origins=ANY_ORIGIN,
         ) as fresh:
             response = await fresh.fetch(server.url)
             assert response.status_code == 200, response.text

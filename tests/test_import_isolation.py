@@ -64,3 +64,67 @@ def test_star_import_does_not_load_server():
         ],
         check=True,
     )
+
+
+# Modules that must stay importable without loading the optional x402 module.
+X402_FREE_MODULES = [
+    "mpp",
+    "mpp.client",
+    "mpp.server",
+    "mpp.server.compose",
+    "mpp.methods.tempo",
+    "mpp.methods.stripe",
+    "mpp.extensions.mcp.client",
+]
+
+
+@pytest.mark.parametrize("module", X402_FREE_MODULES)
+def test_import_does_not_load_x402(module: str) -> None:
+    """Importing core and the Tempo and Stripe methods must not load mpp.x402."""
+    script = textwrap.dedent(f"""\
+        import importlib, sys
+        importlib.import_module("{module}")
+        leaked = sorted(m for m in sys.modules if m == "mpp.x402" or m.startswith("mpp.x402."))
+        assert not leaked, leaked
+    """)
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr.strip()
+
+
+def test_x402_loads_on_first_use() -> None:
+    """The core seam imports mpp.x402 on first attribute access, not before."""
+    script = textwrap.dedent("""\
+        import sys
+        from mpp import _x402
+
+        assert "mpp.x402._header" not in sys.modules
+        assert _x402.header.MAX_HEADER_SIZE > 0
+        assert "mpp.x402._header" in sys.modules
+        # The core markers are the very objects mpp.x402 re-exports.
+        import mpp.x402
+
+        assert mpp.x402.X402Challenge is _x402.X402Challenge
+        assert mpp.x402.X402FormatError is _x402.X402FormatError
+        assert mpp.x402.X402Input is _x402.X402Input
+        assert mpp.x402.is_x402_credential is _x402.is_x402_credential
+    """)
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr.strip()
+
+
+def test_missing_x402_module_names_the_extra() -> None:
+    script = textwrap.dedent("""\
+        import sys
+
+        sys.modules["mpp.x402._header"] = None
+        from mpp import _x402
+
+        try:
+            _x402.header.MAX_HEADER_SIZE
+        except ImportError as error:
+            assert "pympp[x402]" in str(error), str(error)
+        else:
+            raise AssertionError("expected ImportError")
+    """)
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr.strip()
