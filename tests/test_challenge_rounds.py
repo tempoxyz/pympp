@@ -24,7 +24,7 @@ from mpp import (
     PaymentExpiredError,
     PaymentOutcomeUnknownError,
 )
-from mpp.client import Mpp, PaymentTransport
+from mpp.client import PaymentClient, PaymentTransport
 from mpp.methods.tempo import PATH_USD, TempoAccount
 from mpp.methods.tempo._proof import proof_hash, recover_proof_signer
 from mpp.methods.tempo.client import charge
@@ -220,7 +220,7 @@ async def test_mpp_fetch_pays_real_charge_after_proof_refused() -> None:
     server = Server(proof_then_charge(credit=False))
     wallet = Wallet()
 
-    async with Mpp(methods=[wallet.method]) as mpp:
+    async with PaymentClient(methods=[wallet.method]) as mpp:
         mpp.payment_transport._inner = httpx.MockTransport(server)
         response = await mpp.fetch(URL)
 

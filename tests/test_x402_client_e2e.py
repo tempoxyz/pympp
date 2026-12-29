@@ -32,7 +32,7 @@ from x402.mechanisms.evm.exact.server import ExactEvmScheme
 from x402.server import x402ResourceServer
 
 from mpp import Challenge, Credential, NoMethodFoundError, Receipt
-from mpp.client import Mpp as Client
+from mpp.client import PaymentClient as Client
 from mpp.methods.evm import BASE_SEPOLIA_USDC, BASE_USDC
 from mpp.methods.evm import client as evm_client
 from mpp.methods.evm import server as evm_server

@@ -16,7 +16,7 @@ Client: :func:`client.prover` sends the access token, a DPoP proof per request a
 ID token::
 
     prover = tempo.client.prover(access_token=session.access_token, scope=["https://api.example"])
-    async with Mpp(methods=[...], identity=[prover]) as mpp: ...
+    async with PaymentClient(methods=[...], identity=[prover]) as mpp: ...
 
 The server and client modules need the ``tempo-id`` extra: ``pip install "pympp[tempo-id]"``.
 """

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import typing
 from collections.abc import Awaitable, Callable
@@ -293,15 +294,20 @@ async def _run_payment(handler: ComposedHandler, request: Any) -> PaymentResult:
     )
 
 
-def _payment_alias(endpoint: Any, annotation: Any, model: type[Any]) -> bool:
-    """Resolve only the candidate alias, with application bindings taking precedence."""
-    if annotation is inspect.Parameter.empty:
-        return True
+def _endpoint_globals(endpoint: Any) -> dict[str, Any]:
+    """The module namespace the endpoint's annotations resolve in."""
     target = inspect.unwrap(endpoint)
     while isinstance(target, partial):
         target = inspect.unwrap(target.func)
     if not inspect.isroutine(target):
         target = inspect.unwrap(target.__call__)
+    return dict(getattr(target, "__globals__", {}))
+
+
+def _payment_alias(endpoint: Any, annotation: Any, model: type[Any]) -> bool:
+    """Resolve only the candidate alias, with application bindings taking precedence."""
+    if annotation is inspect.Parameter.empty:
+        return True
     namespace = {
         "mpp": mpp,
         "typing": typing,
@@ -309,7 +315,7 @@ def _payment_alias(endpoint: Any, annotation: Any, model: type[Any]) -> bool:
         "Optional": typing.Optional,
         "Union": Union,
         model.__name__: model,
-        **getattr(target, "__globals__", {}),
+        **_endpoint_globals(endpoint),
     }
     hints = SimpleNamespace(__annotations__={"value": annotation})
     try:
@@ -324,18 +330,124 @@ def _payment_alias(endpoint: Any, annotation: Any, model: type[Any]) -> bool:
     return value is model or value is Any or value is object
 
 
+_PAYMENT_PARAMETERS = frozenset({"credential", "receipt", "identity", "_credential", "_receipt"})
+_FASTAPI_MODULES = frozenset({"fastapi", "starlette"})
+_FASTAPI_VALUE_MODULES = frozenset({"uuid", "datetime", "decimal", "pathlib", "enum", "pydantic"})
+
+
+def _resolve_annotation(endpoint: Any, annotation: Any) -> Any:
+    """A parameter annotation as a class, with ``Annotated`` unwrapped.
+
+    A string annotation that can't be resolved, such as one imported only for type checking,
+    stays a string.
+    """
+    if isinstance(annotation, str):
+        hints = SimpleNamespace(__annotations__={"value": annotation})
+        try:
+            annotation = typing.get_type_hints(
+                hints, globalns=_endpoint_globals(endpoint), include_extras=True
+            )["value"]
+        except Exception:
+            return annotation
+    if get_origin(annotation) is typing.Annotated:
+        annotation = get_args(annotation)[0]
+    return annotation
+
+
+def _from_fastapi(value: Any) -> bool:
+    return type(value).__module__.split(".")[0] == "fastapi"
+
+
+def _is_fastapi_parameter(endpoint: Any, parameter: inspect.Parameter) -> bool:
+    """Whether ``parameter`` can only be one FastAPI fills, not a framework request.
+
+    That is a FastAPI default or ``Annotated`` marker (``Depends``, ``Query``), or a
+    parameter typed as a plain value (``int``, ``str``, a pydantic model, an enum), a FastAPI
+    or Starlette class other than a request, or a parameterized type such as ``list[int]``.
+    Untyped parameters and classes it doesn't know could be a request, so they are not.
+    """
+    annotation = parameter.annotation
+    if _from_fastapi(parameter.default):
+        return True
+    if annotation is inspect.Parameter.empty:
+        return False
+    resolved = _resolve_annotation(endpoint, annotation)
+    if get_origin(annotation) is typing.Annotated and any(
+        _from_fastapi(item) for item in get_args(annotation)[1:]
+    ):
+        return True
+    if isinstance(resolved, type):
+        module = resolved.__module__.split(".")[0]
+        if any(
+            base.__name__ in {"Request", "HTTPConnection"}
+            and base.__module__.split(".")[0] in _FASTAPI_MODULES
+            for base in resolved.__mro__
+        ):
+            return False
+        return (
+            (resolved is not object and module == "builtins")
+            or module in _FASTAPI_MODULES
+            or any(
+                base.__module__.split(".")[0] in _FASTAPI_VALUE_MODULES for base in resolved.__mro__
+            )
+        )
+    origin = get_origin(resolved)
+    if origin in (Union, UnionType):
+        return all(
+            arg is type(None) or _is_fastapi_parameter(endpoint, parameter.replace(annotation=arg))
+            for arg in get_args(resolved)
+        )
+    return origin is not None
+
+
+def _is_fastapi_endpoint(endpoint: Any, sig: inspect.Signature) -> bool:
+    """Whether ``endpoint`` is a FastAPI endpoint rather than one that takes the request first.
+
+    A FastAPI endpoint is an ``async def`` that declares no parameter besides the payment ones,
+    whose first parameter is positively one FastAPI fills (see ``_is_fastapi_parameter``), or
+    that declares a FastAPI ``Response`` parameter. It needs FastAPI installed. Anything else,
+    such as Django and Flask views or an endpoint whose first parameter could be a request,
+    keeps the request-first contract.
+    """
+    if not inspect.iscoroutinefunction(endpoint) or importlib.util.find_spec("fastapi") is None:
+        return False
+    parameters = list(sig.parameters.values())
+    first = next((p for p in parameters if p.name not in _PAYMENT_PARAMETERS), None)
+    if first is None:
+        return True
+    if first.kind in (first.POSITIONAL_ONLY, first.VAR_POSITIONAL, first.VAR_KEYWORD):
+        return False
+    return _is_fastapi_parameter(endpoint, first) or any(
+        isinstance(resolved := _resolve_annotation(endpoint, p.annotation), type)
+        and any(
+            base.__name__ == "Response" and base.__module__.split(".")[0] in _FASTAPI_MODULES
+            for base in resolved.__mro__
+        )
+        for p in parameters
+        if p.annotation is not inspect.Parameter.empty
+    )
+
+
 def pay(
     handler: ComposedHandler,
 ) -> Callable[
     [Callable[..., Awaitable[R]]],
     Callable[..., Awaitable[R | Any]],
 ]:
-    """Require payment for a framework endpoint.
+    """Require payment for a framework or FastAPI endpoint.
 
-    Converts the framework request to a :class:`Request`, runs the route handler, and
-    returns its Challenge or calls the endpoint and attaches the Receipt to its response.
-    Declare the request first. The endpoint can request ``credential``, ``receipt`` and
-    ``identity`` by name. Other parameters come from the framework.
+    Runs the route handler and returns its Challenge, or calls the endpoint and attaches the
+    Receipt to its response. The endpoint can request ``credential``, ``receipt`` and
+    ``identity`` by name.
+
+    For Django, Flask and similar views, the framework request is converted to a
+    :class:`Request` and the endpoint declares it first. Other parameters come from the framework.
+
+    With FastAPI installed, an ``async def`` endpoint that doesn't take the request first, or
+    that declares a ``Response`` parameter, is a FastAPI endpoint. Payment runs after FastAPI
+    validates the parameters, and the endpoint returns data or a response. Declare only the
+    payment parameters you use, and ``Request`` or ``Response`` parameters to receive those.
+    Apply it below the route decorator. For sessions, use the ASGI middleware.
 
     Example:
         mpp = Mpp(methods=tempo.charge(recipient="0x..."))
@@ -344,10 +456,19 @@ def pay(
         @pay(mpp.charge(amount="0.50"))
         async def paid(request, credential, receipt):
             return JSONResponse({"payer": receipt.payer})
+
+        @app.get("/report/{item}")
+        @pay(mpp.charge(amount="0.50"))
+        async def report(item: int, receipt: Receipt):
+            return {"item": item, "payer": receipt.payer}
     """
 
     def decorator(endpoint: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R | Any]]:
         sig = inspect.signature(endpoint)
+        if _is_fastapi_endpoint(endpoint, sig):
+            from mpp.server._fastapi import fastapi_pay
+
+            return fastapi_pay(handler)(endpoint)
         injected = {"credential": "credential", "receipt": "receipt", "identity": "identity"}
         # Older endpoints may prefix either unused positional argument with "_".
         for name, model in (("credential", Credential), ("receipt", Receipt)):

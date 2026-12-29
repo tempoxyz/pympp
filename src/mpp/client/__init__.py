@@ -1,19 +1,27 @@
 """Client payment engine: automatic 402 payment handling for httpx.
 
 Example:
-    from mpp.client import Mpp
+    from mpp.client import PaymentClient
     from mpp.methods.tempo import client as tempo
 
-    async with Mpp(methods=[tempo.charge(account=my_account)]) as mpp:
+    async with PaymentClient(methods=[tempo.charge(account=my_account)]) as mpp:
         response = await mpp.fetch("https://api.example.com/resource")
 
     # Or plug the transport into your own client:
     async with httpx.AsyncClient(transport=mpp.payment_transport) as client:
         response = await client.get("https://api.example.com/resource")
+
+`PaymentClient` was named `Mpp`, like the server's `mpp.server.Mpp`; `mpp.client.Mpp` is a
+deprecated alias of it.
 """
 
+from __future__ import annotations
+
+import warnings
+from typing import TYPE_CHECKING, Any
+
 from mpp import _expires as Expires
-from mpp.client.transport import Mpp, PaymentTransport
+from mpp.client.transport import PaymentClient, PaymentTransport
 from mpp.events import (
     CHALLENGE_RECEIVED,
     CREDENTIAL_CREATED,
@@ -27,6 +35,25 @@ from mpp.events import (
 from mpp.methods import Method
 from mpp.runtime import ChallengeCandidate, ClientMethod, CredentialParams, PaymentRuntime
 
+if TYPE_CHECKING:
+    Mpp = PaymentClient
+
+# Deprecated name -> replacement. Left out of `__all__` so a star import doesn't warn; the
+# public API snapshot reads it.
+_DEPRECATED_ALIASES = {"Mpp": "PaymentClient"}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _DEPRECATED_ALIASES:
+        warnings.warn(
+            f"mpp.client.{name} is deprecated; use mpp.client.{_DEPRECATED_ALIASES[name]}",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return PaymentClient
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "CHALLENGE_RECEIVED",
     "CREDENTIAL_CREATED",
@@ -36,10 +63,10 @@ __all__ = [
     "EventDispatcher",
     "Expires",
     "Method",
-    "Mpp",
     "PAYMENT_FAILED",
     "PAYMENT_RESPONSE",
     "PaymentEvent",
+    "PaymentClient",
     "PaymentEventName",
     "PaymentRuntime",
     "PaymentTransport",

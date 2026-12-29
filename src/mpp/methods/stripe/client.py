@@ -257,13 +257,13 @@ def charge(
             ``spt`` is combined with ``create_token`` or ``payment_method``.
 
     Example:
-        from mpp.client import Mpp
+        from mpp.client import PaymentClient
         from mpp.methods.stripe import client as stripe
 
-        async with Client(
+        async with PaymentClient(
             methods=[stripe.charge(create_token=create_spt, payment_method="pm_card_visa")]
         ) as client:
-            response = await client.get("https://api.example.com/resource")
+            response = await client.fetch("https://api.example.com/resource")
 
         # With an SPT the wallet already holds
         stripe.charge(spt="spt_...")

@@ -34,7 +34,7 @@ from mpp import (
     Receipt,
     _body_digest,  # pyright: ignore[reportPrivateUsage]
 )
-from mpp.client import Mpp as MppClient
+from mpp.client import PaymentClient as MppClient
 from mpp.events import PAYMENT_FAILED, PAYMENT_SUCCESS
 from mpp.methods.evm import BASE_SEPOLIA_USDC, CELO_USDT, evm
 from mpp.methods.tempo import server as tempo_server

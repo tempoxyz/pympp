@@ -23,7 +23,7 @@ import httpx
 import pytest
 
 from mpp import Challenge, Credential
-from mpp.client import Mpp
+from mpp.client import PaymentClient
 from mpp.client.transport import (
     PaymentTransport,
     _accepted_keywords,  # pyright: ignore[reportPrivateUsage]
@@ -2337,13 +2337,13 @@ class TestTransportCompatibility:
         assert [c.id for c in _response_challenges(response)] == [challenge.id]
 
 
-# ── HTTP: Mpp and the session manager (SessionManager.ts) ─────────
+# ── HTTP: PaymentClient and the session manager (SessionManager.ts) ─────────
 
 
 class TestHttp:
     async def test_mpp_pays_session_challenges_with_top_ups(self) -> None:
         server = FakeSessionServer()
-        async with Mpp(methods=[session(account=ACCOUNT, max_deposit="1")]) as mpp:
+        async with PaymentClient(methods=[session(account=ACCOUNT, max_deposit="1")]) as mpp:
             mpp.payment_transport._inner = httpx.MockTransport(server.handler)  # pyright: ignore[reportPrivateUsage]
             for _ in range(3):
                 assert (await mpp.fetch(URL)).status_code == 200

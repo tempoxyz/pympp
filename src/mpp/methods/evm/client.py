@@ -298,12 +298,12 @@ def charge(
 
     Example:
         from eth_account import Account
-        from mpp.client import Mpp
+        from mpp.client import PaymentClient
         from mpp.methods.evm import BASE_USDC
         from mpp.methods.evm import client as evm
 
         method = evm.charge(currency=BASE_USDC, account=Account.from_key("0x..."))
-        async with Mpp(methods=[method]) as mpp:
+        async with PaymentClient(methods=[method]) as mpp:
             response = await mpp.fetch("https://api.example.com/paid")
 
     Args:

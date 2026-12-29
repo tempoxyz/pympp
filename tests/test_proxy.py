@@ -16,7 +16,7 @@ from mpp._proxy import (
     async_transport,
     environment_proxies,
 )
-from mpp.client.transport import Mpp, PaymentTransport
+from mpp.client.transport import PaymentClient, PaymentTransport
 from mpp.methods.tempo._rpc import _rpc_call  # pyright: ignore[reportPrivateUsage]
 
 PROXY = "http://proxy.test:3128"
@@ -362,13 +362,13 @@ class TestTrustEnv:
 
     def test_mpp_opt_out_is_direct(self, proxy_env) -> None:
         proxy_env(HTTPS_PROXY=PROXY)
-        mpp = Mpp(methods=[], trust_env=False)
+        mpp = PaymentClient(methods=[], trust_env=False)
         inner = mpp.payment_transport._inner  # pyright: ignore[reportPrivateUsage]
         assert type(inner) is httpx.AsyncHTTPTransport
 
     async def test_mpp_client_trust_env_false_is_direct(self, proxy_env) -> None:
         proxy_env(HTTPS_PROXY=PROXY)
-        mpp = Mpp(methods=[])
+        mpp = PaymentClient(methods=[])
         shared = mpp.payment_transport
         assert isinstance(shared._inner, EnvironmentProxyTransport)  # pyright: ignore[reportPrivateUsage]
         async with mpp.client(trust_env=False) as client:
@@ -384,7 +384,7 @@ class TestTrustEnv:
     async def test_mpp_client_trust_env_false_without_proxies_shares_the_transport(
         self, proxy_env
     ) -> None:
-        mpp = Mpp(methods=[])
+        mpp = PaymentClient(methods=[])
         async with mpp.client(trust_env=False) as client:
             assert client._transport is mpp.payment_transport  # pyright: ignore[reportPrivateUsage]
 

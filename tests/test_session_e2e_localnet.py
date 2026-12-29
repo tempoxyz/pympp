@@ -1,10 +1,10 @@
 """End-to-end TIP-1034 sessions: the pympp client paying a live pympp server on a Tempo localnet.
 
 A Starlette app protected with `mpp.server.pay` and `tempo.session(...)` runs on uvicorn over real
-HTTP; the pympp session manager and `mpp.client.Mpp` with `tempo.session` pay it. Covers many
-sub-cent calls on one deposit with exact receipts and on-chain close amounts, top-up, scheduled
-settlement, fee sponsorship, adversarial credentials, concurrency, restarts on a persistent store
-and the close supervisor.
+HTTP; the pympp session manager and `mpp.client.PaymentClient` with `tempo.session` pay it. Covers
+many sub-cent calls on one deposit with exact receipts and on-chain close amounts, top-up,
+scheduled settlement, fee sponsorship, adversarial credentials, concurrency, restarts on a
+persistent store and the close supervisor.
 
 Run with TEMPO_NETWORK=localnet (docker compose up -d tempo redis):
     TEMPO_NETWORK=localnet REDIS_URL=redis://localhost:6379 uv run pytest \
@@ -33,7 +33,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mpp import Challenge, Credential, Receipt
-from mpp.client import Mpp as ClientMpp
+from mpp.client import PaymentClient as ClientMpp
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import client as tempo_client
 from mpp.methods.tempo import server as tempo_server
@@ -329,7 +329,7 @@ async def test_200_sub_cent_calls_on_one_deposit_then_close(
 
 
 async def test_mpp_client_tops_up_mid_session(rpc_url: str, chain_id: int, currency: str) -> None:
-    """mpp.client.Mpp with tempo.session tops up when the deposit runs out, mid-session."""
+    """PaymentClient with tempo.session tops up when the deposit runs out, mid-session."""
     payee = _new_account(rpc_url, currency)
     payer = _new_account(rpc_url, currency)
     async with _serve(rpc_url, chain_id, currency, payee, suggested_deposit="0.00005") as server:

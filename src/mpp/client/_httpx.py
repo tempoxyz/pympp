@@ -14,7 +14,7 @@ class Client(httpx.AsyncClient):
 
     Use with ``async with``. The optional transport is the inner HTTP transport,
     owned by the client. Without it, requests use the environment's proxy settings unless
-    ``trust_env`` is false. For custom payment runtimes use ``mpp.client.Mpp.client()``.
+    ``trust_env`` is false. For custom payment runtimes use ``mpp.client.PaymentClient.client()``.
     """
 
     def __init__(
