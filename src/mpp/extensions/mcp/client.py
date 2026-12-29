@@ -405,6 +405,7 @@ class McpClient:
                     # A replacement challenge may still acknowledge what the credential opened.
                     replacements = _error_challenges(exc)
                     selected: tuple[MCPChallenge, ClientMethod] | None = None
+                    next_key: object | None = None
                     if (
                         replacements
                         and isinstance(exc, Exception)
@@ -419,7 +420,11 @@ class McpClient:
                         and not _stays_spendable(core_challenge)
                     ):
                         try:
-                            selected = await self._select_challenge(exc)
+                            chosen = await self._select_challenge(exc)
+                            # A hook may have edited the chosen request in place: one that no
+                            # longer converts is no payable challenge.
+                            next_key = payment_key(chosen[1], chosen[0].to_core())
+                            selected = chosen
                         except (NoMethodFoundError, ValueError):
                             pass
                         except Exception as selection_error:
@@ -457,7 +462,6 @@ class McpClient:
                         ) from exc
                     # After payment-expired, only the Credential sent may go again, for the same
                     # Challenge: paying another could pay twice, for the rest of this call.
-                    next_key = payment_key(selected[1], selected[0].to_core())
                     selection = lifecycle.dispatch(_lifecycle.Select(key=next_key))
                     if selection.status == "done":
                         await _settle_attempt(
