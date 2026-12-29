@@ -71,7 +71,13 @@ jobs:
       - name: Point the Python adapter at the pympp checkout
         run: uv run --locked python scripts/use_local_sdk.py --adapter python --sdk-path "$SDK_PATH"
 
+      # Pointing the adapter at the checkout makes uv resolve pympp's own
+      # dependencies and build backend again, so apply the same 7 day cooldown
+      # as ci.yml here. The runner's locked `uv run` steps stay without it,
+      # because their lock files record no cutoff.
       - name: Install adapter dependencies
+        env:
+          UV_EXCLUDE_NEWER: "7 days"
         run: uv sync --project adapters/python --python 3.12
 
       # The adapter must run the checkout, not the pinned release.
