@@ -1,6 +1,7 @@
 """Atomic admission serializes payer spending before transaction simulation."""
 
 import asyncio
+import dataclasses
 import json
 import time
 
@@ -324,6 +325,69 @@ async def test_legacy_binding_retained_when_old_attempt_outcomes_are_unknown(ado
     await admission.release(store, retry)
     with pytest.raises(CredentialReplayedError):
         await challenge(store, "0x02")
+
+
+@pytest.mark.asyncio
+async def test_binding_with_a_padded_amount_matches_its_canonical_retry():
+    import json
+
+    store = MemoryStore()
+    initial = await challenge(store)
+    await store.put(initial.key, json.dumps({**json.loads(initial.value), "amount": "01"}))
+    retry = await challenge(store)
+    assert json.loads(retry.value)["amount"] == "01"
+    with pytest.raises(CredentialReplayedError):
+        await challenge(store, "0x02")
+
+
+@pytest.mark.asyncio
+async def test_adopting_a_padded_amount_binding_keeps_the_legacy_attempt_releasable():
+    import json
+
+    store = MemoryStore()
+    initial = await challenge(store)
+    legacy = {**json.loads(initial.value), "amount": "01"}
+    await store.put(initial.key, json.dumps(legacy))
+    adopted = await challenge(store)
+    bound = json.loads(adopted.value)
+    assert bound["amount"] == "01"
+    assert bound["attempts"] == [*legacy["attempts"], adopted.attempt]
+    # The attempt that wrote the binding releases it against the amount it wrote.
+    await admission.release(store, dataclasses.replace(initial, value=json.dumps(legacy)))
+    left = json.loads(await store.get(initial.key) or "")
+    assert left["attempts"] == [adopted.attempt]
+
+
+@pytest.mark.asyncio
+async def test_padded_amount_binding_keeps_the_challenge_spelling():
+    store = MemoryStore()
+    bound = await admission.claim_challenge(
+        store,
+        realm="merchant.example",
+        chain_id=1,
+        challenge_id="challenge",
+        transaction_hash="0x01",
+        payer="0xAA",
+        currency="0xBB",
+        amount="01",
+        expires_at=time.time() + 60,
+    )
+    # A version that compares amounts as strings still matches an identical retry.
+    assert json.loads(await store.get(bound.key) or "")["amount"] == "01"
+    retry = await challenge(store)
+    assert json.loads(retry.value)["amount"] == "01"
+    with pytest.raises(CredentialReplayedError):
+        await challenge(store, "0x02")
+
+
+def test_sponsored_binding_amount_is_spelled_as_the_challenge():
+    from mpp.methods.tempo.intents import _VerificationRequest, _wire_amount
+    from mpp.methods.tempo.schemas import ChargeRequest
+
+    wire = {"currency": "0x" + "b" * 40, "recipient": "0x" + "c" * 40}
+    assert _wire_amount(_VerificationRequest.model_validate({**wire, "amount": "01"})) == "01"
+    assert _wire_amount(_VerificationRequest.model_validate({**wire, "amount": "1"})) == "1"
+    assert _wire_amount(ChargeRequest.model_validate({**wire, "amount": "01"})) == "1"
 
 
 @pytest.mark.asyncio

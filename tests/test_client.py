@@ -2694,7 +2694,7 @@ def test_allowed_origins_string_other_than_any_origin_is_rejected(origins):
         PaymentTransport(methods=[], allowed_origins=origins)
 
 
-@pytest.mark.parametrize("amount", ["0", "00", " 0 ", 0])
+@pytest.mark.parametrize("amount", ["0", "00", " 0 ", 0, "0" * 4301])
 async def test_rejects_relayed_zero_amount_tempo_charge(amount):
     method = MockMethod()
     challenge = Challenge(

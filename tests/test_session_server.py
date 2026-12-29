@@ -1828,6 +1828,18 @@ class TestEngineHooks:
         assert not _requests_match(echoed, {"_mppx_scope": "/paid"}, binding)
         assert not _requests_match(echoed, {**echoed, "amount": "2"}, None)
 
+    def test_padded_split_amounts_match_canonical_ones(self) -> None:
+        from mpp.server.verify import _requests_match
+
+        def request(amount: str) -> dict[str, Any]:
+            return {
+                "amount": "10",
+                "methodDetails": {"splits": [{"amount": amount, "recipient": "a"}]},
+            }
+
+        assert _requests_match(request("01"), request("1"), None)
+        assert not _requests_match(request("01"), request("2"), None)
+
 
 # --------------------------------------------------------------------------------------------
 # Channel store edges

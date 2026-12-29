@@ -16,9 +16,10 @@ from typing import TYPE_CHECKING, Any
 from mpp import Challenge, Credential
 from mpp._parsing import MAX_AUTHORIZATION_SIZE
 from mpp._typing import is_dict
+from mpp.address import Address
+from mpp.amount import Amount
 from mpp.errors import PaymentExpiredError, PaymentOutcomeUnknownError
 from mpp.methods.tempo import _machine_token
-from mpp.methods.tempo._client_policy import _ADDRESS_RE
 from mpp.methods.tempo._defaults import MACH, fee_tokens_for_chain
 from mpp.methods.tempo._fee_token import (
     DEFAULT_FEE_BUDGET,
@@ -264,7 +265,7 @@ async def _find_swap_calls(
 
 async def _build_tempo_transfer(
     self: TempoMethod,
-    amount: str,
+    amount: str | Amount,
     currency: str,
     recipient: str,
     memo: str | None = None,
@@ -297,7 +298,7 @@ async def _build_tempo_transfer(
     before broadcast.
 
     Args:
-        amount: Transfer amount as string.
+        amount: Transfer amount in base units: an :class:`~mpp.amount.Amount` or its wire string.
         currency: TIP-20 token contract address.
         recipient: Recipient address.
         memo: Optional 32-byte memo (hex string) for transferWithMemo.
@@ -320,6 +321,8 @@ async def _build_tempo_transfer(
     if self.account is None:
         raise ValueError("No account configured")
 
+    total = amount if isinstance(amount, Amount) else Amount.parse(amount)
+    atomic = total.atomic
     resolved_rpc = rpc_url or self.rpc_url
 
     gas_estimate_data: str | None = None
@@ -329,7 +332,7 @@ async def _build_tempo_transfer(
         from mpp.methods.tempo.schemas import Split as SplitModel
 
         parsed_splits = [SplitModel(**s) for s in splits]
-        transfer_list = get_transfers(int(amount), recipient, memo, parsed_splits)
+        transfer_list = get_transfers(total, recipient, memo, parsed_splits)
         call_list: list[Call] = []
         for t in transfer_list:
             transfer_memo = "0x" + t.memo.hex() if t.memo is not None else None
@@ -341,9 +344,9 @@ async def _build_tempo_transfer(
         calls_tuple = tuple(call_list)
     else:
         if memo:
-            transfer_data = self._encode_transfer_with_memo(recipient, int(amount), memo)
+            transfer_data = self._encode_transfer_with_memo(recipient, atomic, memo)
         else:
-            transfer_data = self._encode_transfer(recipient, int(amount))
+            transfer_data = self._encode_transfer(recipient, atomic)
         calls_tuple = (Call.create(to=currency, value=0, data=transfer_data),)
         gas_estimate_data = transfer_data
 
@@ -373,7 +376,7 @@ async def _build_tempo_transfer(
     machine_route = (
         await self._find_machine_token_route(
             account=sender,
-            amount=int(amount),
+            amount=atomic,
             currency=currency,
             recipient=recipient,
             memo=memo,
@@ -388,7 +391,7 @@ async def _build_tempo_transfer(
         )
     elif self.auto_swap is not None:
         swap_calls, swap_spent = await find_swap_calls(
-            account=sender, amount_out=int(amount), token_out=currency, rpc_url=resolved_rpc
+            account=sender, amount_out=atomic, token_out=currency, rpc_url=resolved_rpc
         )
         swapping = bool(swap_calls)
         calls_tuple = (
@@ -488,7 +491,7 @@ async def _build_tempo_transfer(
                     # The payment spends all the fee token the payer holds: buy the fee too.
                     rebuilt = await find_swap_calls(
                         account=sender,
-                        amount_out=int(amount),
+                        amount_out=atomic,
                         token_out=currency,
                         rpc_url=resolved_rpc,
                         fee_headroom=required_balance,
@@ -502,7 +505,7 @@ async def _build_tempo_transfer(
                         try:
                             rebuilt = await find_swap_calls(
                                 account=sender,
-                                amount_out=int(amount),
+                                amount_out=atomic,
                                 token_out=currency,
                                 rpc_url=resolved_rpc,
                                 token_in=token_in,
@@ -517,7 +520,7 @@ async def _build_tempo_transfer(
                 swap_calls, swap_spent = rebuilt
                 if not swap_calls:
                     # The currency balance rose since the first read: no swap is needed.
-                    swap_spent = {currency.lower(): int(amount)}
+                    swap_spent = {currency.lower(): atomic}
                 calls_tuple = (
                     *(Call.create(to=to, value=0, data=data) for to, data in swap_calls),
                     *transfer_calls,
@@ -571,7 +574,7 @@ async def _build_tempo_transfer(
                 None
                 if self.root_account
                 else await payer_fee_token(
-                    amount=int(amount),
+                    amount=atomic,
                     balance_of=balance_of,
                     chain_id=chain_id,
                     currency=currency,
@@ -598,7 +601,7 @@ async def _build_tempo_transfer(
                 # The payment spends all the currency the payer holds: buy the fee too.
                 swap_calls, swap_spent = await find_swap_calls(
                     account=sender,
-                    amount_out=int(amount),
+                    amount_out=atomic,
                     token_out=currency,
                     rpc_url=resolved_rpc,
                     fee_headroom=required_balance,
@@ -609,7 +612,7 @@ async def _build_tempo_transfer(
                 )
                 if not swap_calls:
                     # The currency balance rose since the first read: no swap is needed.
-                    swap_spent = {currency.lower(): int(amount)}
+                    swap_spent = {currency.lower(): atomic}
                 else:
                     fee_token = await self._resolve_supported_fee_token(
                         account=sender,
@@ -623,13 +626,13 @@ async def _build_tempo_transfer(
                         # the same token_in, since the swap may not exceed the charge.
                         swap_calls, swap_spent = await find_swap_calls(
                             account=sender,
-                            amount_out=int(amount),
+                            amount_out=atomic,
                             token_out=currency,
                             rpc_url=resolved_rpc,
                             token_in=swap_calls[0][0],
                         )
                         if not swap_calls:
-                            swap_spent = {currency.lower(): int(amount)}
+                            swap_spent = {currency.lower(): atomic}
                         calls_tuple = (
                             *(Call.create(to=to, value=0, data=data) for to, data in swap_calls),
                             *transfer_calls,
@@ -647,7 +650,7 @@ async def _build_tempo_transfer(
 
     # The swap's amountOut is its third word. The server rejects an output above
     # the charge, so a fee the held currency cannot pay fails before signing.
-    if swap_calls and int(swap_calls[-1][1][138:202], 16) > int(amount):
+    if swap_calls and int(swap_calls[-1][1][138:202], 16) > atomic:
         raise _client.TransactionError(
             "Charges require a funded supported stablecoin for transaction fees"
         )
@@ -793,7 +796,7 @@ async def _send_raw_transaction_sync(
 
 def _abi_address(address: str) -> str:
     """ABI-encode a 20-byte hex address as one 32-byte word (64 hex chars)."""
-    if not isinstance(address, str) or _ADDRESS_RE.fullmatch(address) is None:
+    if not isinstance(address, str) or not Address.is_valid(address):
         raise ValueError(f"Invalid recipient address: {address!r}")
     return address[2:].lower().zfill(64)
 

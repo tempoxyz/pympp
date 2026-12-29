@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from typing import Any, TypeVar, cast
 from urllib.parse import quote
 
+from pydantic import ValidationError
+
 import mpp.methods.stripe._defaults as stripe_defaults
 from mpp import Credential, Receipt
 from mpp._defaults import DEFAULT_TIMEOUT
@@ -458,6 +460,15 @@ class ChargeIntent:
             ) from err
         try:
             parsed_request = ChargeRequest.model_validate(request)
+        except ValidationError as err:
+            if any(issue["loc"][:1] == ("amount",) for issue in err.errors()):
+                raise VerificationFailedError(
+                    "Invalid charge request: amount must be a string of digits in the smallest "
+                    "currency unit"
+                ) from err
+            raise VerificationFailedError(
+                "Invalid charge request: missing or malformed Stripe method details"
+            ) from err
         except Exception as err:
             raise VerificationFailedError(
                 "Invalid charge request: missing or malformed Stripe method details"
@@ -977,7 +988,7 @@ class ChargeIntent:
         try:
             body = {
                 **{k: v for k, v in payment_options.items() if k != "metadata"},
-                "amount": int(request.amount),
+                "amount": request.amount.atomic,
                 "confirm": True,
                 "currency": request.currency,
                 "metadata": metadata,
@@ -1066,7 +1077,7 @@ class ChargeIntent:
         auth_value = base64.b64encode(f"{secret_key}:".encode()).decode()
 
         body: dict[str, str] = {
-            "amount": request.amount,
+            "amount": str(request.amount),
             "confirm": "true",
             "currency": request.currency,
             "shared_payment_granted_token": spt,

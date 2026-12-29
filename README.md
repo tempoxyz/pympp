@@ -183,6 +183,7 @@ import asyncio
 import os
 
 from mpp import Receipt
+from mpp.amount import Amount
 from mpp.client import PaymentClient
 from mpp.methods.tempo import OUSD, PATH_USD, TempoAccount
 from mpp.methods.tempo import client as tempo
@@ -193,8 +194,7 @@ async def main() -> None:
         account=TempoAccount.from_key(os.environ["MPP_PRIVATE_KEY"]),
         allowed_chain_ids=[42431],  # Tempo testnet (Moderato)
         currencies=[OUSD, PATH_USD],  # Stablecoins this client pays with
-        max_amount="0.10",  # Pay at most 0.10 per request
-        max_amount_decimals=6,
+        max_amount=Amount.from_units("0.10", decimals=6),  # Pay at most 0.10 per request
     )
 
     async with PaymentClient(allowed_origins=["https://mpp.dev"], methods=[method]) as payment:

@@ -319,7 +319,7 @@ async def test_charge_policy(
     await_args = build.await_args
     assert await_args is not None
     kwargs = await_args.kwargs
-    assert kwargs["amount"] == challenge.request["amount"]
+    assert str(kwargs["amount"]) == challenge.request["amount"]
     assert kwargs["recipient"] == challenge.request["recipient"]
 
 
@@ -678,7 +678,7 @@ def tempo_charge(**kwargs: Any) -> TempoMethod:
     return _tempo_method(**kwargs)
 
 
-FINER_THAN_DECIMALS = "has more fractional digits than 6 decimals allow"
+FINER_THAN_DECIMALS = "produces fractional base units"
 
 
 @pytest.mark.parametrize(
@@ -856,6 +856,13 @@ def test_non_string_currency_is_not_read() -> None:
         method._rejection_reason(challenge, origin=None, any_origin=True)
         == "Tempo charge currency is not a TIP-20 token address."
     )
+
+
+@pytest.mark.parametrize("amount", [1, 1.5, None, True])
+def test_non_string_amount_is_skipped_at_selection(amount: Any) -> None:
+    challenge = make_challenge()
+    challenge.request["amount"] = amount
+    assert not make_method().can_handle_challenge(challenge)
 
 
 def test_rejection_names_only_the_start_of_a_long_currency() -> None:

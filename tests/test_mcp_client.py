@@ -1491,11 +1491,12 @@ async def test_caller_payment_is_not_replaced() -> None:
     session.call_tool.assert_awaited_once()
 
 
-def test_mcp_zero_amount_tempo_charge_requires_pinned_realm() -> None:
+@pytest.mark.parametrize("amount", ["00", "0" * 4301])
+def test_mcp_zero_amount_tempo_charge_requires_pinned_realm(amount: str) -> None:
     from mpp.extensions.mcp.types import MCPChallenge
 
     raw = _make_challenge_dict()
-    raw["request"]["amount"] = "00"
+    raw["request"]["amount"] = amount
     challenge = MCPChallenge.from_dict(raw)
     method = fake_method()
     unpinned = McpClient(AsyncMock(), methods=[method])

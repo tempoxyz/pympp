@@ -13,7 +13,7 @@ from pydantic import (
     model_validator,
 )
 
-from mpp._units import parse_units
+from mpp.amount import Amount
 from mpp.methods import Method
 
 
@@ -32,7 +32,7 @@ class ChargeRequest(BaseModel):
     ``amount`` is in the smallest currency unit (e.g. cents for USD).
     """
 
-    amount: str
+    amount: Amount
     currency: str
     description: str | None = None
     externalId: str | None = None
@@ -79,7 +79,7 @@ class ChargeInput(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> ChargeInput:
-        parse_units(self.amount, self.decimals)
+        Amount.from_units(self.amount, decimals=self.decimals)
         return self
 
     @model_serializer
@@ -93,7 +93,7 @@ class ChargeInput(BaseModel):
         if self.livemode is not None:
             details["livemode"] = self.livemode
         wire: dict[str, Any] = {
-            "amount": str(parse_units(self.amount, self.decimals)),
+            "amount": str(Amount.from_units(self.amount, decimals=self.decimals)),
             "currency": self.currency,
             "methodDetails": details,
         }

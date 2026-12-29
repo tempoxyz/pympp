@@ -17,7 +17,8 @@ from pydantic import (
 )
 
 from mpp._typing import is_list, is_mapping
-from mpp._units import parse_units
+from mpp.address import Address
+from mpp.amount import Amount
 from mpp.methods import Method
 
 ChargeMode = Literal["push", "pull"]
@@ -29,18 +30,11 @@ MAX_SPLITS = 10
 
 
 class Split(BaseModel):
-    """A single split in a split payment."""
+    """A single split in a split payment: an amount in base units and its recipient."""
 
-    amount: str
-    recipient: str
+    amount: Amount
+    recipient: Address
     memo: str | None = None
-
-
-def _split_amount(amount: str) -> int:
-    """A split's base-unit amount, which must be a non-negative integer string."""
-    if not isinstance(amount, str) or not amount.isdigit():
-        raise ValueError("Invalid splits")
-    return int(amount)
 
 
 FIXED_ATTRIBUTION_MEMO_ERROR = "Fixed split memos must not use MPP attribution; omit the memo"
@@ -112,9 +106,9 @@ class ChargeRequest(BaseModel):
     auth-param, not inside the request body.
     """
 
-    amount: str
-    currency: Annotated[str, Field(pattern=r"^0x[a-fA-F0-9]+$")]
-    recipient: Annotated[str, Field(pattern=r"^0x[a-fA-F0-9]+$")]
+    amount: Amount
+    currency: Address
+    recipient: Address
     description: str | None = None
     externalId: str | None = None
     methodDetails: MethodDetails = Field(default_factory=MethodDetails)
@@ -193,14 +187,16 @@ class ChargeInput(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> ChargeInput:
-        total = parse_units(self.amount, self.decimals)
+        total = Amount.from_units(self.amount, decimals=self.decimals)
         if self.splits is not None and len(self.splits) > MAX_SPLITS:
             raise ValueError(f"Invalid splits: name at most {MAX_SPLITS}")
         if self.splits:
             # As mppx's charge request schema: every split is positive and together
             # they leave the primary recipient something, so a zero amount has none.
-            amounts = [_split_amount(split.amount) for split in self.splits]
-            if any(a <= 0 for a in amounts) or sum(amounts) >= total:
+            split_total = Amount(0)
+            for split in self.splits:
+                split_total += split.amount
+            if any(split.amount.is_zero for split in self.splits) or split_total >= total:
                 raise ValueError("Invalid splits")
         if any(is_fixed_attribution_memo(split.memo) for split in self.splits or ()):
             raise ValueError(FIXED_ATTRIBUTION_MEMO_ERROR)
@@ -232,7 +228,7 @@ class ChargeInput(BaseModel):
         if self.zones is not None:
             details["zones"] = True if self.zones is True else list(self.zones)
         wire: dict[str, Any] = {
-            "amount": str(parse_units(self.amount, self.decimals)),
+            "amount": str(Amount.from_units(self.amount, decimals=self.decimals)),
             "currency": self.currency,
             "recipient": self.recipient,
         }
