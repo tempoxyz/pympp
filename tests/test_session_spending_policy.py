@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from mpp import Challenge, NoMethodFoundError
+from mpp.client import ANY_ORIGIN
 from mpp.client.transport import PaymentTransport
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo.session._channel import compute_channel_id
@@ -250,7 +251,9 @@ async def test_does_not_pay_an_out_of_policy_offer_through_the_client(
         )
 
     transport = PaymentTransport(
-        methods=[session(account=ACCOUNT, **policy)], inner=httpx.MockTransport(handler)
+        methods=[session(account=ACCOUNT, **policy)],
+        inner=httpx.MockTransport(handler),
+        allowed_origins=ANY_ORIGIN,
     )
     async with httpx.AsyncClient(transport=transport) as client:
         with pytest.raises(NoMethodFoundError, match="No method found"):

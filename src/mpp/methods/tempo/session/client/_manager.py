@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
@@ -209,6 +209,10 @@ class SessionManager:
 
     Each manager is pinned to the HTTP origin of its first request; use a separate manager
     per origin. Session requests never follow redirects.
+
+    The manager pays only the origins in ``allowed_origins`` (HTTP(S) origins with scheme and
+    port): without it a ``402`` raises a :class:`~mpp.errors.PaymentError`. Pass
+    ``mpp.client.ANY_ORIGIN`` (``"*"``) to pay the origin of whichever URL you request.
     """
 
     def __init__(
@@ -232,6 +236,7 @@ class SessionManager:
         require_https: bool | None = None,
         trust_env: bool = True,
         currencies: Sequence[str] | None = None,
+        allowed_origins: Sequence[str] | Literal["*"] | None = None,
     ) -> None:
         from mpp.client.transport import PaymentTransport
 
@@ -268,6 +273,7 @@ class SessionManager:
         self._payment_transport = PaymentTransport(
             methods=[self._method.client_method()],
             inner=self._inner,
+            allowed_origins=allowed_origins,
             trusted_tempo_realms=trusted_tempo_realms,
             require_https=require_https,
         )
@@ -840,6 +846,7 @@ def session_manager(
     require_https: bool | None = None,
     trust_env: bool = True,
     currencies: Sequence[str] | None = None,
+    allowed_origins: Sequence[str] | Literal["*"] | None = None,
 ) -> SessionManager:
     """Create a :class:`SessionManager` (mppx ``tempo.session.manager``).
 
@@ -858,6 +865,8 @@ def session_manager(
     - ``trust_env``: whether the default transport, used without ``transport``, sends requests
       through the proxies the environment names (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``,
       ``NO_PROXY``), like httpx's ``trust_env``. Requests to loopback hosts always go direct.
+    - ``allowed_origins``: the HTTP(S) origins the manager pays. Without it a ``402`` raises a
+      :class:`~mpp.errors.PaymentError`; ``mpp.client.ANY_ORIGIN`` (``"*"``) pays any origin.
     - ``currencies``: allowlist of TIP-20 currency addresses the manager pays sessions in,
       compared case-insensitively; offers in other currencies are skipped, so a server offering
       one session challenge per currency is paid in an allowed one.
@@ -866,7 +875,11 @@ def session_manager(
         from mpp.methods.tempo import TempoAccount
         from mpp.methods.tempo import client as tempo
 
-        async with tempo.session_manager(account=account, max_deposit="5") as manager:
+        async with tempo.session_manager(
+            account=account,
+            max_deposit="5",
+            allowed_origins=["https://api.example.com"],
+        ) as manager:
             response = await manager.fetch("https://api.example.com/resource")
             await manager.top_up("1")
             receipt = await manager.close()
@@ -890,4 +903,5 @@ def session_manager(
         require_https=require_https,
         trust_env=trust_env,
         currencies=currencies,
+        allowed_origins=allowed_origins,
     )

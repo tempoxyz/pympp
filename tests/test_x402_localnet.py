@@ -37,6 +37,7 @@ from x402.mechanisms.evm.exact import register_exact_evm_client, register_exact_
 from x402.schemas import PaymentPayload, PaymentRequired, PaymentRequirements
 
 from mpp import Challenge, Receipt
+from mpp.client import ANY_ORIGIN
 from mpp.client import Mpp as MppClient
 from mpp.methods.evm import EvmAsset, challenge_hash, evm
 from mpp.server import Mpp, pay
@@ -251,7 +252,7 @@ async def test_pympp_client_settles_native_evm_charge_on_chain(chain: Chain) -> 
     try:
         recipient_before = chain.balance(recipient.address)
         method = evm(currency=chain.asset, account=payer, max_amount="0.05")
-        async with MppClient(methods=[method]) as client:
+        async with MppClient(methods=[method], allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch(url)
 
         assert response.status_code == 200, response.text

@@ -17,7 +17,7 @@ import pytest
 from eth_account import Account
 
 from mpp import Receipt
-from mpp.client import PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentTransport
 from mpp.errors import PaymentError
 from mpp.events import PAYMENT_FAILED
 from mpp.identity import Prover, RetryContext, with_headers
@@ -513,6 +513,7 @@ class TestSiwxTransport:
         transport = PaymentTransport(
             [evm_client.charge(currency=BASE_SEPOLIA_USDC, account=ACCOUNT)],
             inner=siwx.SiwxTransport(account=ACCOUNT, inner=ServerTransport(route)),
+            allowed_origins=ANY_ORIGIN,
         )
         async with httpx.AsyncClient(transport=transport) as client:
             response = await client.get(URL)
@@ -984,6 +985,7 @@ class TestReviewFixes:
             [evm_client.charge(currency=BASE_SEPOLIA_USDC, account=ACCOUNT)],
             identity=[Prover(scope="*", prove=prove, headers=("X-Id",))],
             inner=siwx.SiwxTransport(account=ACCOUNT, inner=Redirecting()),
+            allowed_origins=ANY_ORIGIN,
         )
         async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
             # PaymentTransport then refuses to pay across the redirect too.
@@ -999,6 +1001,7 @@ class TestSiwxProver:
             [evm_client.charge(currency=BASE_SEPOLIA_USDC, account=ACCOUNT)],
             identity=[siwx.prover(account=ACCOUNT, scope=scope)],
             inner=server,
+            allowed_origins=ANY_ORIGIN,
         )
         return transport, server
 
@@ -1066,6 +1069,7 @@ class TestSiwxProver:
             [evm_client.charge(currency=BASE_SEPOLIA_USDC, account=ACCOUNT)],
             identity=[siwx.prover(account=ACCOUNT, scope="*")],
             inner=Redirecting(),
+            allowed_origins=ANY_ORIGIN,
         )
         async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
             with pytest.raises(PaymentError):

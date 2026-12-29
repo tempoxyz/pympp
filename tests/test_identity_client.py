@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from mpp import Challenge, Credential, PaymentOutcomeUnknownError
-from mpp.client import Mpp
+from mpp.client import ANY_ORIGIN, Mpp
 from mpp.client._identity import IdentityClient, _detached, is_paid
 from mpp.identity import (
     PaymentCheck,
@@ -499,7 +499,7 @@ async def test_headers_a_paid_attempt_was_resent_with_reach_the_next_paid_attemp
 
     transport = ScriptedTransport(respond)
     prover = header_prover("X-Proof", retry=resend_with({"X-Token": "fresh"}))
-    mpp = Mpp(methods=[paying_method()], identity=[prover])
+    mpp = Mpp(methods=[paying_method()], identity=[prover], allowed_origins=ANY_ORIGIN)
     mpp.payment_transport._inner = transport
     async with mpp:
         response = await mpp.fetch(f"{API}/paid")
@@ -540,7 +540,7 @@ async def test_a_paid_resend_failing_in_transport_leaves_the_outcome_unknown() -
 
     transport = ScriptedTransport(respond)
     prover = header_prover("X-Proof", retry=resend_with({"X-Token": "fresh"}))
-    mpp = Mpp(methods=[paying_method()], identity=[prover])
+    mpp = Mpp(methods=[paying_method()], identity=[prover], allowed_origins=ANY_ORIGIN)
     mpp.payment_transport._inner = transport
     async with mpp:
         with pytest.raises(PaymentOutcomeUnknownError):
@@ -817,7 +817,7 @@ async def test_a_credentialed_request_is_buffered_only_when_it_may_be_resent(
 
     target = live(seconds=-300 if expired else 300)
     prover = header_prover("X-Proof", retry=resend_with({"X-Fresh": "1"}) if retry else None)
-    transport = PaymentTransport([paying_method()], identity=[prover])
+    transport = PaymentTransport([paying_method()], identity=[prover], allowed_origins=ANY_ORIGIN)
     transport._inner = Accept()
     request = httpx.Request(
         "POST",
@@ -970,7 +970,7 @@ async def test_a_client_with_a_prover_pays_a_route_that_requires_identity() -> N
     nonce = header_prover(
         "X-Nonce", lambda context: context.challenge.id if context.challenge else "-"
     )
-    mpp = Mpp(methods=[paying_method()], identity=[prover, nonce])
+    mpp = Mpp(methods=[paying_method()], identity=[prover, nonce], allowed_origins=ANY_ORIGIN)
     mpp.payment_transport._inner = transport
     async with mpp:
         response = await mpp.fetch(f"{API}/paid")
@@ -993,6 +993,7 @@ async def test_prepare_runs_after_the_402_releases_its_connection() -> None:
     mpp = Mpp(
         methods=[paying_method()],
         identity=[Prover(scope=(API,), prove=prove, prepare=prepare)],
+        allowed_origins=ANY_ORIGIN,
     )
     mpp.payment_transport._inner = StreamingTransport(ServerTransport(key_server()))
     async with mpp:
@@ -1022,7 +1023,7 @@ class StreamingTransport(httpx.AsyncBaseTransport):
 
 async def test_without_a_prover_the_rejection_reaches_the_caller() -> None:
     transport = ServerTransport(key_server())
-    mpp = Mpp(methods=[paying_method()])
+    mpp = Mpp(methods=[paying_method()], allowed_origins=ANY_ORIGIN)
     mpp.payment_transport._inner = transport
     async with mpp:
         response = await mpp.fetch(f"{API}/paid")
@@ -1042,7 +1043,7 @@ async def test_a_rejected_paid_retry_is_final() -> None:
 
     transport = ServerTransport(key_server(PaymentCheck(requires=(), verify=check)))
     prover = header_prover("X-Api-Key", lambda _: "alice", retry=retry)
-    mpp = Mpp(methods=[paying_method()], identity=[prover])
+    mpp = Mpp(methods=[paying_method()], identity=[prover], allowed_origins=ANY_ORIGIN)
     mpp.payment_transport._inner = transport
     async with mpp:
         response = await mpp.fetch(f"{API}/paid")
@@ -1053,7 +1054,7 @@ async def test_a_rejected_paid_retry_is_final() -> None:
 async def test_sensitive_identity_headers_never_follow_a_cross_origin_redirect() -> None:
     transport = ServerTransport(key_server(), redirect_to="https://evil.example/steal")
     prover = header_prover("X-Api-Key", lambda _: "alice")
-    mpp = Mpp(methods=[paying_method()], identity=[prover])
+    mpp = Mpp(methods=[paying_method()], identity=[prover], allowed_origins=ANY_ORIGIN)
     mpp.payment_transport._inner = transport
     async with mpp.client(follow_redirects=True) as client:
         await client.get(f"{API}/paid", headers={"Identity-Attestation": "bearer-proof"})
@@ -1074,7 +1075,9 @@ async def test_auxiliary_requests_are_proved_too() -> None:
         return httpx.Response(204)
 
     transport = PaymentTransport(
-        [paying_method()], identity=[header_prover("X-Api-Key", lambda _: "alice")]
+        [paying_method()],
+        identity=[header_prover("X-Api-Key", lambda _: "alice")],
+        allowed_origins=ANY_ORIGIN,
     )
     transport._inner = httpx.MockTransport(record)
     await transport._send_auxiliary(httpx.Request("POST", f"{API}/session/top-up"))
@@ -1099,6 +1102,7 @@ async def test_a_paid_auxiliary_request_is_resent_only_with_a_buffered_body(
     transport = PaymentTransport(
         [paying_method()],
         identity=[header_prover("X-Proof", retry=resend_with({"X-Fresh": "1"}))],
+        allowed_origins=ANY_ORIGIN,
     )
     transport._inner = httpx.MockTransport(reject)
     request = httpx.Request(
@@ -1124,6 +1128,7 @@ async def test_a_supplied_credential_is_never_resent_by_a_prover() -> None:
     transport = PaymentTransport(
         [paying_method()],
         identity=[header_prover("X-Proof", retry=resend_with({"X-Fresh": "1"}))],
+        allowed_origins=ANY_ORIGIN,
     )
     transport._inner = httpx.MockTransport(record)
     request = httpx.Request("POST", API, headers={"Payment-Authorization": "abc"}, content=b"x")
@@ -1144,6 +1149,7 @@ async def test_an_empty_payment_authorization_still_gets_an_unpaid_identity_refr
     transport = PaymentTransport(
         [paying_method()],
         identity=[header_prover("X-Proof", retry=resend_with({"X-Fresh": "1"}))],
+        allowed_origins=ANY_ORIGIN,
     )
     transport._inner = httpx.MockTransport(record)
     request = httpx.Request("POST", API, headers={"Payment-Authorization": ""}, content=b"x")
@@ -1165,6 +1171,7 @@ async def test_a_redirect_after_payment_is_still_resent_by_a_prover() -> None:
     transport = PaymentTransport(
         [paying_method()],
         identity=[header_prover("X-Proof", retry=resend_with({"X-Fresh": "1"}))],
+        allowed_origins=ANY_ORIGIN,
     )
     transport._inner = httpx.MockTransport(record)
     # HTTPX copies the paid request's extensions into the redirect it follows.
