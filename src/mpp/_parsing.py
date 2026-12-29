@@ -17,10 +17,23 @@ import json
 import logging
 import re
 import string
-from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from mpp._auth_params import (
+    MAX_AUTHORIZATION_SIZE,
+    OWS,
+    PAYMENT_SCHEME,
+    ParseError,
+    check_payment_scheme_separator,
+    has_unicode_escape,
+    parse_auth_params,
+    payment_scheme_starts,
+    payment_scheme_text,
+    unescape_quoted,
+)
+from mpp._auth_params import count_payment_credentials as count_payment_credentials
+from mpp._auth_params import split_payment_challenges as split_payment_challenges
 from mpp._canonical import canonical_b64url
 from mpp._typing import is_dict
 
@@ -29,29 +42,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Earlier names of the tokenizer's entry points, kept for callers that import them.
+_parse_auth_params = parse_auth_params
+_unescape_quoted = unescape_quoted
+
 
 MAX_HEADER_PAYLOAD_SIZE = 16 * 1024
-# A credential echoes its challenge, whose request alone may reach
-# MAX_HEADER_PAYLOAD_SIZE, so Authorization values need room to expand during
-# JSON and base64url encoding. Matches mppx.
-MAX_AUTHORIZATION_SIZE = 64 * 1024
 
 # Syntax-level Payment Auth grammar: payment-method-id = 1*LOWERALPHA (a-z only).
 # Supported-method dispatch is handled after parsing.
 _PAYMENT_METHOD_ID_RE = re.compile(r"[a-z]+")
-_TCHARS = frozenset(string.ascii_letters + string.digits + "!#$%&'*+-.^_" + chr(96) + "|~")
-"""RFC 9110 ``tchar``: an auth-param name and an unquoted value are tokens, 1*tchar."""
-_OWS = frozenset(" \t")
-"""RFC 9110 OWS characters: spaces and horizontal tabs, not other Unicode whitespace."""
-
-
-class ParseError(Exception):
-    """Failed to parse a payment header.
-
-    Error messages are sanitized to avoid leaking sensitive credential data.
-    """
-
-
 _PAYMENT_AUTHORIZATION = "Payment-Authorization"
 
 
@@ -191,25 +191,6 @@ def _escape_quoted_text(s: str) -> str:
     return "".join(escaped)
 
 
-def _unescape_quoted(s: str) -> str:
-    """Unescape quoted-pairs (RFC 9110): a backslash yields the next character.
-
-    A \\uXXXX escape is an ordinary quoted-pair, so it reads as ``uXXXX`` and
-    is never decoded: the realm and other bound values must parse the same way
-    in every SDK.
-    """
-    result: list[str] = []
-    index = 0
-    while index < len(s):
-        if s[index] == "\\":
-            index += 1
-            if index >= len(s):
-                break
-        result.append(s[index])
-        index += 1
-    return "".join(result)
-
-
 def is_valid_payment_method_id(method: object) -> bool:
     """Whether ``method`` is a string matching the spec grammar ``1*LOWERALPHA``."""
     return isinstance(method, str) and _PAYMENT_METHOD_ID_RE.fullmatch(method) is not None
@@ -283,132 +264,13 @@ def parse_formatted_description(header: str) -> str | None:
     as quoted-pairs (``uXXXX``). A server re-reading its own header, such as
     the MCP transport, uses this to recover the configured description.
     """
-    header = header.strip()
-    if not header.lower().startswith("payment "):
-        raise ParseError("Expected 'Payment' authentication scheme")
-    return _parse_auth_params(header[8:].strip(), _unescape_quoted_text).get("description")
+    return parse_auth_params(payment_scheme_text(header), _unescape_quoted_text).get("description")
 
 
 # Auth-params the challenge ID binds (mppx); a \uXXXX escape in any of them is legacy.
 _CHALLENGE_ID_BOUND_PARAMS = frozenset(
     ("realm", "method", "intent", "request", "expires", "digest", "opaque", "header")
 )
-
-
-def _has_unicode_escape(raw: str) -> bool:
-    """Whether a raw quoted-string value holds a \\uXXXX escape.
-
-    Walks the quoted-pairs, so an escaped backslash followed by ``uXXXX`` (a literal
-    backslash in the value) is not one.
-    """
-    index = 0
-    while index < len(raw):
-        if raw[index] == "\\":
-            digits = raw[index + 2 : index + 6]
-            if (
-                raw[index + 1 : index + 2] == "u"
-                and len(digits) == 4
-                and all(digit in string.hexdigits for digit in digits)
-            ):
-                return True
-            index += 2
-        else:
-            index += 1
-    return False
-
-
-def _parse_auth_params(
-    params_str: str,
-    unescape: Callable[[str], str] = _unescape_quoted,
-    quoted_raw: dict[str, str] | None = None,
-) -> dict[str, str]:
-    """Parse RFC 9110 auth-params: key="value" or key=token pairs.
-
-    Consumes the input sequentially like mppx's `parseAuthParams`: a position that
-    cannot begin an auth-param is rejected rather than skipped, and parsing stops
-    at a token without `=`, which begins another auth scheme. When ``quoted_raw``
-    is given, it receives each quoted value as written, before unescaping.
-    """
-    if len(params_str) > MAX_AUTHORIZATION_SIZE:
-        raise ParseError("Authentication parameters exceed maximum size")
-    params: dict[str, str] = {}
-    length = len(params_str)
-    index = 0
-    while index < length:
-        while index < length and (params_str[index] in _OWS or params_str[index] == ","):
-            index += 1
-        if index >= length:
-            break
-
-        # An auth-param name is a full token (RFC 9110), so scan every tchar.
-        key_start = index
-        while index < length and params_str[index] in _TCHARS:
-            index += 1
-        # Auth-param names are case-insensitive (RFC 9110 §11.2).
-        key = params_str[key_start:index].lower()
-        if not key:
-            raise ParseError("Malformed auth-param")
-
-        key_end = index
-        while index < length and params_str[index] in _OWS:
-            index += 1
-        if index >= length or params_str[index] != "=":
-            # A token followed by OWS, a comma or the end starts another auth scheme.
-            # Anything else, such as non-OWS whitespace before "=", is malformed,
-            # including non-OWS whitespace after the OWS run.
-            if index < length and params_str[index].isspace():
-                raise ParseError("Malformed auth-param")
-            if key_end >= length or params_str[key_end] in _OWS or params_str[key_end] == ",":
-                break
-            raise ParseError("Malformed auth-param")
-        index += 1
-        while index < length and params_str[index] in _OWS:
-            index += 1
-
-        if index < length and params_str[index] == '"':
-            start = index + 1
-            value, index = _read_quoted_auth_param(params_str, start, unescape)
-            if quoted_raw is not None:
-                quoted_raw[key] = params_str[start : index - 1]
-        else:
-            # An unquoted value is a token (1*tchar, RFC 9110): it ends at the first
-            # character that is not a tchar, and an empty one is malformed (mppx).
-            value_end = index
-            while value_end < length and params_str[value_end] in _TCHARS:
-                value_end += 1
-            if value_end == index:
-                raise ParseError("Malformed auth-param")
-            value, index = params_str[index:value_end], value_end
-
-        # Auth-params are separated by OWS "," OWS: anything else after a value,
-        # such as text after a closing quote or another auth-param, is malformed.
-        while index < length and params_str[index] in _OWS:
-            index += 1
-        if index < length and params_str[index] != ",":
-            raise ParseError("Malformed auth-param")
-
-        if key in params:
-            raise ParseError(f"Duplicate parameter: {key}")
-        params[key] = value
-    return params
-
-
-def _read_quoted_auth_param(
-    params_str: str, start: int, unescape: Callable[[str], str] = _unescape_quoted
-) -> tuple[str, int]:
-    """Read a quoted-string value starting after its opening quote."""
-    index = start
-    escaped = False
-    while index < len(params_str):
-        character = params_str[index]
-        index += 1
-        if escaped:
-            escaped = False
-        elif character == "\\":
-            escaped = True
-        elif character == '"':
-            return unescape(params_str[start : index - 1]), index
-    raise ParseError("Unterminated quoted-string")
 
 
 def is_legacy_unicode_escaped(challenge: object) -> bool:
@@ -434,83 +296,8 @@ def assert_not_legacy_unicode_escaped(challenge: object) -> None:
         raise LegacyUnicodeEscapedChallengeError([challenge])
 
 
-_PAYMENT_SCHEME = "payment"
-_TRAILING_SEPARATOR_RE = re.compile(r",[ \t]*\Z")
 _QUOTED_CONTROL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
 """Control characters a quoted-string cannot hold: all but HTAB (RFC 9110 §5.6.4)."""
-_EMPTY_ELEMENT_RE = re.compile(r"[ \t]*,")
-
-
-def _check_payment_scheme_separator(rest: str) -> None:
-    """Check the separator after a Payment challenge scheme, as mppx does.
-
-    ``challenge = auth-scheme [ 1*SP ( token68 / #auth-param ) ]`` (RFC 9110 §11.3),
-    so a tab may not separate the scheme from its auth-params. A tab after the
-    spaces is OWS only before the comma of an empty list element.
-    """
-    after_spaces = rest.lstrip(" ")
-    if not rest.startswith(" ") or (
-        after_spaces[:1].isspace() and not _EMPTY_ELEMENT_RE.match(after_spaces)
-    ):
-        raise ParseError("Invalid Payment scheme separator")
-
-
-def _payment_scheme_starts(value: str) -> list[int]:
-    """Indexes where a Payment challenge begins in a WWW-Authenticate value.
-
-    Like mppx's findSchemeStarts: the scheme token, matched case-insensitively and
-    followed by whitespace, at the start of the value or after a comma, outside
-    quoted-strings.
-    """
-    starts: list[int] = []
-    length = len(_PAYMENT_SCHEME)
-    quoted = escaped = False
-    for index, character in enumerate(value):
-        if quoted:
-            if escaped:
-                escaped = False
-            elif character == "\\":
-                escaped = True
-            elif character == '"':
-                quoted = False
-            continue
-        if character == '"':
-            quoted = True
-            continue
-        if (
-            value[index : index + length].lower() != _PAYMENT_SCHEME
-            or not value[index + length : index + length + 1].isspace()
-        ):
-            continue
-        boundary = value[:index].rstrip()
-        if boundary and boundary[-1] != ",":
-            continue
-        starts.append(index)
-    return starts
-
-
-def split_payment_challenges(value: str) -> list[str]:
-    """Split a WWW-Authenticate value into its Payment challenges, as mppx does.
-
-    Each challenge runs from its Payment scheme to the next one, without the
-    separating comma. Other schemes between them stay in the slice, since
-    :func:`parse_www_authenticate` stops reading auth-params where one begins.
-    """
-    starts = _payment_scheme_starts(value)
-    if not starts:
-        return []
-    # Keep the whitespace before a scheme only when it holds non-OWS, so parsing rejects it.
-    chunk_starts: list[int] = []
-    for start in starts:
-        chunk_start = start
-        while chunk_start > 0 and value[chunk_start - 1].isspace():
-            chunk_start -= 1
-        ows = all(character in _OWS for character in value[chunk_start:start])
-        chunk_starts.append(start if ows else chunk_start)
-    return [
-        _TRAILING_SEPARATOR_RE.sub("", value[start:end])
-        for start, end in zip(chunk_starts, [*chunk_starts[1:], len(value)], strict=True)
-    ]
 
 
 def parse_www_authenticate(header: str) -> Challenge:
@@ -528,20 +315,20 @@ def parse_www_authenticate(header: str) -> Challenge:
 
     # The value may hold several challenges (RFC 9110 §11.6.1). Like mppx, read the
     # first Payment challenge: its auth-params end where the next scheme begins.
-    starts = _payment_scheme_starts(header)
+    starts = payment_scheme_starts(header)
     if not starts:
         raise ParseError("Expected 'Payment' authentication scheme")
 
     # Only OWS may sit between the preceding list comma and the scheme.
-    before = header[: starts[0]]
-    if any(character not in _OWS for character in before[len(before.rstrip()) :]):
+    gap, index = starts[0]
+    if any(character not in OWS for character in header[gap:index]):
         raise ParseError("Invalid Payment scheme separator")
 
-    rest = header[starts[0] + len(_PAYMENT_SCHEME) :]
-    _check_payment_scheme_separator(rest)
+    rest = header[index + len(PAYMENT_SCHEME) :]
+    check_payment_scheme_separator(rest)
     params_str = rest.strip(" \t")
     quoted_raw: dict[str, str] = {}
-    params = _parse_auth_params(params_str, quoted_raw=quoted_raw)
+    params = parse_auth_params(params_str, quoted_raw=quoted_raw)
     # The raw value holds escaped characters too, so an escaped control is refused as well.
     if any(_QUOTED_CONTROL_RE.search(raw) for raw in quoted_raw.values()):
         raise ParseError("Invalid quoted-string value: control character")
@@ -616,7 +403,7 @@ def parse_www_authenticate(header: str) -> Challenge:
         # a bound value now reads as ``uXXXX``, which the challenge ID does not bind, so
         # clients refuse the challenge before paying. ``description`` is not bound.
         _legacy_unicode_escape=any(
-            _has_unicode_escape(raw)
+            has_unicode_escape(raw)
             for key, raw in quoted_raw.items()
             if key in _CHALLENGE_ID_BOUND_PARAMS
         ),
@@ -722,12 +509,7 @@ def _parse_authorization(header: str, *, allow_legacy: bool) -> Credential:
     if len(header) > MAX_AUTHORIZATION_SIZE:
         raise ParseError("Authorization header exceeds maximum size")
 
-    header = header.strip()
-
-    if not header.lower().startswith("payment "):
-        raise ParseError("Expected 'Payment' authentication scheme")
-
-    credential_b64 = header[8:].strip()
+    credential_b64 = payment_scheme_text(header)
     padded = credential_b64.endswith("=")
     if padded and not allow_legacy:
         raise ParseError("Invalid base64 or JSON encoding")
@@ -1014,27 +796,3 @@ def _encode_payment_receipt(receipt: Receipt) -> str:
             if key not in _RECEIPT_BASE_FIELDS:
                 payload[key] = value
     return _b64_encode(payload)
-
-
-# A list member that is a Payment credential: the scheme, whitespace, then a token68 or
-# auth-param, never "=". No nested repetition, so matching keeps no per-character state.
-_PAYMENT_MEMBER_RE = re.compile(r"(?:^|,)\s*payment\s+[^\s=,]", re.IGNORECASE)
-# A quoted string through its closing quote, or to the end when it has none; a backslash
-# escapes the next character. Possessive repeats never backtrack, so CPython keeps no
-# per-iteration state.
-_QUOTED_STRING_RE = re.compile(r'"[^"\\]*+(?:\\[\s\S]?[^"\\]*+)*+(?:"|\Z)')
-
-
-def count_payment_credentials(value: str) -> int:
-    """Count the comma-separated members of a header value that are Payment credentials.
-
-    A quoted string keeps its commas (a backslash escapes the next character), and an
-    unterminated one runs to the end, so a match that starts inside one is not a member.
-    Each quoted string is replaced by one quote in a single C-level pass, so the work and
-    memory stay linear in the value, whatever the number of quoted strings.
-    """
-    if _PAYMENT_MEMBER_RE.search(value) is None:
-        return 0
-    if '"' in value:
-        value = _QUOTED_STRING_RE.sub('"', value)
-    return sum(1 for _ in _PAYMENT_MEMBER_RE.finditer(value))

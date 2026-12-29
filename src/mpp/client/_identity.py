@@ -16,6 +16,7 @@ import anyio
 import httpx
 
 from mpp import AUTHORIZATION_HEADER, PAYMENT_AUTHORIZATION_HEADER, Challenge, ChallengeEcho
+from mpp._auth_params import is_payment_member
 from mpp._parsing import (
     MAX_AUTHORIZATION_SIZE,
     parse_authorization,
@@ -76,7 +77,7 @@ def _holds_credential(name: str, value: str) -> bool:
     if name.lower() in (AUTHORIZATION_HEADER.lower(), PAYMENT_AUTHORIZATION_HEADER.lower()):
         return True
     for part in value.split(","):
-        if not part.strip().lower().startswith("payment "):
+        if not is_payment_member(part):
             continue
         if len(part) > MAX_AUTHORIZATION_SIZE:
             return True
@@ -435,7 +436,7 @@ def _resendable_expiry(request: httpx.Request, challenge: Challenge | None) -> d
     echoes: list[ChallengeEcho] = []
     for value in request.headers.values():
         for part in value.split(","):
-            if not part.strip().lower().startswith("payment "):
+            if not is_payment_member(part):
                 continue
             try:
                 echoes.append(parse_authorization(part).challenge)
