@@ -18,6 +18,7 @@ import functools
 import inspect
 import json
 import re
+import warnings
 import zlib
 from contextlib import suppress
 from dataclasses import dataclass
@@ -716,7 +717,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
     Without ``inner``, requests go direct, as with any transport given to
     ``httpx.AsyncClient``. With ``trust_env=True`` they use the proxies the environment
     names (``HTTP_PROXY``, ``HTTPS_PROXY``, ``ALL_PROXY``, ``NO_PROXY``), and requests to
-    loopback hosts still go direct. ``Mpp``, ``Client`` and ``SessionManager`` use the
+    loopback hosts still go direct. ``PaymentClient``, ``Client`` and ``SessionManager`` use the
     environment's proxies by default.
 
     Example:
@@ -2135,7 +2136,7 @@ def _accepted_keywords(function: Any, names: tuple[str, ...]) -> frozenset[str]:
     return frozenset(name for name in names if name in accepted)
 
 
-class Mpp:
+class PaymentClient:
     """Client payment engine: pays 402 challenges automatically over httpx.
 
     :attr:`payment_transport` is an httpx transport to plug into your own
@@ -2148,7 +2149,7 @@ class Mpp:
     ``trust_env`` is false.
 
     Example:
-        async with Mpp(
+        async with PaymentClient(
             methods=[tempo.charge(account=account)],
             allowed_origins=["https://api.example.com"],
         ) as mpp:
@@ -2226,11 +2227,29 @@ class Mpp:
         """Register a client payment event handler."""
         return self.payment_transport.on(name, handler)
 
-    async def __aenter__(self) -> Mpp:
+    async def __aenter__(self) -> PaymentClient:
         return self
 
     async def __aexit__(self, *args: Any) -> None:
         await self.aclose()
+
+
+if TYPE_CHECKING:
+    Mpp = PaymentClient
+
+# Deprecated name -> replacement, served by `__getattr__`; the public API snapshot reads it.
+_DEPRECATED_ALIASES = {"Mpp": "PaymentClient"}
+
+
+def __getattr__(name: str) -> Any:
+    if name == "Mpp":
+        warnings.warn(
+            "mpp.client.transport.Mpp is deprecated; use mpp.client.PaymentClient",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return PaymentClient
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _payment_challenges(value: str) -> list[str]:

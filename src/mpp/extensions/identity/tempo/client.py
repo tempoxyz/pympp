@@ -78,7 +78,7 @@ def prover(
         prover = tempo.client.prover(
             access_token=session.access_token, scope=["https://api.example"]
         )
-        async with Mpp(
+        async with PaymentClient(
             methods=[tempo_method],
             identity=[prover],
             allowed_origins=["https://api.example"],

@@ -1,6 +1,6 @@
 """TIP-1034 session client (mppx src/tempo/session/client).
 
-``session(...)`` is the client method for :class:`mpp.client.Mpp`;
+``session(...)`` is the client method for :class:`mpp.client.PaymentClient`;
 ``session_manager(...)`` drives one channel with fetch, top-up and close.
 """
 
