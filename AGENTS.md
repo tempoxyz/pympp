@@ -20,7 +20,7 @@ Without services, `integration`, `redis` and `x402_localnet` tests skip. CI's in
 
 ## Layout
 
-- `src/mpp/__init__.py`: Challenge, Credential and Receipt types and Challenge ID binding (`generate_challenge_id`, constant-time comparison); `_parsing.py` parses and formats the headers, `_canonical.py` does JCS, `_body_digest.py` the body digest.
+- `src/mpp/__init__.py`: Challenge, Credential and Receipt types and Challenge ID binding (`generate_challenge_id`, constant-time comparison); `_auth_params.py` is the RFC 9110 auth-param tokenizer every header parser reads through; `_parsing.py` parses and formats the headers, `_canonical.py` does JCS, `_body_digest.py` the body digest.
 - `src/mpp/client/`: the httpx client and transport that pay `402` responses.
 - `src/mpp/server/`: `Mpp`, Challenge issuance and verification (`verify.py`), method composition, ASGI and decorator integration.
 - `src/mpp/methods/{tempo,stripe,evm}/`: payment methods; Tempo sessions are in `methods/tempo/session/`.
