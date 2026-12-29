@@ -89,12 +89,8 @@ async def claim_challenge(
             raise InternalPaymentError() from ValueError("Malformed challenge binding")
         bound = dict(parsed)
         written = _binding(bound)
-        stored = dict(written)
-        stored_amount = stored.get("amount")
-        if isinstance(stored_amount, str) and stored_amount.isascii() and stored_amount.isdigit():
-            # A binding written before amounts were canonical may keep leading zeros.
-            stored["amount"] = stored_amount.lstrip("0") or "0"
-        if stored != binding:
+        # Either side may spell the amount with leading zeros, as the challenge does.
+        if _comparable(written) != _comparable(binding):
             raise CredentialReplayedError("Challenge is already bound to another transaction")
         attempts = _attempts(bound)
         # Legacy bindings cannot prove that every pre-upgrade attempt failed before submission.
@@ -172,6 +168,14 @@ async def claim_payer(
         if await _insert(store, key, value):
             return Claim(key, value, True)
     raise InternalPaymentError() from RuntimeError("Payer admission contention")
+
+
+def _comparable(binding: dict[str, Any]) -> dict[str, Any]:
+    """The binding with its amount read numerically, ignoring leading zeros."""
+    amount = binding.get("amount")
+    if isinstance(amount, str) and amount.isascii() and amount.isdigit():
+        return {**binding, "amount": amount.lstrip("0") or "0"}
+    return binding
 
 
 def _binding(value: dict[str, Any]) -> dict[str, Any]:

@@ -359,6 +359,38 @@ async def test_adopting_a_padded_amount_binding_keeps_the_legacy_attempt_releasa
 
 
 @pytest.mark.asyncio
+async def test_padded_amount_binding_keeps_the_challenge_spelling():
+    store = MemoryStore()
+    bound = await admission.claim_challenge(
+        store,
+        realm="merchant.example",
+        chain_id=1,
+        challenge_id="challenge",
+        transaction_hash="0x01",
+        payer="0xAA",
+        currency="0xBB",
+        amount="01",
+        expires_at=time.time() + 60,
+    )
+    # A version that compares amounts as strings still matches an identical retry.
+    assert json.loads(await store.get(bound.key) or "")["amount"] == "01"
+    retry = await challenge(store)
+    assert json.loads(retry.value)["amount"] == "01"
+    with pytest.raises(CredentialReplayedError):
+        await challenge(store, "0x02")
+
+
+def test_sponsored_binding_amount_is_spelled_as_the_challenge():
+    from mpp.methods.tempo.intents import _VerificationRequest, _wire_amount
+    from mpp.methods.tempo.schemas import ChargeRequest
+
+    wire = {"currency": "0x" + "b" * 40, "recipient": "0x" + "c" * 40}
+    assert _wire_amount(_VerificationRequest.model_validate({**wire, "amount": "01"})) == "01"
+    assert _wire_amount(_VerificationRequest.model_validate({**wire, "amount": "1"})) == "1"
+    assert _wire_amount(ChargeRequest.model_validate({**wire, "amount": "01"})) == "1"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [{"attempts": 1}, {"attempts": [1]}, {"retained": "yes"}])
 async def test_malformed_ownership_fails_closed(invalid):
     import json

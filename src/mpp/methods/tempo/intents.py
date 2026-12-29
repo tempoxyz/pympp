@@ -928,6 +928,18 @@ class _VerificationRequest(ChargeRequest):
     primary_memo: object = Field(
         default=None, validation_alias=AliasPath("methodDetails", "memo"), exclude=True
     )
+    wire_amount: object = Field(default=None, validation_alias="amount", exclude=True)
+
+
+def _wire_amount(request: ChargeRequest) -> str:
+    """The amount as the challenge spells it, which may keep leading zeros."""
+    if isinstance(request, _VerificationRequest) and isinstance(request.wire_amount, str):
+        try:
+            if Amount.parse(request.wire_amount) == request.amount:
+                return request.wire_amount
+        except ValueError:
+            pass
+    return str(request.amount)
 
 
 def _primary_memo(request: ChargeRequest) -> str | None:
@@ -3300,7 +3312,9 @@ class ChargeIntent:
                     transaction_hash=transaction_hash,
                     payer=sender,
                     currency=request.currency,
-                    amount=str(request.amount),
+                    # Bound as the challenge spells it, so a version that compares amounts
+                    # as strings still matches an identical retry.
+                    amount=_wire_amount(request),
                     expires_at=claim_expiry,
                 )
 
