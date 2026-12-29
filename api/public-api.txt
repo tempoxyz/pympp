@@ -1886,7 +1886,7 @@ module mpp.x402
     Facilitator -> mpp.x402.facilitator.Facilitator
     FacilitatorError -> mpp.x402.facilitator.FacilitatorError
     HttpFacilitator -> mpp.x402.facilitator.HttpFacilitator
-    class InvalidHeaderError(mpp.x402._types.X402FormatError)
+    class InvalidHeaderError(mpp._x402.X402FormatError)
         def __init__(self, reason: str | None = None) -> None
     class PaymentPayload(TypedDict)
         x402Version: Literal[2]
