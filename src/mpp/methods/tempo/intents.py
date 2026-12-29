@@ -75,6 +75,7 @@ from mpp.store import (
     Store,
     _require_atomic,
 )
+from mpp.store import _is_claimed as _is_claimed_value
 
 if TYPE_CHECKING:
     import httpx
@@ -1754,8 +1755,10 @@ class ChargeIntent:
     async def _is_claimed(self, namespace: str, key: str) -> bool:
         """Whether replay ``key`` holds a live claim, read without claiming it (mppx
         ``isHashUsed``)."""
-        ledger = self._replay_ledger()
-        return ledger is not None and await ledger.is_claimed(namespace, key)
+        # A plain read, so a store without `update` still answers the advisory checks.
+        if self._store is None:
+            return False
+        return _is_claimed_value(await self._store.get(namespace + key))
 
     def _hash_replay_expires_ms(self, credential: Credential) -> float:
         """When a transaction's claim lapses: its challenge's expiry, plus the longest grace any

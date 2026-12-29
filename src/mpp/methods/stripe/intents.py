@@ -788,7 +788,12 @@ class ChargeIntent:
             raise CredentialReplayedError("Payment has already been processed")
         if state == _RESERVED:
             raise CredentialReplayedError("Payment is already being processed")
-        return cast(dict[str, Any], state)
+        reservation = cast(dict[str, Any], state)
+        if "owner" in reservation:
+            # A request cancelled before it settles leaves its reservation: with an in-memory
+            # store it is dropped once it expires, and doesn't hold a slot for good.
+            self._drop_expired(key, reservation["expires"])
+        return reservation
 
     async def _record_sdk(self, key: str, owner: str, sdk: str | None) -> None:
         """Record in this request's reservation the SDK identifier its create is sent with.

@@ -41,6 +41,8 @@ from mpp.store import (
     _check_owner,  # pyright: ignore[reportPrivateUsage]
     _decode_marker,  # pyright: ignore[reportPrivateUsage]
     _encode_marker,  # pyright: ignore[reportPrivateUsage]
+    _finite,  # pyright: ignore[reportPrivateUsage]
+    _future_ms,  # pyright: ignore[reportPrivateUsage]
     _is_claimed,  # pyright: ignore[reportPrivateUsage]
     _require_atomic,  # pyright: ignore[reportPrivateUsage]
     release_claim,
@@ -98,6 +100,12 @@ def _marker(expires: float, owner: str | None, *, unknown: bool = False) -> str:
         },
         separators=(",", ":"),
     )
+
+
+def _check_extension(expires_at: float | None) -> None:
+    """Refuse a non-finite expiry: it would not read back from the stored marker."""
+    if expires_at is not None and not _finite(expires_at):
+        raise ValueError("Replay claim expires_at must be a finite number.")
 
 
 def _read(value: Any | None) -> tuple[ClaimState, str | None, float] | None:
@@ -182,6 +190,8 @@ class ReplayLedger:
             held = _read(current)
             if held is None or held[0] != "unknown" or held[1] != owner:
                 return Change.noop(False)
+            if not _future_ms(expires_at):
+                return Change.noop(False)
             return Change.set(_marker(max(held[2], expires_at), owner), True)
 
         return "claimed" if await self._store.update(full, resume) else "already"
@@ -198,8 +208,12 @@ class ReplayLedger:
         Returns:
             `True` when this call committed the claim; `False` when *owner* no longer holds
             it (it expired and was taken, or was released), which callers may log.
+
+        Raises:
+            ValueError: When *owner* contains surrogate code points or *expires_at* is not finite.
         """
         _check_owner(owner)
+        _check_extension(expires_at)
 
         def commit(current: Any | None) -> Change[bool]:
             held = _read(current)
@@ -233,8 +247,12 @@ class ReplayLedger:
         Returns:
             `True` when the claim is now unknown (or already was); `False` when *owner* no
             longer holds it.
+
+        Raises:
+            ValueError: When *owner* contains surrogate code points or *expires_at* is not finite.
         """
         _check_owner(owner)
+        _check_extension(expires_at)
 
         def unknown(current: Any | None) -> Change[bool]:
             held = _read(current)

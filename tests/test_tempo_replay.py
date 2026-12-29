@@ -10,6 +10,7 @@ import pytest
 
 from mpp import Challenge, Credential, PaymentOutcomeUnknownError
 from mpp.client import PaymentTransport
+from mpp.errors import CredentialReplayedError
 from mpp.methods.tempo import CHAIN_ID, ChargeIntent
 from mpp.methods.tempo import server as tempo
 from mpp.methods.tempo._attribution import encode as encode_attribution
@@ -258,3 +259,28 @@ async def test_a_settled_hash_payment_keeps_an_unowned_claim_a_failed_one_releas
     authorization = (await failed.credential()).to_authorization()
     await _once(failed, authorization)
     assert await failed.store.get(ChargeIntent._hash_store_key(TX_HASH)) is None
+
+
+@pytest.mark.asyncio
+async def test_advisory_replay_reads_need_only_a_store_with_get() -> None:
+    from mpp.store import MemoryStore
+
+    class PlainStore:
+        def __init__(self) -> None:
+            self.data = MemoryStore()
+
+        async def get(self, key: str) -> Any:
+            return await self.data.get(key)
+
+        async def put(self, key: str, value: Any, *, ttl_ms: float | None = None) -> None:
+            await self.data.put(key, value, ttl_ms=ttl_ms)
+
+        async def delete(self, key: str) -> None:
+            await self.data.delete(key)
+
+    intent = ChargeIntent(rpc_url="https://rpc.test", store=PlainStore())  # type: ignore[arg-type]
+    tx_hash = "0x" + "ab" * 32
+    await intent._ensure_hash_unused(tx_hash)  # pyright: ignore[reportPrivateUsage]
+    await intent._store.put(f"mpp:charge:{tx_hash}", "0x1")  # type: ignore[union-attr]
+    with pytest.raises(CredentialReplayedError):
+        await intent._ensure_hash_unused(tx_hash)  # pyright: ignore[reportPrivateUsage]

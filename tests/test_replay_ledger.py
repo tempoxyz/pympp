@@ -293,6 +293,31 @@ class TestUnknownOutcome:
         assert await ledger.state(NS, KEY) == "committed"
 
 
+class TestNonFiniteAndLapsedExpiry:
+    async def test_a_commit_or_mark_with_a_non_finite_expiry_is_refused(
+        self, ledger: ReplayLedger, store: AtomicStore, clock: Clock
+    ) -> None:
+        await ledger.claim(NS, KEY, "a", clock.ms(60))
+        for bad in (float("inf"), float("nan")):
+            with pytest.raises(ValueError, match="finite"):
+                await ledger.commit(NS, KEY, "a", expires_at=bad)
+            with pytest.raises(ValueError, match="finite"):
+                await ledger.mark_unknown(NS, KEY, "a", expires_at=bad)
+        assert await ledger.state(NS, KEY) == "claimed"
+        assert (await _marker(store))["owner"] == "a"
+
+    async def test_resuming_with_a_non_finite_or_lapsed_expiry_stays_unknown(
+        self, ledger: ReplayLedger, store: AtomicStore, clock: Clock
+    ) -> None:
+        await ledger.claim(NS, KEY, "a", clock.ms(60))
+        await ledger.mark_unknown(NS, KEY, "a")
+        for bad in (float("inf"), float("nan"), clock.ms(-1)):
+            assert await ledger.claim(NS, KEY, "a", bad) == "already"
+        assert await ledger.state(NS, KEY) == "unknown"
+        assert (await _marker(store))["owner"] == "a"
+        assert await ledger.claim(NS, KEY, "a", clock.ms(90)) == "claimed"
+
+
 def test_namespaces_keep_the_key_prefixes_existing_data_uses() -> None:
     assert TEMPO_CHARGE == "mpp:charge:"
     assert TEMPO_PROOF == PROOF_CLAIM_PREFIX == "mppx:charge:proof:"
