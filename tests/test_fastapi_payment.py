@@ -615,3 +615,40 @@ async def test_deprecated_fastapi_pay_forwards():
         )
     assert response.json() == {"ref": "first"}
     assert response.headers["payment-receipt"]
+
+
+def test_missing_fastapi_names_the_extra_for_payment_endpoints(monkeypatch):
+    import importlib
+
+    importlib.import_module("mpp.server._fastapi")
+    monkeypatch.delitem(sys.modules, "mpp.server._fastapi")
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    with pytest.raises(ImportError, match=r"pympp\[fastapi\]"):
+        importlib.import_module("mpp.server._fastapi")
+
+
+def test_pay_classifies_optional_and_parameterized_first_parameters():
+    class CustomRequest:
+        pass
+
+    async def optional_value(item: int | None, receipt: Receipt):
+        return {}
+
+    async def optional_legacy(item: Optional[int], receipt: Receipt):  # noqa: UP045
+        return {}
+
+    async def optional_request(request: Request | None, receipt: Receipt):
+        return {}
+
+    async def optional_custom(request: CustomRequest | None, receipt: Receipt):
+        return {}
+
+    async def parameterized(items: list[int], receipt: Receipt):
+        return {}
+
+    fastapi_public = ["_mpp_request", "_mpp_response"]
+    assert _parameters(optional_value) == ["item", *fastapi_public]
+    assert _parameters(optional_legacy) == ["item", *fastapi_public]
+    assert _parameters(parameterized) == ["items", *fastapi_public]
+    assert _parameters(optional_request) == ["request"]
+    assert _parameters(optional_custom) == ["request"]
