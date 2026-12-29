@@ -5,13 +5,15 @@ from __future__ import annotations
 import string
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 from mpp._auth_params import (
+    _SCHEME_SCAN_RE,  # pyright: ignore[reportPrivateUsage]
     MAX_AUTHORIZATION_SIZE,
     ParseError,
     parse_auth_params,
+    payment_scheme_starts,
     split_payment_challenges,
 )
 from mpp._parsing import _escape_quoted  # pyright: ignore[reportPrivateUsage]
@@ -73,11 +75,56 @@ def test_quoted_raw_is_the_value_as_written(case: tuple[str, dict[str, str]]) ->
 def test_challenges_split_and_parse_back(
     cases: list[tuple[str, dict[str, str]]], space: str
 ) -> None:
+    # An auth-param named Payment and followed by whitespace reads as a scheme, as in mppx.
+    assume(all("payment" not in expected for _, expected in cases))
     value = ", ".join(f"Payment{space}{written}" for written, _ in cases)
     slices = split_payment_challenges(value)
     assert len(slices) == len(cases)
     for text, (_, expected) in zip(slices, cases, strict=True):
         assert parse_auth_params(text.removeprefix("Payment").strip(" \t")) == expected
+
+
+def scheme_starts_by_character(value: str) -> list[tuple[int, int]]:
+    """payment_scheme_starts as a plain character loop."""
+    starts: list[tuple[int, int]] = []
+    quoted = escaped = False
+    for index, character in enumerate(value):
+        if quoted:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = False
+        elif character == '"':
+            quoted = True
+        elif (
+            value[index : index + 7].lower() == "payment" and value[index + 7 : index + 8].isspace()
+        ):
+            before = value[:index].rstrip()
+            if not before or before[-1] == ",":
+                starts.append((len(before), index))
+    return starts
+
+
+SCHEME_PIECES = st.sampled_from(
+    ["Payment ", "PAYMENT\t", "payment", "pay", "p", "P", "a", "x", "=", ",", " ", "\n"]
+    + ['"', '""', "\\", "\u00a0"]
+)
+
+
+@FUZZ
+@given(st.lists(SCHEME_PIECES, max_size=20).map("".join))
+def test_scheme_starts_match_a_character_loop(value: str) -> None:
+    assert payment_scheme_starts(value) == scheme_starts_by_character(value)
+
+
+@pytest.mark.parametrize("piece", ['""', '"x",', 'p"",', '"\\"",'])
+def test_scheme_scan_does_no_python_work_per_quoted_string(piece: str) -> None:
+    value = piece * 10_000
+    assert payment_scheme_starts(value) == []
+    assert payment_scheme_starts(value + ",Payment a=b") == [(len(value) + 1, len(value) + 1)]
+    assert sum(1 for _ in _SCHEME_SCAN_RE.finditer(value)) <= 2
 
 
 ALPHABET = st.sampled_from(list(TCHARS[:6]) + list(' \t,="\\\r\n\x0b\u00a0u0') + ["Payment ", "é"])

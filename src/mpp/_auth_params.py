@@ -141,7 +141,15 @@ PAYMENT_SCHEME = "payment"
 # The scheme name, case-insensitively. Spelled out rather than with re.IGNORECASE, which makes
 # every other character class in a pattern case-fold each character it reads.
 _PAYMENT = "".join(f"[{c.upper()}{c}]" for c in PAYMENT_SCHEME)
-_SCHEME_SCAN_RE = re.compile(QUOTED_STRING_RE.pattern + rf"|{_PAYMENT}(?=\s)")
+_QUOTED_TO_END = QUOTED_STRING_RE.pattern.replace("(?P<end>", "(?:")
+# Skips to the next scheme name followed by whitespace (group 1), another word starting with
+# "pa", or the end. Quoted strings are skipped inside the match, with no Python work for each.
+# A scheme never starts inside a word, so words are skipped whole. No lookahead sits inside the
+# possessive repeat, which CPython 3.11.4 matches wrongly.
+_SCHEME_SCAN_RE = re.compile(
+    rf'(?:[^"Pp]++|{_QUOTED_TO_END}|[Pp]++(?:[^Aa"]|{_QUOTED_TO_END}))*+'
+    rf'(?:({_PAYMENT})(?=\s)|[Pp][^",\s]*+|\Z)'
+)
 _TRAILING_SEPARATOR_RE = re.compile(r",[ \t]*\Z")
 _EMPTY_ELEMENT_RE = re.compile(r"[ \t]*,")
 
@@ -185,8 +193,8 @@ def payment_scheme_starts(value: str) -> list[tuple[int, int]]:
     """
     starts: list[tuple[int, int]] = []
     for match in _SCHEME_SCAN_RE.finditer(value):
-        index = gap = match.start()
-        if value[index] == '"':
+        index = gap = match.start(1)
+        if index < 0:
             continue
         while gap > 0 and value[gap - 1].isspace():
             gap -= 1
