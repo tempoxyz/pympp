@@ -346,6 +346,8 @@ def _payment_alias(endpoint: Any, annotation: Any, model: type[Any]) -> bool:
 
 _PAYMENT_PARAMETERS = frozenset({"credential", "receipt", "identity"})
 _FASTAPI_MODULES = frozenset({"fastapi", "starlette"})
+_COLLECTION_MODULES = frozenset({"collections", "collections.abc"})
+_REQUEST_NAMES = frozenset({"request", "_request", "req"})
 _FASTAPI_VALUE_MODULES = frozenset({"uuid", "datetime", "decimal", "pathlib", "enum", "pydantic"})
 
 
@@ -386,16 +388,20 @@ def _is_fastapi_parameter(endpoint: Any, parameter: inspect.Parameter) -> bool:
 
     That is a FastAPI default or ``Annotated`` marker (``Depends``, ``Query``), or a
     parameter typed as a plain value (``int``, ``str``, a pydantic model, a dataclass, a
-    TypedDict, an enum), a FastAPI or Starlette class other than a request, or a parameterized
-    type such as ``list[int]``.
-    Untyped parameters and classes it doesn't know could be a request, so they are not.
+    TypedDict, an enum, a ``Mapping``), a FastAPI or Starlette class other than a request, a
+    parameterized type such as ``list[int]``, or untyped with a default, such as ``q=None``.
+    Required untyped parameters, untyped ones with a request's name (``request=None``) and
+    classes it doesn't know could be a request, so they are not.
     """
     annotation = parameter.annotation
     if _from_fastapi(parameter.default):
         return True
     if annotation is inspect.Parameter.empty:
-        # A required untyped parameter could be a request; one with a default can't be.
-        return parameter.default is not inspect.Parameter.empty
+        # Only its name tells an untyped `request=None` from a query parameter.
+        return (
+            parameter.default is not inspect.Parameter.empty
+            and parameter.name not in _REQUEST_NAMES
+        )
     resolved = _resolve_annotation(endpoint, annotation)
     if get_origin(annotation) is typing.Annotated and any(
         _from_fastapi(item) for item in get_args(annotation)[1:]
@@ -412,6 +418,8 @@ def _is_fastapi_parameter(endpoint: Any, parameter: inspect.Parameter) -> bool:
         return (
             (resolved is not object and module == "builtins")
             or module in _FASTAPI_MODULES
+            # Only the collection itself: a framework request can subclass one.
+            or resolved.__module__ in _COLLECTION_MODULES
             or _is_data_class(resolved)
             or any(
                 base.__module__.split(".")[0] in _FASTAPI_VALUE_MODULES for base in resolved.__mro__

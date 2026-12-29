@@ -2,6 +2,8 @@
 
 import inspect
 import sys
+import typing
+from collections import abc
 from typing import Annotated, Any, Generic, Optional, TypeVar
 
 import httpx
@@ -758,3 +760,88 @@ def test_fastapi_endpoints_ignore_type_only_return_and_quoted_response_annotatio
     )
     assert _parameters(namespace["returns"]) == ["item", "_mpp_request", "_mpp_response"]
     assert _parameters(namespace["quoted"]) == ["request", "response"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        abc.Mapping,
+        abc.Mapping[str, float],
+        typing.Mapping[str, float],
+        abc.Mapping[str, float] | None,
+    ],
+)
+async def test_fastapi_mapping_body_is_not_the_request(annotation):
+    app = FastAPI()
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+
+    async def total(payload, receipt: Receipt):
+        return {"total": sum(payload.values()), "ref": receipt.reference}
+
+    total.__annotations__["payload"] = annotation
+    app.post("/total")(pay(handler)(total))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        url = "https://example.com/total"
+        unpaid = await client.post(url, json={"a": 1, "b": 2})
+        assert unpaid.status_code == 402
+        offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+        response = await client.post(
+            url,
+            json={"a": 1, "b": 2},
+            headers={"Authorization": credential(offer).to_authorization()},
+        )
+    assert response.status_code == 200
+    assert response.json() == {"total": 3, "ref": "first"}
+
+
+def test_pay_classifies_abstract_collections_but_not_mapping_requests():
+    class MappingRequest(abc.Mapping[str, Any]):
+        """A framework request that is also a mapping, as aiohttp's is."""
+
+    async def sequence(tags: abc.Sequence[str], receipt: Receipt):
+        return {}
+
+    async def mapping_request(request: MappingRequest, receipt: Receipt):
+        return {}
+
+    assert _parameters(sequence) == ["tags", "_mpp_request", "_mpp_response"]
+    assert _parameters(mapping_request) == ["request"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", ["charge", "session"])
+async def test_pay_keeps_an_untyped_request_with_a_default_request_first(intent):
+    async def view(request=None, *, receipt):
+        assert request is not None
+        return JSONResponse({"ref": receipt.reference})
+
+    server = Mpp(methods=MockMethod("first", intent=intent).server, secret_key="test")
+    wrapped = pay(getattr(server, intent)(amount="1"))(view)
+    request = httpx.Request("GET", "https://example.com/paid")
+    unpaid = await wrapped(request)
+    assert unpaid.status_code == 402
+    offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+    request.headers["Authorization"] = credential(offer).to_authorization()
+    response = await wrapped(request)
+    assert response.status_code == 200
+    assert response.headers["payment-receipt"]
+
+
+def test_pay_keeps_conventional_request_names_with_defaults_request_first():
+    from fastapi import Depends
+
+    async def private(_request=None, *, receipt):
+        return {}
+
+    async def short(req=None, *, receipt):
+        return {}
+
+    marker = Depends(lambda: 1)
+
+    async def dependency(request=marker, *, receipt: Receipt):
+        return {}
+
+    assert _parameters(private) == ["_request"]
+    assert _parameters(short) == ["req"]
+    assert _parameters(dependency) == ["request", "_mpp_request", "_mpp_response"]
