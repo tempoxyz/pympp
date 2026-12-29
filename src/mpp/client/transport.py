@@ -22,7 +22,11 @@ import zlib
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
+<<<<<<< 6e7442faa474dcbd8b1f05c53748eed471af7e2c
+from typing import TYPE_CHECKING, Any, NoReturn, cast
+=======
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
+>>>>>>> 8cc7460344bc3e4e698fd8d5b1a1059a459be40a
 
 import anyio
 import httpx
@@ -36,8 +40,9 @@ from mpp import (
     _body_digest,
     _https,
 )
+from mpp import _payment_lifecycle as _lifecycle
 from mpp import runtime as _runtime
-from mpp._challenge_identity import same_challenge
+from mpp._challenge_identity import payment_key, same_challenge
 from mpp._defaults import DEFAULT_PAID_RETRY_TIMEOUT
 from mpp._parsing import (
     MAX_AUTHORIZATION_SIZE,
@@ -101,6 +106,8 @@ Without ``allowed_origins`` a client pays no origin. Use this only when every UR
 requests is trusted, as a URL chosen by someone else can then spend from your account."""
 
 _DEFAULT_MAX_PAYMENT_RETRIES = 3
+# Problems that don't say whether a payment settled, so only its credential may be sent again.
+_RESEND_PROBLEMS = (PaymentExpiredError.type, PaymentOutcomeUnknownError.type)
 _ORIGINAL_ORIGIN_EXTENSION = "mpp.original_origin"
 _PAYMENT_ATTEMPTED_EXTENSION = "mpp.payment_attempted"
 _CREDENTIAL_HEADERS = (AUTHORIZATION_HEADER, PAYMENT_AUTHORIZATION_HEADER)
@@ -596,19 +603,77 @@ def _ordering_bound_offers(
     return ordered
 
 
-def _may_resend(sent: _SentCredential | None, method: ClientMethod, challenge: Challenge) -> bool:
-    """Whether the selected offer is the one the sent credential pays, so it may go again.
+async def _resume_credential(
+    create: Callable[[bool], Awaitable[Credential]],
+    attempts: int,
+    challenge: Challenge,
+    fee: int | None,
+    fee_check: Callable[[int], Awaitable[None]] | None,
+) -> Credential:
+    """Create a credential, resuming a Zone withdrawal still settling for the same Challenge
+    rather than paying it again under a new one (mppx), within the fee the spending options
+    counted."""
+    if fee is None or fee_check is None:
+        return await resume_pending_settlement(create, attempts)
+    with limit_fee(challenge, fee, fee_check):
+        return await resume_pending_settlement(create, attempts)
+
+
+def _offered_challenges(
+    response: httpx.Response,
+) -> tuple[list[Challenge], ParseError | X402FormatError | None]:
+    """The Challenges a 402 offers, and the last error that kept one from being read."""
+    # Handle multiple WWW-Authenticate headers (per RFC 9110)
+    challenges: list[Challenge] = []
+    parse_error: ParseError | X402FormatError | None = None
+    for header in response.headers.get_list("www-authenticate"):
+        for field in _payment_challenges(header):
+            try:
+                parsed = Challenge.from_www_authenticate(field)
+            except ParseError as error:
+                parse_error = error
+                continue
+            challenges.append(parsed)
+    # x402 offers from PAYMENT-REQUIRED; native challenges are preferred.
+    payment_required = response.headers.get(PAYMENT_REQUIRED_HEADER)
+    if payment_required is not None:
+        try:
+            challenges.extend(x402_challenges(payment_required))
+        except X402FormatError as error:
+            parse_error = parse_error or error
+    return challenges, parse_error
+
+
+def _stays_spendable(sent: _SentCredential | None) -> bool:
+    """Whether the credential sent stays spendable after a 402: an x402 or ``evm/charge``
+    authorization (EIP-3009) could be redeemed as well as a new payment."""
+    return sent is not None and (
+        is_x402_challenge(sent.challenge)
+        or (sent.challenge.method == "evm" and sent.challenge.intent == "charge")
+    )
+
+
+def _send_event(sent: _SentCredential | None, *, resent: bool) -> _lifecycle.Send:
+    """The lifecycle event for sending the credential ``sent``: the last one again when
+    ``resent``, for the Challenge it pays, unless it pays no offer this client can send it for,
+    in which case it counts as new."""
+    key = _send_key(sent)
+    return _lifecycle.Send(resent=True) if resent and key is not None else _lifecycle.Send(key=key)
+
+
+def _send_key(sent: _SentCredential | None) -> object | None:
+    """The lifecycle key of the offer the sent credential pays, or ``None`` when it pays none
+    this client can send it again for.
 
     A credential that echoes another Challenge than the one selected for it (a handler's, or a
     payment a method resumed) is never sent again (mppx Fetch).
     """
-    echo = getattr(sent.credential, "challenge", None) if sent is not None else None
-    return (
-        sent is not None
-        and sent.method is method
-        and not (isinstance(echo, ChallengeEcho) and echo.id != sent.challenge.id)
-        and same_challenge(challenge, sent.challenge)
-    )
+    if sent is None:
+        return None
+    echo = getattr(sent.credential, "challenge", None)
+    if isinstance(echo, ChallengeEcho) and echo.id != sent.challenge.id:
+        return None
+    return payment_key(sent.method, sent.challenge)
 
 
 def _echoes(echo: ChallengeEcho, challenge: Challenge) -> bool:
@@ -918,11 +983,17 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         response, carried = await self._send(request, replayable=replayable)
         # The last credential sent, until the method settles its outcome (mppx Fetch).
         sent: _SentCredential | None = None
-        # Set once payment-expired or payment-outcome-unknown answers a sent credential: from then
-        # on only it may be sent again, for the same Challenge (mppx Fetch).
-        resend_only = False
-        # The credential payment-outcome-unknown answered: its payment may still settle, so a
-        # request that stops without a settled payment reports it (mppx Fetch).
+        # Declared so pyright doesn't infer them circularly through the loop below.
+        refused: _SentCredential | None
+        previous: _SentCredential | None
+        finished: _SentCredential | None
+        # Decides which Challenge may be paid and when a credential may be created or sent again.
+        # Once payment-expired or payment-outcome-unknown answers a sent credential, only it may
+        # be sent again, for the same Challenge (mppx Fetch).
+        lifecycle = _lifecycle.create(max_rounds=self._max_payment_retries)
+        # The credential payment-outcome-unknown answered (the lifecycle's ``unknown``): its
+        # payment may still settle, so a request that stops without a settled payment reports it
+        # (mppx Fetch).
         unknown: _SentCredential | None = None
         # Offers of this 402 refused when paid, because the fee their method quoted then took
         # them over max_payment: the 402 is answered again, and the refusal raised.
@@ -934,54 +1005,38 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         fee_owner = object()
 
         try:
-            retry = 0
-            while retry < self._max_payment_retries:
+            while True:
                 if response.status_code != 402:
+                    lifecycle.dispatch(_lifecycle.Answer())
                     return response
-                # EIP-3009 authorizations remain spendable even after a 402 response.
-                if sent is not None and (
-                    is_x402_challenge(sent.challenge)
-                    or (sent.challenge.method == "evm" and sent.challenge.intent == "charge")
-                ):
-                    return response
+                # The credentials sent so far, which the 402's problem and a refusal after a paid
+                # retry (a 402 answering a credential) are read for.
+                retry = lifecycle.state.rounds
+                # The answer to the last round is final whatever it says: it is not read for
+                # more than the lifecycle's exhausted answer (mppx Fetch).
+                last_round = not retry < lifecycle.state.max_rounds
+                if not last_round:
+                    # EIP-3009 authorizations remain spendable even after a 402 response.
+                    if _stays_spendable(sent):
+                        return response
+                    if original_origin != current_origin:
+                        await self._refuse_redirect(request, response)
 
-                if original_origin != current_origin:
-                    error = PaymentError("Refusing to send payment credential across redirect")
-                    await self._events.emit(
-                        PAYMENT_FAILED,
-                        _client_payment_failed_payload(
-                            challenge=None,
-                            challenges=[],
-                            credential=None,
-                            error=error,
-                            method=None,
-                            request=request,
-                            response=response,
-                        ),
-                    )
-                    raise error
+                answer = None if last_round else await _sent_problem(response, request.method, sent)
+                # payment-expired and payment-outcome-unknown answering a zero-amount Tempo proof
+                # (which settles nothing) don't restrict the request to sending it again: a
+                # fresh one may still be signed.
+                problem = None if _is_zero_proof(sent) and answer in _RESEND_PROBLEMS else answer
+                state = lifecycle.dispatch(
+                    _lifecycle.ChallengeReceived(problem=problem, broadcast=_sent_push(sent))
+                )
+                # A 402 after the last paid retry is the server's final answer.
+                if state.reason == "exhausted":
+                    break
 
-                # Handle multiple WWW-Authenticate headers (per RFC 9110)
-                challenges: list[Challenge] = []
-                parse_error: ParseError | X402FormatError | None = None
-                for header in response.headers.get_list("www-authenticate"):
-                    for field in _payment_challenges(header):
-                        try:
-                            parsed = Challenge.from_www_authenticate(field)
-                        except ParseError as error:
-                            parse_error = error
-                            continue
-                        challenges.append(parsed)
-                # x402 offers from PAYMENT-REQUIRED; native challenges are preferred.
-                payment_required = response.headers.get(PAYMENT_REQUIRED_HEADER)
-                if payment_required is not None:
-                    try:
-                        challenges.extend(x402_challenges(payment_required))
-                    except X402FormatError as error:
-                        parse_error = parse_error or error
+                challenges, parse_error = _offered_challenges(response)
 
-                answer = await _sent_problem(response, request.method, sent)
-                if sent is not None and answer == InvalidChallengeError.type:
+                if state.reason == "invalid-challenge" and sent is not None:
                     # invalid-challenge answering a sent credential can mean it was already
                     # settled (a replay): paying a fresh Challenge could pay twice, so the
                     # 402 is final (mppx Fetch). A 402 to a paid HEAD has no body to say why,
@@ -1001,22 +1056,16 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 # payment-expired answering a sent credential doesn't say whether it settled:
                 # a paid request sent again after its Challenge expired gets the same answer.
                 # payment-outcome-unknown offers no Challenge, and the payment may still settle.
-                # Either way only that credential may be sent again, for the rest of the
-                # request. A zero-amount Tempo proof settles nothing, so a fresh one may still
-                # be signed.
-                if answer in (
-                    PaymentExpiredError.type,
-                    PaymentOutcomeUnknownError.type,
-                ) and not _is_zero_proof(sent):
-                    resend_only = True
+                # Either way the lifecycle allows only that credential to be sent again, for the
+                # rest of the request.
                 # After payment-outcome-unknown the credential sent goes again as it is, for the
                 # offer it pays, without asking any hook (mppx Fetch). A push payment is not: like
                 # any 402 answering one, this one raises below with its transaction hash.
                 resend: _SentCredential | None = None
                 if (
-                    answer == PaymentOutcomeUnknownError.type
-                    and resend_only
-                    and not _sent_push(sent)
+                    state.status == "challenged"
+                    and state.resend_only
+                    and problem == PaymentOutcomeUnknownError.type
                 ):
                     resend = unknown = sent
 
@@ -1032,7 +1081,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 legacy = selection[1]
                 if (
                     sent is not None
-                    and _is_pushed(sent.credential)
+                    and state.reason == "broadcast"
                     and (candidates or answer == PaymentOutcomeUnknownError.type)
                 ):
                     # A push payment moved funds before the server answered: paying the new
@@ -1251,34 +1300,22 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 # A zero-amount Tempo proof or a Tempo session payment signs for the
                 # challenge realm. Do not let a different host obtain a credential that
                 # it can relay to the server named by that realm.
-                while _realm_refused(
-                    challenge, request.url, self._trusted_tempo_realms.get(current_origin)
-                ):
-                    kind = "Session" if challenge.intent == "session" else "Zero-amount"
-                    error = PaymentError(
-                        f"{kind} Tempo realm {challenge.realm!r} differs from "
-                        f"request host {request.url.host!r}; configure trusted_tempo_realms "
-                        "for a known server origin"
-                    )
-                    candidates = _without_offer(candidates, challenge)
-                    if candidates:
-                        challenge, matched_method = candidates[0].challenge, candidates[0].method
-                    else:
-                        await self._events.emit(
-                            PAYMENT_FAILED,
-                            _client_payment_failed_payload(
-                                challenge=challenge,
-                                challenges=challenges,
-                                credential=None,
-                                error=error,
-                                method=matched_method,
-                                request=request,
-                                response=response,
-                            ),
-                        )
-                        raise error from None
+                challenge, matched_method = await self._trusted_offer(
+                    candidates,
+                    challenge,
+                    matched_method,
+                    request,
+                    response,
+                    challenges,
+                    current_origin,
+                )
 
-                if resend_only and not _may_resend(sent, matched_method, challenge):
+                # After payment-expired or payment-outcome-unknown, only the Challenge the sent
+                # credential pays may be selected, and its credential goes again as it is.
+                selected = lifecycle.dispatch(
+                    _lifecycle.Select(key=payment_key(matched_method, challenge))
+                )
+                if selected.status == "done":
                     # Paying another Challenge could pay twice: the 402 is final (mppx Fetch).
                     if sent is not None:
                         # Cleared first, so the rejection is reported once.
@@ -1323,7 +1360,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     try:
                         settled = (
                             False
-                            if resend_only
+                            if lifecycle.state.resend_only
                             else await _settle_attempt(
                                 previous.attempt,
                                 AttemptOutcome(
@@ -1461,17 +1498,20 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         # The runtime sees the request even through an override that drops it.
                         with _Selecting(self._runtime, (challenge,), request):
                             try:
-                                # A Zone withdrawal still settling is resumed for this same
-                                # Challenge rather than paid again under a new one (mppx).
-                                if counted_fee is None or fee_check is None:
-                                    credential = await resume_pending_settlement(
-                                        create, self._max_payment_retries
-                                    )
-                                else:
-                                    with limit_fee(challenge, counted_fee, fee_check):
-                                        credential = await resume_pending_settlement(
-                                            create, self._max_payment_retries
-                                        )
+                                # The lifecycle allows one credential per Challenge round, and
+                                # none after payment-expired or payment-outcome-unknown.
+                                credential = await _lifecycle.create_credential(
+                                    lifecycle,
+                                    selected,
+                                    functools.partial(
+                                        _resume_credential,
+                                        create,
+                                        self._max_payment_retries,
+                                        challenge,
+                                        counted_fee,
+                                        fee_check,
+                                    ),
+                                )
                             except BaseException:
                                 # A credential that never reaches the server is rejected, so the
                                 # method releases its state, even when an event handler fails or
@@ -1509,7 +1549,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         rejoined=rejoined,
                         fee_refused=fee_refused,
                     ):
+                        # Nothing was signed or sent: the same 402 is answered again, from the
+                        # state it arrived in.
+                        lifecycle.rewind()
                         continue
+                    # The round ends here, so nothing more is created for it.
+                    if lifecycle.state.status in ("selected", "paying"):
+                        lifecycle.dispatch(_lifecycle.Failed())
                     await self._events.emit(
                         PAYMENT_FAILED,
                         _client_payment_failed_payload(
@@ -1546,6 +1592,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 # HTTPX redirects from the original request, not the inner retry.
                 request.extensions[_PAYMENT_ATTEMPTED_EXTENSION] = True
                 retry_request.extensions[_PAYMENT_ATTEMPTED_EXTENSION] = True
+                # A credential reused goes again as it is, for the Challenge it pays; unless it
+                # pays no offer this client can send it for, in which case it counts as new.
+                lifecycle.dispatch(_send_event(sent, resent=reused is not None))
                 try:
                     # Identity proofs bind to the Challenge the credential pays, which is
                     # an earlier one when a Zone withdrawal was resumed (mppx).
@@ -1569,6 +1618,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         # requests; the buffered body stays readable for the caller.
                         await _buffer_error_body(payment_response)
                 except (Exception, asyncio.CancelledError) as cause:
+                    lifecycle.dispatch(_lifecycle.Failed())
                     error = PaymentOutcomeUnknownError(
                         challenge,
                         cause,
@@ -1651,7 +1701,6 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     except asyncio.CancelledError as cancelled:
                         # Like a cancelled paid request, surface the credential.
                         raise error from cancelled
-                retry += 1
                 fee_refused.clear()
 
             # A push payment moved funds: hand back its transaction hash, as for an earlier
@@ -1869,6 +1918,65 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         challenges = list(_response_challenges(response))
         await self._report_unknown(unknown or sent, request, response, challenges)
 
+    async def _trusted_offer(
+        self,
+        candidates: list[ChallengeCandidate],
+        challenge: Challenge,
+        method: ClientMethod,
+        request: httpx.Request,
+        response: httpx.Response,
+        challenges: list[Challenge],
+        origin: tuple[str, str, int | None],
+    ) -> tuple[Challenge, ClientMethod]:
+        """The first of ``candidates``, starting from the selected one (``challenge`` and
+        ``method``), that this request's host may be paid for.
+
+        Raises:
+            PaymentError: After reporting it, if none is.
+        """
+        trusted_realm = self._trusted_tempo_realms.get(origin)
+        while _realm_refused(challenge, request.url, trusted_realm):
+            kind = "Session" if challenge.intent == "session" else "Zero-amount"
+            error = PaymentError(
+                f"{kind} Tempo realm {challenge.realm!r} differs from "
+                f"request host {request.url.host!r}; configure trusted_tempo_realms "
+                "for a known server origin"
+            )
+            candidates = _without_offer(candidates, challenge)
+            if not candidates:
+                await self._events.emit(
+                    PAYMENT_FAILED,
+                    _client_payment_failed_payload(
+                        challenge=challenge,
+                        challenges=challenges,
+                        credential=None,
+                        error=error,
+                        method=method,
+                        request=request,
+                        response=response,
+                    ),
+                )
+                raise error from None
+            challenge, method = candidates[0].challenge, candidates[0].method
+        return challenge, method
+
+    async def _refuse_redirect(self, request: httpx.Request, response: httpx.Response) -> NoReturn:
+        """Report and raise the refusal to send a payment credential across a redirect."""
+        error = PaymentError("Refusing to send payment credential across redirect")
+        await self._events.emit(
+            PAYMENT_FAILED,
+            _client_payment_failed_payload(
+                challenge=None,
+                challenges=[],
+                credential=None,
+                error=error,
+                method=None,
+                request=request,
+                response=response,
+            ),
+        )
+        raise error
+
     async def _report_attached(self, request: httpx.Request, response: httpx.Response) -> None:
         """Report a charge credential the caller attached whose payment may still settle: one
         payment-outcome-unknown answered, or one a paid HEAD's bodiless 402 answered. This
@@ -1879,10 +1987,17 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         if credential is None:
             return
         echo = credential.challenge
-        if request.method.upper() == "HEAD":
+        head = request.method.upper() == "HEAD"
+        # The credential the caller attached is never sent again: the lifecycle says whether
+        # its payment may still settle.
+        lifecycle = _lifecycle.create(max_rounds=self._max_payment_retries, attached=True)
+        state = lifecycle.dispatch(
+            _lifecycle.ChallengeReceived(problem=None if head else await _problem_type(response))
+        )
+        if head:
             if _is_zero_echo(echo):
                 return
-        elif await _problem_type(response) != PaymentOutcomeUnknownError.type:
+        elif not state.unknown:
             return
         method = next(
             (m for m in self._runtime.methods if m.name == echo.method and m.intent == echo.intent),
