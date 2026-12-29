@@ -21,7 +21,7 @@ Without services, `integration`, `redis` and `x402_localnet` tests skip. CI's in
 ## Layout
 
 - `src/mpp/__init__.py`: Challenge, Credential and Receipt types and Challenge ID binding (`generate_challenge_id`, constant-time comparison); `_parsing.py` parses and formats the headers, `_canonical.py` does JCS, `_body_digest.py` the body digest.
-- `src/mpp/client/`: the httpx client and transport that pay `402` responses.
+- `src/mpp/client/`: the httpx client and transport that pay `402` responses. `_payment_lifecycle.py` is mppx's `PaymentLifecycle`, the one place that decides whether a request may create a Credential, send the last one again or stop; `client/transport.py` and `extensions/mcp/client.py` dispatch its events and create Credentials only through it.
 - `src/mpp/server/`: `Mpp`, Challenge issuance and verification (`verify.py`), method composition, ASGI and decorator integration.
 - `src/mpp/methods/{tempo,stripe,evm}/`: payment methods; Tempo sessions are in `methods/tempo/session/`.
 - `src/mpp/identity/`: identity verifiers, payment checks and provers (mppx's identity primitives); `server/_identity.py` and `client/_identity.py` run them, and `src/mpp/extensions/identity/` holds the providers (Tempo ID).

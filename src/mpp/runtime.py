@@ -17,11 +17,10 @@ from mpp._parsing import (
     parse_received_authorization,
     validate_payment_method_id,
 )
+from mpp._payment_lifecycle import assert_unexpired
 from mpp.errors import (
-    InvalidChallengeError,
     LegacyUnicodeEscapedChallengeError,
     NoMethodFoundError,
-    PaymentExpiredError,
     PaymentOutcomeUnknownError,
 )
 from mpp.events import CHALLENGE_RECEIVED, CREDENTIAL_CREATED, EventDispatcher
@@ -317,14 +316,7 @@ class PaymentRuntime:
         if not _handles(method, challenge, request):
             raise ValueError(f"Method {method.key!r} does not accept this challenge")
         if check_expiry and challenge.expires is not None:
-            try:
-                expires = datetime.fromisoformat(challenge.expires)
-            except (TypeError, ValueError) as error:
-                raise InvalidChallengeError(challenge.id, "invalid expires") from error
-            if expires.tzinfo is None:
-                raise InvalidChallengeError(challenge.id, "invalid expires")
-            if expires <= datetime.now(UTC):
-                raise PaymentExpiredError(challenge.expires)
+            assert_unexpired(challenge.expires, challenge.id, datetime.now(UTC))
 
         payload = {
             **(event_payload or {}),

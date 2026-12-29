@@ -5,6 +5,16 @@ from __future__ import annotations
 from mpp import Challenge
 
 
+def payment_key(method: object, challenge: Challenge) -> tuple[int, tuple[object, ...]]:
+    """The key a payment lifecycle gives the Challenge ``method`` pays.
+
+    Two keys are equal exactly when the same method pays the same Challenge (as
+    :func:`same_challenge` compares them), so only the same method may send its Credential again
+    for it.
+    """
+    return id(method), _terms(challenge)
+
+
 def same_challenge(offered: Challenge, answered: Challenge) -> bool:
     """Whether ``offered`` is the Challenge ``answered`` was paid for.
 
