@@ -13,7 +13,9 @@ dependencies = [
 
 ## Basic Usage
 
-`Mpp` pays `402` challenges automatically:
+`Mpp` pays `402` challenges automatically, but only for the origins in `allowed_origins`. Without it, a
+`402` raises a `PaymentError`; `allowed_origins=ANY_ORIGIN` (from `mpp.client`) pays any origin, so use it
+only when every URL you request is trusted:
 
 ```python
 from mpp.client import Mpp
@@ -22,7 +24,10 @@ from mpp.methods.tempo import client as tempo
 
 account = TempoAccount.from_key("0x...")
 
-async with Mpp(methods=[tempo.charge(account=account)]) as mpp:
+async with Mpp(
+    methods=[tempo.charge(account=account)],
+    allowed_origins=["https://api.example.com"],
+) as mpp:
     r1 = await mpp.fetch("https://api.example.com/a")
     r2 = await mpp.fetch("https://api.example.com/b")
 ```
@@ -34,7 +39,10 @@ To use your own `httpx.AsyncClient`, pass it the payment transport:
 ```python
 import httpx
 
-async with Mpp(methods=[tempo.charge(account=account)]) as mpp:
+async with Mpp(
+    methods=[tempo.charge(account=account)],
+    allowed_origins=["https://api.example.com"],
+) as mpp:
     async with httpx.AsyncClient(transport=mpp.payment_transport) as client:
         response = await client.get("https://api.example.com/resource")
 ```

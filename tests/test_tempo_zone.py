@@ -19,6 +19,7 @@ import pytest
 from eth_abi.abi import encode
 
 from mpp import Challenge, Credential
+from mpp.client import ANY_ORIGIN
 from mpp.errors import (
     CredentialReplayedError,
     PaymentError,
@@ -1196,7 +1197,10 @@ class TestClientZoneWithdrawalFee:
             )
 
         transport = PaymentTransport(
-            [tempo_client._client_method(method)], inner=httpx.MockTransport(respond), **options
+            [tempo_client._client_method(method)],
+            inner=httpx.MockTransport(respond),
+            **options,
+            allowed_origins=ANY_ORIGIN,
         )
         async with httpx.AsyncClient(transport=transport) as client:
             response = await client.get(f"https://{REALM}/paid")
@@ -2208,7 +2212,9 @@ class TestClientZoneCoverage:
             return httpx.Response(402, headers=headers)
 
         transport = PaymentTransport(
-            [tempo_client._client_method(method)], inner=httpx.MockTransport(respond)
+            [tempo_client._client_method(method)],
+            inner=httpx.MockTransport(respond),
+            allowed_origins=ANY_ORIGIN,
         )
         async with httpx.AsyncClient(transport=transport) as client:
             with pytest.raises(ZoneWithdrawalBouncedError):
@@ -2508,7 +2514,9 @@ class TestClientZoneLateCredentialAccepted:
             )
 
         transport = PaymentTransport(
-            [tempo_client._client_method(method)], inner=httpx.MockTransport(respond)
+            [tempo_client._client_method(method)],
+            inner=httpx.MockTransport(respond),
+            allowed_origins=ANY_ORIGIN,
         )
         async with httpx.AsyncClient(transport=transport) as client:
             response = await client.get(f"https://{REALM}/paid")
@@ -4618,7 +4626,9 @@ class TestClientZoneOneWithdrawalPerIntent:
             )
 
         transport = PaymentTransport(
-            [tempo_client._client_method(method)], inner=httpx.MockTransport(respond)
+            [tempo_client._client_method(method)],
+            inner=httpx.MockTransport(respond),
+            allowed_origins=ANY_ORIGIN,
         )
         async with httpx.AsyncClient(transport=transport) as client:
             error = await error_of(client.get(f"https://{REALM}/paid"))
@@ -5198,7 +5208,9 @@ class TestClientZoneRedactedOutbox:
             )
 
         transport = PaymentTransport(
-            [tempo_client._client_method(method)], inner=httpx.MockTransport(respond)
+            [tempo_client._client_method(method)],
+            inner=httpx.MockTransport(respond),
+            allowed_origins=ANY_ORIGIN,
         )
         async with httpx.AsyncClient(transport=transport) as client:
             response = await client.get(f"https://{REALM}/paid")

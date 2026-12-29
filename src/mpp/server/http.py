@@ -10,9 +10,9 @@ from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias
 
 import httpx
 
+from mpp import _x402
+from mpp._x402 import PAYMENT_RESPONSE_HEADER, is_x402_credential
 from mpp.identity import _EMPTY_RESULTS, Rejection, Results
-from mpp.x402._server import is_x402_credential, payment_response_header
-from mpp.x402._types import PAYMENT_RESPONSE_HEADER
 
 if TYPE_CHECKING:
     from mpp import Credential, Receipt
@@ -196,7 +196,9 @@ class PaymentVerified:
                 self.receipt, self.credential.challenge.method
             )
         }
-        if x402 := payment_response_header(self.credential, self.receipt):
+        if is_x402_credential(self.credential) and (
+            x402 := _x402.server.payment_response_header(self.credential, self.receipt)
+        ):
             headers[PAYMENT_RESPONSE_HEADER] = x402
         if isinstance(response, Response):
             merged = httpx.Headers(response.headers)

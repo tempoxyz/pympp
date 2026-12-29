@@ -261,7 +261,8 @@ def charge(
         from mpp.methods.stripe import client as stripe
 
         async with Client(
-            methods=[stripe.charge(create_token=create_spt, payment_method="pm_card_visa")]
+            methods=[stripe.charge(create_token=create_spt, payment_method="pm_card_visa")],
+            allowed_origins=["https://api.example.com"],
         ) as client:
             response = await client.get("https://api.example.com/resource")
 

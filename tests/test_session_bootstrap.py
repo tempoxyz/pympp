@@ -20,6 +20,7 @@ from eth_account import Account
 from eth_account.messages import encode_typed_data
 
 from mpp import Challenge, ChallengeEcho, Credential, Receipt
+from mpp.client import ANY_ORIGIN
 from mpp.errors import InvalidChallengeError, PaymentExpiredError
 from mpp.methods.tempo import server as tempo_server
 from mpp.methods.tempo.account import TempoAccount
@@ -965,6 +966,7 @@ def manager(server: FakeServer, monkeypatch: pytest.MonkeyPatch, **options: Any)
         transport=httpx.MockTransport(server.handle),
         bootstrap=options.pop("bootstrap", True),
         **options,
+        allowed_origins=ANY_ORIGIN,
     )
 
     async def resolve_rpc(requested: int | None) -> tuple[str, int]:
@@ -1131,14 +1133,21 @@ class TestManagerBootstrap:
 
         on_chain(monkeypatch)
         async with session_manager(
-            account=PAYER, transport=httpx.MockTransport(handle), bootstrap=True
+            account=PAYER,
+            transport=httpx.MockTransport(handle),
+            bootstrap=True,
+            allowed_origins=ANY_ORIGIN,
         ) as client:
             assert (await client.fetch(URL)).status_code == 200
             assert client.channel_id is None
 
     def test_trusted_realms_must_be_origins(self) -> None:
         with pytest.raises(ValueError, match="trusted_tempo_realms"):
-            session_manager(account=PAYER, trusted_tempo_realms={"https://a.test/path": "r"})
+            session_manager(
+                account=PAYER,
+                trusted_tempo_realms={"https://a.test/path": "r"},
+                allowed_origins=ANY_ORIGIN,
+            )
 
 
 @pytest.mark.redis

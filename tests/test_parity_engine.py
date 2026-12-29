@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from mpp import Challenge, Credential, Receipt
+from mpp.client import ANY_ORIGIN
 from mpp.errors import MalformedCredentialError
 from mpp.methods.evm import BASE_SEPOLIA_USDC
 from mpp.methods.evm import server as evm_server
@@ -519,7 +520,10 @@ class TestClientRuntime:
 
         first, second = self._method(), self._method()
         assert PaymentRuntime(cast(Any, [[first], [[second]]])).methods == (first, second)
-        assert ClientMpp(methods=[first, [second]]).methods == (first, second)
+        assert ClientMpp(methods=[first, [second]], allowed_origins=ANY_ORIGIN).methods == (
+            first,
+            second,
+        )
         with pytest.raises(TypeError, match="not a client payment method"):
             PaymentRuntime([object()])  # type: ignore[list-item]
         with pytest.raises(TypeError, match="not a client payment method"):

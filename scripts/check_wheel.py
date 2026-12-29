@@ -51,5 +51,8 @@ if __name__ == "__main__":
     else:
         for module in modules[profile]:
             import_module(module)
+        if profile == "base":
+            # x402 is optional: the client and server load without it.
+            assert not [name for name in sys.modules if name.startswith("mpp.x402")]
         if profile == "stripe-card":
             assert find_spec("pytempo") is None

@@ -9,19 +9,18 @@ are :class:`X402Challenge` instances, which keeps them apart from native
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
 from mpp import Challenge, Credential
 from mpp._canonical import canonical_b64url
 from mpp._typing import is_list
+from mpp._x402 import CREDENTIAL_HEADERS as CREDENTIAL_HEADERS
+from mpp._x402 import X402Challenge as X402Challenge
+from mpp._x402 import is_x402_challenge as is_x402_challenge
 from mpp.x402._header import _decode, decode_payment_response, decode_payment_signature
 from mpp.x402._types import (
-    EXACT_SCHEME,
-    PAYMENT_REQUIRED_HEADER,
     PAYMENT_RESPONSE_HEADER,
-    PAYMENT_SIGNATURE_HEADER,
     SYNTHETIC_CHALLENGE_ID_PREFIX,
     PaymentRequirements,
     ResourceInfo,
@@ -40,28 +39,8 @@ X402_METHOD = "evm"
 X402_INTENT = "charge"
 """Intent of the challenges synthesized from x402 offers (mppx ``exactIntent``)."""
 
-CREDENTIAL_HEADERS = (PAYMENT_REQUIRED_HEADER, PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER)
-"""x402 headers cleared before a fresh credential is attached (mppx ``credentialHeaders``)."""
-
 _REQUIREMENT_KEYS = ("scheme", "network", "amount", "asset", "payTo", "maxTimeoutSeconds", "extra")
 _RESOURCE_KEYS = ("url", "description", "iconUrl", "mimeType", "serviceName", "tags")
-
-
-@dataclass(frozen=True, slots=True)
-class X402Challenge(Challenge):
-    """An ``evm/charge`` challenge synthesized from an x402 ``accepts`` entry.
-
-    ``request`` holds the entry's payment requirements plus the response's
-    ``resource`` and ``extensions``.
-    """
-
-
-def is_x402_challenge(challenge: object) -> bool:
-    """Return whether a challenge came from an x402 ``PAYMENT-REQUIRED`` offer."""
-    if not isinstance(challenge, X402Challenge):
-        return False
-    request = challenge.request
-    return request.get("scheme") == EXACT_SCHEME and isinstance(request.get("network"), str)
 
 
 def _pick(record: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
