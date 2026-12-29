@@ -713,3 +713,48 @@ async def test_fastapi_response_subclass_parameter_is_the_response():
     assert response.json() == {"ref": "first"}
     assert response.headers["x-seen"] == "1"
     assert response.headers["payment-receipt"]
+
+
+def test_pay_keeps_request_first_endpoints_the_fastapi_decorator_rejects():
+    async def variadic(request: Request, *receipt, response: FrameworkResponse):
+        return {}
+
+    async def session_view(request: Request, response: FrameworkResponse):
+        return {}
+
+    assert _parameters(variadic) == ["request", "response"]
+    sessions = Mpp(methods=MockMethod("first", intent="session").server, secret_key="test")
+    wrapped = pay(sessions.session(amount="1"))(session_view)
+    assert list(inspect.signature(wrapped).parameters) == ["request", "response"]
+
+
+def test_pay_classifies_untyped_defaults_and_dependency_subclasses():
+    from fastapi.params import Depends
+
+    class Dependency(Depends):
+        pass
+
+    marker = Dependency(dependency=lambda: 1)
+
+    async def untyped_query(q=None, *, receipt: Receipt):
+        return {}
+
+    async def custom_dependency(user=marker, *, receipt: Receipt):
+        return {}
+
+    fastapi_public = ["_mpp_request", "_mpp_response"]
+    assert _parameters(untyped_query) == ["q", *fastapi_public]
+    assert _parameters(custom_dependency) == ["user", *fastapi_public]
+
+
+def test_fastapi_endpoints_ignore_type_only_return_and_quoted_response_annotations():
+    namespace: dict[str, Any] = {}
+    exec(
+        "from __future__ import annotations\n"
+        "from fastapi import Request, Response\n"
+        "async def returns(item: int, receipt: Receipt) -> Missing: pass\n"
+        'async def quoted(request: Request, response: "Response"): pass',
+        namespace,
+    )
+    assert _parameters(namespace["returns"]) == ["item", "_mpp_request", "_mpp_response"]
+    assert _parameters(namespace["quoted"]) == ["request", "response"]

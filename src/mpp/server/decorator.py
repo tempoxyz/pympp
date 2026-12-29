@@ -370,7 +370,12 @@ def _resolve_annotation(endpoint: Any, annotation: Any) -> Any:
 
 
 def _from_fastapi(value: Any) -> bool:
-    return type(value).__module__.split(".")[0] == "fastapi"
+    from fastapi import params
+
+    # Subclasses defined outside FastAPI are markers too, as FastAPI itself decides.
+    return type(value).__module__.split(".")[0] == "fastapi" or isinstance(
+        value, (params.Depends, params.Param, params.Body)
+    )
 
 
 def _is_data_class(value: Any) -> bool:
@@ -390,7 +395,8 @@ def _is_fastapi_parameter(endpoint: Any, parameter: inspect.Parameter) -> bool:
     if _from_fastapi(parameter.default):
         return True
     if annotation is inspect.Parameter.empty:
-        return False
+        # A required untyped parameter could be a request; one with a default can't be.
+        return parameter.default is not inspect.Parameter.empty
     resolved = _resolve_annotation(endpoint, annotation)
     if get_origin(annotation) is typing.Annotated and any(
         _from_fastapi(item) for item in get_args(annotation)[1:]
@@ -424,12 +430,14 @@ def _is_fastapi_parameter(endpoint: Any, parameter: inspect.Parameter) -> bool:
     return origin is not None
 
 
-def _is_fastapi_endpoint(endpoint: Any, sig: inspect.Signature) -> bool:
+def _is_fastapi_endpoint(endpoint: Any, sig: inspect.Signature, session: bool = False) -> bool:
     """Whether ``endpoint`` is a FastAPI endpoint rather than one that takes the request first.
 
     A FastAPI endpoint is an ``async def`` that declares no parameter besides the payment ones,
     whose first parameter is positively one FastAPI fills (see ``_is_fastapi_parameter``), or
-    that declares a FastAPI ``Response`` parameter. It needs FastAPI installed. An endpoint with
+    that declares a FastAPI ``Response`` parameter, unless the method is a session or the
+    endpoint takes variadic or positional-only parameters, which the FastAPI decorator rejects.
+    It needs FastAPI installed. An endpoint with
     the legacy ``_credential`` or ``_receipt`` parameters keeps the request-first contract, as
     does anything else, such as Django and Flask views or an endpoint whose first parameter could
     be a request.
@@ -444,7 +452,13 @@ def _is_fastapi_endpoint(endpoint: Any, sig: inspect.Signature) -> bool:
         return True
     if first.kind in (first.POSITIONAL_ONLY, first.VAR_POSITIONAL, first.VAR_KEYWORD):
         return False
-    return _is_fastapi_parameter(endpoint, first) or any(
+    if _is_fastapi_parameter(endpoint, first):
+        return True
+    if session or any(
+        p.kind in (p.POSITIONAL_ONLY, p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in parameters
+    ):
+        return False
+    return any(
         isinstance(resolved := _resolve_annotation(endpoint, p.annotation), type)
         and any(
             base.__name__ == "Response" and base.__module__.split(".")[0] in _FASTAPI_MODULES
@@ -492,7 +506,8 @@ def pay(
 
     def decorator(endpoint: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R | Any]]:
         sig = _signature(endpoint)
-        if _is_fastapi_endpoint(endpoint, sig):
+        session = any(method.intent == "session" for method in getattr(handler, "methods", ()))
+        if _is_fastapi_endpoint(endpoint, sig, session):
             from mpp.server._fastapi import fastapi_pay
 
             return fastapi_pay(handler)(endpoint)

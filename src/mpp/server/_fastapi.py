@@ -4,15 +4,15 @@
 """
 
 import inspect
-import sys
 from collections.abc import Awaitable, Callable
 from functools import partial, wraps
-from typing import Annotated, Any, TypeVar, get_args, get_origin
+from types import SimpleNamespace
+from typing import Annotated, Any, ForwardRef, TypeVar, get_args, get_origin, get_type_hints
 
 from mpp import Credential, Receipt
 from mpp.identity import Results
 from mpp.server.compose import ComposedHandler
-from mpp.server.decorator import _run_payment, to_framework_response
+from mpp.server.decorator import _run_payment, _signature, to_framework_response
 from mpp.server.http import PaymentRequired
 
 try:
@@ -48,45 +48,37 @@ def fastapi_pay(
         while isinstance(target, partial):
             target = inspect.unwrap(target.func)
         namespace.update(getattr(target, "__globals__", {}))
+
+        def resolve(value: Any) -> Any:
+            # A quoted annotation under postponed evaluation can still be a string.
+            if isinstance(value, str | ForwardRef):
+                hints = SimpleNamespace(__annotations__={"value": value})
+                value = get_type_hints(hints, globalns=namespace, include_extras=True)["value"]
+            return None if value is type(None) else value
+
         try:
             signature = inspect.signature(endpoint, eval_str=True, globals=namespace)
-        except NameError as exc:
-            # Python 3.14 evaluates deferred annotations in the original module before
-            # applying globals. Leave type-only payment parameters for injection below.
-            if sys.version_info < (3, 14) or exc.name not in {"Receipt", "Credential", "Results"}:
-                raise
-            from typing import evaluate_forward_ref
-
-            from annotationlib import Format, ForwardRef
-
-            signature = inspect.signature(endpoint, annotation_format=Format.FORWARDREF)
-
-            def resolve(value: Any) -> Any:
-                if isinstance(value, str):
-                    value = ForwardRef(value)
-                if isinstance(value, ForwardRef):
-                    return evaluate_forward_ref(value, globals=namespace)
-                return value
-
+        except NameError:
+            # An annotation imported only for type checking can't be evaluated here, and Python
+            # 3.14 evaluates in the original module before applying globals. Resolve one
+            # annotation at a time and leave an unresolvable return annotation as written.
+            signature = _signature(endpoint)
+            try:
+                return_annotation = resolve(signature.return_annotation)
+            except NameError:
+                return_annotation = signature.return_annotation
             signature = signature.replace(
                 parameters=[
                     p.replace(annotation=resolve(p.annotation))
                     for p in signature.parameters.values()
                 ],
-                return_annotation=resolve(signature.return_annotation),
+                return_annotation=return_annotation,
             )
         injected = {"credential", "receipt", "identity"}.intersection(signature.parameters)
         for name in injected:
             param = signature.parameters[name]
-            # A quoted annotation under postponed evaluation can still be a string.
             # Resolve only this parameter, keeping dependency metadata intact.
-            annotation = param.annotation
-            if isinstance(annotation, str):
-                from types import SimpleNamespace
-                from typing import get_type_hints
-
-                hints = SimpleNamespace(__annotations__={name: annotation})
-                annotation = get_type_hints(hints, globalns=namespace, include_extras=True)[name]
+            annotation = resolve(param.annotation)
             if param.default is not inspect.Parameter.empty or get_origin(annotation) is Annotated:
                 raise TypeError(f"Use a plain parameter for {name}; rename framework dependencies")
         params = [p for p in signature.parameters.values() if p.name not in injected]
@@ -98,7 +90,10 @@ def fastapi_pay(
 
         def framework_parameter(name: str, cls: type[Any]) -> str:
             for p in params:
-                annotation = p.annotation
+                try:
+                    annotation = resolve(p.annotation)
+                except NameError:
+                    continue
                 if get_origin(annotation) is Annotated:
                     annotation = get_args(annotation)[0]
                 if isinstance(annotation, type) and issubclass(annotation, cls):
