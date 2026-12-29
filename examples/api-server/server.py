@@ -11,6 +11,7 @@ from mpp.methods.tempo import server as tempo
 from mpp.methods.tempo._defaults import PATH_USD, TESTNET_CHAIN_ID
 from mpp.server import Mpp, pay
 from mpp.server import Request as PaymentRequest
+from mpp.store import MemoryStore
 
 app = FastAPI(
     title="Payment-Protected API",
@@ -33,6 +34,8 @@ server = Mpp(
         recipient=DESTINATION,
         fee_payer=fee_payer,
     ),
+    # Replay protection needs a store. Share a RedisStore across instances.
+    store=MemoryStore(),
 )
 
 

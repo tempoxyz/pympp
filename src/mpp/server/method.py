@@ -156,6 +156,9 @@ class ServerMethod:
     # multi-instance platform when it returns False, rather than let the method fall back
     # to an in-memory store.
     _has_store: Callable[[], bool] | None = None
+    # Internal: whether a missing replay store is an error (Mpp raises at construction)
+    # rather than a per-process fallback outside production.
+    _requires_store: bool = False
     # Internal: seconds after its challenge expires that the method still accepts a
     # credential (see ``mpp._credential_expiry``), so the generic expiry checks leave it
     # room to; the method enforces its own proof. ``None`` gives none.

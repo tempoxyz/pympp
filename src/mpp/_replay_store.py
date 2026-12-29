@@ -1,15 +1,17 @@
-"""Guard against instance-local replay protection where it is unsafe.
+"""Guard against instance-local replay protection.
 
-Methods built without a store fall back to an in-memory one, which only
-remembers the Credentials this process accepted. That is fine in development
-and tests, but in production or on a multi-instance or serverless platform
-another instance (or this one after a restart) would accept the same
-Credential again, so the fallback refuses to start there, as in mppx.
+A method that must accept a Credential once needs an explicit store, since an in-memory one only
+remembers the Credentials this process accepted: another instance (or this one after a restart)
+would accept the same Credential again. :func:`require_explicit_store` refuses a missing store;
+a caller that accepts instance-local protection passes :class:`mpp.stores.MemoryStore` on
+purpose. Sessions and x402 still fall back to an in-memory store outside production, which
+:func:`check_fallback_allowed` refuses in production or on a multi-instance platform, as in mppx.
 """
 
 from __future__ import annotations
 
 import os
+from typing import NoReturn
 
 # Set by platforms that run several instances, or restart them freely.
 _PLATFORM_VARS = (
@@ -57,4 +59,26 @@ def check_fallback_allowed(method: str, option: str) -> None:
         "mpp.stores.RedisStore (Redis or Valkey), mpp.stores.SQLStore (Postgres) or "
         "mpp.stores.SQLiteStore (one instance). To accept instance-local replay protection, "
         "pass mpp.stores.MemoryStore() explicitly."
+    )
+
+
+def require_explicit_store(method: str, option: str) -> NoReturn:
+    """Raise because *method* has no replay store: there is no silent in-memory fallback.
+
+    Replay protection that only lives in one process lets another instance (or this one after a
+    restart) accept the same Credential again, so a store is always passed on purpose.
+
+    Args:
+        method: The method missing a store, such as `tempo.charge`.
+        option: Where to pass one, such as `tempo.charge(store=...) or Mpp(store=...)`.
+
+    Raises:
+        RuntimeError: Always.
+    """
+    raise RuntimeError(
+        f"{method} has no store configured. Replay protection needs a store: pass one via "
+        f"{option}, such as mpp.stores.RedisStore (Redis or Valkey), mpp.stores.SQLStore "
+        "(Postgres) or mpp.stores.SQLiteStore (one instance). For development, tests or a "
+        "single instance, pass mpp.stores.MemoryStore() explicitly to accept replay "
+        "protection scoped to this process."
     )

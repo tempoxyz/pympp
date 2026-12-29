@@ -100,33 +100,23 @@ class TempoPayments:
         self._recipient = recipient
         self._metadata = metadata
         self._store = store
-        # The in-memory store Tempo charges share when no store is configured (test mode only).
-        self._fallback_store: Store | None = None
         self._connect = connect
         self._on_record_error = on_record_error
 
     def _replay_store(self) -> Store:
         """The Tempo replay store, resolved on first use so rails that don't need one never ask.
 
-        Only test mode, which settles on Tempo testnet, falls back to an in-memory store, and
-        not in production. Live mode can take real money, so it needs a shared store: a replica
-        would otherwise accept a Credential another replica already accepted.
+        A replica would otherwise accept a Credential another replica already accepted, so there
+        is no in-memory fallback, in test mode either.
         """
         if self._store is not None:
             return self._store
-        if self._livemode:
-            raise ValueError(
-                "create() needs a shared atomic `store` for Tempo charges in live mode, such as "
-                "mpp.stores.RedisStore or mpp.stores.SQLStore. Pass store=MemoryStore() to "
-                "accept replay protection scoped to this instance."
-            )
-        if self._fallback_store is None:
-            from mpp.methods.tempo.intents import (
-                _fallback_store,  # pyright: ignore[reportPrivateUsage]
-            )
-
-            self._fallback_store = _fallback_store("stripe.create")
-        return self._fallback_store
+        mode = "live mode" if self._livemode else "test mode"
+        raise ValueError(
+            f"create() needs a shared atomic `store` for Tempo charges in {mode}, such as "
+            "mpp.stores.RedisStore or mpp.stores.SQLStore. Pass store=MemoryStore() to "
+            "accept replay protection scoped to this instance."
+        )
 
     def charge(self) -> ServerMethod:
         if self._recipient is None:
@@ -360,11 +350,10 @@ def create(
 
     ``store`` is the atomic replay store shared by every server instance; Tempo
     charges use it to reject replayed transaction hashes across replicas, and SPT charges to
-    recover a charge whose outcome was unknown on any instance. Only Tempo charges need one:
-    without it, the first Tempo charge raises in live mode, and in test mode raises in
-    production and otherwise logs a warning and keeps replay protection in memory. SPT charges
-    then keep their records in memory, and Base charges follow ``evm.charge``'s rule for a
-    missing store. Pass ``MemoryStore()`` to accept instance-local state anywhere.
+    recover a charge whose outcome was unknown on any instance. Tempo charges need one: without
+    it, creating the Tempo charge raises, in test mode too. SPT charges adopt ``Mpp(store=...)``
+    when they have none and raise without either, and Base charges follow ``evm.charge``'s rule
+    for a missing store. Pass ``MemoryStore()`` to accept instance-local state anywhere.
     ``connect`` is a static ``ConnectSettlement`` that routes SPT charges and
     recorded Tempo payments to a Stripe Connect account.
 

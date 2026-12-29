@@ -241,3 +241,20 @@ async def test_shared_store_rejects_a_replay_on_another_instance(
     status, _, body = _response_parts(await _once(second, authorization))
     assert status == 402
     assert body["type"] == "https://paymentauth.org/problems/invalid-challenge"
+
+
+@pytest.mark.asyncio
+async def test_a_settled_hash_payment_keeps_an_unowned_claim_a_failed_one_releases() -> None:
+    settled = Route("ok")
+    authorization = (await settled.credential()).to_authorization()
+    assert await _once(settled, authorization) == {"reference": TX_HASH}
+    raw = await settled.store.get(ChargeIntent._hash_store_key(TX_HASH))
+    assert isinstance(raw, str)
+    claim = json.loads(raw)
+    assert claim["type"] == "mppx:replay"
+    assert "owner" not in claim
+
+    failed = Route("amount")
+    authorization = (await failed.credential()).to_authorization()
+    await _once(failed, authorization)
+    assert await failed.store.get(ChargeIntent._hash_store_key(TX_HASH)) is None

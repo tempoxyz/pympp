@@ -66,6 +66,7 @@ class TestMppSharedStore:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.no_default_store
     async def test_mpp_store_used_by_methods_without_one(self) -> None:
         """Mpp(store=...) protects methods configured without their own store."""
         store = MemoryStore()

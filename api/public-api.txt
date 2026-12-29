@@ -1534,6 +1534,27 @@ module mpp.methods.tempo.sponsor_budget
     async def release(store: AtomicStore, reservation: Reservation) -> bool
     async def reserve(store: AtomicStore, budget: SponsorBudget, *, chain_id: int, sponsor: str, transaction_hash: str, fee: int, expires_at: int, wait_until: int, is_settled: IsSettled) -> Reservation
 
+module mpp.replay
+    STRIPE_CHARGE = 'mppx:stripe:charge:'
+    TEMPO_CHARGE = 'mpp:charge:'
+    TEMPO_CHARGE_CLIENT = 'mpp:charge-client:'
+    TEMPO_CHARGE_COUNTED = 'mpp:charge:counted:'
+    TEMPO_CHARGE_ZONE = 'mpp:charge:zone:'
+    TEMPO_PROOF = 'mppx:charge:proof:'
+    ClaimResult = typing.Literal['claimed', 'already']
+    ClaimState = typing.Literal['claimed', 'unknown', 'committed']
+    class ReplayLedger
+        def __init__(self, store: Store, *, name: str = 'replay ledger') -> None
+        async def claim(self, namespace: str, key: str, owner: str | None, expires_at: float) -> ClaimResult
+        async def commit(self, namespace: str, key: str, owner: str, *, expires_at: float | None = None) -> bool
+        async def is_claimed(self, namespace: str, key: str, *, owner: str | None = None) -> bool
+        async def mark_unknown(self, namespace: str, key: str, owner: str, *, expires_at: float | None = None) -> bool
+        async def release(self, namespace: str, key: str, owner: str) -> None
+        async def resolve(self, namespace: str, key: str, owner: str, *, settled: bool) -> bool
+        async def state(self, namespace: str, key: str) -> ClaimState | None
+        property store: AtomicStore
+        async def update(self, namespace: str, key: str, fn: Callable[[Any | None], Change[_T]]) -> _T
+
 module mpp.runtime
     class AttemptOutcome
         @dataclass(frozen=True, slots=True)

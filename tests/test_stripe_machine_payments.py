@@ -15,6 +15,7 @@ from mpp.methods.stripe import _defaults as stripe_defaults
 from mpp.methods.tempo import ChargeIntent as TempoChargeIntent
 from mpp.methods.tempo import server as tempo_server
 from mpp.methods.tempo._defaults import CHAIN_ID, PATH_USD, TESTNET_CHAIN_ID, USDC
+from mpp.replay import TEMPO_CHARGE
 from mpp.server import Mpp, ServerMethod, pay
 from mpp.store import MemoryStore
 from tests import MockRequest, challenge, challenges, http_request
@@ -195,31 +196,16 @@ def test_tempo_without_a_store_raises_in_live_mode(monkeypatch: pytest.MonkeyPat
     assert payments.spt.charge().name == "stripe"
 
 
-def test_tempo_without_a_store_raises_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("K_SERVICE", "api")
-    payments = no_store_payments(deposit_addresses={"tempo": TEMPO_ADDRESS})
-    with pytest.raises(RuntimeError, match="stripe.create has no store configured"):
-        payments.tempo.charge()
-
-
-def test_tempo_charges_share_one_in_memory_store_outside_production(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("production", [False, True])
+def test_tempo_without_a_store_raises_in_test_mode_too(
+    monkeypatch: pytest.MonkeyPatch, production: bool
 ) -> None:
-    monkeypatch.setattr(replay_store, "production_runtime", lambda: None)
-    intents: list[TempoChargeIntent] = []
-
-    class RecordingChargeIntent(TempoChargeIntent):
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            intents.append(self)
-
-    monkeypatch.setattr(tempo_server, "ChargeIntent", RecordingChargeIntent)
+    if production:
+        monkeypatch.setenv("K_SERVICE", "api")
     payments = no_store_payments(deposit_addresses={"tempo": TEMPO_ADDRESS})
-    assert [method.name for method in payments.default_methods()] == ["tempo", "stripe"]
-    payments.tempo.charge()
-    first, second = intents
-    assert isinstance(first._store, MemoryStore)
-    assert second._store is first._store
+    with pytest.raises(ValueError, match=r"needs a shared atomic .store. .*in test mode"):
+        payments.tempo.charge()
+    assert payments.spt.charge().name == "stripe"
 
 
 @pytest.mark.asyncio
@@ -245,11 +231,12 @@ async def test_tempo_charge_uses_factory_store_for_replay_protection(
     assert first_intent._store is store
     assert second_intent._store is store
     tx_hash = "0x" + "ab" * 32
-    key = first_intent._hash_store_key(tx_hash)
     until = (time.time() + 300) * 1000
-    assert await first_intent._claim_replay(key, until, replayed="used") is not None
+    assert (
+        await first_intent._claim_replay(TEMPO_CHARGE, tx_hash, until, replayed="used") is not None
+    )
     with pytest.raises(CredentialReplayedError):
-        await second_intent._claim_replay(key, until, replayed="used")
+        await second_intent._claim_replay(TEMPO_CHARGE, tx_hash, until, replayed="used")
 
 
 BASE_ADDRESS = "0x" + "2" * 40

@@ -41,6 +41,7 @@ from mpp import Credential, Receipt
 from mpp.methods.tempo import OUSD
 from mpp.methods.tempo import server as tempo
 from mpp.server import Mpp, pay
+from mpp.store import MemoryStore
 
 app = FastAPI()
 
@@ -51,6 +52,9 @@ payment = Mpp(
         currencies=[OUSD],
         recipient="0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",  # Your address
     ),
+    # Replay protection needs a store. MemoryStore is scoped to this process: share a
+    # RedisStore or SQLStore across instances.
+    store=MemoryStore(),
 )
 
 
@@ -113,7 +117,7 @@ routes are exempt). Before broadcasting a sponsored charge it simulates it with
 If the endpoint already uses `Authorization` (API keys, Bearer tokens), create the server with `requires_auth=True`. Challenges then advertise `header="Payment-Authorization"`, and clients send the Payment credential in that header instead of `Authorization`.
 
 ```python
-payment = Mpp(methods=tempo.charge(recipient="0x..."), requires_auth=True)
+payment = Mpp(methods=tempo.charge(recipient="0x..."), store=store, requires_auth=True)
 ```
 
 ### Serve x402 clients
@@ -347,7 +351,10 @@ Stripe charges verify Shared Payment Tokens:
 ```python
 from mpp.methods.stripe import server as stripe
 
-server = Mpp(methods=stripe.charge(secret_key="sk_...", network_id="bn_...", currency="usd"))
+server = Mpp(
+    methods=stripe.charge(secret_key="sk_...", network_id="bn_...", currency="usd"),
+    store=store,
+)
 ```
 
 Stripe charge and composed-offer inputs accept `payment_intent_options` as a
@@ -393,6 +400,15 @@ Built on the ["Payment" HTTP Authentication Scheme](https://datatracker.ietf.org
 ## License
 
 MIT OR Apache-2.0
+
+### Replay store required
+
+A `tempo.charge()` or `stripe.charge()` built without a store, directly or through
+`Mpp(store=...)`, now raises instead of keeping replay protection in memory. Pass a shared
+`RedisStore`, `SQLStore` or `SQLiteStore`, or `MemoryStore()` to accept protection scoped to one
+process. Claims are written under the same keys as before, and a claim for a broadcast whose
+outcome is unknown now stays until its Challenge expires, so only a retry of the same
+Credential can settle it.
 
 ### Removed deprecated APIs
 

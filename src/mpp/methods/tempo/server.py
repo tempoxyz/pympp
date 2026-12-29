@@ -105,9 +105,8 @@ def charge(
             process sharing it (default: ``SponsorBudget()`` on ``store``).
             Pass ``False`` only when it is enforced elsewhere.
         store: Replay store for transaction hashes. Use a shared store across
-            replicas; defaults to the ``Mpp(store=...)`` store, or else a per-process
-            in-memory store, which raises in production or on a multi-instance platform.
-            Pass ``MemoryStore()`` to accept instance-local replay protection there.
+            replicas; defaults to the ``Mpp(store=...)`` store. Required: without either, the
+            charge raises. Pass ``MemoryStore()`` to accept instance-local replay protection.
         validate_sender: Authorizes a hash-credential sender that differs from
             the credential source.
         http_client: HTTP client for RPC calls, owned by the caller.
@@ -276,6 +275,7 @@ def charge(
             use_store=use_store,
             # The relay consumes credentials itself, so it needs no local replay store.
             _has_store=lambda: relay is not None or intent._store is not None,
+            _requires_store=True,
             _credential_grace=intent._credential_grace,
             _issue_expiry_grace=intent._issue_expiry_grace,
             _recover=recover if relay is None else None,

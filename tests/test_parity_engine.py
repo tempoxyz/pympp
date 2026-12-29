@@ -83,6 +83,7 @@ class TestSharedStore:
         assert evm.x402._store is store  # type: ignore[attr-defined]
         assert {method.key for method in server.methods} == {"tempo/charge", "evm/charge"}
 
+    @pytest.mark.no_default_store
     async def test_tempo_route_of_a_multi_method_server_uses_the_store(self) -> None:
         from mpp.errors import CredentialReplayedError
 

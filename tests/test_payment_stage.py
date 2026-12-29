@@ -142,7 +142,8 @@ class TestTempoChargeStages:
 
         with pytest.raises(ConnectionError) as raised:
             await intent._claim_replay(
-                "mpp:charge:0x" + "ab" * 32,
+                "mpp:charge:",
+                "0x" + "ab" * 32,
                 time.time() * 1000 + 60_000,
                 replayed="Transaction hash already used",
             )

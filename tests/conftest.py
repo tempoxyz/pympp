@@ -143,6 +143,29 @@ def funded_recipient(rpc_url, currency):
 
 
 @pytest.fixture(autouse=True)
+def _implicit_memory_store(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hand tempo and stripe charges built without a store an explicit MemoryStore.
+
+    Production code never falls back to memory: a charge without a store raises (see
+    mpp._replay_store.require_explicit_store). Most tests are about something else, so they get
+    the opt-in here; a test about the store itself opts out with
+    @pytest.mark.no_default_store.
+    """
+    if request.node.get_closest_marker("no_default_store") is not None:
+        return
+    from mpp.methods.stripe import intents as stripe_intents
+    from mpp.store import MemoryStore
+
+    for cls in (ChargeIntent, stripe_intents.ChargeIntent):
+        original = cls.__init__
+
+        def init(self, *args, _original=original, store=None, **kwargs):
+            _original(self, *args, store=MemoryStore() if store is None else store, **kwargs)
+
+        monkeypatch.setattr(cls, "__init__", init)
+
+
+@pytest.fixture(autouse=True)
 def _development_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run tests as development, whatever platform or environment runs them.
 

@@ -2324,6 +2324,7 @@ class TestServerZoneCoverage:
             await intent.broadcast(credential, issued.request)
 
     @pytest.mark.asyncio
+    @pytest.mark.no_default_store
     async def test_reserves_nothing_without_a_store(self) -> None:
         from mpp.methods.tempo.schemas import ZoneCredentialPayload
 
@@ -2331,9 +2332,9 @@ class TestServerZoneCoverage:
         payload = ZoneCredentialPayload.model_validate(
             {"hash": SETTLEMENT_HASH, "senderTag": TAG_A, "type": "zone", "zoneId": ZONE_ID}
         )
-        key = intent._zone_withdrawal_store_key(payload)  # pyright: ignore[reportPrivateUsage]
+        key = intent._zone_withdrawal_key(payload)  # pyright: ignore[reportPrivateUsage]
         owner = await intent._claim_replay(  # pyright: ignore[reportPrivateUsage]
-            key, (time.time() + 300) * 1000, replayed="used"
+            "mpp:charge:zone:", key, (time.time() + 300) * 1000, replayed="used"
         )
         assert owner is None
 

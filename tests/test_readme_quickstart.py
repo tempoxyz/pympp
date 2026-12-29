@@ -7,6 +7,7 @@ import pytest
 
 
 @pytest.mark.asyncio
+@pytest.mark.no_default_store
 async def test_fastapi_quickstart(monkeypatch):
     monkeypatch.setenv("MPP_SECRET_KEY", "test-only" * 5)
     readme = (Path(__file__).parents[1] / "README.md").read_text()

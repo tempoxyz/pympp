@@ -32,6 +32,7 @@ from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import server as tempo
 from mpp.methods.tempo._defaults import PATH_USD, TESTNET_CHAIN_ID, TESTNET_RPC_URL
 from mpp.server import Mpp
+from mpp.store import MemoryStore
 
 RPC_URL = os.environ.get("TEMPO_RPC_URL", TESTNET_RPC_URL)
 DESTINATION = os.environ.get("DESTINATION_ADDRESS", "")
@@ -54,6 +55,8 @@ mpp = Mpp(
     ),
     realm="echo.example.com",
     secret_key=os.environ["MPP_SECRET_KEY"],
+    # Replay protection needs a store. Share a RedisStore across instances.
+    store=MemoryStore(),
 )
 server = Server("paid-echo-server-manual")
 sse = SseServerTransport("/messages/")

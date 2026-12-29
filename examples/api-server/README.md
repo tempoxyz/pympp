@@ -69,8 +69,12 @@ curl -i http://localhost:8000/paid
 ```python
 from mpp.server import Mpp
 from mpp.methods.tempo import server as tempo
+from mpp.store import MemoryStore
 
-server = Mpp(methods=tempo.charge(currencies=[PATH_USD], recipient=DESTINATION))
+server = Mpp(
+    methods=tempo.charge(currencies=[PATH_USD], recipient=DESTINATION),
+    store=MemoryStore(),  # Replay protection needs a store; share a RedisStore across instances.
+)
 ```
 
 `Mpp` sets up the payment handler with smart defaults:
