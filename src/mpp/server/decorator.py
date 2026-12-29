@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import sys
 import typing
 from collections.abc import Awaitable, Callable
 from functools import partial, wraps
@@ -294,6 +295,19 @@ async def _run_payment(handler: ComposedHandler, request: Any) -> PaymentResult:
     )
 
 
+def _signature(endpoint: Any) -> inspect.Signature:
+    """The endpoint's signature without evaluating annotations.
+
+    Python 3.14 evaluates deferred annotations on access, so an import used only for type
+    checking would raise ``NameError``. Unresolved names stay forward references instead.
+    """
+    if sys.version_info >= (3, 14):
+        from annotationlib import Format
+
+        return inspect.signature(endpoint, annotation_format=Format.FORWARDREF)
+    return inspect.signature(endpoint)
+
+
 def _endpoint_globals(endpoint: Any) -> dict[str, Any]:
     """The module namespace the endpoint's annotations resolve in."""
     target = inspect.unwrap(endpoint)
@@ -464,7 +478,7 @@ def pay(
     """
 
     def decorator(endpoint: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R | Any]]:
-        sig = inspect.signature(endpoint)
+        sig = _signature(endpoint)
         if _is_fastapi_endpoint(endpoint, sig):
             from mpp.server._fastapi import fastapi_pay
 
