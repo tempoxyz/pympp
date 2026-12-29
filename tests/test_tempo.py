@@ -3202,15 +3202,7 @@ class TestChargeIntent:
                 ]
             with pytest.raises((InternalPaymentError, asyncio.CancelledError)):
                 await intent.verify(credential, request)
-            claim = await store.get(f"mpp:charge:{tx_hash}")
-            assert claim is None or isinstance(claim, str)
-            if lookup_failure.startswith("initial_"):
-                # Nothing was sent yet, so the claim is free again.
-                assert claim is None
-            else:
-                # The transaction may still land: its claim stays, unknown, for the retry.
-                assert claim is not None
-                assert json.loads(claim)["state"] == "unknown"
+            assert await store.get(f"mpp:charge:{tx_hash}") is None
 
         receipt = await intent.verify(credential, request)
         with pytest.raises(CredentialReplayedError):
@@ -3489,19 +3481,13 @@ class TestChargeIntent:
             assert isinstance(cause, error_type)
             assert re.search(error_match or "", str(cause))
             assert len(lookups) >= expected_lookups
+            assert await store.get(f"mpp:charge:{tx_hash}") is None
             # No receipt appeared for an ambiguous broadcast: a server answers
             # payment-outcome-unknown for this transaction (mppx#1658).
             definite = error_match in (
                 "ExpiringNonceReplay",
                 "does not match submitted transaction",
             )
-            claim = await store.get(f"mpp:charge:{tx_hash}")
-            if definite:
-                assert claim is None
-            else:
-                # The transaction may still land: its claim stays, unknown, for the retry.
-                assert claim is not None
-                assert json.loads(claim)["state"] == "unknown"
             assert isinstance(raised.value, _BroadcastOutcomeUnknownError) is not definite
             if isinstance(raised.value, _BroadcastOutcomeUnknownError):
                 assert raised.value.transaction_hash == tx_hash
@@ -5330,14 +5316,7 @@ class TestCosignAsFeePayer:
             assert _raw_transaction_hash(raw) in claim_value
         # This server's broadcast whose outcome is unknown is remembered for its challenge.
         own = f"mpp:charge:broadcast:{_raw_transaction_hash(sends[0]).lower()}"
-        # The claims of the transaction whose outcome is unknown stay for its retry.
-        claims = [
-            key for key in store._data if key.startswith(("mpp:charge-client:", "mpp:charge:0x"))
-        ]
-        assert len(claims) == 2
-        for key in claims:
-            assert json.loads(store._data[key])["state"] == "unknown"
-        assert sorted(store._data) == sorted([marker, own, *budget, *admissions, *claims])
+        assert sorted(store._data) == sorted([marker, own, *budget, *admissions])
         assert len(budget) == 1
 
     def _sponsor_budget_key(self, intent: ChargeIntent) -> str:
@@ -10085,12 +10064,12 @@ class TestTransactionIncludedBeforeBroadcast:
         assert chain.sends == []
 
     @pytest.mark.asyncio
-    async def test_unknown_outcome_keeps_the_claim_for_its_own_retry_only(
+    async def test_unknown_outcome_releases_the_claim_and_keeps_the_broadcast_record(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A broadcast with no receipt keeps its transaction claim, unknown, instead of
-        releasing it: another Challenge cannot take the transaction, and a retry of the same
-        Credential resumes the claim and settles it."""
+        """A broadcast with no receipt releases its transaction claim as mppx does, and the
+        broadcast record, not the claim, is what lets the retry settle it: only this
+        Challenge's Credential does, and it claims the transaction again as a new attempt."""
         monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
         intent, store, credential, request, final_hash, chain, receipt = self._case(
             False, mock_response(502, {})
@@ -10098,20 +10077,18 @@ class TestTransactionIncludedBeforeBroadcast:
         with pytest.raises(_BroadcastOutcomeUnknownError):
             await intent.verify(credential, request)
         key = f"mpp:charge:{final_hash.lower()}"
-        claim = json.loads(await store.get(key))
-        assert (claim["state"], claim["owner"]) == ("unknown", self.CHALLENGE_ID)
+        assert await store.get(key) is None
+        assert await store.get(self._broadcast_record_key(final_hash)) is not None
 
         chain.included = receipt
         other = replace(credential.challenge, id="other")
         with pytest.raises(CredentialReplayedError):
             await intent.verify(replace(credential, challenge=other), request)
-        assert json.loads(await store.get(key))["state"] == "unknown"
+        assert await store.get(key) is None
 
         assert (await intent.verify(credential, request)).reference == final_hash
-        # Resumed, the claim is an ordinary owned one again.
-        resumed = json.loads(await store.get(key))
-        assert "state" not in resumed
-        assert resumed["owner"] == self.CHALLENGE_ID
+        # Settled, the claim is a plain one again and nothing ever marked it unknown.
+        assert "state" not in json.loads(await store.get(key))
         assert len(chain.sends) == 1
 
     @pytest.mark.asyncio

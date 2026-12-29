@@ -1463,7 +1463,7 @@ class ChargeIntent:
             )
 
         if isinstance(payload, HashCredentialPayload):
-            await self._ensure_hash_unused(payload.hash, credential.challenge.id)
+            await self._ensure_hash_unused(payload.hash)
             receipt = await self._validate_hash(
                 payload,
                 req,
@@ -1581,7 +1581,6 @@ class ChargeIntent:
                 hash_key,
                 self._hash_replay_expires_ms(credential),
                 replayed="Transaction hash already used",
-                owner=credential.challenge.id,
             )
             try:
                 receipt, sender = await self._validate_hash_and_sender(
@@ -1677,14 +1676,11 @@ class ChargeIntent:
         expires_ms: float,
         *,
         replayed: str,
-        owner: str | None = None,
     ) -> str | None:
         """Claim replay ``key`` in ``namespace`` until ``expires_ms`` (mppx ``Store.tryClaim``);
         return the claim's owner, which :meth:`_release_replay` releases it with.
 
-        A value an earlier release stored at the key still counts as claimed. Without an
-        ``owner`` the claim gets a new one, so it can only be released by this attempt; a Credential
-        passes its challenge's ID to also resume a claim its own earlier attempt left unknown.
+        A value an earlier release stored at the key still counts as claimed.
 
         Raises:
             CredentialReplayedError: With ``replayed``, when the key is already claimed.
@@ -1692,7 +1688,7 @@ class ChargeIntent:
         ledger = self._replay_ledger()
         if ledger is None:
             return None
-        owner = uuid.uuid4().hex if owner is None else owner
+        owner = uuid.uuid4().hex
         with _payment_stage.run("tryClaim"):
             claimed = await ledger.claim(namespace, key, owner, expires_ms)
         if claimed == "already":
@@ -1755,11 +1751,11 @@ class ChargeIntent:
                     return VerificationError(reason)
         return CredentialReplayedError(reason)
 
-    async def _is_claimed(self, namespace: str, key: str, *, owner: str | None = None) -> bool:
+    async def _is_claimed(self, namespace: str, key: str) -> bool:
         """Whether replay ``key`` holds a live claim, read without claiming it (mppx
-        ``isHashUsed``). A claim ``owner`` left unknown is not one for that owner."""
+        ``isHashUsed``)."""
         ledger = self._replay_ledger()
-        return ledger is not None and await ledger.is_claimed(namespace, key, owner=owner)
+        return ledger is not None and await ledger.is_claimed(namespace, key)
 
     def _hash_replay_expires_ms(self, credential: Credential) -> float:
         """When a transaction's claim lapses: its challenge's expiry, plus the longest grace any
@@ -1786,8 +1782,8 @@ class ChargeIntent:
             return float(_NEVER_EXPIRES_MS)
         return self._hash_replay_expires_ms(credential)
 
-    async def _ensure_hash_unused(self, tx_hash: str, challenge_id: str | None = None) -> None:
-        if await self._is_claimed(TEMPO_CHARGE, tx_hash.lower(), owner=challenge_id):
+    async def _ensure_hash_unused(self, tx_hash: str) -> None:
+        if await self._is_claimed(TEMPO_CHARGE, tx_hash.lower()):
             raise CredentialReplayedError("Transaction hash already used")
 
     @staticmethod
@@ -3014,7 +3010,7 @@ class ChargeIntent:
                     client_hash = _raw_transaction_hash(raw_tx).lower()
                     broadcast_key = f"mpp:charge-broadcast:{client_hash}"
                     client_store_key = client_hash
-                    if await self._is_claimed(TEMPO_CHARGE_CLIENT, client_hash, owner=challenge_id):
+                    if await self._is_claimed(TEMPO_CHARGE_CLIENT, client_hash):
                         raise CredentialReplayedError("Transaction hash already used")
                     prior_transaction = await self._store.get(broadcast_key)
                 if isinstance(prior_transaction, bytes):
@@ -3079,7 +3075,7 @@ class ChargeIntent:
                     client_hash = _raw_transaction_hash(raw_tx).lower()
                     broadcast_key = f"mpp:charge-broadcast:{client_hash}"
                     client_store_key = client_hash
-                    if await self._is_claimed(TEMPO_CHARGE_CLIENT, client_hash, owner=challenge_id):
+                    if await self._is_claimed(TEMPO_CHARGE_CLIENT, client_hash):
                         raise CredentialReplayedError("Transaction hash already used")
                     prior_hosted = await self._store.get(broadcast_key)
                 if isinstance(prior_hosted, bytes):
@@ -3122,10 +3118,8 @@ class ChargeIntent:
 
         reserved_tx_hash: str | None = None
         store_keys: list[tuple[str, str]] = []
-        # Owns this credential's replay claims, so a failed attempt releases only its own. It is
-        # the challenge's ID, the same on a retry, so a claim left unknown (see below) can be
-        # resumed by the retry of that credential and by nothing else.
-        replay_owner = challenge_id
+        # Owns this attempt's replay claims, so a failed attempt releases only its own.
+        replay_owner = uuid.uuid4().hex
         replay_ledger = self._replay_ledger()
         if replay_ledger is not None:
             reserved_tx_hash = _raw_transaction_hash(raw_tx)
@@ -3640,19 +3634,10 @@ class ChargeIntent:
                 if marker_created and not outcome_unknown:
                     await self._clear_broadcast_marker(broadcast_key)
                 if replay_ledger is not None:
-                    # A verification failure other than the ambiguous send itself (such as a
-                    # receipt for another transaction) is final; anything else may have landed.
-                    keep_unknown = outcome_unknown and (
-                        not isinstance(err, VerificationError)
-                        or (unknown_broadcast is not None and err is unknown_broadcast[0])
-                    )
+                    # Released even when the broadcast's outcome is unknown (mppx): a retry of
+                    # this Credential recovers through the broadcast record, which is kept.
                     for namespace, key in store_keys:
-                        if keep_unknown:
-                            # The transaction may still land: keep its claims, so no other
-                            # Credential can redeem it, until this one's retry resolves them.
-                            await replay_ledger.mark_unknown(namespace, key, replay_owner)
-                        else:
-                            await replay_ledger.release(namespace, key, replay_owner)
+                        await replay_ledger.release(namespace, key, replay_owner)
             # Expiry may have removed an earlier attempt's recovery record
             # while this request was signing or simulating. Absence no longer
             # proves that asking for a new payment is safe.

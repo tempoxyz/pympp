@@ -11,10 +11,13 @@ transitions:
   longer has an owner, so nothing can release it before it expires.
 - :meth:`~ReplayLedger.release` frees a claim after a failure that provably moved no funds,
   so the retry the 402 invites can claim it again.
-- :meth:`~ReplayLedger.mark_unknown` records that the outcome is not known (a broadcast whose
-  receipt never appeared, say). The claim stays for recovery, and :meth:`~ReplayLedger.release`
-  no longer frees it: only :meth:`~ReplayLedger.resolve` (settled or not) or the claim's own
-  expiry ends it, and its owner can claim it again to resume.
+- :meth:`~ReplayLedger.mark_unknown` records that the outcome is not known (a request to the
+  processor that timed out, say), which is for Stripe. The claim stays for recovery, and
+  :meth:`~ReplayLedger.release` no longer frees it: only :meth:`~ReplayLedger.resolve` (settled
+  or not) or the claim's own expiry ends it, and its owner can claim it again to resume.
+
+A Tempo transaction attempt never marks a claim unknown. As in mppx, it releases its claims on
+every failure, an ambiguous broadcast included, and a retry recovers through the broadcast record.
 
 The stored value is mppx's replay marker (`{"expires":…,"owner":…,"type":"mppx:replay"}`),
 so mppx and the other SDKs read the same keys; an unknown outcome adds a `"state":"unknown"`
@@ -222,10 +225,10 @@ class ReplayLedger:
     ) -> bool:
         """Keep *owner*'s claim because the outcome is unknown, instead of releasing it.
 
-        Use it when the payment may still settle (a broadcast with no receipt yet, a
-        timed-out request to the processor). :meth:`release` no longer frees the claim; the
-        owner later calls :meth:`resolve`, or claims the key again to resume. It lasts until
-        *expires_at* when that is later than its current expiry.
+        Use it when the payment may still settle (a timed-out request to the processor), as for
+        Stripe; Tempo transactions release their claims instead. :meth:`release` no longer frees
+        the claim; the owner later calls :meth:`resolve`, or claims the key again to resume. It
+        lasts until *expires_at* when that is later than its current expiry.
 
         Returns:
             `True` when the claim is now unknown (or already was); `False` when *owner* no

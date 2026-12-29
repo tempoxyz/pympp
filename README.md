@@ -406,9 +406,7 @@ MIT OR Apache-2.0
 A `tempo.charge()` or `stripe.charge()` built without a store, directly or through
 `Mpp(store=...)`, now raises instead of keeping replay protection in memory. Pass a shared
 `RedisStore`, `SQLStore` or `SQLiteStore`, or `MemoryStore()` to accept protection scoped to one
-process. Claims are written under the same keys as before, and a claim for a broadcast whose
-outcome is unknown now stays until its Challenge expires, so only a retry of the same
-Credential can settle it.
+process. Claims are written under the same keys as before.
 
 ### Removed deprecated APIs
 
