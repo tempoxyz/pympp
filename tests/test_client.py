@@ -26,7 +26,7 @@ from mpp import (
     PaymentError,
     PaymentOutcomeUnknownError,
 )
-from mpp.client import PaymentClient, PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentClient, PaymentTransport
 from mpp.errors import PaymentExpiredError
 from mpp.events import (
     CHALLENGE_RECEIVED,
@@ -143,18 +143,18 @@ class TestPaymentTransport:
         runtime = FalseyRuntime()
 
         with pytest.raises(TypeError, match="exactly one"):
-            PaymentTransport()
+            PaymentTransport(allowed_origins=ANY_ORIGIN)
         with pytest.raises(TypeError, match="exactly one"):
-            PaymentTransport([], runtime=runtime)
+            PaymentTransport([], runtime=runtime, allowed_origins=ANY_ORIGIN)
         with pytest.raises(TypeError, match="events belongs"):
-            PaymentTransport(runtime=runtime, events=EventDispatcher())
-        assert PaymentTransport(runtime=runtime)._runtime is runtime
+            PaymentTransport(runtime=runtime, events=EventDispatcher(), allowed_origins=ANY_ORIGIN)
+        assert PaymentTransport(runtime=runtime, allowed_origins=ANY_ORIGIN)._runtime is runtime
 
     @pytest.mark.asyncio
     async def test_passes_through_non_402(self) -> None:
         """Should pass through non-402 responses unchanged."""
         inner = MockTransport([httpx.Response(200, content=b'{"data": "ok"}')])
-        transport = PaymentTransport(methods=[], inner=inner)
+        transport = PaymentTransport(methods=[], inner=inner, allowed_origins=ANY_ORIGIN)
 
         request = httpx.Request("GET", "https://example.com")
         response = await transport.handle_async_request(request)
@@ -167,7 +167,7 @@ class TestPaymentTransport:
     async def test_advertises_supported_payment_capabilities(self) -> None:
         methods = [MockMethod().client, MockMethod(intent="session").client]
         inner = MockTransport([httpx.Response(200)])
-        transport = PaymentTransport(methods=methods, inner=inner)
+        transport = PaymentTransport(methods=methods, inner=inner, allowed_origins=ANY_ORIGIN)
 
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -176,7 +176,9 @@ class TestPaymentTransport:
     @pytest.mark.asyncio
     async def test_preserves_explicit_accept_payment_header(self) -> None:
         inner = MockTransport([httpx.Response(200)])
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         request = httpx.Request(
             "GET",
             "https://example.com",
@@ -206,7 +208,9 @@ class TestPaymentTransport:
         )
 
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         request = httpx.Request("GET", "https://example.com")
         response = await transport.handle_async_request(request)
@@ -238,7 +242,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         request = httpx.Request(
             "GET",
@@ -281,7 +287,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -327,7 +335,9 @@ class TestPaymentTransport:
         )
         method = MockMethod()
         failed: list[Exception] = []
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         transport.on("payment.failed", lambda payload: failed.append(payload["error"]))
 
         async with httpx.AsyncClient(
@@ -366,7 +376,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         async with httpx.AsyncClient(
             transport=transport,
@@ -401,7 +413,9 @@ class TestPaymentTransport:
                 httpx.Response(200, content=b'{"data": "ok"}'),
             ]
         )
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         body = b'{"prompt": "expensive question"}'
         request = httpx.Request("POST", "https://example.com", content=body)
@@ -442,7 +456,12 @@ class TestPaymentTransport:
         inner = MockTransport(
             [httpx.Response(402, headers={"www-authenticate": www_auth}), httpx.Response(200)]
         )
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner, **transport_kwargs)
+        transport = PaymentTransport(
+            methods=[MockMethod().client],
+            inner=inner,
+            **transport_kwargs,
+            allowed_origins=ANY_ORIGIN,
+        )
 
         async with httpx.AsyncClient(transport=transport, timeout=client_timeout) as client:
             await client.get("https://example.com/paid")
@@ -458,7 +477,7 @@ class TestPaymentTransport:
             id="test-id", method="tempo", intent="charge", request={"amount": "1000"}
         )
         www_auth = challenge.to_www_authenticate("example.com")
-        async with PaymentClient(methods=[MockMethod().client]) as mpp:
+        async with PaymentClient(methods=[MockMethod().client], allowed_origins=ANY_ORIGIN) as mpp:
             inner = MockTransport(
                 [
                     httpx.Response(402, headers={"www-authenticate": www_auth}),
@@ -491,7 +510,9 @@ class TestPaymentTransport:
                 httpx.Response(200, content=b'{"data": "ok"}'),
             ]
         )
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         file_content = b"hello from file"
         request = httpx.Request(
@@ -525,7 +546,9 @@ class TestPaymentTransport:
                 httpx.Response(200, content=b'{"updated": true}'),
             ]
         )
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         body = b'{"name": "updated"}'
         request = httpx.Request("PUT", "https://example.com/item/1", content=body)
@@ -554,7 +577,9 @@ class TestPaymentTransport:
                 httpx.Response(200, content=b'{"patched": true}'),
             ]
         )
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         body = b'{"status": "active"}'
         request = httpx.Request("PATCH", "https://example.com/item/1", content=body)
@@ -590,7 +615,9 @@ class TestPaymentTransport:
                 httpx.Response(200, content=b'{"data": "ok"}'),
             ]
         )
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         async def async_body_gen():
             yield b"chunk1"
@@ -605,7 +632,7 @@ class TestPaymentTransport:
     @pytest.mark.asyncio
     async def test_streaming_body_passes_through_non_402(self) -> None:
         inner = MockTransport([httpx.Response(200)])
-        transport = PaymentTransport(methods=[], inner=inner)
+        transport = PaymentTransport(methods=[], inner=inner, allowed_origins=ANY_ORIGIN)
 
         async def body():
             yield b"one-shot"
@@ -636,7 +663,9 @@ class TestPaymentTransport:
     ) -> None:
         headers = {"www-authenticate": www_authenticate} if www_authenticate else {}
         inner = MockTransport([httpx.Response(402, headers=headers, content=b"unmatched")])
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         async def body():
             yield b"one-shot"
@@ -683,7 +712,9 @@ class TestPaymentTransport:
             method.create_credential.side_effect = (
                 asyncio.CancelledError() if mode == "cancel" else RuntimeError("signing failed")
             )
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         request = httpx.Request("GET", "https://example.com")
         if mode in ("error", "cancel"):
             with pytest.raises(asyncio.CancelledError if mode == "cancel" else RuntimeError):
@@ -724,7 +755,9 @@ class TestPaymentTransport:
         if mode == "success":
             stream = TrackedStream()
             responses.append(httpx.Response(200, stream=stream))
-        transport = PaymentTransport(methods=[method.client], inner=MockTransport(responses))
+        transport = PaymentTransport(
+            methods=[method.client], inner=MockTransport(responses), allowed_origins=ANY_ORIGIN
+        )
         entered = asyncio.Event()
 
         async def observer(_payload):
@@ -773,7 +806,9 @@ class TestPaymentTransport:
                 "invalid": InvalidChallengeError("test-id", "invalid"),
             }[mode]
         transport = PaymentTransport(
-            methods=[method.client], inner=MockTransport([original, httpx.Response(200)])
+            methods=[method.client],
+            inner=MockTransport([original, httpx.Response(200)]),
+            allowed_origins=ANY_ORIGIN,
         )
         request = httpx.Request("GET", "https://example.com")
         if mode in ("error", "cancel", "invalid"):
@@ -820,7 +855,9 @@ class TestPaymentTransport:
                 )
 
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=SingleConnectionTransport())
+        transport = PaymentTransport(
+            methods=[method.client], inner=SingleConnectionTransport(), allowed_origins=ANY_ORIGIN
+        )
         async with httpx.AsyncClient(transport=transport) as client:
 
             async def create_credential(_challenge):
@@ -850,7 +887,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         transport.on(
             "challenge.received",
@@ -897,7 +936,9 @@ class TestPaymentTransport:
         )
         method = MockMethod()
         event_credential = make_credential(payload={"hash": "0xevent"}, challenge_id="event-id")
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         transport.on("challenge.received", lambda payload: event_credential)
 
         request = httpx.Request("GET", "https://example.com")
@@ -926,7 +967,9 @@ class TestPaymentTransport:
         )
         first_credential = make_credential(payload={"hash": "0xfirst"}, challenge_id="first")
         second_credential = make_credential(payload={"hash": "0xsecond"}, challenge_id="second")
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         def first(payload: object) -> Credential:
             events.append("first")
@@ -964,7 +1007,9 @@ class TestPaymentTransport:
         )
 
         tempo_method = MockMethod()  # Only tempo configured
-        transport = PaymentTransport(methods=[tempo_method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[tempo_method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         transport.on("payment.failed", lambda payload: failed_payloads.append(payload))
 
         request = httpx.Request("GET", "https://example.com")
@@ -997,7 +1042,9 @@ class TestPaymentTransport:
             ]
         )
 
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         request = httpx.Request("GET", "https://example.com")
         with pytest.raises(NoMethodFoundError) as raised:
@@ -1014,7 +1061,9 @@ class TestPaymentTransport:
             ]
         )
 
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         request = httpx.Request("GET", "https://example.com")
         with pytest.raises(NoMethodFoundError) as raised:
@@ -1036,7 +1085,9 @@ class TestPaymentTransport:
             ]
         )
         failed: list[object] = []
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         transport.on("payment.failed", failed.append)
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
@@ -1068,7 +1119,9 @@ class TestPaymentTransport:
             payload={"type": payload_type, "hash": "0x" + "ab" * 32}, challenge_id="test-id"
         )
         method.create_credential.return_value = credential
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         failed: list[dict[str, object]] = []
         transport.on("payment.failed", failed.append)
 
@@ -1092,7 +1145,9 @@ class TestPaymentTransport:
         method.create_credential.return_value = make_credential(
             payload={"type": "hash", "hash": "0x" + "ab" * 32}, challenge_id="test-id"
         )
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -1138,7 +1193,9 @@ class TestPaymentTransport:
             make_credential(payload={"type": "transaction", "signature": "0x01"}),
             make_credential(payload={"type": "transaction", "signature": "0x02"}),
         ]
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -1180,7 +1237,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request(verb, "https://example.com"))
 
@@ -1256,7 +1315,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -1295,7 +1356,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -1325,7 +1388,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         async def main() -> httpx.Response:
             return await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
@@ -1368,7 +1433,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -1408,7 +1475,9 @@ class TestPaymentTransport:
                 httpx.Response(200, content=b"ok"),
             ]
         )
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         headers = {} if accept is None else {"accept-encoding": accept}
 
         await transport.handle_async_request(
@@ -1436,7 +1505,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(
             httpx.Request("HEAD", "https://example.com")
@@ -1464,7 +1535,9 @@ class TestPaymentTransport:
         )
         inner = MockTransport([refused])
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(
             httpx.Request("GET", "https://example.com", headers=headers)
@@ -1486,7 +1559,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(
             httpx.Request(
@@ -1520,7 +1595,10 @@ class TestPaymentTransport:
             return [c for c in candidates if c.challenge.id == "second"]
 
         transport = PaymentTransport(
-            methods=[method.client], inner=inner, order_challenges=prefer_second
+            methods=[method.client],
+            inner=inner,
+            order_challenges=prefer_second,
+            allowed_origins=ANY_ORIGIN,
         )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
@@ -1542,7 +1620,9 @@ class TestPaymentTransport:
         )
         method = MockMethod()
         async with PaymentClient(
-            methods=[method.client], order_challenges=lambda candidates: []
+            methods=[method.client],
+            order_challenges=lambda candidates: [],
+            allowed_origins=ANY_ORIGIN,
         ) as mpp:
             mpp.payment_transport._inner = inner
             with pytest.raises(
@@ -1555,7 +1635,7 @@ class TestPaymentTransport:
     async def test_aclose(self) -> None:
         """Should close inner transport."""
         inner = MockTransport([])
-        transport = PaymentTransport(methods=[], inner=inner)
+        transport = PaymentTransport(methods=[], inner=inner, allowed_origins=ANY_ORIGIN)
         await transport.aclose()
 
     @pytest.mark.asyncio
@@ -1578,7 +1658,9 @@ class TestPaymentTransport:
         )
 
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         request = httpx.Request("GET", "https://example.com")
         with pytest.raises(PaymentExpiredError):
@@ -1598,7 +1680,9 @@ class TestPaymentTransport:
         )
         inner = MockTransport([httpx.Response(402, headers={"www-authenticate": www_auth})])
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         with pytest.raises(NoMethodFoundError) as info:
             await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
@@ -1629,7 +1713,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -1649,7 +1735,9 @@ class TestPaymentTransport:
         )
         inner = MockTransport([httpx.Response(402, headers={"www-authenticate": unsupported})])
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         with pytest.raises(NoMethodFoundError) as info:
             await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
@@ -1679,7 +1767,7 @@ class TestPaymentTransport:
             method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
             create_credential=create,
         )
-        transport = PaymentTransport(methods=[client], inner=inner)
+        transport = PaymentTransport(methods=[client], inner=inner, allowed_origins=ANY_ORIGIN)
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -1714,7 +1802,9 @@ class TestPaymentTransport:
         )
 
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         request = httpx.Request("GET", "https://example.com")
         response = await transport.handle_async_request(request)
@@ -1753,7 +1843,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         received: list[Challenge] = []
         transport.on("challenge.received", lambda payload: received.extend(payload["challenges"]))
 
@@ -1787,7 +1879,9 @@ class TestPaymentTransport:
         method.create_credential.side_effect = ValueError(
             "Challenge requests chain ID 42431, but client is restricted to 4217"
         )
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         request = httpx.Request("GET", "https://example.com")
 
@@ -1811,7 +1905,9 @@ class TestPaymentTransport:
         inner = MockTransport([httpx.Response(402, headers={"www-authenticate": www_auth})])
         method = MockMethod()
         method.create_credential.side_effect = ValueError("no account")
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         transport.on(
             "payment.failed",
             lambda payload: events.append(
@@ -1847,7 +1943,9 @@ class TestPaymentTransport:
                 raise RuntimeError("network failed")
 
         method = MockMethod(transaction_hash=lambda credential: "0xhash")
-        transport = PaymentTransport(methods=[method.client], inner=FailingRetryTransport([]))
+        transport = PaymentTransport(
+            methods=[method.client], inner=FailingRetryTransport([]), allowed_origins=ANY_ORIGIN
+        )
         transport.on(
             "payment.failed",
             lambda payload: events.append(
@@ -1897,7 +1995,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod(transaction_hash=lambda credential: "0xhash")
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         events: list[PaymentEvent] = []
         transport.on("*", events.append)
 
@@ -1954,7 +2054,9 @@ class TestPaymentTransport:
         retry = paid_retry()
         inner = MockTransport([httpx.Response(402, headers={"www-authenticate": www_auth}), retry])
         method = make_method()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         failed: list[ClientPaymentFailedPayload] = []
         transport.on("payment.failed", failed.append)
 
@@ -2032,6 +2134,7 @@ class TestPaymentTransport:
         transport = PaymentTransport(
             methods=[MockMethod().client],
             inner=httpx.AsyncHTTPTransport(limits=httpx.Limits(max_connections=1)),
+            allowed_origins=ANY_ORIGIN,
         )
         reconciled: list[str] = []
         async with server, httpx.AsyncClient(transport=transport) as client:
@@ -2069,7 +2172,9 @@ class TestPaymentTransport:
                 httpx.Response(500, headers={"content-length": "20"}, stream=stream),
             ]
         )
-        transport = PaymentTransport(methods=[MockMethod().client], inner=inner)
+        transport = PaymentTransport(
+            methods=[MockMethod().client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         failed: list[tuple[Exception, bool]] = []
         transport.on(
             "payment.failed", lambda payload: failed.append((payload["error"], stream.closed))
@@ -2097,7 +2202,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod(transaction_hash=lambda credential: "0xhash")
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
         entered = asyncio.Event()
 
         async def observer(_payload: ClientPaymentFailedPayload) -> None:
@@ -2142,6 +2249,7 @@ class TestPaymentTransport:
         transport = PaymentTransport(
             methods=[MockMethod().client],
             inner=CancelledRetryTransport([]),
+            allowed_origins=ANY_ORIGIN,
         )
         failed: list[Exception] = []
         transport.on("payment.failed", lambda payload: failed.append(payload["error"]))
@@ -2178,7 +2286,9 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -2217,7 +2327,9 @@ class TestPaymentTransport:
             make_credential(payload={"hash": "0xfirst"}, challenge_id="first-id"),
             make_credential(payload={"hash": "0xsecond"}, challenge_id="second-id"),
         ]
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -2261,6 +2373,7 @@ class TestPaymentTransport:
             methods=[method.client],
             inner=inner,
             max_payment_retries=1,
+            allowed_origins=ANY_ORIGIN,
         )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
@@ -2272,7 +2385,7 @@ class TestPaymentTransport:
 
 class TestClient:
     def test_passes_payment_retry_limit_to_transport(self) -> None:
-        client = PaymentClient(methods=[], max_payment_retries=1)
+        client = PaymentClient(methods=[], max_payment_retries=1, allowed_origins=ANY_ORIGIN)
 
         assert client.payment_transport._max_payment_retries == 1
 
@@ -2291,7 +2404,7 @@ class TestClient:
         httpx_mock.add_response(status_code=200)
         runtime = PaymentRuntime([MockMethod().client])
 
-        async with PaymentClient(runtime=runtime) as client:
+        async with PaymentClient(runtime=runtime, allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch("https://example.com")
 
         assert response.status_code == 200
@@ -2334,7 +2447,9 @@ class TestClient:
         url = "https://example.com/paid"
 
         async with (
-            PaymentClient(methods=[MockMethod().client], **paid_retry_kwargs) as mpp,
+            PaymentClient(
+                methods=[MockMethod().client], allowed_origins=ANY_ORIGIN, **paid_retry_kwargs
+            ) as mpp,
             mpp.client() as client,
         ):
             await client.get(url, **request_kwargs)
@@ -2374,7 +2489,9 @@ class TestClient:
             content=b'{"paid":true}',
         )
 
-        async with PaymentClient(methods=[MockMethod().client]) as client:
+        async with PaymentClient(
+            methods=[MockMethod().client], allowed_origins=ANY_ORIGIN
+        ) as client:
             response = await client.fetch(
                 "https://example.com/paid",
                 method=method,
@@ -2398,7 +2515,7 @@ class TestClient:
     @pytest.mark.asyncio
     async def test_context_manager(self) -> None:
         """Should work as async context manager."""
-        async with PaymentClient(methods=[]) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             assert client is not None
 
     @pytest.mark.asyncio
@@ -2406,7 +2523,7 @@ class TestClient:
         """Should send GET request."""
         httpx_mock.add_response(url="https://example.com/test", json={"ok": True})
 
-        async with PaymentClient(methods=[]) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch("https://example.com/test", method="GET")
             assert response.status_code == 200
 
@@ -2417,7 +2534,7 @@ class TestClient:
             url="https://example.com/test", method="POST", json={"created": True}
         )
 
-        async with PaymentClient(methods=[]) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch("https://example.com/test", method="POST")
             assert response.status_code == 200
 
@@ -2428,7 +2545,7 @@ class TestClient:
             url="https://example.com/test", method="PUT", json={"updated": True}
         )
 
-        async with PaymentClient(methods=[]) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch("https://example.com/test", method="PUT")
             assert response.status_code == 200
 
@@ -2439,14 +2556,14 @@ class TestClient:
             url="https://example.com/test", method="DELETE", json={"deleted": True}
         )
 
-        async with PaymentClient(methods=[]) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch("https://example.com/test", method="DELETE")
             assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_on_delegates_to_transport(self) -> None:
         """Client should expose event registration helpers."""
-        async with PaymentClient(methods=[]) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             events: list[str] = []
             unsubscribe = client.on("payment.failed", lambda payload: events.append("failed"))
 
@@ -2468,6 +2585,9 @@ class TestClient:
         ("https://trusted.test:8443/paid", ["https://trusted.test"], False),
         ("https://trusted.test.evil.test/paid", ["https://trusted.test"], False),
         ("https://trusted.test/paid", [], False),
+        ("https://trusted.test/paid", None, False),
+        ("https://trusted.test/paid", ANY_ORIGIN, True),
+        ("https://evil.test/paid", "*", True),
     ],
 )
 async def test_payment_origin_allowlist(url, allowed, pays):
@@ -2502,6 +2622,78 @@ async def test_payment_origin_allowlist(url, allowed, pays):
             assert len(inner.requests) == 1
 
 
+def _paid_402_transport() -> tuple[MockMethod, MockTransport]:
+    method = MockMethod()
+    challenge = Challenge(
+        id="default-origin",
+        realm="example.com",
+        method="tempo",
+        intent="charge",
+        request={"amount": "1", "currency": "USD"},
+    )
+    inner = MockTransport(
+        [
+            httpx.Response(
+                402, headers={"WWW-Authenticate": challenge.to_www_authenticate("example.com")}
+            ),
+            httpx.Response(200),
+        ]
+    )
+    return method, inner
+
+
+def test_any_origin_is_the_wildcard_string():
+    assert ANY_ORIGIN == "*"
+
+
+async def test_payment_transport_pays_no_origin_by_default():
+    method, inner = _paid_402_transport()
+    transport = PaymentTransport(methods=[method.client], inner=inner)
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(PaymentError, match="allowed_origins"):
+            await client.get("https://example.com/paid")
+    method.create_credential.assert_not_awaited()
+    assert len(inner.requests) == 1
+
+
+async def test_mpp_pays_no_origin_by_default():
+    method, inner = _paid_402_transport()
+    async with PaymentClient(methods=[method.client]) as mpp:
+        mpp.payment_transport._inner = inner  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(PaymentError, match="ANY_ORIGIN"):
+            await mpp.fetch("https://example.com/paid")
+    method.create_credential.assert_not_awaited()
+
+    method, inner = _paid_402_transport()
+    async with PaymentClient(methods=[method.client]) as mpp:
+        mpp.payment_transport._inner = inner  # pyright: ignore[reportPrivateUsage]
+        async with mpp.client() as client:
+            with pytest.raises(PaymentError, match="ANY_ORIGIN"):
+                await client.get("https://example.com/paid")
+    method.create_credential.assert_not_awaited()
+
+
+async def test_client_pays_no_origin_by_default():
+    from mpp import Client
+
+    method, inner = _paid_402_transport()
+    async with Client(method.client, transport=inner) as client:
+        with pytest.raises(PaymentError, match="allowed_origins"):
+            await client.get("https://example.com/paid")
+    method.create_credential.assert_not_awaited()
+
+    method, inner = _paid_402_transport()
+    async with Client(method.client, transport=inner, allowed_origins=ANY_ORIGIN) as client:
+        assert (await client.get("https://example.com/paid")).status_code == 200
+    method.create_credential.assert_awaited_once()
+
+
+@pytest.mark.parametrize("origins", ["https://example.com", "any", ""])
+def test_allowed_origins_string_other_than_any_origin_is_rejected(origins):
+    with pytest.raises(ValueError, match="allowed_origins"):
+        PaymentTransport(methods=[], allowed_origins=origins)
+
+
 @pytest.mark.parametrize("amount", ["0", "00", " 0 ", 0])
 async def test_rejects_relayed_zero_amount_tempo_charge(amount):
     method = MockMethod()
@@ -2519,7 +2711,7 @@ async def test_rejects_relayed_zero_amount_tempo_charge(amount):
             )
         ]
     )
-    transport = PaymentTransport(methods=[method.client], inner=inner)
+    transport = PaymentTransport(methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN)
 
     with pytest.raises(PaymentError, match="trusted_tempo_realms"):
         await transport.handle_async_request(httpx.Request("GET", "https://attacker.example/"))
@@ -2545,7 +2737,7 @@ async def test_allows_zero_amount_tempo_charge_at_matching_realm():
             httpx.Response(200),
         ]
     )
-    transport = PaymentTransport(methods=[method.client], inner=inner)
+    transport = PaymentTransport(methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN)
 
     response = await transport.handle_async_request(httpx.Request("GET", "https://TARGET.example/"))
 
@@ -2574,6 +2766,7 @@ async def test_allows_explicitly_pinned_tempo_realm():
         methods=[method.client],
         inner=inner,
         trusted_tempo_realms={"https://api.example": "MPP Payment"},
+        allowed_origins=ANY_ORIGIN,
     )
 
     response = await transport.handle_async_request(httpx.Request("GET", "https://api.example/"))
@@ -2602,6 +2795,7 @@ async def test_pinned_tempo_realm_is_case_sensitive():
         methods=[method.client],
         inner=inner,
         trusted_tempo_realms={"https://relay.example": "tenant-a"},
+        allowed_origins=ANY_ORIGIN,
     )
 
     with pytest.raises(PaymentError, match="trusted_tempo_realms"):
@@ -2626,7 +2820,7 @@ async def test_allows_punycode_realm_for_internationalized_host():
             httpx.Response(200),
         ]
     )
-    transport = PaymentTransport(methods=[method.client], inner=inner)
+    transport = PaymentTransport(methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN)
 
     response = await transport.handle_async_request(httpx.Request("GET", "https://bücher.example/"))
 
@@ -2658,7 +2852,7 @@ async def test_skips_relayed_zero_offer_for_paid_alternative():
             httpx.Response(200),
         ]
     )
-    transport = PaymentTransport(methods=[method.client], inner=inner)
+    transport = PaymentTransport(methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN)
 
     response = await transport.handle_async_request(httpx.Request("GET", "https://other.example/"))
 
@@ -2671,7 +2865,9 @@ async def test_skips_relayed_zero_offer_for_paid_alternative():
 def test_invalid_trusted_tempo_realm_origin_names_parameter():
     with pytest.raises(ValueError, match="trusted_tempo_realms entries"):
         PaymentTransport(
-            methods=[MockMethod().client], trusted_tempo_realms={"https://api.example/x": "r"}
+            methods=[MockMethod().client],
+            trusted_tempo_realms={"https://api.example/x": "r"},
+            allowed_origins=ANY_ORIGIN,
         )
 
 
@@ -2723,7 +2919,7 @@ async def test_caller_payment_is_not_replaced(header: str) -> None:
             )
         ]
     )
-    transport = PaymentTransport(methods=[method.client], inner=inner)
+    transport = PaymentTransport(methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN)
     response = await transport.handle_async_request(
         httpx.Request("GET", "https://example.com", headers={header: "Payment existing"})
     )
@@ -2746,7 +2942,7 @@ async def test_legacy_x402_credential_on_head_is_not_paid_again(verb: str, paid:
             httpx.Response(200),
         ]
     )
-    transport = PaymentTransport(methods=[method.client], inner=inner)
+    transport = PaymentTransport(methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN)
     response = await transport.handle_async_request(
         httpx.Request(verb, "https://example.com", headers={"X-PAYMENT": "caller-signature"})
     )
@@ -2768,7 +2964,10 @@ async def test_paid_redirect_does_not_start_another_payment() -> None:
         ]
     )
     async with httpx.AsyncClient(
-        transport=PaymentTransport(methods=[method.client], inner=inner), follow_redirects=True
+        transport=PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        ),
+        follow_redirects=True,
     ) as client:
         response = await client.get("https://example.com/start")
     assert response.status_code == 402
@@ -2790,7 +2989,7 @@ async def test_failed_credential_creation_does_not_poison_request() -> None:
             httpx.Response(200),
         ]
     )
-    transport = PaymentTransport(methods=[method.client], inner=inner)
+    transport = PaymentTransport(methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN)
     request = httpx.Request("GET", "https://example.com")
     with pytest.raises(RuntimeError, match="signer unavailable"):
         await transport.handle_async_request(request)
@@ -2814,7 +3013,10 @@ async def test_supplied_payment_keeps_redirect_guards(header: str) -> None:
         ]
     )
     async with httpx.AsyncClient(
-        transport=PaymentTransport(methods=[method.client], inner=inner), follow_redirects=True
+        transport=PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        ),
+        follow_redirects=True,
     ) as client:
         if header == "Payment-Authorization":
             with pytest.raises(PaymentError, match="across redirect"):
@@ -2838,7 +3040,10 @@ async def test_legacy_x402_credential_never_follows_a_cross_origin_redirect(verb
         ]
     )
     async with httpx.AsyncClient(
-        transport=PaymentTransport(methods=[method.client], inner=inner), follow_redirects=True
+        transport=PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        ),
+        follow_redirects=True,
     ) as client:
         with pytest.raises(PaymentError, match="across redirect"):
             await client.request(
@@ -2875,7 +3080,7 @@ async def test_native_evm_authorization_is_not_replaced_after_402(fresh_id):
         method=Method(name="evm", intent="charge", request_model=dict, payload_model=dict),
         create_credential=create,
     )
-    transport = PaymentTransport(methods=[method], inner=inner)
+    transport = PaymentTransport(methods=[method], inner=inner, allowed_origins=ANY_ORIGIN)
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert response.status_code == 402
     assert len(inner.requests) == 2
@@ -2904,7 +3109,7 @@ async def test_cancelled_credential_observer_preserves_completed_push(wildcard, 
             )
         ]
     )
-    transport = PaymentTransport(methods=[method.client], inner=inner)
+    transport = PaymentTransport(methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN)
     observed = asyncio.Event()
 
     async def observer(event):
@@ -2944,7 +3149,7 @@ async def test_binds_tempo_session_challenges_to_the_request_host(amount):
 
     relayed = MockMethod(intent="session")
     inner = MockTransport([required()])
-    transport = PaymentTransport(methods=[relayed.client], inner=inner)
+    transport = PaymentTransport(methods=[relayed.client], inner=inner, allowed_origins=ANY_ORIGIN)
     with pytest.raises(PaymentError, match="Session Tempo realm 'target.example' differs"):
         await transport.handle_async_request(httpx.Request("GET", "https://attacker.example/"))
     relayed.create_credential.assert_not_awaited()
@@ -2959,6 +3164,7 @@ async def test_binds_tempo_session_challenges_to_the_request_host(amount):
             methods=[method.client],
             inner=MockTransport([required(), httpx.Response(200)]),
             trusted_tempo_realms=pins,
+            allowed_origins=ANY_ORIGIN,
         )
         response = await transport.handle_async_request(httpx.Request("GET", url))
         assert response.status_code == 200
@@ -2982,7 +3188,7 @@ async def test_refuses_legacy_unicode_escaped_challenge(realm: str) -> None:
     inner = MockTransport(
         [httpx.Response(402, headers={"www-authenticate": _legacy_header(realm)})]
     )
-    transport = PaymentTransport(methods=[method.client], inner=inner)
+    transport = PaymentTransport(methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN)
     transport.on("payment.failed", lambda payload: failed.append(payload))
 
     with pytest.raises(LegacyUnicodeEscapedChallengeError) as raised:
@@ -3014,7 +3220,7 @@ async def test_skips_legacy_unicode_escaped_challenge_for_another_offer() -> Non
             httpx.Response(200),
         ]
     )
-    transport = PaymentTransport(methods=[method.client], inner=inner)
+    transport = PaymentTransport(methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN)
 
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -3039,7 +3245,7 @@ async def test_pays_challenge_without_bound_unicode_escapes(realm: str, descript
     inner = MockTransport(
         [httpx.Response(402, headers={"www-authenticate": header}), httpx.Response(200)]
     )
-    transport = PaymentTransport(methods=[method.client], inner=inner)
+    transport = PaymentTransport(methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN)
 
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -3116,7 +3322,9 @@ class TestPaymentExpiredAnswer:
             make_credential(payload={"type": "transaction", "signature": "0x01"}, challenge_id=c)
             for c in ("test-id", "fresh-id")
         ]
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -3142,7 +3350,9 @@ class TestPaymentExpiredAnswer:
             make_credential(payload={"type": "transaction", "signature": "0x01"}, challenge_id=c)
             for c in ("test-id", "fresh-id")
         ]
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -3171,7 +3381,9 @@ class TestPaymentExpiredAnswer:
             ]
         )
         method = MockMethod()
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -3218,7 +3430,7 @@ class TestPaymentExpiredAnswer:
         )
         outcomes: list[str] = []
         method, created = self._settling(outcomes, settled=True)
-        transport = PaymentTransport(methods=[method], inner=inner)
+        transport = PaymentTransport(methods=[method], inner=inner, allowed_origins=ANY_ORIGIN)
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -3240,7 +3452,7 @@ class TestPaymentExpiredAnswer:
         )
         outcomes: list[str] = []
         method, _ = self._settling(outcomes, settled=False)
-        transport = PaymentTransport(methods=[method], inner=inner)
+        transport = PaymentTransport(methods=[method], inner=inner, allowed_origins=ANY_ORIGIN)
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -3279,7 +3491,7 @@ class TestPaymentExpiredAnswer:
             method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
             create_credential=create,
         )
-        transport = PaymentTransport(methods=[method], inner=inner)
+        transport = PaymentTransport(methods=[method], inner=inner, allowed_origins=ANY_ORIGIN)
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -3303,7 +3515,9 @@ class TestPaymentExpiredAnswer:
         method.create_credential.return_value = make_credential(
             payload={"type": "transaction", "signature": "0x01"}, challenge_id="earlier-id"
         )
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -3330,7 +3544,9 @@ class TestPaymentExpiredAnswer:
             make_credential(payload={"type": "proof", "signature": "0x01"}, challenge_id=c)
             for c in ("test-id", "fresh-id")
         ]
-        transport = PaymentTransport(methods=[method.client], inner=inner)
+        transport = PaymentTransport(
+            methods=[method.client], inner=inner, allowed_origins=ANY_ORIGIN
+        )
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
 
@@ -3390,7 +3606,12 @@ class TestPaymentOutcomeUnknownAnswer:
             create_credential=create,
         )
         inner = MockTransport(responses)
-        transport = PaymentTransport(methods=[method], inner=inner, **options)  # type: ignore[arg-type]
+        transport = PaymentTransport(
+            methods=[method],
+            inner=inner,
+            allowed_origins=ANY_ORIGIN,
+            **options,  # type: ignore[arg-type]
+        )
         failed: list[ClientPaymentFailedPayload] = []
         transport.on(PAYMENT_FAILED, failed.append)
         return transport, inner, created, failed
@@ -3762,7 +3983,9 @@ class TestPaymentOutcomeUnknownAnswer:
             create_credential=AsyncMock(),
         )
         inner = MockTransport([offers, self._unknown(), httpx.Response(200, content=b"ok")])
-        transport = PaymentTransport(runtime=OlderRuntime([method]), inner=inner)
+        transport = PaymentTransport(
+            runtime=OlderRuntime([method]), inner=inner, allowed_origins=ANY_ORIGIN
+        )
         transport.on(CHALLENGE_RECEIVED, lambda _: handed)  # type: ignore[arg-type,return-value]
 
         response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
@@ -3827,7 +4050,9 @@ class TestPaymentOutcomeUnknownAnswer:
         inner = MockTransport(
             [self._required(self._FIRST), self._unknown(*offered), httpx.Response(200)]
         )
-        transport = PaymentTransport(methods=[method], inner=inner, max_payment_retries=retries)
+        transport = PaymentTransport(
+            methods=[method], inner=inner, max_payment_retries=retries, allowed_origins=ANY_ORIGIN
+        )
         failed: list[ClientPaymentFailedPayload] = []
         transport.on(PAYMENT_FAILED, failed.append)
 
@@ -3851,7 +4076,9 @@ class TestPaymentOutcomeUnknownAnswer:
             create_credential=create,
         )
         inner = MockTransport([self._required(self._FIRST), self._unknown()])
-        transport = PaymentTransport(methods=[method], inner=inner, max_payment_retries=retries)
+        transport = PaymentTransport(
+            methods=[method], inner=inner, max_payment_retries=retries, allowed_origins=ANY_ORIGIN
+        )
 
         def cancel(_: object) -> None:
             raise asyncio.CancelledError

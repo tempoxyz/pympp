@@ -20,7 +20,7 @@ Example:
     from mpp.methods.evm import client as evm
 
     method = evm.charge(currency=BASE_USDC, account=Account.from_key("0x..."))
-    async with Client(methods=[method]) as client:
+    async with Client(methods=[method], allowed_origins=["https://api.example.com"]) as client:
         response = await client.fetch("https://api.example.com/paid")
 """
 

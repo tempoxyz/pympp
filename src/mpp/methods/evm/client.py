@@ -303,7 +303,9 @@ def charge(
         from mpp.methods.evm import client as evm
 
         method = evm.charge(currency=BASE_USDC, account=Account.from_key("0x..."))
-        async with PaymentClient(methods=[method]) as mpp:
+        async with PaymentClient(
+            methods=[method], allowed_origins=["https://api.example.com"]
+        ) as mpp:
             response = await mpp.fetch("https://api.example.com/paid")
 
     Args:

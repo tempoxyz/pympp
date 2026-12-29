@@ -33,6 +33,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mpp import Challenge, Credential, Receipt
+from mpp.client import ANY_ORIGIN
 from mpp.client import PaymentClient as Client
 from mpp.methods.tempo import TempoAccount
 from mpp.methods.tempo import client as tempo_client
@@ -135,7 +136,10 @@ def _server(
 
 
 def _client(account: TempoAccount, rpc_url: str, **options: Any) -> Client:
-    return Client(methods=[tempo_client.charge(account=account, rpc_url=rpc_url, **options)])
+    return Client(
+        methods=[tempo_client.charge(account=account, rpc_url=rpc_url, **options)],
+        allowed_origins=ANY_ORIGIN,
+    )
 
 
 def _receipt(response: httpx.Response) -> Receipt:
@@ -330,7 +334,9 @@ class TestE2ECharge:
             recipient_before = _balance(rpc_url, currency, funded_recipient.address)
             payer_before = _balance(rpc_url, currency, funded_payer.address)
             method = tempo_client.charge(account=funded_payer, rpc_url=rpc_url)
-            async with Client(methods=[method], trusted_tempo_realms={url: REALM}) as client:
+            async with Client(
+                methods=[method], trusted_tempo_realms={url: REALM}, allowed_origins=ANY_ORIGIN
+            ) as client:
                 response = await client.fetch(f"{url}/paid")
             _receipt(response)
             assert response.json()["payer"].endswith(funded_payer.address)
@@ -376,7 +382,9 @@ class TestE2ECharge:
             method = tempo_client.charge(
                 account=access_key, rpc_url=rpc_url, root_account=root.address
             )
-            async with Client(methods=[method], trusted_tempo_realms={url: REALM}) as client:
+            async with Client(
+                methods=[method], trusted_tempo_realms={url: REALM}, allowed_origins=ANY_ORIGIN
+            ) as client:
                 response = await client.fetch(f"{url}/paid")
             _receipt(response)
             credential = Credential.from_authorization(response.json()["authorization"])

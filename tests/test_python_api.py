@@ -7,6 +7,7 @@ import pytest
 from eth_account import Account
 
 from mpp import Challenge, Client, Server, tempo
+from mpp.client import ANY_ORIGIN
 from mpp.server import PaymentRequired
 from tests import challenges, http_request
 from tests.test_client import MockMethod, MockTransport
@@ -32,7 +33,10 @@ async def test_httpx_client():
         ]
     )
     async with Client(
-        MockMethod().client, transport=inner, base_url="https://example.com"
+        MockMethod().client,
+        transport=inner,
+        base_url="https://example.com",
+        allowed_origins=ANY_ORIGIN,
     ) as client:
         assert (await client.post("/paid", content=b"input")).json() == {"ok": True}
         async with client.stream("GET", "/free") as response:
@@ -46,7 +50,9 @@ async def test_httpx_client():
 async def test_tempo_shortcuts():
     account = tempo.TempoAccount.from_key(Account.create().key.hex())
     method = tempo.charge(account=account, chain_id=42431)
-    async with Client([method], transport=MockTransport([httpx.Response(200)])) as client:
+    async with Client(
+        [method], transport=MockTransport([httpx.Response(200)]), allowed_origins=ANY_ORIGIN
+    ) as client:
         assert (await client.get("https://example.com")).status_code == 200
     with pytest.raises(TypeError):
         tempo.charge(account=account, recipient=ADDRESS)

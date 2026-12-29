@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from mpp import Challenge, Credential, PaymentOutcomeUnknownError
-from mpp.client import PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentTransport
 from mpp.methods.tempo import CHAIN_ID, ChargeIntent
 from mpp.methods.tempo import server as tempo
 from mpp.methods.tempo._attribution import encode as encode_attribution
@@ -211,7 +211,9 @@ async def test_client_does_not_pay_again_for_spent_payment(
     if consumed:
         await route.store.put(ChargeIntent._hash_store_key(TX_HASH), TX_HASH)
     method = HashMethod(route)
-    transport = PaymentTransport(methods=[method.client], inner=RouteTransport(route))
+    transport = PaymentTransport(
+        methods=[method.client], inner=RouteTransport(route), allowed_origins=ANY_ORIGIN
+    )
 
     async with httpx.AsyncClient(transport=transport) as client:
         if status is None:

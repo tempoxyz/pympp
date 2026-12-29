@@ -7,7 +7,10 @@ Example:
     from mpp.methods.tempo import client as tempo
 
     account = TempoAccount.from_key("0x...")
-    async with PaymentClient(methods=[tempo.charge(account=account)]) as client:
+    async with PaymentClient(
+        methods=[tempo.charge(account=account)],
+        allowed_origins=["https://api.example.com"],
+    ) as client:
         response = await client.fetch("https://api.example.com/resource")
 
     # Server-side

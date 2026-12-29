@@ -18,8 +18,8 @@ from typing import Any, Literal
 
 from mpp import Challenge
 from mpp._typing import is_dict, is_list
+from mpp._x402 import is_x402_challenge
 from mpp.errors import InvalidChallengeError, PaymentExpiredError, PaymentLimitExceededError
-from mpp.x402._client import is_x402_challenge
 
 __all__ = ["AssetLimit", "Authorize", "Context", "Plan", "Requirement", "Split"]
 

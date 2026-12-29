@@ -1102,7 +1102,10 @@ def session(
         from mpp.methods.tempo import client as tempo
 
         account = TempoAccount.from_key("0x...")
-        async with PaymentClient(methods=[tempo.session(account=account, max_deposit="5")]) as mpp:
+        async with PaymentClient(
+            methods=[tempo.session(account=account, max_deposit="5")],
+            allowed_origins=["https://api.example.com"],
+        ) as mpp:
             response = await mpp.fetch("https://api.example.com/resource")
     """
     return SessionMethod(

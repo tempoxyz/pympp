@@ -20,7 +20,7 @@ from eth_account import Account
 from eth_utils.crypto import keccak
 
 from mpp import Challenge, Credential
-from mpp.client import PaymentClient, PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentClient, PaymentTransport
 from mpp.errors import NoMethodFoundError, PaymentError, PaymentOutcomeUnknownError
 from mpp.events import CREDENTIAL_CREATED
 from mpp.methods.evm import BASE_SEPOLIA_USDC, BASE_USDC, EvmAsset
@@ -461,6 +461,7 @@ def mpp(
     server: Server, *, methods: list[ClientMethod] | None = None, **options: Any
 ) -> PaymentClient:
     """A client engine whose transport talks to a scripted server."""
+    options.setdefault("allowed_origins", ANY_ORIGIN)
     client = PaymentClient(methods=methods or [method()], **options)
     client.payment_transport._inner = httpx.MockTransport(server)  # pyright: ignore[reportPrivateUsage]
     return client
@@ -588,7 +589,9 @@ class TestTransport:
         server = Server(
             required(**{"WWW-Authenticate": native.to_www_authenticate(native.realm)}), paid()
         )
-        transport = PaymentTransport([method()], inner=httpx.MockTransport(server))
+        transport = PaymentTransport(
+            [method()], inner=httpx.MockTransport(server), allowed_origins=ANY_ORIGIN
+        )
         request = httpx.Request("GET", URL, headers={PAYMENT_RESPONSE_HEADER: "stale"})
         await transport.handle_async_request(request)
         assert PAYMENT_RESPONSE_HEADER not in server.requests[1].headers

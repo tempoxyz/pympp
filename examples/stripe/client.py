@@ -57,7 +57,7 @@ async def run(args: argparse.Namespace) -> int:
 
     method = stripe.charge(create_token=create_token, payment_method="pm_card_visa")
 
-    async with PaymentClient(methods=[method]) as mpp:
+    async with PaymentClient(methods=[method], allowed_origins=[server_url]) as mpp:
         response = await mpp.fetch(f"{server_url}/api/fortune")
 
         if response.status_code >= 400:

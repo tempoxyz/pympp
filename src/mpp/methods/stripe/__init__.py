@@ -11,7 +11,8 @@ Example:
         return spt_token
 
     async with PaymentClient(
-        methods=[stripe.charge(create_token=create_spt, payment_method="pm_card_visa")]
+        methods=[stripe.charge(create_token=create_spt, payment_method="pm_card_visa")],
+        allowed_origins=["https://api.example.com"],
     ) as client:
         response = await client.fetch("https://api.example.com/resource")
 

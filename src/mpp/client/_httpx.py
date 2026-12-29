@@ -1,6 +1,9 @@
 """Async HTTPX client with the MPP payment transport."""
 
+from __future__ import annotations
+
 from collections.abc import Sequence
+from typing import Literal
 
 import httpx
 
@@ -15,13 +18,17 @@ class Client(httpx.AsyncClient):
     Use with ``async with``. The optional transport is the inner HTTP transport,
     owned by the client. Without it, requests use the environment's proxy settings unless
     ``trust_env`` is false. For custom payment runtimes use ``mpp.client.PaymentClient.client()``.
+
+    It pays only the origins in ``allowed_origins``: without it, a ``402`` raises a
+    :class:`~mpp.errors.PaymentError`. Pass ``mpp.client.ANY_ORIGIN`` (``"*"``) to pay any origin,
+    only when every URL you request is trusted.
     """
 
     def __init__(
         self,
         methods: ClientMethod | Sequence[ClientMethod | Sequence[ClientMethod]],
         *,
-        allowed_origins: Sequence[str] | None = None,
+        allowed_origins: Sequence[str] | Literal["*"] | None = None,
         max_payment: Sequence[AssetLimit] | None = None,
         authorize: Authorize | None = None,
         base_url: str | httpx.URL = "",

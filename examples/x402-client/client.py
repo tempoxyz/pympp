@@ -34,7 +34,7 @@ async def main() -> None:
 
     payer_before, recipient_before = balances()
     method = evm.charge(currency=asset(), account=payer, max_amount="0.01")
-    async with PaymentClient(methods=[method]) as client:
+    async with PaymentClient(methods=[method], allowed_origins=[SERVER_URL]) as client:
         response = await client.fetch(f"{SERVER_URL}/weather")
 
     print(f"status: {response.status_code}")

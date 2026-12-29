@@ -22,6 +22,7 @@ from mpp import (
     _constant_time_equal,
     _credential_expiry,
     _payment_stage,
+    _x402,
 )
 from mpp._canonical import canonical_b64url
 from mpp._parsing import (
@@ -37,6 +38,7 @@ from mpp._replay_store import check_fallback_allowed
 from mpp._typing import is_dict, is_list
 from mpp._units import transform_units
 from mpp._validation import Validation
+from mpp._x402 import X402Input, X402Intent
 from mpp.errors import (
     CredentialReplayedError,
     InternalPaymentError,
@@ -51,7 +53,6 @@ from mpp.errors import (
     _BroadcastOutcomeUnknownError,
 )
 from mpp.events import CHALLENGE_CREATED, PAYMENT_FAILED, PAYMENT_SUCCESS, EventDispatcher
-from mpp.x402._server import X402Input, X402Intent, x402_credential
 
 DEFAULT_EXPIRES_MINUTES = 5
 
@@ -369,7 +370,7 @@ async def _verify_or_challenge(
         assert isinstance(intent, X402Intent)
         assert x402_input.payment_signature is not None
         try:
-            credential = x402_credential(
+            credential = _x402.server.x402_credential(
                 x402_input.payment_signature,
                 intent,
                 method=method_name,

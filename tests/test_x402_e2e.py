@@ -34,6 +34,7 @@ from mpp import (
     Receipt,
     _body_digest,  # pyright: ignore[reportPrivateUsage]
 )
+from mpp.client import ANY_ORIGIN
 from mpp.client import PaymentClient as MppClient
 from mpp.events import PAYMENT_FAILED, PAYMENT_SUCCESS
 from mpp.methods.evm import BASE_SEPOLIA_USDC, CELO_USDT, evm
@@ -326,7 +327,7 @@ class TestCoinbaseClient:
 class TestMppClient:
     async def test_pays_the_same_endpoint_natively(self, live: Live) -> None:
         method = evm(currency=BASE_SEPOLIA_USDC, account=payer, max_amount="0.05")
-        async with MppClient(methods=[method]) as client:
+        async with MppClient(methods=[method], allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch(f"{live.url}/paid")
 
         assert response.status_code == 200, response.text
@@ -337,7 +338,7 @@ class TestMppClient:
 
     async def test_refuses_more_than_max_amount(self, live: Live) -> None:
         method = evm(currency=BASE_SEPOLIA_USDC, account=payer, max_amount="0.001")
-        async with MppClient(methods=[method]) as client:
+        async with MppClient(methods=[method], allowed_origins=ANY_ORIGIN) as client:
             with pytest.raises(NoMethodFoundError, match="No method found for challenges"):
                 await client.fetch(f"{live.url}/paid")
         assert live.facilitator.settle_requests == []

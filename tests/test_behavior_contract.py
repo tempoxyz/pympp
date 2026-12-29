@@ -37,7 +37,7 @@ from starlette.routing import Route
 
 from mpp import Challenge, Credential, Receipt
 from mpp._units import parse_units
-from mpp.client import PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentTransport
 from mpp.errors import (
     CredentialReplayedError,
     InvalidChallengeError,
@@ -237,7 +237,10 @@ def paying(
     application: Starlette, *methods: ContractMethod, **options: Any
 ) -> tuple[httpx.AsyncClient, PaymentTransport]:
     transport = PaymentTransport(
-        methods=[m.client for m in methods], inner=httpx.ASGITransport(app=application), **options
+        methods=[m.client for m in methods],
+        inner=httpx.ASGITransport(app=application),
+        **options,
+        allowed_origins=ANY_ORIGIN,
     )
     return httpx.AsyncClient(transport=transport, base_url="http://testserver"), transport
 
@@ -808,6 +811,7 @@ class TestHttpsOnly:
             methods=[method.client],
             inner=httpx.ASGITransport(app=app({"/paid": server.charge(amount="1")})),
             require_https=True,
+            allowed_origins=ANY_ORIGIN,
         )
         async with httpx.AsyncClient(transport=transport) as client:
             with pytest.raises(PaymentError, match="HTTPS is required"):

@@ -12,30 +12,33 @@ from collections.abc import Mapping
 from typing import Any, Literal, NotRequired, TypedDict
 
 from mpp._typing import is_list, is_mapping
+from mpp._x402 import (
+    EXACT_SCHEME as EXACT_SCHEME,
+)
+from mpp._x402 import (
+    LEGACY_PAYMENT_SIGNATURE_HEADER as LEGACY_PAYMENT_SIGNATURE_HEADER,
+)
+from mpp._x402 import (
+    PAYMENT_REQUIRED_HEADER as PAYMENT_REQUIRED_HEADER,
+)
+from mpp._x402 import (
+    PAYMENT_RESPONSE_HEADER as PAYMENT_RESPONSE_HEADER,
+)
+from mpp._x402 import (
+    PAYMENT_SIGNATURE_HEADER as PAYMENT_SIGNATURE_HEADER,
+)
+from mpp._x402 import (
+    SYNTHETIC_CHALLENGE_ID_PREFIX as SYNTHETIC_CHALLENGE_ID_PREFIX,
+)
+from mpp._x402 import (
+    X402FormatError as X402FormatError,
+)
 
 X402_VERSION: Literal[2] = 2
 """x402 protocol version supported by this package."""
 
-PAYMENT_REQUIRED_HEADER = "PAYMENT-REQUIRED"
-"""HTTP header carrying a base64-encoded x402 payment-required response."""
-
-PAYMENT_SIGNATURE_HEADER = "PAYMENT-SIGNATURE"
-"""HTTP header carrying a base64-encoded x402 payment payload."""
-
-LEGACY_PAYMENT_SIGNATURE_HEADER = "X-PAYMENT"
-"""Header carrying an x402 version 1 payment payload."""
-
-PAYMENT_RESPONSE_HEADER = "PAYMENT-RESPONSE"
-"""HTTP header carrying a base64-encoded x402 settlement response."""
-
-EXACT_SCHEME = "exact"
-"""The only x402 scheme supported by this package."""
-
 EIP3009 = "eip3009"
 """EIP-3009 ``transferWithAuthorization`` asset transfer method."""
-
-SYNTHETIC_CHALLENGE_ID_PREFIX = "x402:"
-"""Prefix of the local challenge IDs given to credentials converted from x402."""
 
 # uint256 values have at most 78 digits.
 _ATOMIC_AMOUNT_RE = re.compile(r"[0-9]{1,78}")
@@ -43,10 +46,6 @@ _EVM_NETWORK_RE = re.compile(r"eip155:[0-9]+")
 _ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 _HASH_RE = re.compile(r"0x[0-9a-fA-F]{64}")
 _SIGNATURE_RE = re.compile(r"0x(?:[0-9a-fA-F]{2})+")
-
-
-class X402FormatError(ValueError):
-    """An x402 value is not valid for the supported wire format."""
 
 
 class ResourceInfo(TypedDict):
