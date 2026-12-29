@@ -689,3 +689,24 @@ async def test_client_that_cannot_read_payment_intents_leaves_the_outcome_unknow
     with pytest.raises(PaymentOutcomeUnknownError):
         await charge.verify(credential(), REQUEST)
     await charge.aclose()
+
+
+async def test_a_reservation_left_by_a_cancelled_request_is_dropped_once_it_expires(
+    monkeypatch,
+) -> None:
+    import mpp.methods.stripe.intents as intents
+
+    monkeypatch.setattr(intents, "_record_expiry", lambda _expires: intents._now_ms() + 50)
+    store = MemoryStore(max_entries=1)
+    charge = intent(store=store)
+
+    async def cancelled(_context: Any) -> dict[str, Any]:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await charge.verify(credential(), REQUEST, cancelled)
+    key = _charge_key("challenge-1", "spt_test_abc")
+    assert await store.get(key) is not None
+    await asyncio.sleep(0.2)
+    assert await store.get(key) is None
+    assert charge._timers == {}

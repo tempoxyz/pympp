@@ -80,6 +80,43 @@ class TestMppSharedStore:
             await srv.validate_credential(credential)
 
     @pytest.mark.asyncio
+    async def test_servers_sharing_a_store_share_replay_claims(self) -> None:
+        """The suite's implicit MemoryStore only stands in for a missing store: charges handed
+        to ``Mpp(store=...)`` adopt it, so a claim one server holds blocks the other's."""
+        shared = MemoryStore()
+        tx_hash = "0x" + "12" * 32
+        await try_claim(shared, f"mpp:charge:{tx_hash}", (time.time() + 60) * 1000)
+        for _ in range(2):
+            srv = Mpp(
+                methods=self._methods(), realm="test.com", secret_key="test-secret", store=shared
+            )
+            issued = challenge(await srv.charge(amount="0.50")(http_request()))
+            credential = Credential(
+                challenge=issued.to_echo(), payload={"type": "hash", "hash": tx_hash}
+            )
+            with pytest.raises(CredentialReplayedError):
+                await srv.validate_credential(credential)
+
+    def test_stripe_charge_adopts_the_mpp_store_over_the_suite_default(self) -> None:
+        from mpp.methods.stripe import server as stripe_server
+        from mpp.methods.stripe.intents import ChargeIntent as StripeChargeIntent
+
+        shared = MemoryStore()
+        srv = Mpp(
+            methods=stripe_server.charge(network_id="internal", secret_key="sk_test_123"),
+            realm="test.com",
+            secret_key="test-secret",
+            store=shared,
+        )
+        use_store = srv.methods[0].use_store
+        assert use_store is not None
+        closure = use_store.__closure__ or ()
+        intents = [
+            c.cell_contents for c in closure if isinstance(c.cell_contents, StripeChargeIntent)
+        ]
+        assert [intent._store for intent in intents] == [shared]
+
+    @pytest.mark.asyncio
     async def test_method_store_takes_precedence(self) -> None:
         """A method's own store is not replaced by Mpp(store=...)."""
         own, shared = MemoryStore(), MemoryStore()

@@ -24,6 +24,7 @@ from pydantic import ValidationError
 import mpp.methods.stripe._defaults as stripe_defaults
 from mpp import Credential, Receipt
 from mpp._defaults import DEFAULT_TIMEOUT
+from mpp._replay_store import require_explicit_store
 from mpp._typing import is_dict
 from mpp.errors import (
     CredentialReplayedError,
@@ -39,6 +40,7 @@ from mpp.methods.stripe.analytics import merge_metadata, sdk_identifier
 from mpp.methods.stripe.connect import ConnectInput, ConnectSettlement, resolve_settlement
 from mpp.methods.stripe.payment_intent_options import PaymentIntentInput, resolve_options
 from mpp.methods.stripe.schemas import ChargeRequest, StripeCredentialPayload
+from mpp.replay import STRIPE_CHARGE, ReplayLedger
 from mpp.store import AtomicStore, Change, MemoryStore
 
 _logger = logging.getLogger(__name__)
@@ -228,7 +230,7 @@ def _now_ms() -> float:
 def _charge_key(challenge_id: str, spt: str) -> str:
     """Store key of one Credential's charge: its Challenge and a digest of its SPT, as mppx."""
     digest = hashlib.sha256(f"{challenge_id}:{spt}".encode()).hexdigest()
-    return f"mppx:stripe:charge:0x{digest}"
+    return f"{STRIPE_CHARGE}0x{digest}"
 
 
 def _record_expiry(challenge_expires: str | None) -> float:
@@ -289,8 +291,8 @@ def _record(**fields: Any) -> str:
     )
 
 
-async def _update(store: AtomicStore, key: str, fn: Callable[[Any | None], tuple[Any, _R]]) -> _R:
-    """Atomically apply *fn* to the record at *key* with the store's ``update``.
+async def _update(ledger: ReplayLedger, key: str, fn: Callable[[Any | None], tuple[Any, _R]]) -> _R:
+    """Atomically apply *fn* to the record at *key* with the ledger's ``update``.
 
     *fn* returns the value to write (``None`` deletes, ``_NOOP`` keeps the record) and a result.
     """
@@ -301,7 +303,7 @@ async def _update(store: AtomicStore, key: str, fn: Callable[[Any | None], tuple
             return Change.noop(result)
         return Change.delete(result) if value is None else Change.set(value, result)
 
-    return await store.update(key, change)
+    return await ledger.update(STRIPE_CHARGE, key.removeprefix(STRIPE_CHARGE), change)
 
 
 def _settles(error: BaseException) -> bool:
@@ -366,7 +368,9 @@ class ChargeIntent:
                 is sent to Stripe; one whose outcome is unknown is recorded as pending, and the
                 same Credential sent again recovers Stripe's result for the first request and
                 pays for that request once. Share one store across instances so a retry can
-                land on any of them. Defaults to an in-memory store for this intent.
+                land on any of them. Required before the first Credential: ``Mpp(store=...)``
+                supplies it, and ``mpp.stores.MemoryStore()`` accepts records scoped to this
+                process.
 
         Raises:
             ValueError: If neither ``client`` nor ``secret_key`` is provided.
@@ -378,9 +382,10 @@ class ChargeIntent:
             raise TypeError(
                 "stripe.charge store must be atomic (mpp.store.AtomicStore) with update()"
             )
-        self._store: AtomicStore = store if store is not None else MemoryStore()
-        # Whether records are kept in a store this intent created for itself.
-        self._store_in_process = store is None
+        self._configured_store: AtomicStore | None = store
+        self._ledger_cache: ReplayLedger | None = None
+        # Whether records are kept in a store this intent swapped in for one that can't update.
+        self._store_in_process = False
         # Each record's pending cleanup timer, by key, while the store is in memory.
         self._timers: dict[str, asyncio.TimerHandle] = {}
         self._cleanups: set[asyncio.Task[None]] = set()
@@ -389,6 +394,28 @@ class ChargeIntent:
         self._http_client = http_client
         self._owns_client = http_client is None
         self._timeout = timeout
+
+    @property
+    def _store(self) -> AtomicStore:
+        """The store holding charge records.
+
+        Raises:
+            RuntimeError: If none was configured, directly or through ``Mpp(store=...)``.
+        """
+        if self._configured_store is None:
+            require_explicit_store("stripe.charge", "stripe.charge(store=...) or Mpp(store=...)")
+        return self._configured_store
+
+    @_store.setter
+    def _store(self, store: AtomicStore) -> None:
+        self._configured_store = store
+
+    def _records(self) -> ReplayLedger:
+        """The ledger over :attr:`_store`, which charge records are kept in."""
+        store = self._store
+        if self._ledger_cache is None or self._ledger_cache.store is not store:
+            self._ledger_cache = ReplayLedger(store, name="stripe.charge")
+        return self._ledger_cache
 
     async def __aenter__(self) -> ChargeIntent:
         """Enter async context, creating HTTP client if needed."""
@@ -696,7 +723,7 @@ class ChargeIntent:
         process, as ``tempo.charge`` does for its sponsor budget.
         """
         try:
-            return await _update(self._store, key, fn)
+            return await _update(self._records(), key, fn)
         except NotImplementedError:
             if self._store_in_process:
                 raise
@@ -707,7 +734,7 @@ class ChargeIntent:
             )
             self._store = MemoryStore()
             self._store_in_process = True
-            return await _update(self._store, key, fn)
+            return await _update(self._records(), key, fn)
 
     async def _reserve(
         self, key: str, expires: float, stripe_account: str | None
@@ -772,7 +799,12 @@ class ChargeIntent:
             raise CredentialReplayedError("Payment has already been processed")
         if state == _RESERVED:
             raise CredentialReplayedError("Payment is already being processed")
-        return cast(dict[str, Any], state)
+        reservation = cast(dict[str, Any], state)
+        if "owner" in reservation:
+            # A request cancelled before it settles leaves its reservation: with an in-memory
+            # store it is dropped once it expires, and doesn't hold a slot for good.
+            self._drop_expired(key, reservation["expires"])
+        return reservation
 
     async def _record_sdk(self, key: str, owner: str, sdk: str | None) -> None:
         """Record in this request's reservation the SDK identifier its create is sent with.

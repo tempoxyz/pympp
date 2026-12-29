@@ -40,7 +40,7 @@ from mpp._parsing import (
     parse_received_authorization,
     with_received_credential_header,
 )
-from mpp._replay_store import check_fallback_allowed
+from mpp._replay_store import check_fallback_allowed, require_explicit_store
 from mpp._typing import is_dict, is_list
 from mpp._units import transform_units
 from mpp._validation import Validation
@@ -308,9 +308,10 @@ async def _verify_or_challenge(
     # once a Credential arrives, after a payer may have paid on-chain. Refuse before
     # issuing any Challenge instead. Relay-backed intents have no local store.
     if getattr(intent, "_store", True) is None:
-        check_fallback_allowed(
-            f"{method_name}.{intent.name}", f"{type(intent).__name__}(store=...)"
-        )
+        option = f"{type(intent).__name__}(store=...)"
+        if getattr(intent, "_requires_store", False):
+            require_explicit_store(f"{method_name}.{intent.name}", option)
+        check_fallback_allowed(f"{method_name}.{intent.name}", option)
 
     async def new_challenge(offered: dict[str, Any] | None = None) -> Challenge:
         offered = request if offered is None else offered

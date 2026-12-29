@@ -29,7 +29,7 @@ from mpp._parsing import (
     _parse_timestamp,
     parse_received_authorization,
 )
-from mpp._replay_store import check_fallback_allowed
+from mpp._replay_store import check_fallback_allowed, require_explicit_store
 from mpp._typing import is_mapping
 from mpp._validation import Validation
 from mpp.errors import (
@@ -436,10 +436,11 @@ class Mpp:
                 ``[current, *previous]`` to rotate it: challenges are issued with the first
                 key and verified with any, so those issued before the rotation still verify.
             store: Replay store shared by every method configured without its own, such
-                as a Tempo or EVM charge built without ``store=``. Without either, such a
-                method falls back to an in-memory store, logging a warning; in production
-                or on a multi-instance platform this raises instead. Pass
-                ``MemoryStore()`` to accept instance-local replay protection there.
+                as a Tempo, Stripe or EVM charge built without ``store=``. A Tempo or Stripe
+                charge with neither raises: pass ``MemoryStore()`` to accept instance-local
+                replay protection. An EVM charge or Tempo session without either falls back
+                to an in-memory store, logging a warning; in production or on a
+                multi-instance platform this raises instead.
             requires_auth: Read Payment credentials from ``Payment-Authorization`` so
                 ``Authorization`` remains available for application authentication.
             unique_challenges: Disable only while rolling out nonce-aware verification
@@ -484,7 +485,10 @@ class Mpp:
         for method in self.methods:
             if method._has_store is not None and not method._has_store():
                 name = method.key.replace("/", ".")
-                check_fallback_allowed(name, f"{name}(store=...) or Mpp(store=...)")
+                option = f"{name}(store=...) or Mpp(store=...)"
+                if method._requires_store:
+                    require_explicit_store(name, option)
+                check_fallback_allowed(name, option)
         self.realm = _validated_realm(detect_realm() if realm is None else realm)
         self._secret_keys = _secret_keys(detect_secret_key() if secret_key is None else secret_key)
         self.unique_challenges = unique_challenges

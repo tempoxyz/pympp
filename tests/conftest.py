@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import time
+from typing import Any
 
 import httpx
 import pytest
@@ -140,6 +141,70 @@ def funded_payer(rpc_url, currency):
 @pytest.fixture(scope="session")
 def funded_recipient(rpc_url, currency):
     return _funded_account(rpc_url, currency, "TEMPO_TEST_RECIPIENT_KEY")
+
+
+@pytest.fixture(autouse=True)
+def _implicit_memory_store(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hand tempo and stripe charges built without a store an explicit MemoryStore.
+
+    Production code never falls back to memory: a charge without a store raises (see
+    mpp._replay_store.require_explicit_store). Most tests are about something else, so they get
+    the opt-in here; a test about the store itself opts out with
+    @pytest.mark.no_default_store.
+
+    The default yields to `Mpp(store=...)`, as a missing store does in production: a charge
+    handed to an `Mpp` with a store adopts that one instead, so tests that share a store
+    between servers exercise it.
+    """
+    if request.node.get_closest_marker("no_default_store") is not None:
+        return
+    from mpp.methods.stripe import intents as stripe_intents
+    from mpp.server import mpp as server_mpp
+    from mpp.store import MemoryStore
+
+    defaults: list[tuple[Any, Any]] = []
+
+    def holds(intent: Any, default: Any) -> bool:
+        return getattr(intent, "_configured_store", getattr(intent, "_store", None)) is default
+
+    for cls in (ChargeIntent, stripe_intents.ChargeIntent):
+        original = cls.__init__
+
+        def init(self, *args, _original=original, store=None, **kwargs):
+            # Capped as the fallback it replaces was: a capped MemoryStore keeps no recovery
+            # records (mpp.methods.tempo._settled), so a spent Credential is refused outright.
+            default = MemoryStore(max_entries=10_000) if store is None else None
+            _original(self, *args, store=default if store is None else store, **kwargs)
+            if default is not None:
+                defaults.append((self, default))
+
+        monkeypatch.setattr(cls, "__init__", init)
+
+    mpp_init = server_mpp.Mpp.__init__
+
+    def init_mpp(self, methods, *args, store=None, **kwargs):
+        if store is not None:
+            for method in server_mpp._flatten(methods):
+                closure = getattr(method.use_store, "__closure__", None) or ()
+                owned = [cell.cell_contents for cell in closure if _filled(cell)]
+                for intent, default in defaults:
+                    if holds(intent, default) and any(intent is value for value in owned):
+                        # Let `Mpp` hand the intent its store, as it does one built without.
+                        if hasattr(intent, "_configured_store"):
+                            intent._configured_store = None
+                        else:
+                            intent._store = None
+        mpp_init(self, methods, *args, store=store, **kwargs)
+
+    monkeypatch.setattr(server_mpp.Mpp, "__init__", init_mpp)
+
+
+def _filled(cell: Any) -> bool:
+    try:
+        _ = cell.cell_contents
+    except ValueError:
+        return False
+    return True
 
 
 @pytest.fixture(autouse=True)

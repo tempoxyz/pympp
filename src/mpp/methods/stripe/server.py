@@ -20,11 +20,12 @@ from mpp.methods.stripe.connect import ConnectInput
 from mpp.methods.stripe.intents import ChargeIntent
 from mpp.methods.stripe.schemas import charge as definition
 from mpp.server.method import RequestContext, ServerMethod, VerifyContext
+from mpp.store import _require_atomic  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     from mpp import Receipt
     from mpp.methods import CanOfferFn
-    from mpp.store import AtomicStore
+    from mpp.store import AtomicStore, Store
 
 __all__ = ["charge"]
 
@@ -84,7 +85,9 @@ def charge(
             resend can still land before the Challenge expires, and
             the same credential sent again recovers Stripe's result for the first request and
             pays for that request once. Share one store across instances so a retry can land on
-            any of them. Defaults to an in-memory store for this method.
+            any of them. Required: pass one here or to ``Mpp(store=...)``, which every method
+            built without its own adopts; ``mpp.stores.MemoryStore()`` accepts records scoped to
+            this process.
     """
     intent = ChargeIntent(
         client=client,
@@ -127,6 +130,10 @@ def charge(
         options = context.request.get("payment_intent_options")
         return await intent.verify(credential, context.challenge.request, options, connect)
 
+    def use_store(adopted: Store) -> None:
+        if intent._configured_store is None:  # pyright: ignore[reportPrivateUsage]
+            intent._store = _require_atomic(adopted, "stripe.charge")  # pyright: ignore[reportPrivateUsage]
+
     return ServerMethod(
         method=definition,
         broadcast=broadcast,
@@ -134,4 +141,7 @@ def charge(
         can_offer=can_offer,
         defaults={"currency": currency} if currency is not None else None,
         credential_options=("payment_intent_options",),
+        use_store=use_store,
+        _has_store=lambda: intent._configured_store is not None,  # pyright: ignore[reportPrivateUsage]
+        _requires_store=True,
     )

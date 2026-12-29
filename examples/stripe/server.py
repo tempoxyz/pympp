@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from mpp import Credential, Receipt
 from mpp.methods.stripe import server as stripe
 from mpp.server import Mpp, pay
+from mpp.store import MemoryStore
 
 app = FastAPI(title="Stripe Fortune Server")
 
@@ -30,6 +31,8 @@ server = Mpp(
         currency="usd",
         recipient=os.environ.get("STRIPE_ACCOUNT", "acct_default"),
     ),
+    # Replay protection needs a store. Share a RedisStore across instances.
+    store=MemoryStore(),
 )
 
 FORTUNES = [

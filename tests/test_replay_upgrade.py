@@ -20,6 +20,7 @@ from mpp.methods.tempo import ChargeIntent
 from mpp.methods.tempo._proof import PROOF_CLAIM_PREFIX
 from mpp.methods.tempo.schemas import ZoneCredentialPayload
 from mpp.methods.tempo.session.server._bootstrap import _claim_proof as claim_bootstrap_proof
+from mpp.replay import TEMPO_CHARGE, TEMPO_CHARGE_ZONE
 from mpp.store import AtomicStore, MemoryStore, release_claim, try_claim
 from tests import MockRequest
 from tests.test_tempo_replay import TX_HASH, Route, _response_parts
@@ -136,7 +137,10 @@ async def test_an_old_hash_claim_blocks_a_hash_credential(
         await intent._ensure_hash_unused(TX_HASH)  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(CredentialReplayedError):
         await intent._claim_replay(  # pyright: ignore[reportPrivateUsage]
-            key, (time.time() + 3600) * 1000, replayed="Transaction hash already used"
+            TEMPO_CHARGE,
+            TX_HASH.lower(),
+            (time.time() + 3600) * 1000,
+            replayed="Transaction hash already used",
         )
 
 
@@ -153,7 +157,10 @@ async def test_an_old_zone_claim_blocks_a_zone_credential(
         await intent._ensure_zone_withdrawal_unused(payload)  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(CredentialReplayedError):
         await intent._claim_replay(  # pyright: ignore[reportPrivateUsage]
-            key, (time.time() + 3600) * 1000, replayed="Zone withdrawal has already been used"
+            TEMPO_CHARGE_ZONE,
+            intent._zone_withdrawal_key(payload),  # pyright: ignore[reportPrivateUsage]
+            (time.time() + 3600) * 1000,
+            replayed="Zone withdrawal has already been used",
         )
 
 

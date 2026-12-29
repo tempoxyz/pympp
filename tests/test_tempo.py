@@ -2234,20 +2234,10 @@ class TestChargeIntent:
         assert await store.get(f"mpp:charge:{tx_hash}") is None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("store_source", "expected_warnings"),
-        [("default", 1), ("intent", 0)],
-    )
-    async def test_default_memory_store_warns_once_per_process(
-        self,
-        caplog: pytest.LogCaptureFixture,
-        monkeypatch: pytest.MonkeyPatch,
-        store_source: str,
-        expected_warnings: int,
-    ) -> None:
+    @pytest.mark.no_default_store
+    async def test_settling_without_a_store_raises_and_an_explicit_memory_store_works(self) -> None:
         from mpp.store import MemoryStore
 
-        monkeypatch.setattr("mpp.methods.tempo.intents._warned_fallback_stores", set())
         future = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
         request = {
             "amount": "1000",
@@ -2256,32 +2246,24 @@ class TestChargeIntent:
         }
         credential = make_credential(payload={"type": "hash", "hash": "0xabc123"}, expires=future)
 
-        for _ in range(2):
-            store = MemoryStore()
-            intent = ChargeIntent(
-                rpc_url="https://rpc.test",
-                store=store if store_source == "intent" else None,
+        missing = ChargeIntent(rpc_url="https://rpc.test")
+        with pytest.raises(RuntimeError, match="tempo.charge has no store configured"):
+            await missing.broadcast(credential, request)
+        assert missing._store is None
+
+        store = MemoryStore()
+        intent = ChargeIntent(rpc_url="https://rpc.test", store=store)
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(
+            return_value=mock_response(
+                200, {"jsonrpc": "2.0", "result": {"status": "0x0", "logs": []}, "id": 1}
             )
-            mock_client = AsyncMock()
-            mock_client.post = AsyncMock(
-                return_value=mock_response(
-                    200,
-                    {"jsonrpc": "2.0", "result": {"status": "0x0", "logs": []}, "id": 1},
-                )
-            )
-            intent._http_client = mock_client
-            with_chain_id(mock_client)
-
-            for _ in range(2):
-                with pytest.raises(VerificationError, match="Transaction reverted"):
-                    await intent.broadcast(credential, request)
-
-            assert (intent._store is store) == (store_source != "default")
-            assert isinstance(intent._store, MemoryStore)
-
-        warnings = [r for r in caplog.records if "in-memory store" in r.getMessage()]
-        assert len(warnings) == expected_warnings
-        assert all("tempo.charge has no store configured" in r.getMessage() for r in warnings)
+        )
+        intent._http_client = mock_client
+        with_chain_id(mock_client)
+        with pytest.raises(VerificationError, match="Transaction reverted"):
+            await intent.broadcast(credential, request)
+        assert intent._store is store
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2667,16 +2649,12 @@ class TestChargeIntent:
             await intent.verify(hash_credential, request)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("explicit_store", [False, True])
-    async def test_verify_transaction_rejects_duplicate_without_rpc(
-        self,
-        explicit_store: bool,
-    ) -> None:
+    async def test_verify_transaction_rejects_duplicate_without_rpc(self) -> None:
         from mpp.store import MemoryStore
 
         future = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
         store = MemoryStore()
-        intent = ChargeIntent(rpc_url="https://rpc.test", store=store if explicit_store else None)
+        intent = ChargeIntent(rpc_url="https://rpc.test", store=store)
 
         asset = "0x1234567890123456789012345678901234567890"
         destination = "0x4567890123456789012345678901234567890123"
@@ -2747,15 +2725,6 @@ class TestChargeIntent:
         assert first_receipt.reference == tx_hash
         methods = [call.kwargs["json"]["method"] for call in mock_client.post.await_args_list]
         assert methods == ["eth_getTransactionReceipt", "eth_sendRawTransactionSync"]
-
-        if not explicit_store:
-            assert intent._store is not None
-            for index in range(9_999):
-                await intent._store.put(f"reserved:{index}", "hash")
-            with pytest.raises(RuntimeError, match="Replay store capacity reached"):
-                await intent._store.put("overflow", "hash")
-            with pytest.raises(VerificationError, match="Transaction hash already used"):
-                await intent.verify(credential, request)
 
     @pytest.mark.asyncio
     async def test_verify_transaction_releases_hash_on_failed_receipt(self) -> None:
@@ -10275,6 +10244,34 @@ class TestTransactionIncludedBeforeBroadcast:
         assert chain.sends == []
 
     @pytest.mark.asyncio
+    async def test_unknown_outcome_releases_the_claim_and_keeps_the_broadcast_record(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A broadcast with no receipt releases its transaction claim as mppx does, and the
+        broadcast record, not the claim, is what lets the retry settle it: only this
+        Challenge's Credential does, and it claims the transaction again as a new attempt."""
+        monkeypatch.setattr("mpp.methods.tempo.intents.RECEIPT_POLL_INTERVAL", 0.01)
+        intent, store, credential, request, final_hash, chain, receipt = self._case(
+            False, mock_response(502, {})
+        )
+        with pytest.raises(_BroadcastOutcomeUnknownError):
+            await intent.verify(credential, request)
+        key = f"mpp:charge:{final_hash.lower()}"
+        assert await store.get(key) is None
+        assert await store.get(self._broadcast_record_key(final_hash)) is not None
+
+        chain.included = receipt
+        other = replace(credential.challenge, id="other")
+        with pytest.raises(CredentialReplayedError):
+            await intent.verify(replace(credential, challenge=other), request)
+        assert await store.get(key) is None
+
+        assert (await intent.verify(credential, request)).reference == final_hash
+        # Settled, the claim is a plain one again and nothing ever marked it unknown.
+        assert "state" not in json.loads(await store.get(key))
+        assert len(chain.sends) == 1
+
+    @pytest.mark.asyncio
     async def test_own_broadcast_with_an_unknown_outcome_settles_once_included(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -10427,11 +10424,11 @@ class TestTransactionIncludedBeforeBroadcast:
             credential, challenge=replace(credential.challenge, expires=expires.isoformat())
         )
 
-        async def late_claim(*_: Any) -> bool:
+        async def late_claim(*_: Any) -> str:
             await asyncio.sleep((expires - datetime.now(UTC)).total_seconds() + 0.05)
-            return False
+            return "already"
 
-        monkeypatch.setattr("mpp.methods.tempo.intents.try_claim", late_claim)
+        monkeypatch.setattr("mpp.replay.ReplayLedger.claim", late_claim)
         with pytest.raises(PaymentExpiredError):
             await intent.verify(credential, request)
         assert chain.sends == []
