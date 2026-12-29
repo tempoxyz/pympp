@@ -12,6 +12,7 @@ from typing import Any, TypeAlias
 
 from mpp import Credential, Receipt
 from mpp._typing import is_dict
+from mpp.amount import Amount
 from mpp.methods.stripe import _defaults
 from mpp.methods.stripe.analytics import build_analytics
 from mpp.methods.stripe.connect import ConnectSettlement
@@ -65,7 +66,8 @@ _hook_tasks: set[asyncio.Task[None]] = set()
 
 def recorded_cents(network: str, request: dict[str, Any]) -> int:
     """USD cents of the PaymentIntent that records ``request``'s on-chain amount."""
-    return int(request["amount"]) // 10 ** (_NETWORK_DECIMALS[network] - 2)
+    amount = Amount.parse(request["amount"], decimals=_NETWORK_DECIMALS[network])
+    return amount.floor_to(2).atomic
 
 
 async def record_crypto_payment(

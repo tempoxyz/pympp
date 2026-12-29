@@ -16,6 +16,7 @@ import pytest
 from pydantic import ValidationError
 
 from mpp import Challenge, ChallengeEcho, Credential, errors
+from mpp.amount import Amount
 from mpp.errors import (
     CredentialReplayedError,
     InvalidChallengeError,
@@ -64,7 +65,7 @@ class TestChargeRequest:
                 },
             }
         )
-        assert req.amount == "150"
+        assert req.amount == Amount(150)
         assert req.currency == "usd"
         assert req.methodDetails.networkId == "bn_test"
         assert req.methodDetails.paymentMethodTypes == ["card"]
@@ -1370,7 +1371,7 @@ async def test_definitive_stripe_rejection_remains_retryable(backend, outcome):
 async def test_invalid_sdk_amount_fails_before_submission():
     client = FakeAsyncStripeClient(FakePaymentIntent())
     intent = ChargeIntent(client=client)
-    with pytest.raises(VerificationFailedError, match="parameters"):
+    with pytest.raises(VerificationFailedError, match="amount must be a string of digits"):
         await intent.verify(_make_credential(), {**SAMPLE_REQUEST, "amount": "1.5"})
     client.payment_intents.create_async.assert_not_called()
 

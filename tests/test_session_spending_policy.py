@@ -329,7 +329,7 @@ async def test_applies_expected_recipients(
         ),
         pytest.param(
             {"currencies": [TOKEN], "max_amount": "0.001", "max_amount_decimals": 2},
-            "Tempo session max_amount 0.001 has more fractional digits than 2 decimals allow.",
+            "Invalid max_amount '0.001' for Tempo session: .* produces fractional base units",
             id="display cap with too many fractional digits",
         ),
         pytest.param(

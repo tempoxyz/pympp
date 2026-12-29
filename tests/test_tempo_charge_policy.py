@@ -319,7 +319,7 @@ async def test_charge_policy(
     await_args = build.await_args
     assert await_args is not None
     kwargs = await_args.kwargs
-    assert kwargs["amount"] == challenge.request["amount"]
+    assert str(kwargs["amount"]) == challenge.request["amount"]
     assert kwargs["recipient"] == challenge.request["recipient"]
 
 
@@ -678,7 +678,7 @@ def tempo_charge(**kwargs: Any) -> TempoMethod:
     return _tempo_method(**kwargs)
 
 
-FINER_THAN_DECIMALS = "has more fractional digits than 6 decimals allow"
+FINER_THAN_DECIMALS = "produces fractional base units"
 
 
 @pytest.mark.parametrize(

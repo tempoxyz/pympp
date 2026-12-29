@@ -28,6 +28,7 @@ from mpp._did import parse_pkh_source
 from mpp._replay_store import check_fallback_allowed
 from mpp._typing import is_dict, is_list
 from mpp._validation import Validation
+from mpp.amount import Amount
 from mpp.errors import (
     CredentialReplayedError,
     InternalPaymentError,
@@ -450,7 +451,7 @@ class Transfer:
 
 
 def get_transfers(
-    total_amount: int,
+    total_amount: int | Amount,
     primary_recipient: str,
     primary_memo: str | None,
     splits: list[Split] | None,
@@ -460,6 +461,8 @@ def get_transfers(
     The primary transfer receives total_amount - sum(splits) and inherits
     the top-level memo. Split transfers follow in declaration order.
     """
+    if isinstance(total_amount, Amount):
+        total_amount = total_amount.atomic
     if not splits:
         return [
             Transfer(
@@ -476,7 +479,7 @@ def get_transfers(
     split_transfers: list[Transfer] = []
 
     for s in splits:
-        amt = int(s.amount)
+        amt = s.amount.atomic
         if amt <= 0:
             raise VerificationError("Split amount must be greater than zero")
         split_sum += amt
@@ -943,15 +946,11 @@ def _match_machine_token_route(
     details = request.methodDetails
     if not details.machineTokenEnabled or details.splits:
         return None
-    try:
-        amount = int(request.amount)
-    except ValueError:
-        return None
     return _machine_token.match_route(
         calls,
         chain_id=details.chainId,
         currency=request.currency,
-        amount=amount,
+        amount=request.amount.atomic,
         recipient=request.recipient,
         memo=_primary_memo(request),
     )
@@ -1004,13 +1003,13 @@ def _validate_normalized_calls(
         # Call scope validation has already checked the canonical encoding.
         assert approve is not None and swap is not None
         token_in, token_out, amount_out, max_amount_in = swap
-        if token_out.lower() != request.currency.lower():
+        if request.currency != token_out:
             raise VerificationError(
                 "Invalid transaction: swap output token does not match currency"
             )
         if token_in.lower() == token_out.lower():
             raise VerificationError("Invalid transaction: swap input and output tokens must differ")
-        if not 0 < amount_out <= int(request.amount):
+        if not 0 < amount_out <= request.amount.atomic:
             raise VerificationError(
                 "Invalid transaction: swap output must be positive and not exceed payment"
             )
@@ -1021,7 +1020,7 @@ def _validate_normalized_calls(
     payment_calls = calls[prefix_len:]
 
     expected = get_transfers(
-        int(request.amount),
+        request.amount,
         request.recipient,
         _primary_memo(request),
         request.methodDetails.splits,
@@ -1039,7 +1038,7 @@ def _validate_normalized_calls(
         for call_idx, (call_to, call_value, call_data) in enumerate(payment_calls):
             if call_idx in used_calls:
                 continue
-            if call_to.lower() != request.currency.lower():
+            if request.currency != call_to:
                 continue
             if call_value:
                 continue
@@ -1309,7 +1308,12 @@ class ChargeIntent:
         request: dict[str, Any],
     ) -> tuple[ChargeRequest, CredentialPayload]:
         """Parse the charge request and credential payload."""
-        req = _VerificationRequest.model_validate(request)
+        try:
+            req = _VerificationRequest.model_validate(request)
+        except ValidationError as error:
+            if any(issue["loc"][:1] == ("amount",) for issue in error.errors()):
+                raise VerificationError("Invalid charge amount") from None
+            raise
 
         # Expiry is conveyed via the challenge-level expires auth-param,
         # not inside the request body.  Fail closed: reject if missing.
@@ -1343,10 +1347,7 @@ class ChargeIntent:
         # As mppx tempo/server/Charge.ts: zero-amount charges are paid only with
         # proofs, and supportedModes limits hash and zone (push) and transaction (pull)
         # payloads.
-        try:
-            is_zero_amount = int(req.amount) == 0
-        except ValueError:
-            raise VerificationError("Invalid charge amount") from None
+        is_zero_amount = req.amount.is_zero
         is_proof = isinstance(payload, ProofCredentialPayload)
         if is_zero_amount and not is_proof:
             raise VerificationError("Zero-amount challenges require a proof credential.")
@@ -1857,10 +1858,10 @@ class ChargeIntent:
         if (
             withdrawal is None
             or withdrawal.gas_limit != 0
-            or withdrawal.to != request.recipient.lower()
-            or withdrawal.token != request.currency.lower()
+            or request.recipient != withdrawal.to
+            or request.currency != withdrawal.token
             # Numeric, as hash verification compares amounts: "01" pays 1.
-            or withdrawal.amount != int(request.amount)
+            or withdrawal.amount != request.amount.atomic
         ):
             raise VerificationError("Payment verification failed: Zone withdrawal not found.")
         # The sender tag doesn't commit to what was paid, so the settled event must
@@ -2565,7 +2566,7 @@ class ChargeIntent:
             for log in receipt_data.get("logs", []):
                 topics = log.get("topics", [])
                 if (
-                    log.get("address", "").lower() == request.currency.lower()
+                    request.currency == log.get("address", "")
                     and len(topics) == 4
                     and topics[0] == TRANSFER_WITH_MEMO_TOPIC
                     and is_mpp_memo(topics[3])
@@ -2698,7 +2699,7 @@ class ChargeIntent:
             return is_bound is not None and is_mpp_memo(memo) and not bound(memo)
 
         expected = get_transfers(
-            int(request.amount),
+            request.amount,
             request.recipient,
             _primary_memo(request),
             request.methodDetails.splits,
@@ -2799,7 +2800,7 @@ class ChargeIntent:
             for log_idx, log in indexed_logs:
                 if log_idx in used_logs:
                     continue
-                if log.get("address", "").lower() != request.currency.lower():
+                if request.currency != log.get("address", ""):
                     continue
 
                 topics = log.get("topics", [])
@@ -3299,7 +3300,7 @@ class ChargeIntent:
                     transaction_hash=transaction_hash,
                     payer=sender,
                     currency=request.currency,
-                    amount=request.amount,
+                    amount=str(request.amount),
                     expires_at=claim_expiry,
                 )
 

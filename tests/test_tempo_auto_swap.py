@@ -159,7 +159,9 @@ async def test_swaps_from_fallback_currency_with_slippage() -> None:
     assert transfer_to == CURRENCY
     # Fees are paid in a funded fee token, not the currency the payer lacks.
     assert fee_token == PATH_USD.lower()
-    request = ChargeRequest(amount=str(AMOUNT), currency=CURRENCY, recipient=RECIPIENT)
+    request = ChargeRequest.model_validate(
+        {"amount": str(AMOUNT), "currency": CURRENCY, "recipient": RECIPIENT}
+    )
     normalized = [(to, value, data.removeprefix("0x")) for to, value, data in calls]
     assert len(_validate_normalized_calls(normalized, request)) == 1
 
@@ -318,7 +320,9 @@ async def test_fee_headroom_swap_never_buys_more_than_the_charge() -> None:
     assert calls[0][0] == NON_FEE_TOKEN.lower()
     assert word(calls[1][2], 2) == AMOUNT
     assert fee_token == PATH_USD.lower()
-    request = ChargeRequest(amount=str(AMOUNT), currency=USDC, recipient=RECIPIENT)
+    request = ChargeRequest.model_validate(
+        {"amount": str(AMOUNT), "currency": USDC, "recipient": RECIPIENT}
+    )
     normalized = [(to, value, data.removeprefix("0x")) for to, value, data in calls]
     assert len(_validate_normalized_calls(normalized, request)) == 1
 

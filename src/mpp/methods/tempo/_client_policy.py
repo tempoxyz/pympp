@@ -8,10 +8,12 @@ take ``self`` as ``TempoMethod`` methods.
 from __future__ import annotations
 
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from mpp._typing import is_dict, is_list
+from mpp.address import Address
+from mpp.amount import Amount
 from mpp.errors import _printable
 
 if TYPE_CHECKING:
@@ -20,7 +22,6 @@ if TYPE_CHECKING:
     from mpp.methods.tempo.client import TempoMethod
 
 __all__ = [
-    "_ADDRESS_RE",
     "_ATOMIC_AMOUNT_RE",
     "_challenge_chain_id",
     "_check_allowed_chain_id",
@@ -30,17 +31,20 @@ __all__ = [
     "_check_recipient_addresses",
     "_has_server_memo",
     "_is_payable_currency",
-    "_parse_max_amount",
+    "MAX_AMOUNT_DECIMALS_DEPRECATED",
     "_parse_max_atomic_amount",
     "_resolve_currencies",
+    "_resolve_max_amount",
     "_server_memo",
 ]
 
 
-_ADDRESS_RE = re.compile(r"0x[a-fA-F0-9]{40}")
-
-
 _ATOMIC_AMOUNT_RE = re.compile(r"[0-9]+")
+
+MAX_AMOUNT_DECIMALS_DEPRECATED = (
+    "max_amount_decimals is deprecated; pass max_amount as "
+    "Amount.from_units(value, decimals=...) instead."
+)
 
 
 # Every TIP-20 token address starts with ``0x20c0`` followed by ten zero bytes.
@@ -142,8 +146,8 @@ def _check_amount_caps(self: TempoMethod, request: dict[str, Any]) -> None:
             "which is not a currency the client pinned for its amount caps"
         )
     try:
-        amount = int(request["amount"])
-    except (KeyError, TypeError, ValueError) as error:
+        amount = Amount.parse(request["amount"]).atomic
+    except (KeyError, ValueError) as error:
         raise ValueError("Challenge amount must be an integer in base units") from error
     if max_atomic is not None and amount > max_atomic:
         raise ValueError("Tempo charge amount exceeds max_atomic_amount.")
@@ -180,7 +184,7 @@ def _check_recipient_addresses(request: dict[str, Any]) -> None:
     never saw.
     """
     recipient = request.get("recipient")
-    if not isinstance(recipient, str) or _ADDRESS_RE.fullmatch(recipient) is None:
+    if not isinstance(recipient, str) or not Address.is_valid(recipient):
         raise ValueError(f"Challenge recipient is not a valid address: {recipient!r}")
     method_details = request.get("methodDetails")
     splits = method_details.get("splits") if is_dict(method_details) else None
@@ -194,7 +198,7 @@ def _check_recipient_addresses(request: dict[str, Any]) -> None:
         raise ValueError(f"Challenge splits must name 1 to {MAX_SPLITS} recipients")
     for split in splits or ():
         split_recipient = split.get("recipient") if is_dict(split) else None
-        if not isinstance(split_recipient, str) or _ADDRESS_RE.fullmatch(split_recipient) is None:
+        if not isinstance(split_recipient, str) or not Address.is_valid(split_recipient):
             raise ValueError(
                 f"Challenge split recipient is not a valid address: {split_recipient!r}"
             )
@@ -207,7 +211,7 @@ def _resolve_currencies(currencies: Sequence[str]) -> tuple[str, ...]:
     seen: set[str] = set()
     resolved: list[str] = []
     for currency in currencies:
-        if not isinstance(currency, str) or _ADDRESS_RE.fullmatch(currency) is None:
+        if not isinstance(currency, str) or not Address.is_valid(currency):
             raise ValueError(f"Invalid Tempo currency address: {currency!r}")
         key = currency.lower()
         if key not in seen:
@@ -265,35 +269,32 @@ def _parse_max_atomic_amount(value: int | str) -> int:
     raise ValueError("max_atomic_amount must be a non-negative integer or digit string")
 
 
-def _parse_max_amount(value: str | Decimal, decimals: int, *, intent: str = "charge") -> int:
-    """Convert a token-unit cap to base units exactly.
+def _resolve_max_amount(
+    value: str | Decimal | Amount, decimals: int | None, *, intent: str = "charge"
+) -> Amount:
+    """Resolve a token-unit cap to an exact :class:`~mpp.amount.Amount`.
 
-    Rejects significant fractional digits beyond ``decimals`` instead of
-    rounding, so the conversion can never raise the cap. Trailing zeros are
-    accepted.
+    An :class:`~mpp.amount.Amount` is used as given (without decimals it is a base-unit cap);
+    ``decimals`` is the deprecated way to say what a string or ``Decimal`` is denominated in.
+    Significant fractional digits beyond the decimals are rejected instead of rounded, so the
+    conversion can never raise the cap. Trailing zeros are accepted.
     """
-    if isinstance(decimals, bool) or not isinstance(decimals, int) or decimals < 0:
+    if isinstance(value, Amount):
+        if decimals is not None and value.decimals not in (None, decimals):
+            raise ValueError("max_amount_decimals must match the decimals of max_amount")
+        return value
+    if decimals is None:
+        raise ValueError(f"Tempo {intent} max_amount requires max_amount_decimals.")
+    if isinstance(decimals, bool) or not isinstance(decimals, int) or decimals < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ValueError("max_amount_decimals must be a non-negative integer")
-    if not isinstance(value, str | Decimal):
+    if not isinstance(value, str | Decimal):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ValueError(
-            "max_amount must be a decimal string or Decimal in token units; "
+            "max_amount must be an Amount, a decimal string or Decimal in token units; "
             "use max_atomic_amount for base units"
         )
     try:
-        parsed = Decimal(value.strip() if isinstance(value, str) else value)
-    except InvalidOperation:
-        raise ValueError(f"Invalid max_amount: {value!r}") from None
-    sign, digits, exponent = parsed.as_tuple()
-    if sign or not isinstance(exponent, int):
-        raise ValueError("max_amount must be a finite, non-negative amount")
-    coefficient = int("".join(map(str, digits)))
-    shift = exponent + decimals
-    if shift >= 0:
-        return coefficient * 10**shift
-    atomic, remainder = divmod(coefficient, 10**-shift)
-    if remainder:
-        raise ValueError(
-            f"Tempo {intent} max_amount {value} has more fractional digits "
-            f"than {decimals} decimals allow."
+        return Amount.from_units(
+            value.strip() if isinstance(value, str) else value, decimals=decimals
         )
-    return atomic
+    except ValueError as error:
+        raise ValueError(f"Invalid max_amount {value!r} for Tempo {intent}: {error}") from None
