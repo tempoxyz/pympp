@@ -42,11 +42,13 @@ def _calls(route: machine_token.Route) -> list[tuple[str, int, str]]:
 
 
 def _request(*, enabled: bool = True, chain_id: int = TESTNET_CHAIN_ID) -> ChargeRequest:
-    return ChargeRequest(
-        amount=str(AMOUNT),
-        currency=CURRENCY,
-        recipient=RECIPIENT,
-        methodDetails=MethodDetails(chainId=chain_id, machineTokenEnabled=enabled or None),
+    return ChargeRequest.model_validate(
+        {
+            "amount": str(AMOUNT),
+            "currency": CURRENCY,
+            "recipient": RECIPIENT,
+            "methodDetails": MethodDetails(chainId=chain_id, machineTokenEnabled=enabled or None),
+        }
     )
 
 
@@ -156,7 +158,7 @@ class TestServer:
             )
 
     def test_charge_input_rejects_more_than_ten_splits(self) -> None:
-        split = {"amount": "0.01", "recipient": RECIPIENT}
+        split = {"amount": "1", "recipient": RECIPIENT}
         with pytest.raises(ValueError, match="name at most 10"):
             ChargeInput.model_validate(
                 {

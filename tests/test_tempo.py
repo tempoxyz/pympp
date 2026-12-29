@@ -19,6 +19,7 @@ import rlp
 from pytest_httpx import HTTPXMock
 
 from mpp import Challenge, _b64url_encode
+from mpp.amount import Amount
 from mpp.errors import (
     CredentialReplayedError,
     InternalPaymentError,
@@ -1630,8 +1631,8 @@ class TestChargeIntent:
                 credential,
                 {
                     "amount": "1000",
-                    "currency": "0x123",
-                    "recipient": "0x456",
+                    "currency": "0x" + "12" * 20,
+                    "recipient": "0x" + "45" * 20,
                 },
             )
 
@@ -1658,8 +1659,8 @@ class TestChargeIntent:
                 credential,
                 {
                     "amount": "1000",
-                    "currency": "0x123",
-                    "recipient": "0x456",
+                    "currency": "0x" + "12" * 20,
+                    "recipient": "0x" + "45" * 20,
                 },
             )
 
@@ -1713,8 +1714,8 @@ class TestChargeIntent:
                 credential,
                 {
                     "amount": "1000",
-                    "currency": "0x123",
-                    "recipient": "0x456",
+                    "currency": "0x" + "12" * 20,
+                    "recipient": "0x" + "45" * 20,
                 },
             )
 
@@ -1730,8 +1731,8 @@ class TestChargeIntent:
                 credential,
                 {
                     "amount": "1000",
-                    "currency": "0x123",
-                    "recipient": "0x456",
+                    "currency": "0x" + "12" * 20,
+                    "recipient": "0x" + "45" * 20,
                 },
             )
 
@@ -1747,8 +1748,8 @@ class TestChargeIntent:
                 credential,
                 {
                     "amount": "1000",
-                    "currency": "0x123",
-                    "recipient": "0x456",
+                    "currency": "0x" + "12" * 20,
+                    "recipient": "0x" + "45" * 20,
                 },
             )
 
@@ -3957,10 +3958,12 @@ class TestCosignAsFeePayer:
             amount=1000000,
         )
 
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0xDEAD000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0xDEAD000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
 
         with pytest.raises(VerificationError, match="no matching payment call"):
@@ -3972,10 +3975,12 @@ class TestCosignAsFeePayer:
 
         raw_tx = self._build_client_tx(amount=1000000)
 
-        request = ChargeRequest(
-            amount="9999999",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "9999999",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
 
         with pytest.raises(VerificationError, match="no matching payment call"):
@@ -3987,10 +3992,12 @@ class TestCosignAsFeePayer:
 
         raw_tx = self._build_client_tx(recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00")
 
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0xDEAD000000000000000000000000000000000000",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0xDEAD000000000000000000000000000000000000",
+            }
         )
 
         with pytest.raises(VerificationError, match="no matching payment call"):
@@ -4006,10 +4013,12 @@ class TestCosignAsFeePayer:
             amount=1000000,
         )
 
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
 
         result, _ = intent._cosign_as_fee_payer(raw_tx, request.currency, request=request)
@@ -4031,7 +4040,9 @@ class TestCosignAsFeePayer:
                 ),
             )
         )
-        request = ChargeRequest(amount="1000000", currency=currency, recipient=recipient)
+        request = ChargeRequest.model_validate(
+            {"amount": "1000000", "currency": currency, "recipient": recipient}
+        )
 
         with pytest.raises(VerificationError, match="no matching payment call"):
             intent._cosign_as_fee_payer(raw_tx, request.currency, request=request)
@@ -4059,10 +4070,12 @@ class TestCosignAsFeePayer:
                 ),
             )
         )
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
 
         with pytest.raises(VerificationError, match="unauthorized extra calls"):
@@ -4091,10 +4104,12 @@ class TestCosignAsFeePayer:
                 ),
             )
         )
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
 
         with pytest.raises(VerificationError, match="unauthorized extra calls"):
@@ -4114,10 +4129,12 @@ class TestCosignAsFeePayer:
                 ),
             )
         )
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
 
         with pytest.raises(VerificationError, match="disallowed call pattern"):
@@ -4131,10 +4148,12 @@ class TestCosignAsFeePayer:
 
         currency = "0x20c0000000000000000000000000000000000000"
         token_in = "0x20c0000000000000000000000000000000000001"
-        request = ChargeRequest(
-            amount="1000000",
-            currency=currency,
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": currency,
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
         assert _funding_currency(self._build_client_tx(), request) == currency
 
@@ -4193,10 +4212,12 @@ class TestCosignAsFeePayer:
                 ),
             )
         )
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
 
         with pytest.raises(VerificationError, match="approve target does not match"):
@@ -4233,10 +4254,12 @@ class TestCosignAsFeePayer:
                 ),
             )
         )
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
 
         with pytest.raises(VerificationError, match="malformed approve call data"):
@@ -4274,10 +4297,12 @@ class TestCosignAsFeePayer:
                 ),
             )
         )
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
 
         with pytest.raises(VerificationError, match="malformed swap call data"):
@@ -4315,10 +4340,12 @@ class TestCosignAsFeePayer:
                 ),
             )
         )
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
 
         with pytest.raises(VerificationError, match="malformed swap call data"):
@@ -4433,10 +4460,12 @@ class TestCosignAsFeePayer:
                 ),
             )
         )
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
 
         result, _ = intent._cosign_as_fee_payer(raw_tx, request.currency, request=request)
@@ -4490,7 +4519,9 @@ class TestCosignAsFeePayer:
                 ),
             )
         )
-        request = ChargeRequest(amount="1000000", currency=currency, recipient=recipient)
+        request = ChargeRequest.model_validate(
+            {"amount": "1000000", "currency": currency, "recipient": recipient}
+        )
         intent = self._make_intent()
         if error:
             with pytest.raises(VerificationError, match=error):
@@ -4565,14 +4596,20 @@ class TestCosignAsFeePayer:
                 ),
             )
         )
-        request = ChargeRequest(
-            amount="1000000",
-            currency=currency,
-            recipient=recipient,
-            methodDetails=MethodDetails(
-                feePayer=True,
-                splits=[Split(amount="300000", recipient=partner, memo=split_memo)],
-            ),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": currency,
+                "recipient": recipient,
+                "methodDetails": MethodDetails(
+                    feePayer=True,
+                    splits=[
+                        Split.model_validate(
+                            {"amount": "300000", "recipient": partner, "memo": split_memo}
+                        )
+                    ],
+                ),
+            }
         )
 
         cosigned, simulate_payload = intent._cosign_as_fee_payer(raw, PATH_USD, request=request)
@@ -5429,12 +5466,7 @@ class TestCosignAsFeePayer:
 
         intent, _, _, _, credential, request, _ = self._recovery_case()
         request = {**request, "methodDetails": {**request["methodDetails"], "memo": None}}
-        credential = make_credential(
-            payload=credential.payload,
-            request=_b64url_encode(json.dumps(request)),
-            expires=credential.challenge.expires,
-        )
-        assert intent._transaction_replay_expires_ms(credential) != _NEVER_EXPIRES_MS
+        assert intent._transaction_replay_expires_ms(credential, request) != _NEVER_EXPIRES_MS
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("enabled", [True, False])
@@ -7020,11 +7052,13 @@ class TestValidateTransactionPayload:
     @pytest.mark.parametrize("envelope", ["0x76", "0x78"])
     def test_rejects_transaction_on_other_chain(self, envelope: str) -> None:
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount="1000000",
-            currency=PATH_USD,
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
-            methodDetails=MethodDetails(chainId=TESTNET_CHAIN_ID),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": PATH_USD,
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+                "methodDetails": MethodDetails(chainId=TESTNET_CHAIN_ID),
+            }
         )
         signature = self._build_0x76_tx() if envelope == "0x76" else self._build_0x78_envelope()
 
@@ -7109,10 +7143,12 @@ class TestValidateTransactionPayload:
     def test_accepts_0x78_with_matching_call(self) -> None:
         """Should accept a 0x78 envelope with a valid payment call."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
         sig = self._build_0x78_envelope()
         # Should not raise
@@ -7121,10 +7157,12 @@ class TestValidateTransactionPayload:
     def test_accepts_0x78_with_transfer_with_memo_when_no_server_memo(self) -> None:
         """Should accept 0x78 envelopes with client attribution memos."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
         memo = encode_attribution(challenge_id="challenge-123", server_id="api.example.com")
         sig = self._build_0x78_envelope(memo=memo)
@@ -7134,10 +7172,12 @@ class TestValidateTransactionPayload:
     def test_rejects_0x78_with_padded_transfer_calldata(self) -> None:
         """Should reject ABI calldata with trailing bytes."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
         sig = self._build_0x78_envelope(padding="01" * 5500)
 
@@ -7147,10 +7187,12 @@ class TestValidateTransactionPayload:
     def test_rejects_0x76_with_padded_transfer_calldata(self) -> None:
         """Should reject padded calldata for standard Tempo transactions too."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
         sig = self._build_0x76_tx(padding="01" * 5500)
 
@@ -7160,10 +7202,12 @@ class TestValidateTransactionPayload:
     def test_rejects_0x78_with_wrong_amount(self) -> None:
         """Should reject a 0x78 envelope with mismatched amount."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount="9999999",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "9999999",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
         sig = self._build_0x78_envelope(amount=1000000)
         with pytest.raises(VerificationError, match="no matching payment call"):
@@ -7172,10 +7216,12 @@ class TestValidateTransactionPayload:
     def test_rejects_0x78_with_wrong_currency(self) -> None:
         """Should reject a 0x78 envelope targeting wrong currency."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0xDEAD000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0xDEAD000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
         sig = self._build_0x78_envelope()
         with pytest.raises(VerificationError, match="no matching payment call"):
@@ -7188,10 +7234,12 @@ class TestValidateTransactionPayload:
         from mpp.methods.tempo.fee_payer_envelope import encode_fee_payer_envelope
 
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
         tx = TempoTransaction.create(
             chain_id=CHAIN_ID,
@@ -7226,10 +7274,12 @@ class TestValidateTransactionPayload:
     def test_accepts_0x76_with_matching_call(self) -> None:
         """Should still accept standard 0x76 transactions."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
         sig = self._build_0x76_tx()
         # Should not raise
@@ -7238,10 +7288,12 @@ class TestValidateTransactionPayload:
     def test_silently_skips_unknown_prefix(self) -> None:
         """Should silently skip transactions with unrecognized type prefix."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
         # 0x02 prefix — should silently skip (not raise)
         intent._validate_transaction_payload("0x02abcdef", request)
@@ -7262,12 +7314,15 @@ class TestFeePayerConfiguration:
 class TestSchemas:
     def test_charge_request_valid(self) -> None:
         """Should validate charge request with default methodDetails."""
-        req = ChargeRequest(
-            amount="1000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        req = ChargeRequest.model_validate(
+            {
+                "amount": "1000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
-        assert req.amount == "1000"
+        assert req.amount == Amount(1000)
+        assert req.recipient == "0x742D35CC6634C0532925A3B844BC9E7595F8FE00"
         assert req.methodDetails.feePayer is False
         assert req.methodDetails.chainId == 4217
 
@@ -7298,42 +7353,50 @@ class TestSchemas:
 
     def test_charge_request_with_description(self) -> None:
         """Should accept optional description field."""
-        req = ChargeRequest(
-            amount="1000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
-            description="Payment for API access",
+        req = ChargeRequest.model_validate(
+            {
+                "amount": "1000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+                "description": "Payment for API access",
+            }
         )
         assert req.description == "Payment for API access"
 
     def test_charge_request_with_external_id(self) -> None:
         """Should accept optional externalId field."""
-        req = ChargeRequest(
-            amount="1000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
-            externalId="order-12345",
+        req = ChargeRequest.model_validate(
+            {
+                "amount": "1000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+                "externalId": "order-12345",
+            }
         )
         assert req.externalId == "order-12345"
 
     def test_charge_request_description_and_external_id_default_none(self) -> None:
         """description and externalId should default to None."""
-        req = ChargeRequest(
-            amount="1000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+        req = ChargeRequest.model_validate(
+            {
+                "amount": "1000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+            }
         )
         assert req.description is None
         assert req.externalId is None
 
     def test_charge_request_serializes_optional_fields(self) -> None:
         """Optional fields should appear in model_dump when set."""
-        req = ChargeRequest(
-            amount="1000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
-            description="Test payment",
-            externalId="ext-001",
+        req = ChargeRequest.model_validate(
+            {
+                "amount": "1000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+                "description": "Test payment",
+                "externalId": "ext-001",
+            }
         )
         data = req.model_dump()
         assert data["description"] == "Test payment"
@@ -7747,11 +7810,13 @@ class TestVerifyTransferLogsWithMemo:
         return {"status": "0x1", "logs": logs}
 
     def _make_request(self) -> ChargeRequest:
-        return ChargeRequest(
-            amount=str(self.AMOUNT),
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(),
+        return ChargeRequest.model_validate(
+            {
+                "amount": str(self.AMOUNT),
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(),
+            }
         )
 
     def test_primary_memo_is_not_a_method_detail(self) -> None:
@@ -7878,10 +7943,12 @@ class TestValidateTransactionPayload0x76:
     RECIPIENT = "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00"
 
     def _make_request(self) -> ChargeRequest:
-        return ChargeRequest(
-            amount="1000000",
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
+        return ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+            }
         )
 
     def test_non_tempo_tx_returns_silently(self) -> None:
@@ -8027,9 +8094,11 @@ class TestGetTransfers:
 
     def test_single_split(self) -> None:
         splits = [
-            Split(
-                amount="300000",
-                recipient="0x1111111111111111111111111111111111111111",
+            Split.model_validate(
+                {
+                    "amount": "300000",
+                    "recipient": "0x1111111111111111111111111111111111111111",
+                }
             )
         ]
         transfers = get_transfers(
@@ -8045,9 +8114,11 @@ class TestGetTransfers:
     def test_primary_inherits_memo(self) -> None:
         memo = "0x" + "ab" * 32
         splits = [
-            Split(
-                amount="100000",
-                recipient="0x1111111111111111111111111111111111111111",
+            Split.model_validate(
+                {
+                    "amount": "100000",
+                    "recipient": "0x1111111111111111111111111111111111111111",
+                }
             )
         ]
         transfers = get_transfers(
@@ -8062,10 +8133,12 @@ class TestGetTransfers:
     def test_split_with_memo(self) -> None:
         split_memo = "0x" + "cd" * 32
         splits = [
-            Split(
-                amount="100000",
-                recipient="0x1111111111111111111111111111111111111111",
-                memo=split_memo,
+            Split.model_validate(
+                {
+                    "amount": "100000",
+                    "recipient": "0x1111111111111111111111111111111111111111",
+                    "memo": split_memo,
+                }
             )
         ]
         transfers = get_transfers(
@@ -8079,9 +8152,15 @@ class TestGetTransfers:
 
     def test_multiple_splits_preserve_order(self) -> None:
         splits = [
-            Split(amount="100000", recipient="0x1111111111111111111111111111111111111111"),
-            Split(amount="200000", recipient="0x2222222222222222222222222222222222222222"),
-            Split(amount="50000", recipient="0x3333333333333333333333333333333333333333"),
+            Split.model_validate(
+                {"amount": "100000", "recipient": "0x1111111111111111111111111111111111111111"}
+            ),
+            Split.model_validate(
+                {"amount": "200000", "recipient": "0x2222222222222222222222222222222222222222"}
+            ),
+            Split.model_validate(
+                {"amount": "50000", "recipient": "0x3333333333333333333333333333333333333333"}
+            ),
         ]
         transfers = get_transfers(
             1_000_000,
@@ -8096,30 +8175,44 @@ class TestGetTransfers:
         assert transfers[3].amount == 50_000
 
     def test_rejects_sum_equals_total(self) -> None:
-        splits = [Split(amount="1000000", recipient="0x1111111111111111111111111111111111111111")]
+        splits = [
+            Split.model_validate(
+                {"amount": "1000000", "recipient": "0x1111111111111111111111111111111111111111"}
+            )
+        ]
         with pytest.raises(VerificationError, match="must be less than"):
             get_transfers(1_000_000, "0x2222222222222222222222222222222222222222", None, splits)
 
     def test_rejects_sum_exceeds_total(self) -> None:
-        splits = [Split(amount="1500000", recipient="0x1111111111111111111111111111111111111111")]
+        splits = [
+            Split.model_validate(
+                {"amount": "1500000", "recipient": "0x1111111111111111111111111111111111111111"}
+            )
+        ]
         with pytest.raises(VerificationError):
             get_transfers(1_000_000, "0x2222222222222222222222222222222222222222", None, splits)
 
     def test_rejects_zero_split_amount(self) -> None:
-        splits = [Split(amount="0", recipient="0x1111111111111111111111111111111111111111")]
+        splits = [
+            Split.model_validate(
+                {"amount": "0", "recipient": "0x1111111111111111111111111111111111111111"}
+            )
+        ]
         with pytest.raises(VerificationError, match="greater than zero"):
             get_transfers(1_000_000, "0x2222222222222222222222222222222222222222", None, splits)
 
     def test_rejects_too_many_splits(self) -> None:
         splits = [
-            Split(amount="1000", recipient=f"0x{hex(i + 2)[2:].zfill(40)}") for i in range(11)
+            Split.model_validate({"amount": "1000", "recipient": f"0x{hex(i + 2)[2:].zfill(40)}"})
+            for i in range(11)
         ]
         with pytest.raises(VerificationError, match="Too many splits"):
             get_transfers(1_000_000, "0x0000000000000000000000000000000000000001", None, splits)
 
     def test_max_splits_allowed(self) -> None:
         splits = [
-            Split(amount="1000", recipient=f"0x{hex(i + 2)[2:].zfill(40)}") for i in range(10)
+            Split.model_validate({"amount": "1000", "recipient": f"0x{hex(i + 2)[2:].zfill(40)}"})
+            for i in range(10)
         ]
         transfers = get_transfers(
             1_000_000,
@@ -8158,13 +8251,19 @@ class TestVerifyTransferLogsWithSplits:
     def test_split_logs_accepted(self) -> None:
         """Receipt with matching split logs should be accepted."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount=str(self.AMOUNT),
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(
-                splits=[Split(amount="300000", recipient=self.SPLIT_RECIPIENT)]
-            ),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": str(self.AMOUNT),
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(
+                    splits=[
+                        Split.model_validate(
+                            {"amount": "300000", "recipient": self.SPLIT_RECIPIENT}
+                        )
+                    ]
+                ),
+            }
         )
         receipt = {
             "status": "0x1",
@@ -8178,13 +8277,19 @@ class TestVerifyTransferLogsWithSplits:
     def test_split_logs_wrong_amount_rejected(self) -> None:
         """Receipt with wrong split amount should be rejected."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount=str(self.AMOUNT),
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(
-                splits=[Split(amount="300000", recipient=self.SPLIT_RECIPIENT)]
-            ),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": str(self.AMOUNT),
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(
+                    splits=[
+                        Split.model_validate(
+                            {"amount": "300000", "recipient": self.SPLIT_RECIPIENT}
+                        )
+                    ]
+                ),
+            }
         )
         receipt = {
             "status": "0x1",
@@ -8198,13 +8303,19 @@ class TestVerifyTransferLogsWithSplits:
     def test_split_logs_missing_split_rejected(self) -> None:
         """Receipt missing a split log should be rejected."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount=str(self.AMOUNT),
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(
-                splits=[Split(amount="300000", recipient=self.SPLIT_RECIPIENT)]
-            ),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": str(self.AMOUNT),
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(
+                    splits=[
+                        Split.model_validate(
+                            {"amount": "300000", "recipient": self.SPLIT_RECIPIENT}
+                        )
+                    ]
+                ),
+            }
         )
         receipt = {
             "status": "0x1",
@@ -8216,13 +8327,23 @@ class TestVerifyTransferLogsWithSplits:
         """Split with memo should match TransferWithMemo log."""
         split_memo = "0x" + "dd" * 32
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount=str(self.AMOUNT),
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(
-                splits=[Split(amount="300000", recipient=self.SPLIT_RECIPIENT, memo=split_memo)]
-            ),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": str(self.AMOUNT),
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(
+                    splits=[
+                        Split.model_validate(
+                            {
+                                "amount": "300000",
+                                "recipient": self.SPLIT_RECIPIENT,
+                                "memo": split_memo,
+                            }
+                        )
+                    ]
+                ),
+            }
         )
         receipt = {
             "status": "0x1",
@@ -8237,16 +8358,20 @@ class TestVerifyTransferLogsWithSplits:
         """Logs in different order from splits should still match."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
         split2 = "0x2222222222222222222222222222222222222222"
-        request = ChargeRequest(
-            amount=str(self.AMOUNT),
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(
-                splits=[
-                    Split(amount="200000", recipient=self.SPLIT_RECIPIENT),
-                    Split(amount="100000", recipient=split2),
-                ]
-            ),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": str(self.AMOUNT),
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(
+                    splits=[
+                        Split.model_validate(
+                            {"amount": "200000", "recipient": self.SPLIT_RECIPIENT}
+                        ),
+                        Split.model_validate({"amount": "100000", "recipient": split2}),
+                    ]
+                ),
+            }
         )
         receipt = {
             "status": "0x1",
@@ -8263,40 +8388,64 @@ class TestSplitSchemas:
     """Tests for Split schema."""
 
     def test_split_model(self) -> None:
-        s = Split(amount="300000", recipient="0x1111111111111111111111111111111111111111")
-        assert s.amount == "300000"
+        s = Split.model_validate(
+            {"amount": "300000", "recipient": "0x1111111111111111111111111111111111111111"}
+        )
+        assert s.amount == Amount(300000)
         assert s.memo is None
 
     def test_split_with_memo(self) -> None:
-        s = Split(amount="300000", recipient="0x1111", memo="0x" + "ab" * 32)
+        s = Split.model_validate(
+            {"amount": "300000", "recipient": "0x" + "11" * 20, "memo": "0x" + "ab" * 32}
+        )
         assert s.memo is not None
 
     def test_method_details_with_splits(self) -> None:
         md = MethodDetails(
-            splits=[Split(amount="300000", recipient="0x1111111111111111111111111111111111111111")]
+            splits=[
+                Split.model_validate(
+                    {"amount": "300000", "recipient": "0x1111111111111111111111111111111111111111"}
+                )
+            ]
         )
         assert md.splits is not None
         assert len(md.splits) == 1
 
     def test_method_details_splits_serialization(self) -> None:
         md = MethodDetails(
-            splits=[Split(amount="300000", recipient="0x1111111111111111111111111111111111111111")]
+            splits=[
+                Split.model_validate(
+                    {"amount": "300000", "recipient": "0x1111111111111111111111111111111111111111"}
+                )
+            ]
         )
         data = md.model_dump()
         assert "splits" in data
         assert data["splits"][0]["amount"] == "300000"
 
     def test_charge_request_with_splits(self) -> None:
-        req = ChargeRequest(
-            amount="1000000",
-            currency="0x20c0000000000000000000000000000000000000",
-            recipient="0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
-            methodDetails=MethodDetails(
-                splits=[
-                    Split(amount="300000", recipient="0x1111111111111111111111111111111111111111"),
-                    Split(amount="200000", recipient="0x2222222222222222222222222222222222222222"),
-                ]
-            ),
+        req = ChargeRequest.model_validate(
+            {
+                "amount": "1000000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x742d35Cc6634c0532925a3b844bC9e7595F8fE00",
+                "methodDetails": MethodDetails(
+                    splits=[
+                        Split.model_validate(
+                            {
+                                "amount": "300000",
+                                "recipient": "0x1111111111111111111111111111111111111111",
+                            }
+                        ),
+                        Split.model_validate(
+                            {
+                                "amount": "200000",
+                                "recipient": "0x2222222222222222222222222222222222222222",
+                            }
+                        ),
+                    ]
+                ),
+            }
         )
         assert req.methodDetails.splits is not None
         assert len(req.methodDetails.splits) == 2
@@ -8506,19 +8655,23 @@ class TestSplitLogMemoStrictness:
         self, movements: int, plain_first: bool, explicit_memo: bool
     ) -> None:
         memo = "0x" + "ff" * 32
-        request = ChargeRequest(
-            amount="2000000",
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(
-                splits=[
-                    Split(
-                        amount="1000000",
-                        recipient=self.RECIPIENT,
-                        memo=memo if explicit_memo else None,
-                    )
-                ]
-            ),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "2000000",
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(
+                    splits=[
+                        Split.model_validate(
+                            {
+                                "amount": "1000000",
+                                "recipient": self.RECIPIENT,
+                                "memo": memo if explicit_memo else None,
+                            }
+                        )
+                    ]
+                ),
+            }
         )
         logs = []
         for _ in range(movements):
@@ -8533,18 +8686,22 @@ class TestSplitLogMemoStrictness:
         assert bool(matches) == (movements >= 2)
 
     def test_plain_transfer_and_memo_movement_can_pay_equal_splits(self) -> None:
-        request = ChargeRequest(
-            amount="2000000",
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(
-                splits=[
-                    Split(
-                        amount="1000000",
-                        recipient=self.RECIPIENT,
-                    )
-                ]
-            ),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": "2000000",
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(
+                    splits=[
+                        Split.model_validate(
+                            {
+                                "amount": "1000000",
+                                "recipient": self.RECIPIENT,
+                            }
+                        )
+                    ]
+                ),
+            }
         )
         logs = [
             self._make_log(TRANSFER_TOPIC, self.RECIPIENT, 1000000),
@@ -8556,13 +8713,19 @@ class TestSplitLogMemoStrictness:
         )
 
     def _split_request(self) -> ChargeRequest:
-        return ChargeRequest(
-            amount=str(self.AMOUNT),
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(
-                splits=[Split(amount="300000", recipient=self.SPLIT_RECIPIENT)]
-            ),
+        return ChargeRequest.model_validate(
+            {
+                "amount": str(self.AMOUNT),
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(
+                    splits=[
+                        Split.model_validate(
+                            {"amount": "300000", "recipient": self.SPLIT_RECIPIENT}
+                        )
+                    ]
+                ),
+            }
         )
 
     @pytest.mark.parametrize("kind", ["plain", "neutral", "fixed"])
@@ -8659,8 +8822,8 @@ class TestSplitLogMemoStrictness:
         """An equal transfer for another challenge in the same receipt is not this payment."""
         bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")
         other = encode_attribution(challenge_id="challenge-a", server_id="api.example.com")
-        request = ChargeRequest(
-            amount=str(self.AMOUNT), currency=self.CURRENCY, recipient=self.RECIPIENT
+        request = ChargeRequest.model_validate(
+            {"amount": str(self.AMOUNT), "currency": self.CURRENCY, "recipient": self.RECIPIENT}
         )
         for logs in (
             [
@@ -8724,8 +8887,8 @@ class TestSplitLogMemoStrictness:
             intent._verify_receipt_transfers(
                 receipt, request_a, challenge_id="challenge-a", realm="api.example.com"
             )
-        request_b = ChargeRequest(
-            amount="300000", currency=self.CURRENCY, recipient=self.SPLIT_RECIPIENT
+        request_b = ChargeRequest.model_validate(
+            {"amount": "300000", "currency": self.CURRENCY, "recipient": self.SPLIT_RECIPIENT}
         )
         matches = intent._verify_receipt_transfers(
             receipt, request_b, challenge_id="challenge-b", realm="api.example.com"
@@ -8796,8 +8959,8 @@ class TestSplitLogMemoStrictness:
     def test_push_ignores_single_transfer_for_other_challenge(self, other_first) -> None:
         bound = encode_attribution(challenge_id="challenge-b", server_id="api.example.com")
         other = encode_attribution(challenge_id="challenge-a", server_id="api.example.com")
-        request = ChargeRequest(
-            amount=str(self.AMOUNT), currency=self.CURRENCY, recipient=self.RECIPIENT
+        request = ChargeRequest.model_validate(
+            {"amount": str(self.AMOUNT), "currency": self.CURRENCY, "recipient": self.RECIPIENT}
         )
         logs = [
             self._make_log(TRANSFER_WITH_MEMO_TOPIC, self.RECIPIENT, self.AMOUNT, other),
@@ -8866,11 +9029,13 @@ class TestSplitLogMemoStrictness:
         events (memo binding is checked later by _assert_challenge_bound_memo).
         """
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount=str(self.AMOUNT),
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": str(self.AMOUNT),
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(),
+            }
         )
         receipt = {
             "logs": [
@@ -8887,13 +9052,19 @@ class TestSplitLogMemoStrictness:
     def test_multi_split_accepts_transfer_with_memo_log_for_memoless(self) -> None:
         """Memo-less split legs should accept TransferWithMemo logs."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount=str(self.AMOUNT),
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(
-                splits=[Split(amount="300000", recipient=self.SPLIT_RECIPIENT)]
-            ),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": str(self.AMOUNT),
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(
+                    splits=[
+                        Split.model_validate(
+                            {"amount": "300000", "recipient": self.SPLIT_RECIPIENT}
+                        )
+                    ]
+                ),
+            }
         )
         receipt = {
             "logs": [
@@ -8914,13 +9085,19 @@ class TestSplitLogMemoStrictness:
     def test_multi_split_prefers_transfer_with_memo_log_for_memoless(self) -> None:
         """Memo-less split legs should prefer memo logs over plain transfers when both exist."""
         intent = ChargeIntent(rpc_url="https://rpc.test")
-        request = ChargeRequest(
-            amount=str(self.AMOUNT),
-            currency=self.CURRENCY,
-            recipient=self.RECIPIENT,
-            methodDetails=MethodDetails(
-                splits=[Split(amount="300000", recipient=self.SPLIT_RECIPIENT)]
-            ),
+        request = ChargeRequest.model_validate(
+            {
+                "amount": str(self.AMOUNT),
+                "currency": self.CURRENCY,
+                "recipient": self.RECIPIENT,
+                "methodDetails": MethodDetails(
+                    splits=[
+                        Split.model_validate(
+                            {"amount": "300000", "recipient": self.SPLIT_RECIPIENT}
+                        )
+                    ]
+                ),
+            }
         )
         receipt = {
             "logs": [
@@ -9086,10 +9263,12 @@ class TestGetTransfersInvalidMemo:
 
     def test_invalid_split_memo_raises(self) -> None:
         splits = [
-            Split(
-                amount="100000",
-                recipient="0x1111111111111111111111111111111111111111",
-                memo="badhex",
+            Split.model_validate(
+                {
+                    "amount": "100000",
+                    "recipient": "0x1111111111111111111111111111111111111111",
+                    "memo": "badhex",
+                }
             )
         ]
         with pytest.raises(VerificationError, match="Invalid memo hex"):
@@ -9097,10 +9276,12 @@ class TestGetTransfersInvalidMemo:
 
     def test_short_split_memo_raises(self) -> None:
         splits = [
-            Split(
-                amount="100000",
-                recipient="0x1111111111111111111111111111111111111111",
-                memo="0x" + "ab" * 5,
+            Split.model_validate(
+                {
+                    "amount": "100000",
+                    "recipient": "0x1111111111111111111111111111111111111111",
+                    "memo": "0x" + "ab" * 5,
+                }
             )
         ]
         with pytest.raises(VerificationError, match="exactly 32 bytes"):
@@ -9170,8 +9351,7 @@ class TestHashCredentialSourceValidation:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("modes", [None, ["pull", "push"], ["push"]])
-    @pytest.mark.parametrize("signed_only", [False, True])
-    async def test_hash_rejected_when_challenge_sets_memo(self, modes, signed_only) -> None:
+    async def test_hash_rejected_when_challenge_sets_memo(self, modes) -> None:
         """A server memo can't bind a pushed transfer, whatever supportedModes says."""
         receipt = {
             "status": "0x1",
@@ -9200,7 +9380,7 @@ class TestHashCredentialSourceValidation:
             VerificationError,
             match="Hash credentials are not supported for a challenge with a memo",
         ):
-            await intent.verify(credential, request if signed_only else signed)
+            await intent.verify(credential, signed)
 
     # ---- parse unit tests ----
 

@@ -20,6 +20,7 @@ import rfc8785
 from mpp import Challenge, Credential, _body_digest
 from mpp._spend_fee import fee_limit
 from mpp._typing import is_dict, is_list
+from mpp.amount import Amount
 from mpp.errors import (
     PaymentOutcomeUnknownError,
     ZoneSettlementPendingError,
@@ -803,7 +804,7 @@ async def _request_zone_withdrawal(
     root_account = self.root_account if zone.account is None else None
     sender = root_account or account.address
     request = challenge.request
-    amount = int(request["amount"])
+    amount = Amount.parse(request["amount"]).atomic
     currency = request["currency"]
     recipient = request["recipient"]
     memo = _client.encode_attribution(

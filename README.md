@@ -68,22 +68,20 @@ async def resource(request: Request, credential: Credential, receipt: Receipt):
 Save it as `server.py` and start it with `uvicorn server:app --port 3000`. Without
 `currencies`, the server offers OUSD first by default.
 
-For FastAPI, apply the FastAPI decorator below the route decorator. It runs after
-FastAPI validates inputs. Return ordinary data or a response object. Declare only
-the payment parameters you use (`credential`, `receipt`, or `identity`).
+`pay` also takes FastAPI endpoints that don't declare the request first. Apply it
+below the route decorator. It runs after FastAPI validates inputs. Return ordinary
+data or a response object. Declare only the payment parameters you use
+(`credential`, `receipt`, or `identity`).
 
 ```python
-from mpp.server.fastapi import pay as paid
-
-
 @app.get("/report/{item}")
-@paid(payment.charge(amount="0.50"))
+@pay(payment.charge(amount="0.50"))
 async def report(item: int, receipt: Receipt):
     return {"item": item, "payer": receipt.payer}
 
 
 @app.get("/status")
-@paid(payment.charge(amount="0.01"))
+@pay(payment.charge(amount="0.01"))
 async def status():
     return {"status": "ok"}
 ```
@@ -189,7 +187,8 @@ import asyncio
 import os
 
 from mpp import Receipt
-from mpp.client import Mpp
+from mpp.amount import Amount
+from mpp.client import PaymentClient
 from mpp.methods.tempo import OUSD, PATH_USD, TempoAccount
 from mpp.methods.tempo import client as tempo
 
@@ -199,11 +198,10 @@ async def main() -> None:
         account=TempoAccount.from_key(os.environ["MPP_PRIVATE_KEY"]),
         allowed_chain_ids=[42431],  # Tempo testnet (Moderato)
         currencies=[OUSD, PATH_USD],  # Stablecoins this client pays with
-        max_amount="0.10",  # Pay at most 0.10 per request
-        max_amount_decimals=6,
+        max_amount=Amount.from_units("0.10", decimals=6),  # Pay at most 0.10 per request
     )
 
-    async with Mpp(allowed_origins=["https://mpp.dev"], methods=[method]) as payment:
+    async with PaymentClient(allowed_origins=["https://mpp.dev"], methods=[method]) as payment:
         response = await payment.fetch("https://mpp.dev/api/ping/paid")
 
     print("Status:", response.status_code)
@@ -240,9 +238,9 @@ choose among payable challenges, pass `order_challenges`: it gets the
 preference order, and the first is paid.
 
 ```python
-from mpp.client import Mpp
+from mpp.client import PaymentClient
 
-mpp = Mpp(
+mpp = PaymentClient(
     methods=[tempo.charge(account=account)],
     allowed_origins=["https://api.example.com"],
     order_challenges=lambda candidates: [
@@ -251,7 +249,7 @@ mpp = Mpp(
 )
 ```
 
-`Mpp` and `Client` use the `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` environment variables as
+`PaymentClient` and `Client` use the `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` environment variables as
 HTTPX does, and addresses in a `NO_PROXY` range such as `100.64.0.0/10` go direct. A
 `PaymentTransport` you pass to your own `httpx` client goes direct unless you set
 `trust_env=True`.
@@ -307,7 +305,7 @@ prover = tempo.client.prover(
     dpop=tempo.client.DpopKey(session_key),  # omit to send a Bearer token
     scope=["https://api.example.com"],
 )
-async with Mpp(
+async with PaymentClient(
     methods=[tempo_client_method],
     identity=[prover],
     allowed_origins=["https://api.example.com"],
@@ -324,13 +322,13 @@ within `max_amount`, signs it and retries with `PAYMENT-SIGNATURE`. When a
 server offers both an MPP challenge the client can pay and x402, it pays MPP.
 
 ```python
-from mpp.client import Mpp
+from mpp.client import PaymentClient
 from mpp.methods.evm import BASE_USDC
 from mpp.methods.evm import client as evm
 from mpp.x402 import payment_response
 
 method = evm.charge(currency=BASE_USDC, account=account, max_amount="0.01")
-async with Mpp(methods=[method], allowed_origins=["https://api.example.com"]) as mpp:
+async with PaymentClient(methods=[method], allowed_origins=["https://api.example.com"]) as mpp:
     response = await mpp.fetch("https://api.example.com/x402/paid")
     receipt = payment_response(response)  # PAYMENT-RESPONSE: transaction, payer, network
 ```
@@ -408,6 +406,17 @@ Built on the ["Payment" HTTP Authentication Scheme](https://datatracker.ietf.org
 
 MIT OR Apache-2.0
 
+### Deprecated names
+
+These names still work and emit a `DeprecationWarning`. Move to the new names.
+
+| Deprecated | Use instead |
+|------------|-------------|
+| `mpp.client.Mpp` (also `mpp.client.transport.Mpp`), the client class, named like the server's `mpp.server.Mpp` | `mpp.client.PaymentClient`, the same class |
+| `mpp.server.fastapi.pay` | `mpp.server.pay`, which treats an `async def` endpoint that doesn't take the request first, or declares a `Response` parameter, as a FastAPI endpoint |
+
+`mpp.server.Mpp` is unchanged.
+
 ### Replay store required
 
 A `tempo.charge()` or `stripe.charge()` built without a store, directly or through
@@ -440,7 +449,7 @@ every URL you request is trusted, because a URL chosen by someone else can then 
 your account.
 
 ```python
-async with Mpp(
+async with PaymentClient(
     methods=[tempo.charge(account=account)],
     allowed_origins=["https://api.example.com"],
 ) as mpp:

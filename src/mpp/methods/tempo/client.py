@@ -24,10 +24,13 @@ import rfc8785 as rfc8785
 
 from mpp import Challenge, Credential
 from mpp import _body_digest as _body_digest
+from mpp._deprecation import warn_deprecated
 from mpp._parsing import MAX_AUTHORIZATION_SIZE as MAX_AUTHORIZATION_SIZE
 from mpp._parsing import assert_not_legacy_unicode_escaped
 from mpp._spend_fee import fee_limit as fee_limit
 from mpp._typing import is_dict, is_list
+from mpp.address import Address
+from mpp.amount import Amount
 from mpp.errors import (
     PaymentExpiredError,
     PaymentOutcomeUnknownError,
@@ -37,16 +40,16 @@ from mpp.errors import ZoneWithdrawalBouncedError as ZoneWithdrawalBouncedError
 from mpp.methods.tempo import _machine_token as _machine_token
 from mpp.methods.tempo import _zone as _zones
 from mpp.methods.tempo._attribution import encode as encode_attribution
+from mpp.methods.tempo._client_policy import _ATOMIC_AMOUNT_RE as _ATOMIC_AMOUNT_RE
 from mpp.methods.tempo._client_policy import (
-    _ADDRESS_RE,
+    MAX_AMOUNT_DECIMALS_DEPRECATED,
     _challenge_chain_id,
     _has_server_memo,
-    _parse_max_amount,
     _parse_max_atomic_amount,
     _resolve_currencies,
+    _resolve_max_amount,
     _server_memo,
 )
-from mpp.methods.tempo._client_policy import _ATOMIC_AMOUNT_RE as _ATOMIC_AMOUNT_RE
 from mpp.methods.tempo._client_policy import (
     _check_recipient_addresses as _check_recipient_addresses,
 )
@@ -415,11 +418,12 @@ class TempoMethod:
     # Independent payer-owned limits; RPC quotes never override these budgets.
     payer_fee_policy: Mapping[str, int] | None = field(default=None, kw_only=True)
     # Client-side charge policy. ``max_atomic_amount`` is in base units;
-    # ``max_amount`` is in token units and requires ``max_amount_decimals``.
+    # ``max_amount`` is an :class:`~mpp.amount.Amount`, or token units (a string or
+    # Decimal) with the deprecated ``max_amount_decimals``.
     # Caps are validated at construction and read on every check. ``None``
     # disables a check.
     max_atomic_amount: int | str | None = field(default=None, kw_only=True)
-    max_amount: str | Decimal | None = field(default=None, kw_only=True)
+    max_amount: str | Decimal | Amount | None = field(default=None, kw_only=True)
     max_amount_decimals: int | None = field(default=None, kw_only=True)
     expected_recipients: tuple[str, ...] | None = field(default=None, kw_only=True)
     # Chains a client may pay on. ``None`` allows any chain; empty rejects all.
@@ -473,6 +477,8 @@ class TempoMethod:
 
     def __post_init__(self) -> None:
         """Validate charge policy at construction."""
+        if self.max_amount_decimals is not None:
+            warn_deprecated(MAX_AMOUNT_DECIMALS_DEPRECATED)
         self._amount_caps()
         if self.payer_fee_policy is not None:
             self.payer_fee_policy = dict(self.payer_fee_policy)
@@ -500,9 +506,7 @@ class TempoMethod:
         )
         max_token = None
         if self.max_amount is not None:
-            if self.max_amount_decimals is None:
-                raise ValueError("Tempo charge max_amount requires max_amount_decimals.")
-            max_token = _parse_max_amount(self.max_amount, self.max_amount_decimals)
+            max_token = _resolve_max_amount(self.max_amount, self.max_amount_decimals).atomic
         if (max_atomic is not None or max_token is not None) and not self._pinned_currencies():
             raise ValueError(_CAPS_REQUIRE_CURRENCY_PIN)
         return max_atomic, max_token
@@ -590,7 +594,8 @@ class TempoMethod:
             self._rpc_url_for(challenge.request)
             # A zero amount pays with a proof, whatever the modes; otherwise an
             # offer whose supportedModes exclude this client's mode is skipped.
-            if str(challenge.request.get("amount")) != "0":
+            # Parsed as credential creation parses it, so an offer it would refuse is skipped.
+            if not Amount.parse(challenge.request.get("amount", "")).is_zero:
                 details = challenge.request.get("methodDetails")
                 zone_may_pay = self._zone_may_pay(challenge, origin=origin, any_origin=any_origin)
                 self._resolve_mode(details, zone_may_pay=zone_may_pay)
@@ -716,7 +721,8 @@ class TempoMethod:
 
         # Zero-amount: sign an EIP-712 proof instead of a transaction (mppx
         # tempo/client/Charge.ts), bound to the payer named in the source.
-        if int(request["amount"]) == 0:
+        amount = Amount.parse(request["amount"])
+        if amount.is_zero:
             from mpp.methods.tempo._proof import proof_source, sign_proof
 
             if expected_chain_id is None:
@@ -785,7 +791,7 @@ class TempoMethod:
 
         rpc_url = self._rpc_url_for(request)
         raw_tx, chain_id = await self._build_tempo_transfer(
-            amount=request["amount"],
+            amount=amount,
             currency=request["currency"],
             recipient=request["recipient"],
             memo=memo,
@@ -911,7 +917,11 @@ class TempoMethod:
         whose fee rose above the one they counted before it is sent.
         """
         request = challenge.request
-        if self.zone is None or challenge.intent != "charge" or int(request["amount"]) == 0:
+        if (
+            self.zone is None
+            or challenge.intent != "charge"
+            or Amount.parse(request["amount"]).is_zero
+        ):
             return 0
         expected_chain_id = await self._resolve_expected_chain_id()
         if expected_chain_id is None:
@@ -994,7 +1004,7 @@ def _tempo_method(
     fee_token: str | None = None,
     allowed_fee_tokens: Sequence[str] | None = None,
     max_atomic_amount: int | str | None = None,
-    max_amount: str | Decimal | None = None,
+    max_amount: str | Decimal | Amount | None = None,
     max_amount_decimals: int | None = None,
     expected_recipients: Sequence[str] | None = None,
     allowed_chain_ids: Sequence[int] | None = None,
@@ -1049,15 +1059,16 @@ def _tempo_method(
             explicit ``currency=`` or ``currencies=`` pin; challenges in any
             other currency are skipped and rejected, so the cap is always
             denominated in a currency the client chose.
-        max_amount: Client-side cap in token units, as a decimal string or
-            ``Decimal`` (e.g. ``"1.5"``), checked like ``max_atomic_amount``.
-            Requires ``max_amount_decimals`` and a currency pin, like
-            ``max_atomic_amount``. May be combined with ``max_atomic_amount``.
-        max_amount_decimals: Token decimals used to convert ``max_amount`` to
-            base units (TIP-20 tokens use 6). Challenges do not carry
-            decimals, so this is required with ``max_amount``. A
-            ``max_amount`` with more significant fractional digits is
-            rejected rather than rounded; trailing zeros are accepted.
+        max_amount: Client-side cap as an :class:`~mpp.amount.Amount`, such as
+            ``Amount.from_units("1.5", decimals=6)``, checked like ``max_atomic_amount``.
+            Requires a currency pin, like ``max_atomic_amount``. May be combined with
+            ``max_atomic_amount``. A decimal string or ``Decimal`` in token units is still
+            accepted with ``max_amount_decimals``; a value with more significant fractional
+            digits than the decimals allow is rejected rather than rounded, and trailing
+            zeros are accepted.
+        max_amount_decimals: Deprecated: pass ``max_amount`` as an ``Amount`` instead. The
+            token decimals (TIP-20 tokens use 6) that convert a string or ``Decimal``
+            ``max_amount`` to base units. Passing it emits a ``DeprecationWarning``.
         expected_recipients: Client-side allowlist of recipient addresses. The
             primary recipient and every split recipient must be listed
             (case-insensitive). Other challenges are skipped during challenge
@@ -1117,10 +1128,10 @@ def _tempo_method(
         raise ValueError("fee_token can only be configured for a local fee_payer")
     if payer_fee_token is not None and (
         not isinstance(payer_fee_token, str)  # pyright: ignore[reportUnnecessaryIsInstance]
-        or _ADDRESS_RE.fullmatch(payer_fee_token) is None
+        or not Address.is_valid(payer_fee_token)
     ):
         raise ValueError(f"Invalid Tempo fee token address: {payer_fee_token!r}")
-    if fee_token is not None and _ADDRESS_RE.fullmatch(fee_token) is None:
+    if fee_token is not None and not Address.is_valid(fee_token):
         raise ValueError(f"Invalid Tempo fee token address: {fee_token!r}")
     resolved_allowed_fee_tokens: tuple[str, ...] | None = None
     if allowed_fee_tokens is not None:
@@ -1130,7 +1141,7 @@ def _tempo_method(
         if not resolved_allowed_fee_tokens:
             raise ValueError("allowed_fee_tokens must contain at least one token")
         for token in resolved_allowed_fee_tokens:
-            if not isinstance(token, str) or _ADDRESS_RE.fullmatch(token) is None:
+            if not isinstance(token, str) or not Address.is_valid(token):
                 raise ValueError(f"Invalid Tempo fee token address: {token!r}")
 
     resolved_expected_recipients: tuple[str, ...] | None = None
@@ -1139,7 +1150,7 @@ def _tempo_method(
             raise ValueError("expected_recipients must be a sequence of addresses")
         resolved_expected_recipients = tuple(expected_recipients)
         for address in resolved_expected_recipients:
-            if not isinstance(address, str) or _ADDRESS_RE.fullmatch(address) is None:
+            if not isinstance(address, str) or not Address.is_valid(address):
                 raise ValueError(f"Invalid Tempo recipient address: {address!r}")
 
     method = TempoMethod(
@@ -1186,7 +1197,7 @@ def charge(
     currencies: Sequence[str] | None = None,
     client_id: str | None = None,
     max_atomic_amount: int | str | None = None,
-    max_amount: str | Decimal | None = None,
+    max_amount: str | Decimal | Amount | None = None,
     max_amount_decimals: int | None = None,
     expected_recipients: Sequence[str] | None = None,
     allowed_chain_ids: Sequence[int] | None = None,
@@ -1244,15 +1255,15 @@ def charge(
     paying again, while a new request's fresh challenge would withdraw again.
 
     Example:
-        from mpp.client import Mpp
+        from mpp.client import PaymentClient
         from mpp.methods.tempo import TempoAccount
         from mpp.methods.tempo import client as tempo
 
         account = TempoAccount.from_key("0x...")
-        async with Mpp(
+        async with PaymentClient(
             methods=[tempo.charge(account=account)], allowed_origins=["https://api.example.com"]
         ) as client:
-            response = await client.get("https://api.example.com/resource")
+            response = await client.fetch("https://api.example.com/resource")
     """
     return _client_method(
         _tempo_method(

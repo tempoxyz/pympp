@@ -6,7 +6,7 @@ endpoint, as mppx does. Unpaid responses carry ``PAYMENT-REQUIRED`` next to
 ``WWW-Authenticate``, x402 clients pay with ``PAYMENT-SIGNATURE``, and paid
 x402 responses carry ``PAYMENT-RESPONSE``.
 
-Clients pay x402 servers with the ``evm`` client method: ``mpp.client.Mpp``
+Clients pay x402 servers with the ``evm`` client method: ``mpp.client.PaymentClient``
 reads ``PAYMENT-REQUIRED``, pays an accepted ``exact`` requirement with
 ``PAYMENT-SIGNATURE``, and :func:`payment_response` reads the paid
 response's ``PAYMENT-RESPONSE`` settlement.

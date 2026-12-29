@@ -108,6 +108,25 @@ module mpp
     def parse_www_authenticate(header: str) -> Challenge
     stores: module
 
+module mpp.address
+    class Address(str)
+        normalized: str
+        @classmethod def is_valid(cls, value: object) -> bool
+        @classmethod def parse(cls, value: str) -> Address
+
+module mpp.amount
+    class Amount
+        MAX_ATOMIC: ClassVar[int] = 115792089237316195423570985008687907853269984665640564039457584007913129639935
+        def __init__(self, atomic: int, decimals: int | None = None) -> None
+        property atomic: int
+        property decimals: int | None
+        def floor_to(self, decimals: int) -> Amount
+        @classmethod def from_units(cls, value: str | Decimal, *, decimals: int) -> Amount
+        property is_zero: bool
+        @classmethod def parse(cls, value: str, *, decimals: int | None = None) -> Amount
+        def to_units(self) -> str
+        def with_decimals(self, decimals: int) -> Amount
+
 module mpp.client
     ANY_ORIGIN = '*'
     CHALLENGE_RECEIVED = <PaymentEventName.CHALLENGE_RECEIVED: 'challenge.received'>
@@ -118,14 +137,15 @@ module mpp.client
     EventDispatcher -> mpp.events.EventDispatcher
     Expires: module
     Method -> mpp.methods.Method
-    Mpp -> mpp.client.transport.Mpp
     PAYMENT_FAILED = <PaymentEventName.PAYMENT_FAILED: 'payment.failed'>
     PAYMENT_RESPONSE = <PaymentEventName.PAYMENT_RESPONSE: 'payment.response'>
     PaymentEvent -> mpp.events.PaymentEvent
+    PaymentClient -> mpp.client.transport.PaymentClient
     PaymentEventName -> mpp.events.PaymentEventName
     PaymentRuntime -> mpp.runtime.PaymentRuntime
     PaymentTransport -> mpp.client.transport.PaymentTransport
     WILDCARD_EVENT = <PaymentEventName.WILDCARD: '*'>
+    Mpp -> mpp.client.transport.PaymentClient (deprecated)
 
 module mpp.client.spend
     class AssetLimit
@@ -161,13 +181,14 @@ module mpp.client.transport
         async def aclose(self) -> None
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response
         def on(self, name: str, handler: EventHandler) -> Unsubscribe
-    class Mpp
+    class PaymentClient
         def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | Literal['*'] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None, require_https: bool | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None, trust_env: bool = True) -> None
         async def aclose(self) -> None
         def client(self, **kwargs: Any) -> httpx.AsyncClient
         async def fetch(self, url: str | httpx.URL, *, method: str = 'GET', **kwargs: Any) -> httpx.Response
         property methods: tuple[ClientMethod, ...]
         def on(self, name: str, handler: EventHandler) -> Unsubscribe
+    Mpp -> mpp.client.transport.PaymentClient (deprecated)
 
 module mpp.discovery
     class HandlerRoute
@@ -946,7 +967,7 @@ module mpp.methods.stripe.schemas
         field paymentMethodTypes: list[str]
         model_config = {}
     class ChargeRequest(pydantic.main.BaseModel)
-        field amount: str
+        field amount: mpp.amount.Amount
         field currency: str
         field description: str | None = None
         field externalId: str | None = None
@@ -1060,7 +1081,7 @@ module mpp.methods.tempo.client
         field kw_only payer_fee_token: str | None = None
         field kw_only payer_fee_policy: Mapping[str, int] | None = None
         field kw_only max_atomic_amount: int | str | None = None
-        field kw_only max_amount: str | Decimal | None = None
+        field kw_only max_amount: str | Decimal | Amount | None = None
         field kw_only max_amount_decimals: int | None = None
         field kw_only expected_recipients: tuple[str, ...] | None = None
         field kw_only allowed_chain_ids: Sequence[int] | None = None
@@ -1072,7 +1093,7 @@ module mpp.methods.tempo.client
         async def create_credential(self, challenge: Challenge, *, origin: str | None = None) -> Credential
         async def spending_fee(self, challenge: Challenge, origin: str | None = None) -> int
         def transaction_hash(self, credential: Credential) -> str | None
-    def charge(*, account: TempoAccount, chain_id: int | None | object = <object object>, rpc_url: str | None = None, root_account: str | None = None, currency: str | None = None, currencies: Sequence[str] | None = None, client_id: str | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | None = None, max_amount_decimals: int | None = None, expected_recipients: Sequence[str] | None = None, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, mode: ChargeMode | None = None, fee_token: str | None = None, fee_policy: Mapping[str, int] | None = None, http_client: httpx.AsyncClient | None = None, zone: Zone | None = None) -> ClientMethod
+    def charge(*, account: TempoAccount, chain_id: int | None | object = <object object>, rpc_url: str | None = None, root_account: str | None = None, currency: str | None = None, currencies: Sequence[str] | None = None, client_id: str | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | Amount | None = None, max_amount_decimals: int | None = None, expected_recipients: Sequence[str] | None = None, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, mode: ChargeMode | None = None, fee_token: str | None = None, fee_policy: Mapping[str, int] | None = None, http_client: httpx.AsyncClient | None = None, zone: Zone | None = None) -> ClientMethod
 
 module mpp.methods.tempo.fee_payer_envelope
     FEE_PAYER_ENVELOPE_TYPE_ID = 120
@@ -1122,7 +1143,7 @@ module mpp.methods.tempo.intents
         field amount: int
         field recipient: str
         field memo: bytes | None = None
-    def get_transfers(total_amount: int, primary_recipient: str, primary_memo: str | None, splits: list[Split] | None) -> list[Transfer]
+    def get_transfers(total_amount: int | Amount, primary_recipient: str, primary_memo: str | None, splits: list[Split] | None) -> list[Transfer]
     class MatchedTransferLog
         @dataclass(frozen=True, slots=True)
         field kind: Literal['memo', 'transfer']
@@ -1170,8 +1191,8 @@ module mpp.methods.tempo.schemas
     ChargeMode = typing.Literal['push', 'pull']
     MAX_SPLITS = 10
     class Split(pydantic.main.BaseModel)
-        field amount: str
-        field recipient: str
+        field amount: mpp.amount.Amount
+        field recipient: mpp.address.Address
         field memo: str | None = None
         model_config = {}
     FIXED_ATTRIBUTION_MEMO_ERROR = 'Fixed split memos must not use MPP attribution; omit the memo'
@@ -1188,9 +1209,9 @@ module mpp.methods.tempo.schemas
         field zones: Union[Literal[True], Annotated[list[Annotated[int, Strict(strict=True), AfterValidator(func=<function _zone_id>)]], FieldInfo(annotation=NoneType, required=True, metadata=[MinLen(min_length=1)])], NoneType] = None
         model_config = {}
     class ChargeRequest(pydantic.main.BaseModel)
-        field amount: str
-        field currency: str
-        field recipient: str
+        field amount: mpp.amount.Amount
+        field currency: mpp.address.Address
+        field recipient: mpp.address.Address
         field description: str | None = None
         field externalId: str | None = None
         field methodDetails: mpp.methods.tempo.schemas.MethodDetails = PydanticUndefined
@@ -1337,7 +1358,7 @@ module mpp.methods.tempo.session.client
         property spent: int
         async def top_up(self, amount: str | int) -> SessionReceipt | None
     class SessionMethod
-        def __init__(self, *, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, on_channel_update: Callable[[ChannelEntry], None] | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, currencies: Sequence[str] | None = None, expected_recipients: Sequence[str] | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | None = None, max_amount_decimals: int | None = None, origin: str | None = None, voucher_signer: ConfigurableAccount | None = None, on_channel_opening: Callable[[ChannelOpening], Awaitable[None] | None] | None = None) -> None
+        def __init__(self, *, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, on_channel_update: Callable[[ChannelEntry], None] | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, currencies: Sequence[str] | None = None, expected_recipients: Sequence[str] | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | Amount | None = None, max_amount_decimals: int | None = None, origin: str | None = None, voucher_signer: ConfigurableAccount | None = None, on_channel_opening: Callable[[ChannelOpening], Awaitable[None] | None] | None = None) -> None
         def can_handle_challenge(self, challenge: Challenge) -> bool
         def client_method(self) -> ClientMethod
         async def create_credential(self, params: CredentialParams) -> str
@@ -1369,7 +1390,7 @@ module mpp.methods.tempo.session.client
     def create_json_channel_store(kv: JsonChannelKv) -> JsonChannelStore
     def deserialize_snapshot(value: str) -> SessionSnapshot
     def serialize_snapshot(snapshot: SessionSnapshot) -> str
-    def session(*, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, on_channel_update: Callable[[ChannelEntry], None] | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, currencies: Sequence[str] | None = None, expected_recipients: Sequence[str] | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | None = None, max_amount_decimals: int | None = None, origin: str | None = None, voucher_signer: ConfigurableAccount | None = None, on_channel_opening: Callable[[ChannelOpening], Awaitable[None] | None] | None = None) -> ClientMethod
+    def session(*, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, on_channel_update: Callable[[ChannelEntry], None] | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, currencies: Sequence[str] | None = None, expected_recipients: Sequence[str] | None = None, max_atomic_amount: int | str | None = None, max_amount: str | Decimal | Amount | None = None, max_amount_decimals: int | None = None, origin: str | None = None, voucher_signer: ConfigurableAccount | None = None, on_channel_opening: Callable[[ChannelOpening], Awaitable[None] | None] | None = None) -> ClientMethod
     def session_manager(*, account: TempoAccount, max_deposit: str | None = None, top_up_amount: str | None = None, decimals: int = 6, escrow: str | None = None, allow_custom_escrow: bool = False, allowed_chain_ids: Sequence[int] | None = None, auto_swap: bool | AutoSwap = False, channel_store: ChannelStore | None = None, rpc_url: str | None = None, http_client: httpx.AsyncClient | None = None, transport: httpx.AsyncBaseTransport | None = None, bootstrap: bool = False, trusted_tempo_realms: Mapping[str, str] | None = None, voucher_signer: ConfigurableAccount | None = None, require_https: bool | None = None, trust_env: bool = True, currencies: Sequence[str] | None = None, allowed_origins: Sequence[str] | Literal['*'] | None = None) -> SessionManager
 
 module mpp.methods.tempo.session.server

@@ -2,7 +2,20 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 from mpp import Challenge
+
+
+def payment_key(method: object, challenge: Challenge) -> tuple[int, tuple[object, ...]]:
+    """The key a payment lifecycle gives the Challenge ``method`` pays.
+
+    Two keys are equal exactly when the same method pays the same Challenge (as
+    :func:`same_challenge` compares them), so only the same method may send its Credential again
+    for it. The key holds a copy of the terms, so a hook editing the offered Challenge in place
+    later doesn't change the key of the Challenge already selected or sent.
+    """
+    return id(method), deepcopy(_terms(challenge))
 
 
 def same_challenge(offered: Challenge, answered: Challenge) -> bool:

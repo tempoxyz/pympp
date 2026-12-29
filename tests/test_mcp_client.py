@@ -855,6 +855,66 @@ class TestMcpClientAttemptSettlement:
         assert [outcome.status for outcome in outcomes] == ["pending", "accepted"]
 
     @pytest.mark.asyncio
+    async def test_same_challenge_resends_after_a_settle_hook_edits_the_offer(self) -> None:
+        session = AsyncMock()
+        session.call_tool = AsyncMock(
+            side_effect=[
+                _payment_required_error(),
+                _payment_required_error(),
+                FakeCallToolResult(content=[]),
+            ]
+        )
+        outcomes: list[AttemptOutcome] = []
+        signed: list[CredentialParams] = []
+
+        async def create(params: CredentialParams) -> str:
+            assert params.attempt is not None
+
+            async def settle(outcome: AttemptOutcome) -> bool:
+                outcomes.append(outcome)
+                for offered in outcome.challenges:
+                    offered.request["amount"] = "1"
+                return False
+
+            params.attempt.settle = settle
+            signed.append(params)
+            return _credential().to_authorization()
+
+        client = McpClient(session, methods=[fake_method(create_credential=create)])
+
+        await client.call_tool("premium_tool", {})
+
+        assert len(signed) == 1
+        assert session.call_tool.await_count == 3
+        assert [outcome.status for outcome in outcomes] == ["pending", "accepted", "rejected"]
+
+    @pytest.mark.asyncio
+    async def test_replacement_edited_by_an_order_hook_settles_the_attempt(self) -> None:
+        replacement = {**_make_challenge_dict(), "id": "ch_replacement"}
+        session = AsyncMock()
+        session.call_tool = AsyncMock(
+            side_effect=[_payment_required_error(), _payment_required_error(replacement)]
+        )
+        outcomes: list[AttemptOutcome] = []
+        orders: list[int] = []
+
+        async def order(candidates: Any) -> Any:
+            orders.append(1)
+            if len(orders) == 2:
+                for candidate in candidates:
+                    candidate.challenge.request["extra"] = object()
+            return candidates
+
+        client = McpClient(session, methods=[settling_method(outcomes)], order_challenges=order)
+
+        with pytest.raises(PaymentOutcomeUnknownError):
+            await client.call_tool("premium_tool", {})
+
+        # The chosen request no longer converts: the sent credential is settled, not left held.
+        assert session.call_tool.await_count == 2
+        assert [outcome.status for outcome in outcomes] == ["rejected"]
+
+    @pytest.mark.asyncio
     async def test_same_challenge_whose_settle_fails_is_final(self) -> None:
         session = AsyncMock()
         session.call_tool = AsyncMock(
@@ -1431,11 +1491,12 @@ async def test_caller_payment_is_not_replaced() -> None:
     session.call_tool.assert_awaited_once()
 
 
-def test_mcp_zero_amount_tempo_charge_requires_pinned_realm() -> None:
+@pytest.mark.parametrize("amount", ["00", "0" * 4301])
+def test_mcp_zero_amount_tempo_charge_requires_pinned_realm(amount: str) -> None:
     from mpp.extensions.mcp.types import MCPChallenge
 
     raw = _make_challenge_dict()
-    raw["request"]["amount"] = "00"
+    raw["request"]["amount"] = amount
     challenge = MCPChallenge.from_dict(raw)
     method = fake_method()
     unpinned = McpClient(AsyncMock(), methods=[method])

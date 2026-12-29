@@ -16,7 +16,7 @@ Example:
 
     # Client: pay native evm/charge challenges
     from eth_account import Account
-    from mpp.client import Mpp as Client
+    from mpp.client import PaymentClient as Client
     from mpp.methods.evm import client as evm
 
     method = evm.charge(currency=BASE_USDC, account=Account.from_key("0x..."))

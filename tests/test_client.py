@@ -5,6 +5,7 @@ import base64
 import gzip
 import json
 import random
+import warnings
 import zlib
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -25,7 +26,7 @@ from mpp import (
     PaymentError,
     PaymentOutcomeUnknownError,
 )
-from mpp.client import ANY_ORIGIN, Mpp, PaymentTransport
+from mpp.client import ANY_ORIGIN, PaymentClient, PaymentTransport
 from mpp.errors import PaymentExpiredError
 from mpp.events import (
     CHALLENGE_RECEIVED,
@@ -471,12 +472,12 @@ class TestPaymentTransport:
 
     @pytest.mark.asyncio
     async def test_fetch_uses_httpx_default_timeout(self) -> None:
-        """Mpp.fetch() times out like httpx, and the paid retry gets the read floor."""
+        """PaymentClient.fetch() times out like httpx, and the paid retry gets the read floor."""
         challenge = Challenge(
             id="test-id", method="tempo", intent="charge", request={"amount": "1000"}
         )
         www_auth = challenge.to_www_authenticate("example.com")
-        async with Mpp(methods=[MockMethod().client], allowed_origins=ANY_ORIGIN) as mpp:
+        async with PaymentClient(methods=[MockMethod().client], allowed_origins=ANY_ORIGIN) as mpp:
             inner = MockTransport(
                 [
                     httpx.Response(402, headers={"www-authenticate": www_auth}),
@@ -1618,7 +1619,7 @@ class TestPaymentTransport:
             ]
         )
         method = MockMethod()
-        async with Mpp(
+        async with PaymentClient(
             methods=[method.client],
             order_challenges=lambda candidates: [],
             allowed_origins=ANY_ORIGIN,
@@ -2384,7 +2385,7 @@ class TestPaymentTransport:
 
 class TestClient:
     def test_passes_payment_retry_limit_to_transport(self) -> None:
-        client = Mpp(methods=[], max_payment_retries=1, allowed_origins=ANY_ORIGIN)
+        client = PaymentClient(methods=[], max_payment_retries=1, allowed_origins=ANY_ORIGIN)
 
         assert client.payment_transport._max_payment_retries == 1
 
@@ -2403,7 +2404,7 @@ class TestClient:
         httpx_mock.add_response(status_code=200)
         runtime = PaymentRuntime([MockMethod().client])
 
-        async with Mpp(runtime=runtime, allowed_origins=ANY_ORIGIN) as client:
+        async with PaymentClient(runtime=runtime, allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch("https://example.com")
 
         assert response.status_code == 200
@@ -2446,7 +2447,7 @@ class TestClient:
         url = "https://example.com/paid"
 
         async with (
-            Mpp(
+            PaymentClient(
                 methods=[MockMethod().client], allowed_origins=ANY_ORIGIN, **paid_retry_kwargs
             ) as mpp,
             mpp.client() as client,
@@ -2488,7 +2489,9 @@ class TestClient:
             content=b'{"paid":true}',
         )
 
-        async with Mpp(methods=[MockMethod().client], allowed_origins=ANY_ORIGIN) as client:
+        async with PaymentClient(
+            methods=[MockMethod().client], allowed_origins=ANY_ORIGIN
+        ) as client:
             response = await client.fetch(
                 "https://example.com/paid",
                 method=method,
@@ -2512,7 +2515,7 @@ class TestClient:
     @pytest.mark.asyncio
     async def test_context_manager(self) -> None:
         """Should work as async context manager."""
-        async with Mpp(methods=[], allowed_origins=ANY_ORIGIN) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             assert client is not None
 
     @pytest.mark.asyncio
@@ -2520,7 +2523,7 @@ class TestClient:
         """Should send GET request."""
         httpx_mock.add_response(url="https://example.com/test", json={"ok": True})
 
-        async with Mpp(methods=[], allowed_origins=ANY_ORIGIN) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch("https://example.com/test", method="GET")
             assert response.status_code == 200
 
@@ -2531,7 +2534,7 @@ class TestClient:
             url="https://example.com/test", method="POST", json={"created": True}
         )
 
-        async with Mpp(methods=[], allowed_origins=ANY_ORIGIN) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch("https://example.com/test", method="POST")
             assert response.status_code == 200
 
@@ -2542,7 +2545,7 @@ class TestClient:
             url="https://example.com/test", method="PUT", json={"updated": True}
         )
 
-        async with Mpp(methods=[], allowed_origins=ANY_ORIGIN) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch("https://example.com/test", method="PUT")
             assert response.status_code == 200
 
@@ -2553,14 +2556,14 @@ class TestClient:
             url="https://example.com/test", method="DELETE", json={"deleted": True}
         )
 
-        async with Mpp(methods=[], allowed_origins=ANY_ORIGIN) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             response = await client.fetch("https://example.com/test", method="DELETE")
             assert response.status_code == 200
 
     @pytest.mark.asyncio
     async def test_on_delegates_to_transport(self) -> None:
         """Client should expose event registration helpers."""
-        async with Mpp(methods=[], allowed_origins=ANY_ORIGIN) as client:
+        async with PaymentClient(methods=[], allowed_origins=ANY_ORIGIN) as client:
             events: list[str] = []
             unsubscribe = client.on("payment.failed", lambda payload: events.append("failed"))
 
@@ -2655,14 +2658,14 @@ async def test_payment_transport_pays_no_origin_by_default():
 
 async def test_mpp_pays_no_origin_by_default():
     method, inner = _paid_402_transport()
-    async with Mpp(methods=[method.client]) as mpp:
+    async with PaymentClient(methods=[method.client]) as mpp:
         mpp.payment_transport._inner = inner  # pyright: ignore[reportPrivateUsage]
         with pytest.raises(PaymentError, match="ANY_ORIGIN"):
             await mpp.fetch("https://example.com/paid")
     method.create_credential.assert_not_awaited()
 
     method, inner = _paid_402_transport()
-    async with Mpp(methods=[method.client]) as mpp:
+    async with PaymentClient(methods=[method.client]) as mpp:
         mpp.payment_transport._inner = inner  # pyright: ignore[reportPrivateUsage]
         async with mpp.client() as client:
             with pytest.raises(PaymentError, match="ANY_ORIGIN"):
@@ -2691,7 +2694,7 @@ def test_allowed_origins_string_other_than_any_origin_is_rejected(origins):
         PaymentTransport(methods=[], allowed_origins=origins)
 
 
-@pytest.mark.parametrize("amount", ["0", "00", " 0 ", 0])
+@pytest.mark.parametrize("amount", ["0", "00", " 0 ", 0, "0" * 4301])
 async def test_rejects_relayed_zero_amount_tempo_charge(amount):
     method = MockMethod()
     challenge = Challenge(
@@ -3497,6 +3500,46 @@ class TestPaymentExpiredAnswer:
         assert outcomes == [("pending", False), ("rejected", True), ("accepted", False)]
 
     @pytest.mark.asyncio
+    async def test_resends_after_a_settle_hook_edits_the_offer_in_place(self) -> None:
+        challenge = Challenge(id="test-id", method="tempo", intent="charge", request={"a": "1"})
+        required = httpx.Response(
+            402, headers={"www-authenticate": challenge.to_www_authenticate("example.com")}
+        )
+        inner = MockTransport([required, required, httpx.Response(200, content=b"ok")])
+        outcomes: list[str] = []
+        created: list[str] = []
+
+        async def create(params: CredentialParams) -> str:
+            assert params.attempt is not None
+
+            async def settle(outcome: AttemptOutcome) -> bool:
+                outcomes.append(outcome.status)
+                if outcome.status == "pending":
+                    for offered in outcome.challenges:
+                        offered.request["a"] = "2"
+                return False
+
+            params.attempt.settle = settle
+            created.append(params.challenge.id)
+            return make_credential(
+                payload={"type": "transaction", "signature": "0x01"},
+                challenge_id=params.challenge.id,
+            ).to_authorization()
+
+        method = ClientMethod(
+            method=Method(name="tempo", intent="charge", request_model=dict, payload_model=dict),
+            create_credential=create,
+        )
+        transport = PaymentTransport(methods=[method], inner=inner, allowed_origins=ANY_ORIGIN)
+
+        response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+
+        # The credential is sent again as it is, not signed again, and its outcome is reported.
+        assert response.status_code == 200
+        assert created == ["test-id"]
+        assert outcomes[:2] == ["pending", "accepted"]
+
+    @pytest.mark.asyncio
     async def test_does_not_resend_a_credential_for_another_challenge(self) -> None:
         challenge = Challenge(id="test-id", method="tempo", intent="charge", request={})
         inner = MockTransport(
@@ -4110,3 +4153,28 @@ class TestPaymentOutcomeUnknownAnswer:
         assert len(inner.requests) == 3
         assert "mpp.body_truncated" not in response.extensions
         assert await response.aread() == body
+
+
+def test_mpp_is_a_deprecated_alias_of_payment_client():
+    import mpp.client
+    import mpp.client.transport
+
+    for module in (mpp.client, mpp.client.transport):
+        with pytest.warns(DeprecationWarning, match=r"mpp.client.PaymentClient"):
+            alias = module.Mpp
+        assert alias is PaymentClient
+    assert "Mpp" not in mpp.client.__all__
+    assert "PaymentClient" in mpp.client.__all__
+    with pytest.raises(AttributeError):
+        mpp.client.Unknown  # noqa: B018
+
+    # The names clash only on the server: `mpp.server.Mpp` is untouched.
+    from mpp.server import Mpp as Server
+
+    assert Server is not PaymentClient
+    namespace: dict[str, object] = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        exec("from mpp.client import *", namespace)
+    assert namespace["PaymentClient"] is PaymentClient
+    assert "Mpp" not in namespace

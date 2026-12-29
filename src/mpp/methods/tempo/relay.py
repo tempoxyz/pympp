@@ -238,6 +238,9 @@ def _payload_details(payload: Any) -> dict[str, Any]:
 
 
 def _relay_input(credential: Credential, expected_request: dict[str, Any]) -> dict[str, Any]:
+    """The relay body for a Credential: the Challenge as echoed, which the relay authenticates,
+    and the payload. The echoed request must be the one to settle, which a route's stable
+    binding may not have required."""
     try:
         request = _b64_decode(credential.challenge.request)
     except ParseError:

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from mpp import AUTHORIZATION_HEADER, Challenge, Credential
+from mpp._deprecation import warn_deprecated
 from mpp._parsing import (
     ParseError,
     assert_not_legacy_unicode_escaped,
@@ -25,11 +26,13 @@ from mpp._parsing import (
 )
 from mpp._typing import is_dict
 from mpp._units import parse_units
+from mpp.address import Address
+from mpp.amount import Amount
 from mpp.errors import PaymentError, PaymentOutcomeUnknownError
-from mpp.methods.tempo.client import (
-    _ADDRESS_RE,  # pyright: ignore[reportPrivateUsage]
-    _parse_max_amount,  # pyright: ignore[reportPrivateUsage]
+from mpp.methods.tempo._client_policy import (
+    MAX_AMOUNT_DECIMALS_DEPRECATED,
     _parse_max_atomic_amount,  # pyright: ignore[reportPrivateUsage]
+    _resolve_max_amount,  # pyright: ignore[reportPrivateUsage]
 )
 from mpp.methods.tempo.session import _chain as chain
 from mpp.methods.tempo.session._protocol import (
@@ -268,14 +271,12 @@ class _SpendingPolicy:
         currencies: Sequence[str] | None,
         expected_recipients: Sequence[str] | None,
         max_atomic_amount: int | str | None,
-        max_amount: str | Decimal | None,
+        max_amount: str | Decimal | Amount | None,
         max_amount_decimals: int | None,
     ) -> _SpendingPolicy:
         # Caps are denominated in the challenge currency, so they require a currency pin.
         if (max_atomic_amount is not None or max_amount is not None) and currencies is None:
             raise ValueError("Tempo session max_amount and max_atomic_amount require currencies.")
-        if max_amount is not None and max_amount_decimals is None:
-            raise ValueError("Tempo session max_amount requires max_amount_decimals.")
         return cls(
             currencies=_address_set(currencies, "currency"),
             expected_recipients=_address_set(expected_recipients, "recipient"),
@@ -284,8 +285,8 @@ class _SpendingPolicy:
             ),
             max_amount=(
                 None
-                if max_amount is None or max_amount_decimals is None
-                else _parse_max_amount(max_amount, max_amount_decimals, intent="session")
+                if max_amount is None
+                else _resolve_max_amount(max_amount, max_amount_decimals, intent="session").atomic
             ),
         )
 
@@ -345,7 +346,7 @@ def _address_set(addresses: Sequence[str] | None, kind: str) -> frozenset[str] |
     # Read the input once, so a one-shot iterable is not exhausted by validation.
     addresses = tuple(addresses)
     for address in addresses:
-        if not isinstance(address, str) or _ADDRESS_RE.fullmatch(address) is None:  # pyright: ignore[reportUnnecessaryIsInstance]
+        if not isinstance(address, str) or not Address.is_valid(address):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError(f"Invalid Tempo {kind} address: {address!r}")
     return frozenset(address.lower() for address in addresses)
 
@@ -371,13 +372,15 @@ class SessionMethod:
         currencies: Sequence[str] | None = None,
         expected_recipients: Sequence[str] | None = None,
         max_atomic_amount: int | str | None = None,
-        max_amount: str | Decimal | None = None,
+        max_amount: str | Decimal | Amount | None = None,
         max_amount_decimals: int | None = None,
         origin: str | None = None,
         voucher_signer: ConfigurableAccount | None = None,
         on_channel_opening: Callable[[ChannelOpening], Awaitable[None] | None] | None = None,
     ) -> None:
         self.origin = None if origin is None else _configured_origin(origin)
+        if max_amount_decimals is not None:
+            warn_deprecated(MAX_AMOUNT_DECIMALS_DEPRECATED)
         self._policy = _SpendingPolicy.resolve(
             currencies=currencies,
             expected_recipients=expected_recipients,
@@ -1015,7 +1018,7 @@ def session(
     currencies: Sequence[str] | None = None,
     expected_recipients: Sequence[str] | None = None,
     max_atomic_amount: int | str | None = None,
-    max_amount: str | Decimal | None = None,
+    max_amount: str | Decimal | Amount | None = None,
     max_amount_decimals: int | None = None,
     origin: str | None = None,
     voucher_signer: ConfigurableAccount | None = None,
@@ -1063,10 +1066,14 @@ def session(
         max_atomic_amount: Maximum per-unit amount (the challenge ``amount``) in base units of
             the challenge currency, as an int or a string of digits. Larger offers are skipped
             and rejected. Requires ``currencies``.
-        max_amount: Maximum per-unit amount in token units (such as ``"1.5"``), checked like
-            ``max_atomic_amount``. Requires ``max_amount_decimals`` and ``currencies``; a value
-            with more fractional digits than the decimals allow is rejected, not rounded.
-        max_amount_decimals: Token decimals used to convert ``max_amount`` to base units.
+        max_amount: Maximum per-unit amount as an :class:`~mpp.amount.Amount` (such as
+            ``Amount.from_units("1.5", decimals=6)``), checked like ``max_atomic_amount``.
+            Requires ``currencies``. A decimal string or ``Decimal`` in token units is still
+            accepted with ``max_amount_decimals``; a value with more fractional digits than
+            the decimals allow is rejected, not rounded.
+        max_amount_decimals: Deprecated: pass ``max_amount`` as an ``Amount`` instead. The
+            token decimals that convert a string or ``Decimal`` ``max_amount`` to base units.
+            Passing it emits a ``DeprecationWarning``.
         origin: HTTP origin (``scheme://host[:port]``) authorized for credential creation and
             server-snapshot recovery. Requests supply their own origin, which must match it;
             recovering an unknown channel from a server snapshot requires this pin or a
@@ -1097,12 +1104,12 @@ def session(
     :meth:`SessionManager.close`), which settles what the channel already spent.
 
     Example:
-        from mpp.client import Mpp
+        from mpp.client import PaymentClient
         from mpp.methods.tempo import TempoAccount
         from mpp.methods.tempo import client as tempo
 
         account = TempoAccount.from_key("0x...")
-        async with Mpp(
+        async with PaymentClient(
             methods=[tempo.session(account=account, max_deposit="5")],
             allowed_origins=["https://api.example.com"],
         ) as mpp:

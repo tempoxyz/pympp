@@ -28,6 +28,7 @@ from mpp._did import parse_pkh_source
 from mpp._replay_store import require_explicit_store
 from mpp._typing import is_dict, is_list
 from mpp._validation import Validation
+from mpp.amount import Amount
 from mpp.errors import (
     CredentialReplayedError,
     InternalPaymentError,
@@ -428,7 +429,7 @@ class Transfer:
 
 
 def get_transfers(
-    total_amount: int,
+    total_amount: int | Amount,
     primary_recipient: str,
     primary_memo: str | None,
     splits: list[Split] | None,
@@ -438,6 +439,8 @@ def get_transfers(
     The primary transfer receives total_amount - sum(splits) and inherits
     the top-level memo. Split transfers follow in declaration order.
     """
+    if isinstance(total_amount, Amount):
+        total_amount = total_amount.atomic
     if not splits:
         return [
             Transfer(
@@ -454,7 +457,7 @@ def get_transfers(
     split_transfers: list[Transfer] = []
 
     for s in splits:
-        amt = int(s.amount)
+        amt = s.amount.atomic
         if amt <= 0:
             raise VerificationError("Split amount must be greater than zero")
         split_sum += amt
@@ -903,6 +906,18 @@ class _VerificationRequest(ChargeRequest):
     primary_memo: object = Field(
         default=None, validation_alias=AliasPath("methodDetails", "memo"), exclude=True
     )
+    wire_amount: object = Field(default=None, validation_alias="amount", exclude=True)
+
+
+def _wire_amount(request: ChargeRequest) -> str:
+    """The amount as the challenge spells it, which may keep leading zeros."""
+    if isinstance(request, _VerificationRequest) and isinstance(request.wire_amount, str):
+        try:
+            if Amount.parse(request.wire_amount) == request.amount:
+                return request.wire_amount
+        except ValueError:
+            pass
+    return str(request.amount)
 
 
 def _primary_memo(request: ChargeRequest) -> str | None:
@@ -921,37 +936,20 @@ def _match_machine_token_route(
     details = request.methodDetails
     if not details.machineTokenEnabled or details.splits:
         return None
-    try:
-        amount = int(request.amount)
-    except ValueError:
-        return None
     return _machine_token.match_route(
         calls,
         chain_id=details.chainId,
         currency=request.currency,
-        amount=amount,
+        amount=request.amount.atomic,
         recipient=request.recipient,
         memo=_primary_memo(request),
     )
 
 
-def _has_server_memo(request: Mapping[str, Any], credential: Credential) -> bool:
-    """Return whether the route's request or the Challenge's sets ``methodDetails.memo``.
-
-    The request the Challenge signed can differ from the route's current one.
-    """
-    from mpp._parsing import ParseError, _b64_decode
-
-    requests: list[Mapping[str, Any]] = [request]
-    try:
-        requests.append(_b64_decode(credential.challenge.request))
-    except ParseError:
-        pass
-    for candidate in requests:
-        details = candidate.get("methodDetails")
-        if is_dict(details) and details.get("memo") is not None:
-            return True
-    return False
+def _has_server_memo(request: Mapping[str, Any]) -> bool:
+    """Return whether the route's request sets a methodDetails memo."""
+    details = request.get("methodDetails")
+    return is_dict(details) and details.get("memo") is not None
 
 
 def _settlement_senders(request: ChargeRequest) -> tuple[str, ...]:
@@ -982,13 +980,13 @@ def _validate_normalized_calls(
         # Call scope validation has already checked the canonical encoding.
         assert approve is not None and swap is not None
         token_in, token_out, amount_out, max_amount_in = swap
-        if token_out.lower() != request.currency.lower():
+        if request.currency != token_out:
             raise VerificationError(
                 "Invalid transaction: swap output token does not match currency"
             )
         if token_in.lower() == token_out.lower():
             raise VerificationError("Invalid transaction: swap input and output tokens must differ")
-        if not 0 < amount_out <= int(request.amount):
+        if not 0 < amount_out <= request.amount.atomic:
             raise VerificationError(
                 "Invalid transaction: swap output must be positive and not exceed payment"
             )
@@ -999,7 +997,7 @@ def _validate_normalized_calls(
     payment_calls = calls[prefix_len:]
 
     expected = get_transfers(
-        int(request.amount),
+        request.amount,
         request.recipient,
         _primary_memo(request),
         request.methodDetails.splits,
@@ -1017,7 +1015,7 @@ def _validate_normalized_calls(
         for call_idx, (call_to, call_value, call_data) in enumerate(payment_calls):
             if call_idx in used_calls:
                 continue
-            if call_to.lower() != request.currency.lower():
+            if request.currency != call_to:
                 continue
             if call_value:
                 continue
@@ -1291,7 +1289,12 @@ class ChargeIntent:
         request: dict[str, Any],
     ) -> tuple[ChargeRequest, CredentialPayload]:
         """Parse the charge request and credential payload."""
-        req = _VerificationRequest.model_validate(request)
+        try:
+            req = _VerificationRequest.model_validate(request)
+        except ValidationError as error:
+            if any(issue["loc"][:1] == ("amount",) for issue in error.errors()):
+                raise VerificationError("Invalid charge amount") from None
+            raise
 
         # Expiry is conveyed via the challenge-level expires auth-param,
         # not inside the request body.  Fail closed: reject if missing.
@@ -1325,10 +1328,7 @@ class ChargeIntent:
         # As mppx tempo/server/Charge.ts: zero-amount charges are paid only with
         # proofs, and supportedModes limits hash and zone (push) and transaction (pull)
         # payloads.
-        try:
-            is_zero_amount = int(req.amount) == 0
-        except ValueError:
-            raise VerificationError("Invalid charge amount") from None
+        is_zero_amount = req.amount.is_zero
         is_proof = isinstance(payload, ProofCredentialPayload)
         if is_zero_amount and not is_proof:
             raise VerificationError("Zero-amount challenges require a proof credential.")
@@ -1360,13 +1360,13 @@ class ChargeIntent:
                 )
         # A server memo is shared by every payer of a route, so it can't bind a pushed
         # transfer to the client that claims it (mppx), whatever supportedModes says.
-        if isinstance(payload, HashCredentialPayload) and _has_server_memo(request, credential):
+        if isinstance(payload, HashCredentialPayload) and _has_server_memo(request):
             raise VerificationError(
                 "Hash credentials are not supported for a challenge with a memo."
             )
         # A Zone withdrawal carries the challenge-bound attribution memo, so it can't
         # carry the server memo either.
-        if isinstance(payload, ZoneCredentialPayload) and _has_server_memo(request, credential):
+        if isinstance(payload, ZoneCredentialPayload) and _has_server_memo(request):
             raise VerificationError(
                 "Zone credentials are not supported for a challenge with a memo."
             )
@@ -1616,7 +1616,7 @@ class ChargeIntent:
             source=credential.source,
             expires=credential.challenge.expires,
             digest=credential.challenge.digest,
-            replay_expires_ms=self._transaction_replay_expires_ms(credential),
+            replay_expires_ms=self._transaction_replay_expires_ms(credential, request),
         )
         funding_currency = _funding_currency(payload.signature, req)
         if funding_currency is None:
@@ -1770,18 +1770,14 @@ class ChargeIntent:
         grace = REDEMPTION_GRACE if has_hash_expiry_grace(credential.challenge) else 0.0
         return _replay_expires_ms(credential.challenge.expires, grace)
 
-    def _transaction_replay_expires_ms(self, credential: Credential) -> float:
-        """When a transaction Credential's hash claims lapse. A server ``methodDetails.memo`` is
+    def _transaction_replay_expires_ms(
+        self, credential: Credential, request: Mapping[str, Any]
+    ) -> float:
+        """When a transaction Credential's hash claims lapse. A server methodDetails.memo is
         shared by every Challenge of a route, so a transfer that paid this one would also satisfy
-        a later one: its claims never expire (mppx). Otherwise as :meth:`_hash_replay_expires_ms`.
+        a later one: its claims never expire (mppx). Otherwise as _hash_replay_expires_ms.
         """
-        from mpp._parsing import ParseError, _b64_decode
-
-        try:
-            details = _b64_decode(credential.challenge.request).get("methodDetails")
-        except ParseError:
-            details = None
-        if is_dict(details) and details.get("memo") is not None:
+        if _has_server_memo(request):
             return float(_NEVER_EXPIRES_MS)
         return self._hash_replay_expires_ms(credential)
 
@@ -1869,10 +1865,10 @@ class ChargeIntent:
         if (
             withdrawal is None
             or withdrawal.gas_limit != 0
-            or withdrawal.to != request.recipient.lower()
-            or withdrawal.token != request.currency.lower()
+            or request.recipient != withdrawal.to
+            or request.currency != withdrawal.token
             # Numeric, as hash verification compares amounts: "01" pays 1.
-            or withdrawal.amount != int(request.amount)
+            or withdrawal.amount != request.amount.atomic
         ):
             raise VerificationError("Payment verification failed: Zone withdrawal not found.")
         # The sender tag doesn't commit to what was paid, so the settled event must
@@ -2560,7 +2556,7 @@ class ChargeIntent:
             for log in receipt_data.get("logs", []):
                 topics = log.get("topics", [])
                 if (
-                    log.get("address", "").lower() == request.currency.lower()
+                    request.currency == log.get("address", "")
                     and len(topics) == 4
                     and topics[0] == TRANSFER_WITH_MEMO_TOPIC
                     and is_mpp_memo(topics[3])
@@ -2693,7 +2689,7 @@ class ChargeIntent:
             return is_bound is not None and is_mpp_memo(memo) and not bound(memo)
 
         expected = get_transfers(
-            int(request.amount),
+            request.amount,
             request.recipient,
             _primary_memo(request),
             request.methodDetails.splits,
@@ -2794,7 +2790,7 @@ class ChargeIntent:
             for log_idx, log in indexed_logs:
                 if log_idx in used_logs:
                     continue
-                if log.get("address", "").lower() != request.currency.lower():
+                if request.currency != log.get("address", ""):
                     continue
 
                 topics = log.get("topics", [])
@@ -3294,7 +3290,9 @@ class ChargeIntent:
                     transaction_hash=transaction_hash,
                     payer=sender,
                     currency=request.currency,
-                    amount=request.amount,
+                    # Bound as the challenge spells it, so a version that compares amounts
+                    # as strings still matches an identical retry.
+                    amount=_wire_amount(request),
                     expires_at=claim_expiry,
                 )
 
