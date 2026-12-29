@@ -2,7 +2,7 @@
 
 import inspect
 import sys
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Generic, Optional, TypeVar
 
 import httpx
 import pytest
@@ -16,6 +16,8 @@ from tests.test_compose import MockMethod, credential
 
 # FastAPI endpoints use the one `pay` decorator; the old module's alias is tested apart.
 paid = pay
+_A = TypeVar("_A")
+_B = TypeVar("_B")
 _DEPRECATED = "ignore:mpp.server.fastapi.pay is deprecated:DeprecationWarning"
 
 
@@ -652,3 +654,62 @@ def test_pay_classifies_optional_and_parameterized_first_parameters():
     assert _parameters(parameterized) == ["items", *fastapi_public]
     assert _parameters(optional_request) == ["request"]
     assert _parameters(optional_custom) == ["request"]
+
+
+def test_pay_keeps_the_request_first_contract_for_legacy_payment_aliases():
+    async def aliased(request: Request, response: FrameworkResponse, _credential, _receipt):
+        return {}
+
+    assert _parameters(aliased) == ["request", "response"]
+
+
+def test_pay_classifies_generic_dataclass_and_typeddict_first_parameters():
+    from dataclasses import dataclass
+    from typing import TypedDict
+
+    class GenericRequest(Generic[_A, _B]):
+        pass
+
+    @dataclass
+    class Item:
+        name: str
+
+    class Payload(TypedDict):
+        name: str
+
+    async def generic_request(request: GenericRequest[int, str], receipt: Receipt):
+        return {}
+
+    async def dataclass_body(item: Item, receipt: Receipt):
+        return {}
+
+    async def typeddict_body(payload: Payload, receipt: Receipt):
+        return {}
+
+    assert _parameters(generic_request) == ["request"]
+    fastapi_public = ["_mpp_request", "_mpp_response"]
+    assert _parameters(dataclass_body) == ["item", *fastapi_public]
+    assert _parameters(typeddict_body) == ["payload", *fastapi_public]
+
+
+@pytest.mark.asyncio
+async def test_fastapi_response_subclass_parameter_is_the_response():
+    app = FastAPI()
+    handler = Mpp(methods=MockMethod("first").server, secret_key="test").charge(amount="1")
+
+    @app.get("/paid")
+    @paid(handler)
+    async def subclass(response: JSONResponse, receipt: Receipt):
+        response.headers["x-seen"] = "1"
+        return {"ref": receipt.reference}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        url = "https://example.com/paid"
+        unpaid = await client.get(url)
+        offer = Challenge.from_www_authenticate(unpaid.headers["www-authenticate"])
+        response = await client.get(
+            url, headers={"Authorization": credential(offer).to_authorization()}
+        )
+    assert response.json() == {"ref": "first"}
+    assert response.headers["x-seen"] == "1"
+    assert response.headers["payment-receipt"]

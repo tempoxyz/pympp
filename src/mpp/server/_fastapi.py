@@ -101,7 +101,7 @@ def fastapi_pay(
                 annotation = p.annotation
                 if get_origin(annotation) is Annotated:
                     annotation = get_args(annotation)[0]
-                if annotation is cls:
+                if isinstance(annotation, type) and issubclass(annotation, cls):
                     return p.name
             if name in signature.parameters:
                 raise TypeError(f"{name} is reserved for FastAPI")

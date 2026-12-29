@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import inspect
 import sys
@@ -344,7 +345,7 @@ def _payment_alias(endpoint: Any, annotation: Any, model: type[Any]) -> bool:
     return value is model or value is Any or value is object
 
 
-_PAYMENT_PARAMETERS = frozenset({"credential", "receipt", "identity", "_credential", "_receipt"})
+_PAYMENT_PARAMETERS = frozenset({"credential", "receipt", "identity"})
 _FASTAPI_MODULES = frozenset({"fastapi", "starlette"})
 _FASTAPI_VALUE_MODULES = frozenset({"uuid", "datetime", "decimal", "pathlib", "enum", "pydantic"})
 
@@ -372,12 +373,17 @@ def _from_fastapi(value: Any) -> bool:
     return type(value).__module__.split(".")[0] == "fastapi"
 
 
+def _is_data_class(value: Any) -> bool:
+    return dataclasses.is_dataclass(value) or typing.is_typeddict(value)
+
+
 def _is_fastapi_parameter(endpoint: Any, parameter: inspect.Parameter) -> bool:
     """Whether ``parameter`` can only be one FastAPI fills, not a framework request.
 
     That is a FastAPI default or ``Annotated`` marker (``Depends``, ``Query``), or a
-    parameter typed as a plain value (``int``, ``str``, a pydantic model, an enum), a FastAPI
-    or Starlette class other than a request, or a parameterized type such as ``list[int]``.
+    parameter typed as a plain value (``int``, ``str``, a pydantic model, a dataclass, a
+    TypedDict, an enum), a FastAPI or Starlette class other than a request, or a parameterized
+    type such as ``list[int]``.
     Untyped parameters and classes it doesn't know could be a request, so they are not.
     """
     annotation = parameter.annotation
@@ -401,6 +407,7 @@ def _is_fastapi_parameter(endpoint: Any, parameter: inspect.Parameter) -> bool:
         return (
             (resolved is not object and module == "builtins")
             or module in _FASTAPI_MODULES
+            or _is_data_class(resolved)
             or any(
                 base.__module__.split(".")[0] in _FASTAPI_VALUE_MODULES for base in resolved.__mro__
             )
@@ -411,6 +418,9 @@ def _is_fastapi_parameter(endpoint: Any, parameter: inspect.Parameter) -> bool:
             arg is type(None) or _is_fastapi_parameter(endpoint, parameter.replace(annotation=arg))
             for arg in get_args(resolved)
         )
+    if isinstance(origin, type):
+        # A subscripted class, such as `list[int]` or a generic framework `Request[App]`.
+        return _is_fastapi_parameter(endpoint, parameter.replace(annotation=origin))
     return origin is not None
 
 
@@ -419,12 +429,15 @@ def _is_fastapi_endpoint(endpoint: Any, sig: inspect.Signature) -> bool:
 
     A FastAPI endpoint is an ``async def`` that declares no parameter besides the payment ones,
     whose first parameter is positively one FastAPI fills (see ``_is_fastapi_parameter``), or
-    that declares a FastAPI ``Response`` parameter. It needs FastAPI installed. Anything else,
-    such as Django and Flask views or an endpoint whose first parameter could be a request,
-    keeps the request-first contract.
+    that declares a FastAPI ``Response`` parameter. It needs FastAPI installed. An endpoint with
+    the legacy ``_credential`` or ``_receipt`` parameters keeps the request-first contract, as
+    does anything else, such as Django and Flask views or an endpoint whose first parameter could
+    be a request.
     """
     if not inspect.iscoroutinefunction(endpoint) or importlib.util.find_spec("fastapi") is None:
         return False
+    if sig.parameters.keys() & {"_credential", "_receipt"}:
+        return False  # The request-first contract injects these legacy aliases.
     parameters = list(sig.parameters.values())
     first = next((p for p in parameters if p.name not in _PAYMENT_PARAMETERS), None)
     if first is None:
