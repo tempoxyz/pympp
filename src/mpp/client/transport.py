@@ -35,6 +35,7 @@ from mpp import (
     Credential,
     _body_digest,
     _https,
+    _x402,
 )
 from mpp import runtime as _runtime
 from mpp._challenge_identity import same_challenge
@@ -50,6 +51,16 @@ from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._proxy import EnvironmentProxyTransport, async_transport
 from mpp._spend_fee import limit_fee
 from mpp._typing import is_dict
+from mpp._x402 import (
+    CREDENTIAL_HEADERS as X402_CREDENTIAL_HEADERS,
+)
+from mpp._x402 import (
+    LEGACY_PAYMENT_SIGNATURE_HEADER,
+    PAYMENT_REQUIRED_HEADER,
+    PAYMENT_SIGNATURE_HEADER,
+    X402FormatError,
+    is_x402_challenge,
+)
 from mpp.client import spend
 from mpp.client._identity import IdentityClient
 from mpp.client.spend import AssetLimit, Authorize
@@ -77,21 +88,12 @@ from mpp.runtime import (
     PaymentAttempt,
     PaymentRuntime,
 )
-from mpp.x402._client import CREDENTIAL_HEADERS as X402_CREDENTIAL_HEADERS
-from mpp.x402._client import is_x402_challenge, x402_challenges
-from mpp.x402._header import encode_payment_signature
-from mpp.x402._types import (
-    LEGACY_PAYMENT_SIGNATURE_HEADER,
-    PAYMENT_REQUIRED_HEADER,
-    PAYMENT_SIGNATURE_HEADER,
-    PaymentPayload,
-    X402FormatError,
-)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     from mpp.identity import HeaderPairs, Prover
+    from mpp.x402._types import PaymentPayload
 
 
 _DEFAULT_MAX_PAYMENT_RETRIES = 3
@@ -957,7 +959,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 payment_required = response.headers.get(PAYMENT_REQUIRED_HEADER)
                 if payment_required is not None:
                     try:
-                        challenges.extend(x402_challenges(payment_required))
+                        challenges.extend(_x402.client.x402_challenges(payment_required))
                     except X402FormatError as error:
                         parse_error = parse_error or error
 
@@ -1468,7 +1470,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         )
                     if is_x402_challenge(challenge):
                         credential_header = PAYMENT_SIGNATURE_HEADER
-                        credential_value = encode_payment_signature(
+                        credential_value = _x402.header.encode_payment_signature(
                             cast("PaymentPayload", credential.payload)
                         )
                     else:

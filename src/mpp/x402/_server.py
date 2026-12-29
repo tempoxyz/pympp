@@ -27,12 +27,14 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal
 
 from mpp import ChallengeEcho, Credential, _body_digest, canonical_b64url
 from mpp._parsing import ParseError, _b64_decode
 from mpp._typing import is_mapping
+from mpp._x402 import X402Input as X402Input
+from mpp._x402 import X402Intent as X402Intent
+from mpp._x402 import is_x402_credential as is_x402_credential
 from mpp.errors import MalformedCredentialError, VerificationFailedError
 from mpp.x402 import _tempo_settlement
 from mpp.x402._header import (
@@ -46,7 +48,6 @@ from mpp.x402._types import (
     PAYMENT_SIGNATURE_HEADER,
     SYNTHETIC_CHALLENGE_ID_PREFIX,
     X402_VERSION,
-    PaymentPayload,
     PaymentRequirements,
     _json_equal,
     requirements_match,
@@ -78,39 +79,6 @@ ROUTE_BINDING_SCHEMA: dict[str, Any] = {
     "type": "object",
 }
 """JSON schema of the ``extensions.mppx.info`` object, identical to mppx's."""
-
-
-@dataclass(frozen=True, slots=True)
-class X402Input:
-    """x402 request context for one paid route.
-
-    Attributes:
-        resource_url: Absolute URL of the protected resource. x402 responses
-            advertise it, and x402 payloads that echo a resource must match it.
-        payment_signature: The request's ``PAYMENT-SIGNATURE`` header value.
-        http_method: The request's HTTP method, bound into the route binding.
-    """
-
-    resource_url: str
-    payment_signature: str | None = None
-    http_method: str = "GET"
-
-
-@runtime_checkable
-class X402Intent(Protocol):
-    """An intent that x402 ``exact`` clients can also pay."""
-
-    name: str
-
-    def x402_requirements(self, request: dict[str, Any]) -> PaymentRequirements:
-        """Return the x402 requirements that pay this canonical request."""
-        ...
-
-    def x402_credential_payload(
-        self, payment: PaymentPayload, request: dict[str, Any]
-    ) -> tuple[dict[str, Any], str | None]:
-        """Convert a bound x402 payload to the native payload and its source DID."""
-        ...
 
 
 def _application_meta(meta: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -207,11 +175,6 @@ def _canonical_digest(info: Mapping[str, Any]) -> Mapping[str, Any]:
     if not isinstance(digest, str):
         return info
     return {**info, "digest": _body_digest.canonical(digest)}
-
-
-def is_x402_credential(credential: Credential) -> bool:
-    """Return whether a credential was converted from an x402 payment payload."""
-    return credential.challenge.id.startswith(SYNTHETIC_CHALLENGE_ID_PREFIX)
 
 
 def x402_credential(
