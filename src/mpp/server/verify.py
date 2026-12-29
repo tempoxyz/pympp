@@ -6,7 +6,7 @@ import base64
 import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, TypeVar, cast
 
@@ -14,6 +14,7 @@ import rfc8785
 
 from mpp import (
     Challenge,
+    ChallengeEcho,
     Credential,
     Receipt,
     _body_digest,
@@ -446,74 +447,30 @@ async def _verify_or_challenge(
     except ParseError as error:
         return await fail(MalformedCredentialError(str(error)))
 
-    # Stateless challenge verification: recompute expected challenge ID from
-    # echoed parameters and compare to the credential's challenge ID.
-    echo = credential.challenge
+    # Authenticate the echoed Challenge and bind it to this route once, before any method hook
+    # runs: the hooks then settle against the route's own request, never the echo.
     try:
-        echo_request, echo_opaque = _authenticate_echo(credential, secret_key=secret_keys)
+        bound = _bind_credential(
+            credential,
+            realm=realm,
+            method=method_name,
+            intent=intent.name,
+            request=request,
+            secret_key=secret_keys,
+            meta=meta,
+            body=body,
+            http_body=http_body,
+            stable_binding=stable_binding,
+            settles_echo=getattr(intent, "_settles_echo", False),
+        )
     except (MalformedCredentialError, InvalidChallengeError) as error:
         return await fail(error, credential)
-
-    # Reject credentials minted for a different realm, method, or intent.
-    # This still returns a new Challenge; the only new behavior is the
-    # payment.failed hook emitted by fail().
-    if echo.realm != realm or echo.method != method_name or echo.intent != intent.name:
-        return await fail(
-            InvalidChallengeError(echo.id, "credential does not match this route's requirements"),
-            credential,
-        )
-
-    # Assert echoed request matches server's current request.
-    # expires is a challenge-level auth-param, not in the request body.
-    if not _requests_match(echo_request, request, stable_binding):
-        return await fail(
-            InvalidChallengeError(echo.id, "credential request does not match this route"),
-            credential,
-        )
-    # The binding may leave the memo out. Settle a Tempo charge against the
-    # memo this authenticated Challenge issued, as the compose path does. New
-    # Challenges keep the route's own request. The substituted request must
-    # still match the binding that was checked. A composed offer's intent
-    # already settles against the whole echoed request, which passed that
-    # check, so it needs neither the substitution nor the second check.
-    settle_request = request
-    if (
-        stable_binding is not None
-        and method_name == "tempo"
-        and intent.name == "charge"
-        and not getattr(intent, "_settles_echo", False)
-    ):
-        settle_request = _with_echoed_memo(request, echo_request)
-        if settle_request is not request and not _requests_match(
-            settle_request, request, stable_binding
-        ):
-            return await fail(
-                InvalidChallengeError(echo.id, "credential request does not match this route"),
-                credential,
-            )
-
-    if _application_meta(echo_opaque) != _application_meta(meta):
-        return await fail(
-            InvalidChallengeError(echo.id, "credential opaque does not match this route"),
-            credential,
-        )
-
-    if digest_error := _body_digest_error(echo.digest, body, http_body):
-        return await fail(InvalidChallengeError(echo.id, digest_error), credential)
-
-    # Enforce challenge expiry — fail closed.  Credentials without an
-    # expires field or with an unparseable value are rejected outright.
-    if not echo.expires:
-        return await fail(InvalidChallengeError(echo.id, "missing expires"), credential)
-    try:
-        expires_dt = datetime.fromisoformat(echo.expires.replace("Z", "+00:00"))
-    except ValueError:
-        return await fail(InvalidChallengeError(echo.id, "invalid expires"), credential)
-    if expires_dt.tzinfo is None:
-        # A timestamp without an offset does not name an instant, and comparing
-        # it to an aware "now" raises TypeError. Reject it like any other
-        # unparseable value so the route still fails closed.
-        return await fail(InvalidChallengeError(echo.id, "invalid expires"), credential)
+    echo = credential.challenge
+    echo_request, echo_opaque = bound.echo_request, bound.echo_opaque
+    settle_request = bound.request
+    expires_dt = bound.expires_at
+    # An elapsed expiry is checked here rather than in the binding: a credential that already
+    # paid for this request is recovered after the payment check.
     expired: PaymentExpiredError | None = None
     if _credential_expiry.is_expired(
         expires_dt, datetime.now(UTC), _credential_expiry.grace_of(intent, credential)
@@ -753,6 +710,121 @@ def _authenticate_echo(
     if not matched:
         raise InvalidChallengeError(echo.id, "challenge was not issued by this server")
     return echo_request, echo_opaque
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundCredential:
+    """A Credential whose echoed Challenge this server issued and this route accepts.
+
+    Attributes:
+        echo_request: The request the Credential echoes, decoded.
+        echo_opaque: The opaque metadata it echoes, decoded.
+        request: The request a method hook settles against: the route's own, except that a Tempo
+            charge with a stable binding keeps the memo the authenticated Challenge issued.
+        expires_at: The echoed expiry. Whether it has elapsed is left to the caller, which may
+            still recover a payment the Credential already made.
+    """
+
+    echo_request: dict[str, Any]
+    echo_opaque: dict[str, Any] | None
+    request: dict[str, Any]
+    expires_at: datetime
+
+
+def _check_route_terms(
+    echo: ChallengeEcho,
+    echo_opaque: dict[str, Any] | None,
+    *,
+    meta: dict[str, str] | None,
+    body: str | bytes | dict[str, Any] | None,
+    http_body: bytes | None,
+) -> None:
+    """Require an authenticated echo's opaque metadata and body digest to be the route's.
+
+    Raises:
+        InvalidChallengeError: If the application metadata differs, or the digest does not bind
+            the route's body (see _body_digest_error).
+    """
+    if _application_meta(echo_opaque) != _application_meta(meta):
+        raise InvalidChallengeError(echo.id, "credential opaque does not match this route")
+    if digest_error := _body_digest_error(echo.digest, body, http_body):
+        raise InvalidChallengeError(echo.id, digest_error)
+
+
+def _bind_credential(
+    credential: Credential,
+    *,
+    realm: str,
+    method: str,
+    intent: str,
+    request: dict[str, Any],
+    secret_key: str | Sequence[str],
+    meta: dict[str, str] | None = None,
+    body: str | bytes | dict[str, Any] | None = None,
+    http_body: bytes | None = None,
+    stable_binding: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    settles_echo: bool = False,
+) -> _BoundCredential:
+    """Bind a Credential to this route: the one place its echoed Challenge is checked.
+
+    Routes call it before any method hook runs. It authenticates the echo against the server
+    secret (the Challenge ID is an HMAC over the realm, method, intent, request, expiry, body
+    digest and opaque metadata, so those are the issued ones), then requires each to be the
+    route's: realm, method and intent; the request (amount, currency, recipient, externalId,
+    memo and the rest, or only the fields stable_binding keeps, plus the route scope); the
+    application metadata; the body digest; and a well-formed expiry. A method hook then
+    receives _BoundCredential.request, the route's own request, and does not compare the echo
+    again.
+
+    Raises:
+        MalformedCredentialError: If the echoed parameters cannot be decoded.
+        InvalidChallengeError: If the Challenge was not issued by this server or does not
+            match this route.
+    """
+    echo = credential.challenge
+    echo_request, echo_opaque = _authenticate_echo(credential, secret_key=secret_key)
+
+    # Reject credentials minted for a different realm, method, or intent.
+    if echo.realm != realm or echo.method != method or echo.intent != intent:
+        raise InvalidChallengeError(echo.id, "credential does not match this route's requirements")
+
+    # Assert echoed request matches server's current request.
+    # expires is a challenge-level auth-param, not in the request body.
+    if not _requests_match(echo_request, request, stable_binding):
+        raise InvalidChallengeError(echo.id, "credential request does not match this route")
+    # The binding may leave the memo out. Settle a Tempo charge against the memo this
+    # authenticated Challenge issued, as the compose path does. New Challenges keep the route's
+    # own request. The substituted request must still match the binding that was checked. A
+    # composed offer's intent already settles against the whole echoed request, which passed
+    # that check, so it needs neither the substitution nor the second check.
+    settle_request = request
+    if stable_binding is not None and method == "tempo" and intent == "charge" and not settles_echo:
+        settle_request = _with_echoed_memo(request, echo_request)
+        if settle_request is not request and not _requests_match(
+            settle_request, request, stable_binding
+        ):
+            raise InvalidChallengeError(echo.id, "credential request does not match this route")
+
+    _check_route_terms(echo, echo_opaque, meta=meta, body=body, http_body=http_body)
+
+    # Fail closed: a credential without an expires field, or with an unparseable one, is
+    # rejected outright.
+    if not echo.expires:
+        raise InvalidChallengeError(echo.id, "missing expires")
+    try:
+        expires_at = datetime.fromisoformat(echo.expires.replace("Z", "+00:00"))
+    except ValueError:
+        raise InvalidChallengeError(echo.id, "invalid expires") from None
+    if expires_at.tzinfo is None:
+        # A timestamp without an offset does not name an instant, and comparing it to an aware
+        # "now" raises TypeError. Reject it like any other unparseable value.
+        raise InvalidChallengeError(echo.id, "invalid expires")
+    return _BoundCredential(
+        echo_request=echo_request,
+        echo_opaque=echo_opaque,
+        request=settle_request,
+        expires_at=expires_at,
+    )
 
 
 def _create_challenge(

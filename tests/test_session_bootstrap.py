@@ -20,7 +20,6 @@ from eth_account import Account
 from eth_account.messages import encode_typed_data
 
 from mpp import Challenge, ChallengeEcho, Credential, Receipt
-from mpp.errors import InvalidChallengeError, PaymentExpiredError
 from mpp.methods.tempo import server as tempo_server
 from mpp.methods.tempo.account import TempoAccount
 from mpp.methods.tempo.session import _chain as chain
@@ -575,15 +574,17 @@ class TestBootstrapPreflight:
         foreign = _create_challenge("tempo", "charge", request, REALM, "other-secret")
         rejected = await boot.prove(foreign)
         assert rejected.status == 402 and "invalid" in problem(rejected)["detail"]
-        for change, reason in (
-            ({"amount": "1"}, "amount mismatch"),
-            ({"currency": OTHER_TOKEN}, "currency mismatch"),
-            ({"recipient": PAYER.address}, "recipient mismatch"),
-            ({"methodDetails": {"chainId": 1}}, "chain mismatch"),
+        for change in (
+            {"amount": "1"},
+            {"currency": OTHER_TOKEN},
+            {"recipient": PAYER.address},
+            {"methodDetails": {"chainId": 1}},
+            {"externalId": "order-1"},
         ):
             issued = _create_challenge("tempo", "charge", {**request, **change}, REALM, SECRET)
             response = await boot.prove(issued)
-            assert response.status == 402 and reason in problem(response)["detail"]
+            assert response.status == 402
+            assert "does not match this route" in problem(response)["detail"]
         expired = _create_challenge(
             "tempo",
             "charge",
@@ -667,14 +668,6 @@ class TestBootstrapInternals:
         assert response is not None
         issued = Challenge.from_www_authenticate(response.headers["www-authenticate"])
         assert issued.request["methodDetails"] == {"chainId": 7}
-
-    def test_expiry_checks_fail_closed(self) -> None:
-        echo = ChallengeEcho(id="i", realm=REALM, method="tempo", intent="charge", request="e30")
-        for expires in (None, "soon", "2030-01-01T00:00:00"):
-            with pytest.raises(InvalidChallengeError):
-                bootstrap._assert_not_expired(replace(echo, expires=expires))  # pyright: ignore[reportPrivateUsage]
-        with pytest.raises(PaymentExpiredError):
-            bootstrap._assert_not_expired(replace(echo, expires="2000-01-01T00:00:00Z"))  # pyright: ignore[reportPrivateUsage]
 
     async def test_proof_claims_need_an_atomic_store(self) -> None:
         class PlainStore:

@@ -5460,12 +5460,7 @@ class TestCosignAsFeePayer:
 
         intent, _, _, _, credential, request, _ = self._recovery_case()
         request = {**request, "methodDetails": {**request["methodDetails"], "memo": None}}
-        credential = make_credential(
-            payload=credential.payload,
-            request=_b64url_encode(json.dumps(request)),
-            expires=credential.challenge.expires,
-        )
-        assert intent._transaction_replay_expires_ms(credential) != _NEVER_EXPIRES_MS
+        assert intent._transaction_replay_expires_ms(credential, request) != _NEVER_EXPIRES_MS
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("enabled", [True, False])
@@ -9201,8 +9196,7 @@ class TestHashCredentialSourceValidation:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("modes", [None, ["pull", "push"], ["push"]])
-    @pytest.mark.parametrize("signed_only", [False, True])
-    async def test_hash_rejected_when_challenge_sets_memo(self, modes, signed_only) -> None:
+    async def test_hash_rejected_when_challenge_sets_memo(self, modes) -> None:
         """A server memo can't bind a pushed transfer, whatever supportedModes says."""
         receipt = {
             "status": "0x1",
@@ -9231,7 +9225,7 @@ class TestHashCredentialSourceValidation:
             VerificationError,
             match="Hash credentials are not supported for a challenge with a memo",
         ):
-            await intent.verify(credential, request if signed_only else signed)
+            await intent.verify(credential, signed)
 
     # ---- parse unit tests ----
 

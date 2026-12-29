@@ -29,7 +29,7 @@ async def test_bootstrap_rejects_proofs_issued_for_another_realm() -> None:
     foreign = _create_challenge("tempo", "charge", request, "other.test", SECRET)
     response = await boot.prove(foreign)
     assert response.status == 402
-    assert "realm mismatch" in problem(response)["detail"]
+    assert "does not match this route" in problem(response)["detail"]
     assert "payment-session" not in response.headers
     assert boot.sources == []
 

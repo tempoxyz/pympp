@@ -190,8 +190,7 @@ async def test_relay_validate_reports_payload_details(payload: dict, details: di
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook_name", ["validate", "broadcast"])
-async def test_relay_rejects_mismatched_request(hook_name: str) -> None:
+async def test_relay_route_rejects_a_credential_for_another_amount() -> None:
     calls: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -199,10 +198,28 @@ async def test_relay_rejects_mismatched_request(hook_name: str) -> None:
         return response({"success": True})
 
     async with mock_relay(handler) as relay:
-        hook = getattr(relay.configure(ChargeIntent()), hook_name)
-        with pytest.raises(VerificationFailedError):
-            await hook(credential(), {"amount": "2000"})
+        server = Mpp(
+            methods=tempo_server.charge(relay=relay, recipient="0x" + "11" * 20),
+            realm="api.example.com",
+            secret_key="test-secret",
+        )
 
+        async def submit(amount: str, authorization: str | None = None) -> Any:
+            @pay(server.charge(amount=amount))
+            async def route(request: MockRequest, credential: Credential, receipt: Receipt) -> Any:
+                return {"paid": True}
+
+            return await route(MockRequest(authorization))
+
+        issued = challenge_from_402(await submit("0.001"))
+        authorization = Credential(
+            challenge=issued.to_echo(),
+            payload={"type": "transaction", "signature": "0x1234"},
+        ).to_authorization()
+        rejected = await submit("0.002", authorization)
+
+    assert rejected.status_code == 402
+    # The route's binding stops it before the relay sees the credential.
     assert calls == []
 
 

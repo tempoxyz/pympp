@@ -170,7 +170,7 @@ class _RelayIntent:
         credential: Credential,
         request: dict[str, Any],
     ) -> Validation:
-        body = _relay_input(credential, request)
+        body = _relay_input(credential)
         try:
             await self._relay._post("v1/mpp/validate", body)
         except PaymentError:
@@ -189,7 +189,7 @@ class _RelayIntent:
         )
 
     async def broadcast(self, credential: Credential, request: dict[str, Any]) -> Receipt:
-        body = _relay_input(credential, request)
+        body = _relay_input(credential)
         try:
             # Cached settlement receipts must not authorize another protected operation.
             # Without an idempotency key, the relay consumes each credential once.
@@ -237,13 +237,13 @@ def _payload_details(payload: Any) -> dict[str, Any]:
     return {"payer_verified": False}
 
 
-def _relay_input(credential: Credential, expected_request: dict[str, Any]) -> dict[str, Any]:
+def _relay_input(credential: Credential) -> dict[str, Any]:
+    """The relay body for a Credential the route already bound: the Challenge as echoed, which
+    the relay authenticates, and the payload."""
     try:
         request = _b64_decode(credential.challenge.request)
     except ParseError:
         raise _failure() from None
-    if request != expected_request:
-        raise _failure()
 
     echo = credential.challenge
     challenge: dict[str, Any] = {
