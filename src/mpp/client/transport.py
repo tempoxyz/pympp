@@ -50,6 +50,7 @@ from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._proxy import EnvironmentProxyTransport, async_transport
 from mpp._spend_fee import limit_fee
 from mpp._typing import is_dict
+from mpp.amount import Amount
 from mpp.client import spend
 from mpp.client._identity import IdentityClient
 from mpp.client.spend import AssetLimit, Authorize
@@ -152,12 +153,26 @@ def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
     return (url.scheme, url.raw_host.decode("ascii"), port)
 
 
+def _is_zero_amount(value: object) -> bool:
+    """Whether a wire amount is zero as either parser reads it: ``Amount.parse`` (which signers
+    use, and which takes a zero-padded value of any length) or ``int()`` (which also reads
+    forms ``Amount.parse`` refuses, so a guard on it errs towards refusing)."""
+    try:
+        return Amount.parse(value).is_zero  # pyright: ignore[reportArgumentType]
+    except ValueError:
+        pass
+    try:
+        return int(value) == 0  # pyright: ignore[reportArgumentType]
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _is_zero_tempo_charge(challenge: Challenge) -> bool:
     if challenge.method != "tempo" or challenge.intent != "charge":
         return False
     try:
-        return int(challenge.request["amount"]) == 0
-    except (KeyError, TypeError, ValueError, OverflowError):
+        return _is_zero_amount(challenge.request["amount"])
+    except (KeyError, TypeError):
         return False
 
 
@@ -478,7 +493,7 @@ def _is_zero_echo(echo: ChallengeEcho) -> bool:
     if echo.method != "tempo" or echo.intent != "charge":
         return False
     try:
-        return int(_b64_decode(echo.request)["amount"]) == 0
+        return _is_zero_amount(_b64_decode(echo.request)["amount"])
     except Exception:
         return False
 

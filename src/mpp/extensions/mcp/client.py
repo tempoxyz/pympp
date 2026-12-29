@@ -37,7 +37,7 @@ from mpp._challenge_identity import same_challenge
 from mpp._parsing import is_payment_authorization_header
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict, is_list
-from mpp.client.transport import _is_zero_tempo_charge
+from mpp.client.transport import _is_zero_amount, _is_zero_tempo_charge
 from mpp.errors import (
     InvalidChallengeError,
     NoMethodFoundError,
@@ -574,8 +574,8 @@ class McpClient:
         if challenge.method != "tempo" or challenge.intent != "charge":
             return False
         try:
-            zero = int(challenge.request["amount"]) == 0
-        except (KeyError, TypeError, ValueError, OverflowError):
+            zero = _is_zero_amount(challenge.request["amount"])
+        except (KeyError, TypeError):
             return False
         return zero and challenge.realm not in self._trusted_tempo_realms
 

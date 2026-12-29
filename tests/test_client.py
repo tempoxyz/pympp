@@ -2499,7 +2499,7 @@ async def test_payment_origin_allowlist(url, allowed, pays):
             assert len(inner.requests) == 1
 
 
-@pytest.mark.parametrize("amount", ["0", "00", " 0 ", 0])
+@pytest.mark.parametrize("amount", ["0", "00", " 0 ", 0, "0" * 4301])
 async def test_rejects_relayed_zero_amount_tempo_charge(amount):
     method = MockMethod()
     challenge = Challenge(
