@@ -642,15 +642,33 @@ def _requests_match(
 ) -> bool:
     """Whether an echoed wire request pays for the route's current one."""
     if stable_binding is None:
-        return _with_normalized_addresses(echoed) == _with_normalized_addresses(expected)
+        return _comparable(echoed) == _comparable(expected)
     if echoed.get("_mppx_scope") != expected.get("_mppx_scope"):
         return False
     try:
-        return _with_normalized_addresses(stable_binding(echoed)) == _with_normalized_addresses(
-            stable_binding(expected)
-        )
+        return _comparable(stable_binding(echoed)) == _comparable(stable_binding(expected))
     except Exception:
         return False
+
+
+def _comparable(request: Mapping[str, Any]) -> dict[str, Any]:
+    """A request with normalized addresses and split amounts without leading zeros, so a
+    Challenge issued with a padded split amount still binds to the route's canonical one."""
+    normalized = _with_normalized_addresses(request)
+    details: Any = normalized.get("methodDetails")
+    splits: Any = (
+        cast("dict[str, Any]", details).get("splits") if isinstance(details, dict) else None
+    )
+    if isinstance(splits, list):
+        canonical: list[Any] = []
+        for split in cast("list[Any]", splits):
+            if isinstance(split, dict):
+                amount = cast("dict[str, Any]", split).get("amount")
+                if isinstance(amount, str) and amount.isascii() and amount.isdigit():
+                    split = {**cast("dict[str, Any]", split), "amount": amount.lstrip("0") or "0"}
+            canonical.append(split)
+        normalized["methodDetails"] = {**cast("dict[str, Any]", details), "splits": canonical}
+    return normalized
 
 
 _EVM_ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")

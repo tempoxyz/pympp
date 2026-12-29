@@ -224,6 +224,10 @@ class Amount:
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError("Amount is immutable")
 
+    def __reduce__(self) -> tuple[type[Amount], tuple[int, int | None]]:
+        # copy and pickle would otherwise restore the slots with setattr, which is refused.
+        return (Amount, (self._atomic, self._decimals))
+
     def __str__(self) -> str:
         """The canonical wire string: base units in decimal, without leading zeros."""
         return str(self._atomic)

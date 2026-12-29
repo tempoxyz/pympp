@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import pickle
 import warnings
 from decimal import Decimal
@@ -86,6 +87,19 @@ class TestAmountParse:
     def test_constructor_validates(self, atomic: Any, decimals: Any) -> None:
         with pytest.raises(ValueError):
             Amount(atomic, decimals)
+
+
+class TestAmountCopy:
+    @pytest.mark.parametrize("decimals", [None, 6])
+    def test_copy_deepcopy_and_pickle_round_trip(self, decimals: int | None) -> None:
+        amount = Amount(5, decimals)
+        for clone in (
+            copy.copy(amount),
+            copy.deepcopy(amount),
+            pickle.loads(pickle.dumps(amount)),
+        ):
+            assert clone == amount
+            assert clone.decimals == decimals
 
 
 class TestAmountUnits:

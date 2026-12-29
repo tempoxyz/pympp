@@ -88,7 +88,12 @@ async def claim_challenge(
         if not is_dict(parsed):
             raise InternalPaymentError() from ValueError("Malformed challenge binding")
         bound = dict(parsed)
-        if _binding(bound) != binding:
+        stored = _binding(bound)
+        stored_amount = stored.get("amount")
+        if isinstance(stored_amount, str) and stored_amount.isascii() and stored_amount.isdigit():
+            # A binding written before amounts were canonical may keep leading zeros.
+            stored["amount"] = stored_amount.lstrip("0") or "0"
+        if stored != binding:
             raise CredentialReplayedError("Challenge is already bound to another transaction")
         attempts = _attempts(bound)
         # Legacy bindings cannot prove that every pre-upgrade attempt failed before submission.

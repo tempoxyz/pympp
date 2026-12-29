@@ -594,8 +594,8 @@ class TempoMethod:
             self._rpc_url_for(challenge.request)
             # A zero amount pays with a proof, whatever the modes; otherwise an
             # offer whose supportedModes exclude this client's mode is skipped.
-            amount = challenge.request.get("amount")
-            if not (isinstance(amount, str) and Amount.parse(amount).is_zero):
+            # Parsed as credential creation parses it, so an offer it would refuse is skipped.
+            if not Amount.parse(challenge.request.get("amount", "")).is_zero:
                 details = challenge.request.get("methodDetails")
                 zone_may_pay = self._zone_may_pay(challenge, origin=origin, any_origin=any_origin)
                 self._resolve_mode(details, zone_may_pay=zone_may_pay)

@@ -327,6 +327,19 @@ async def test_legacy_binding_retained_when_old_attempt_outcomes_are_unknown(ado
 
 
 @pytest.mark.asyncio
+async def test_binding_with_a_padded_amount_matches_its_canonical_retry():
+    import json
+
+    store = MemoryStore()
+    initial = await challenge(store)
+    await store.put(initial.key, json.dumps({**json.loads(initial.value), "amount": "01"}))
+    retry = await challenge(store)
+    assert json.loads(retry.value)["amount"] == "1"
+    with pytest.raises(CredentialReplayedError):
+        await challenge(store, "0x02")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [{"attempts": 1}, {"attempts": [1]}, {"retained": "yes"}])
 async def test_malformed_ownership_fails_closed(invalid):
     import json
