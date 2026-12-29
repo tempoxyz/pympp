@@ -26,6 +26,7 @@ Example:
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
@@ -33,7 +34,8 @@ from typing import Any
 
 from mpp import Challenge as CoreChallenge
 from mpp import Credential as CoreCredential
-from mpp._challenge_identity import same_challenge
+from mpp import _payment_lifecycle as _lifecycle
+from mpp._challenge_identity import payment_key
 from mpp._parsing import is_payment_authorization_header
 from mpp._pending_settlement import resume as resume_pending_settlement
 from mpp._typing import is_dict, is_list
@@ -69,6 +71,9 @@ logger = logging.getLogger(__name__)
 
 # Credential creations per paid call while a Zone withdrawal settles, as mppx's McpClient.
 _MAX_PAYMENT_ATTEMPTS = 3
+
+# Problems that don't say whether a payment settled, so only its credential may be sent again.
+_RESEND_PROBLEMS = (PaymentExpiredError.type, PaymentOutcomeUnknownError.type)
 
 # Errors a method raises to report funds it may already have moved (a broadcast payment, a
 # Zone withdrawal on chain), with the Challenge to resume or reconcile it: raised as is.
@@ -302,19 +307,22 @@ class McpClient:
         from anyio import CancelScope, get_cancelled_exc_class
 
         challenge, method = await self._select_challenge(error)
-        sends = 0
+        # Decides which Challenge may be paid and when a Credential may be created or sent again
+        # (mppx's PaymentLifecycle): at most ``_MAX_PAYMENT_ATTEMPTS`` sends per call, and once
+        # payment-expired or payment-outcome-unknown answers a sent Credential, only it may be
+        # sent again, for the same Challenge (mppx McpClient).
+        lifecycle = _lifecycle.create(max_rounds=_MAX_PAYMENT_ATTEMPTS)
+        lifecycle.dispatch(_lifecycle.ChallengeReceived())
+        selection = lifecycle.dispatch(
+            _lifecycle.Select(key=payment_key(method, challenge.to_core()))
+        )
         # The Credential last sent and the server's refusal of it, once a round has ended.
         refused: tuple[MCPChallenge, BaseException] | None = None
-        # Set once payment-expired or payment-outcome-unknown answers a sent Credential: from
-        # then on only it may be sent again, for the same Challenge (mppx McpClient).
-        resend_only = False
-        # Set once payment-outcome-unknown answers the Credential: its payment may still settle,
-        # so a call that stops without a settled payment raises it for reconciliation.
-        unknown = False
         while True:
             attempt = PaymentAttempt()
             try:
                 core_challenge = challenge.to_core()
+                key = payment_key(method, core_challenge)
 
                 def create(
                     check_expiry: bool,
@@ -328,11 +336,18 @@ class McpClient:
 
                 # A Zone withdrawal still settling is resumed for this same Challenge
                 # rather than paid again under a new one (mppx).
-                core_credential = await resume_pending_settlement(create, _MAX_PAYMENT_ATTEMPTS)
+                core_credential = await _lifecycle.create_credential(
+                    lifecycle,
+                    selection,
+                    functools.partial(resume_pending_settlement, create, _MAX_PAYMENT_ATTEMPTS),
+                )
                 mcp_credential = MCPCredential.from_core(core_credential, challenge)
                 retry_meta = dict(meta) if meta else {}
                 retry_meta.update(mcp_credential.to_meta())
             except BaseException as failure:
+                # The round ends here, so nothing more is created for it.
+                if lifecycle.state.status in ("selected", "paying"):
+                    lifecycle.dispatch(_lifecycle.Failed())
                 # A credential that never reaches the server is rejected, so the method
                 # releases its state, even when an event handler fails or the call is
                 # cancelled after signing (as over HTTP).
@@ -354,8 +369,8 @@ class McpClient:
             if timeout is not None:
                 retry_kwargs["read_timeout_seconds"] = timeout
 
+            lifecycle.dispatch(_lifecycle.Send(key=key))
             while True:
-                sends += 1
                 # The method may keep state for this credential until it learns the outcome,
                 # as over HTTP. The server verifies a credential before it runs the tool and
                 # refuses it with a -32042 error, so a returned tool result counts as
@@ -363,35 +378,53 @@ class McpClient:
                 try:
                     retry_result = await self._session.call_tool(name, arguments, **retry_kwargs)
                 except (Exception, get_cancelled_exc_class()) as exc:
+                    # A -32042 answer, or a -32043 one that starts a round, is a 402 over HTTP;
+                    # anything else is the end of the call.
+                    answered = isinstance(exc, Exception) and (
+                        _starts_new_round(exc) or _is_outcome_unknown(exc)
+                    )
+                    problem = (
+                        _answered_problem(exc) if answered and isinstance(exc, Exception) else None
+                    )
+                    # A zero-amount Tempo proof settles nothing, so a fresh one may be signed.
+                    if problem in _RESEND_PROBLEMS and _is_zero_tempo_charge(core_challenge):
+                        problem = None
+                    state = (
+                        lifecycle.dispatch(_lifecycle.ChallengeReceived(problem=problem))
+                        if answered
+                        else lifecycle.dispatch(_lifecycle.Failed())
+                    )
                     # payment-outcome-unknown offers no Challenge, and the payment may still
                     # settle: the same Credential goes again as it is, without asking any hook,
                     # while the call has sends left. Its attempt stays unsettled, so the
                     # resend's outcome still reaches the method (mppx McpClient).
-                    if (
-                        isinstance(exc, Exception)
-                        and _is_outcome_unknown(exc)
-                        and not _is_zero_tempo_charge(core_challenge)
-                    ):
-                        unknown = resend_only = True
-                        if sends < _MAX_PAYMENT_ATTEMPTS:
-                            continue
+                    if state.status == "challenged" and problem == PaymentOutcomeUnknownError.type:
+                        selection = lifecycle.dispatch(_lifecycle.Select(key=key))
+                        lifecycle.dispatch(_lifecycle.Send(resent=True))
+                        continue
                     # A replacement challenge may still acknowledge what the credential opened.
                     replacements = _error_challenges(exc)
                     selected: tuple[MCPChallenge, ClientMethod] | None = None
+                    next_key: object | None = None
                     if (
                         replacements
                         and isinstance(exc, Exception)
                         and _starts_new_round(exc)
-                        and sends < _MAX_PAYMENT_ATTEMPTS
+                        # The lifecycle leaves a round to start only while sends are left and
+                        # the answer isn't invalid-challenge, which can answer a replay of a
+                        # credential that already paid: a new challenge could pay twice (mppx
+                        # McpClient).
+                        and state.status == "challenged"
                         # An x402 or evm/charge authorization stays spendable after a
                         # refusal: paying a new challenge could pay twice (as over HTTP).
                         and not _stays_spendable(core_challenge)
-                        # invalid-challenge can answer a replay of a credential that
-                        # already paid: a new challenge could pay twice (mppx McpClient).
-                        and not _is_invalid_challenge(exc)
                     ):
                         try:
-                            selected = await self._select_challenge(exc)
+                            chosen = await self._select_challenge(exc)
+                            # A hook may have edited the chosen request in place: one that no
+                            # longer converts is no payable challenge.
+                            next_key = payment_key(chosen[1], chosen[0].to_core())
+                            selected = chosen
                         except (NoMethodFoundError, ValueError):
                             pass
                         except Exception as selection_error:
@@ -413,7 +446,7 @@ class McpClient:
                     # outcome went unknown may still settle: the Credential and its transaction
                     # hash are what the caller reconciles (mppx McpClient).
                     pushed = _is_pushed(core_credential)
-                    reported = pushed or unknown
+                    reported = pushed or lifecycle.state.unknown
                     reported_credential = core_credential if reported else None
                     reported_hash = _pushed_hash(method, core_credential) if reported else None
                     if selected is None:
@@ -427,19 +460,10 @@ class McpClient:
                             credential=reported_credential,
                             transaction_hash=reported_hash,
                         ) from exc
-                    same = selected[1] is method and same_challenge(
-                        selected[0].to_core(), core_challenge
-                    )
-                    # payment-expired doesn't say whether the Credential settled: a paid call
-                    # sent again after its Challenge expired gets the same answer. Paying
-                    # another Challenge could pay twice, for the rest of this call.
-                    # A zero-amount Tempo proof settles nothing, so a fresh one may be signed.
-                    resend_only = resend_only or (
-                        isinstance(exc, Exception)
-                        and _is_payment_expired(exc)
-                        and not _is_zero_tempo_charge(core_challenge)
-                    )
-                    if resend_only and not same:
+                    # After payment-expired, only the Credential sent may go again, for the same
+                    # Challenge: paying another could pay twice, for the rest of this call.
+                    selection = lifecycle.dispatch(_lifecycle.Select(key=next_key))
+                    if selection.status == "done":
                         await _settle_attempt(
                             attempt, AttemptOutcome(status="rejected", challenges=replacements)
                         )
@@ -449,10 +473,12 @@ class McpClient:
                             credential=reported_credential,
                             transaction_hash=reported_hash,
                         ) from exc
-                    if resend_only:
+                    same = next_key == key
+                    if selection.resend_only:
                         # After payment-expired, the same Credential goes again as it is. Its
                         # attempt stays unsettled, so the resend's outcome still reaches the
                         # method (mppx McpClient).
+                        lifecycle.dispatch(_lifecycle.Send(resent=True))
                         continue
                     settled = await _settle_reporting(
                         attempt,
@@ -470,6 +496,7 @@ class McpClient:
                     if same and not settled:
                         # The method still holds this credential (a session voucher or open):
                         # resend it rather than sign another (mppx ``canReusePrevious``).
+                        lifecycle.dispatch(_lifecycle.Send(resent=True))
                         continue
                     if pushed:
                         # A payment already on chain: paying again could pay twice.
@@ -483,8 +510,13 @@ class McpClient:
                     challenge, method = selected
                     break
 
+                lifecycle.dispatch(_lifecycle.Answer())
                 receipt = self._extract_receipt(retry_result)
-                if unknown and receipt is None and getattr(retry_result, "isError", False) is True:
+                if (
+                    lifecycle.state.unknown
+                    and receipt is None
+                    and getattr(retry_result, "isError", False) is True
+                ):
                     # A tool error without a Receipt settles nothing: after
                     # payment-outcome-unknown, the payment may still settle (mppx McpClient).
                     await _settle_attempt(attempt, AttemptOutcome(status="rejected"))
@@ -639,6 +671,18 @@ def _has_problem(error: Exception, problem_type: str) -> bool:
     return (is_dict(problem) and problem.get("type") == problem_type) or (
         is_dict(failure) and failure.get("reason") == problem_type.rsplit("/", 1)[-1]
     )
+
+
+def _answered_problem(error: Exception) -> str | None:
+    """The problem type a payment-required answer carries that the payment lifecycle reads:
+    payment-outcome-unknown, payment-expired or invalid-challenge, else ``None``."""
+    if _is_outcome_unknown(error):
+        return PaymentOutcomeUnknownError.type
+    if _is_payment_expired(error):
+        return PaymentExpiredError.type
+    if _is_invalid_challenge(error):
+        return InvalidChallengeError.type
+    return None
 
 
 def _is_pushed(credential: CoreCredential) -> bool:

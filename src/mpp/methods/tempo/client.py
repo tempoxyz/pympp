@@ -1255,15 +1255,15 @@ def charge(
     paying again, while a new request's fresh challenge would withdraw again.
 
     Example:
-        from mpp.client import Mpp
+        from mpp.client import PaymentClient
         from mpp.methods.tempo import TempoAccount
         from mpp.methods.tempo import client as tempo
 
         account = TempoAccount.from_key("0x...")
-        async with Mpp(
+        async with PaymentClient(
             methods=[tempo.charge(account=account)], allowed_origins=["https://api.example.com"]
         ) as client:
-            response = await client.get("https://api.example.com/resource")
+            response = await client.fetch("https://api.example.com/resource")
     """
     return _client_method(
         _tempo_method(

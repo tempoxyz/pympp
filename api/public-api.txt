@@ -137,14 +137,15 @@ module mpp.client
     EventDispatcher -> mpp.events.EventDispatcher
     Expires: module
     Method -> mpp.methods.Method
-    Mpp -> mpp.client.transport.Mpp
     PAYMENT_FAILED = <PaymentEventName.PAYMENT_FAILED: 'payment.failed'>
     PAYMENT_RESPONSE = <PaymentEventName.PAYMENT_RESPONSE: 'payment.response'>
     PaymentEvent -> mpp.events.PaymentEvent
+    PaymentClient -> mpp.client.transport.PaymentClient
     PaymentEventName -> mpp.events.PaymentEventName
     PaymentRuntime -> mpp.runtime.PaymentRuntime
     PaymentTransport -> mpp.client.transport.PaymentTransport
     WILDCARD_EVENT = <PaymentEventName.WILDCARD: '*'>
+    Mpp -> mpp.client.transport.PaymentClient (deprecated)
 
 module mpp.client.spend
     class AssetLimit
@@ -180,13 +181,14 @@ module mpp.client.transport
         async def aclose(self) -> None
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response
         def on(self, name: str, handler: EventHandler) -> Unsubscribe
-    class Mpp
+    class PaymentClient
         def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | Literal['*'] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None, require_https: bool | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None, trust_env: bool = True) -> None
         async def aclose(self) -> None
         def client(self, **kwargs: Any) -> httpx.AsyncClient
         async def fetch(self, url: str | httpx.URL, *, method: str = 'GET', **kwargs: Any) -> httpx.Response
         property methods: tuple[ClientMethod, ...]
         def on(self, name: str, handler: EventHandler) -> Unsubscribe
+    Mpp -> mpp.client.transport.PaymentClient (deprecated)
 
 module mpp.discovery
     class HandlerRoute

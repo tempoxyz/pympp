@@ -2,7 +2,7 @@
 
 Example:
     # Client-side
-    from mpp.client import Mpp
+    from mpp.client import PaymentClient
     from mpp.methods.stripe import client as stripe
 
     async def create_spt(params):
@@ -10,11 +10,11 @@ Example:
         ...
         return spt_token
 
-    async with Client(
+    async with PaymentClient(
         methods=[stripe.charge(create_token=create_spt, payment_method="pm_card_visa")],
         allowed_origins=["https://api.example.com"],
     ) as client:
-        response = await client.get("https://api.example.com/resource")
+        response = await client.fetch("https://api.example.com/resource")
 
     # Server-side
     from mpp.server import Mpp

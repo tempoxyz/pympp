@@ -31,6 +31,7 @@ from x402.schemas.hooks import SkipHandlerDirective
 from x402.server import x402ResourceServer
 
 from mpp import _expires
+from mpp._auth_params import is_payment_member
 from mpp.errors import InternalPaymentError, VerificationFailedError
 from mpp.methods.evm import server as evm
 from mpp.methods.evm.client import AuthorizationConfig
@@ -232,7 +233,7 @@ def x402_credential(request: Request) -> str | None:
 
 def _has_mpp_credential(request: Request) -> bool:
     authorization = request.headers.get("authorization") or ""
-    return any(part.strip().lower().startswith("payment ") for part in authorization.split(","))
+    return any(is_payment_member(part) for part in authorization.split(","))
 
 
 def select_requirement(

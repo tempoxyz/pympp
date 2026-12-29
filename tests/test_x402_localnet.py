@@ -38,7 +38,7 @@ from x402.schemas import PaymentPayload, PaymentRequired, PaymentRequirements
 
 from mpp import Challenge, Receipt
 from mpp.client import ANY_ORIGIN
-from mpp.client import Mpp as MppClient
+from mpp.client import PaymentClient as MppClient
 from mpp.methods.evm import EvmAsset, challenge_hash, evm
 from mpp.server import Mpp, pay
 from mpp.store import MemoryStore

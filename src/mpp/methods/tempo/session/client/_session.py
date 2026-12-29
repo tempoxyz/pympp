@@ -1104,12 +1104,12 @@ def session(
     :meth:`SessionManager.close`), which settles what the channel already spent.
 
     Example:
-        from mpp.client import Mpp
+        from mpp.client import PaymentClient
         from mpp.methods.tempo import TempoAccount
         from mpp.methods.tempo import client as tempo
 
         account = TempoAccount.from_key("0x...")
-        async with Mpp(
+        async with PaymentClient(
             methods=[tempo.session(account=account, max_deposit="5")],
             allowed_origins=["https://api.example.com"],
         ) as mpp:
