@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict
 
 from mpp import Challenge, Credential
 from mpp._spend_fee import fee_limit
+from mpp.client import ANY_ORIGIN
 from mpp.client.spend import AssetLimit, Context, Plan, Split, check, requirement
 from mpp.client.transport import PaymentTransport, _FeeRefusedError
 from mpp.errors import PaymentError, PaymentExpiredError, PaymentLimitExceededError
@@ -265,7 +266,9 @@ async def test_transport_refuses_the_first_offer_over_max_payment(
     method, paid = tempo_client()
     over, within = challenge(id="over", **refused_fields), challenge(id="within")
     server = Server(offer(over, within), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentLimitExceededError) as refused:
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert (refused.value.limit, refused.value.reason) == ("max_payment", reason)
@@ -277,7 +280,9 @@ async def test_transport_pays_the_first_offer_when_max_payment_allows_it() -> No
     method, paid = tempo_client()
     within, over = challenge(id="within"), challenge(id="over", amount="5000")
     server = Server(offer(within, over), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert response.status_code == 200
     assert [call.args[0].id for call in paid.await_args_list] == ["within"]
@@ -291,7 +296,9 @@ async def test_transport_refuses_the_first_offer_authorize_refuses() -> None:
             raise PaymentLimitExceededError("amount", limit="authorize")
 
     server = Server(offer(challenge(id="refused"), challenge(id="allowed")), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, authorize=authorize)
+    transport = PaymentTransport(
+        methods=[method], inner=server, authorize=authorize, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentLimitExceededError):
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     paid.assert_not_awaited()
@@ -328,7 +335,9 @@ async def raise_zone_fee(challenge: Challenge) -> None:
 async def test_transport_refuses_the_first_offer_its_fee_takes_over_max_payment() -> None:
     method, paid, quoted = fee_client({"zone": 5})
     server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentLimitExceededError) as refused:
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert refused.value.reason == "amount"
@@ -352,7 +361,9 @@ async def test_transport_refuses_an_offer_after_a_foreign_realm_proof_its_fee_ta
         ),
         httpx.Response(200),
     )
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     request = httpx.Request("GET", "https://example.com")
     with pytest.raises(PaymentLimitExceededError) as refused:
         await transport.handle_async_request(request)
@@ -390,7 +401,10 @@ async def test_transport_releases_the_402_before_quoting_a_fee() -> None:
     first = offer(challenge(id="zone"))
     server = Server(httpx.Response(402, headers=first.headers, stream=stream), httpx.Response(200))
     transport = PaymentTransport(
-        methods=[replace(method, spending_fee=spending_fee)], inner=server, max_payment=LIMIT
+        methods=[replace(method, spending_fee=spending_fee)],
+        inner=server,
+        max_payment=LIMIT,
+        allowed_origins=ANY_ORIGIN,
     )
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert response.status_code == 200
@@ -413,7 +427,10 @@ def test_transport_releases_the_402_before_quoting_a_fee_under_trio() -> None:
     first = offer(challenge(id="zone"))
     server = Server(httpx.Response(402, headers=first.headers, stream=stream), httpx.Response(200))
     transport = PaymentTransport(
-        methods=[replace(method, spending_fee=spending_fee)], inner=server, max_payment=LIMIT
+        methods=[replace(method, spending_fee=spending_fee)],
+        inner=server,
+        max_payment=LIMIT,
+        allowed_origins=ANY_ORIGIN,
     )
 
     async def main() -> httpx.Response:
@@ -436,7 +453,9 @@ async def test_transport_returns_a_readable_402_after_a_fee_refusal_on_retry() -
             stream=httpx.ByteStream(b"no"),
         ),
     )
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert response.status_code == 402
     assert await response.aread() in (b"no", b"")
@@ -445,7 +464,9 @@ async def test_transport_returns_a_readable_402_after_a_fee_refusal_on_retry() -
 async def test_transport_refuses_when_every_offer_fee_takes_it_over_max_payment() -> None:
     method, paid, _ = fee_client({"zone": 5})
     server = Server(offer(challenge(id="zone")))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentLimitExceededError) as refused:
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert refused.value.reason == "amount"
@@ -456,7 +477,9 @@ async def test_transport_refuses_when_a_fee_quoted_on_payment_is_over() -> None:
     # The quote fails while offers are selected, so the offer is quoted again when paid.
     method, paid, quoted = fee_client({"zone": [RuntimeError("fee unavailable"), 5]})
     server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentLimitExceededError):
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     paid.assert_not_awaited()
@@ -471,7 +494,9 @@ async def test_transport_refuses_when_a_fee_rises_while_paid(later: bool) -> Non
     paid.side_effect = raise_zone_fee
     offers = [challenge(id="zone"), challenge(id="direct")] if later else [challenge(id="zone")]
     server = Server(offer(*offers), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentLimitExceededError):
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert [call.args[0].id for call in paid.await_args_list] == ["zone"]
@@ -491,7 +516,11 @@ async def test_transport_refuses_when_a_fee_rises_while_paid_and_the_order_chang
 
     server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
     transport = PaymentTransport(
-        methods=[method], inner=server, max_payment=LIMIT, order_challenges=order
+        methods=[method],
+        inner=server,
+        max_payment=LIMIT,
+        order_challenges=order,
+        allowed_origins=ANY_ORIGIN,
     )
     with pytest.raises(PaymentLimitExceededError):
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
@@ -505,7 +534,9 @@ async def test_transport_returns_a_readable_402_when_a_fee_refuses_a_paid_retry(
     streamed = offer(challenge(id="zone"))
     streamed = httpx.Response(402, headers=streamed.headers, stream=Stream())
     server = Server(offer(challenge(id="first")), streamed)
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     # After a paid retry, the 402 is the server's answer, readable once its offer is refused.
     assert response.status_code == 402
@@ -522,7 +553,9 @@ async def test_transport_raises_a_limit_refusal_a_method_raises(
     method, paid, _ = fee_client({})
     paid.side_effect = PaymentLimitExceededError("amount")
     server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=max_payment)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=max_payment, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentLimitExceededError):
         await asyncio.wait_for(
             transport.handle_async_request(httpx.Request("GET", "https://example.com")), 5
@@ -534,7 +567,9 @@ async def test_transport_raises_a_limit_refusal_a_fee_quote_raises() -> None:
     # A quote's own refusal is reported when the offer is paid, not taken for max_payment's.
     method, paid, _ = fee_client({"zone": PaymentLimitExceededError("amount")})
     server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentLimitExceededError):
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     paid.assert_not_awaited()
@@ -563,12 +598,16 @@ async def test_transport_refuses_when_a_payment_it_joined_is_refused() -> None:
 
     paid.side_effect = create
     first = PaymentTransport(
-        methods=[method], inner=Server(offer(challenge(id="zone"))), max_payment=LIMIT
+        methods=[method],
+        inner=Server(offer(challenge(id="zone"))),
+        max_payment=LIMIT,
+        allowed_origins=ANY_ORIGIN,
     )
     second = PaymentTransport(
         methods=[method],
         inner=Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200)),
         max_payment=LIMIT,
+        allowed_origins=ANY_ORIGIN,
     )
     refused, joined_refused = await asyncio.wait_for(
         asyncio.gather(
@@ -608,12 +647,16 @@ async def test_transport_pays_again_when_a_payment_it_joined_is_refused_under_a_
 
     paid.side_effect = create
     first = PaymentTransport(
-        methods=[method], inner=Server(offer(challenge(id="zone"))), max_payment=LIMIT
+        methods=[method],
+        inner=Server(offer(challenge(id="zone"))),
+        max_payment=LIMIT,
+        allowed_origins=ANY_ORIGIN,
     )
     second = PaymentTransport(
         methods=[method],
         inner=Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200)),
         max_payment=[AssetLimit(network="tempo", asset="USD", amount=1001)],
+        allowed_origins=ANY_ORIGIN,
     )
     refused, response = await asyncio.wait_for(
         asyncio.gather(
@@ -642,7 +685,11 @@ async def test_transport_raises_a_fee_refusal_the_authorize_hook_raises() -> Non
 
     server = Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200))
     transport = PaymentTransport(
-        methods=[method], inner=server, max_payment=LIMIT, authorize=authorize
+        methods=[method],
+        inner=server,
+        max_payment=LIMIT,
+        authorize=authorize,
+        allowed_origins=ANY_ORIGIN,
     )
     with pytest.raises(PaymentLimitExceededError):
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
@@ -676,7 +723,9 @@ async def test_transport_pays_again_when_a_payment_it_joined_is_refused_with_no_
 
     paid.side_effect = create
     server = Server(offer(challenge(id="zone")), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, **options)
+    transport = PaymentTransport(
+        methods=[method], inner=server, **options, allowed_origins=ANY_ORIGIN
+    )
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert response.status_code == 200
     assert [call.args[0].id for call in paid.await_args_list] == ["zone", "zone"]
@@ -687,7 +736,7 @@ async def test_transport_raises_a_joined_refusal_again_with_no_limit() -> None:
     method, paid, _ = fee_client({})
     paid.side_effect = lambda challenge: (_ for _ in ()).throw(joined_refusal(challenge))
     server = Server(offer(challenge(id="zone")), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server)
+    transport = PaymentTransport(methods=[method], inner=server, allowed_origins=ANY_ORIGIN)
     with pytest.raises(PaymentLimitExceededError):
         await asyncio.wait_for(
             transport.handle_async_request(httpx.Request("GET", "https://example.com")), 5
@@ -710,7 +759,9 @@ async def test_transport_returns_a_readable_402_when_a_joined_offer_is_refused_a
     streamed = httpx.Response(402, headers=streamed.headers, stream=Stream())
     server = Server(offer(challenge(id="first")), streamed)
     limit = [AssetLimit(network="tempo", asset="USD", amount=1001)]
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=limit)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=limit, allowed_origins=ANY_ORIGIN
+    )
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert response.status_code == 402
     assert await response.aread() == b""
@@ -738,7 +789,9 @@ async def test_transport_pays_the_selected_method_offer_again_once_after_a_joine
     limits = [
         AssetLimit(network=network, asset="USD", amount=1001) for network in ["tempo", "other"]
     ]
-    transport = PaymentTransport(methods=[tempo, other], inner=server, max_payment=limits)
+    transport = PaymentTransport(
+        methods=[tempo, other], inner=server, max_payment=limits, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentLimitExceededError):
         await asyncio.wait_for(
             transport.handle_async_request(httpx.Request("GET", "https://example.com")), 5
@@ -750,7 +803,9 @@ async def test_transport_pays_the_selected_method_offer_again_once_after_a_joine
 async def test_transport_reports_a_negative_fee_quoted_while_offers_are_selected() -> None:
     method, paid, quoted = fee_client({"zone": -1})
     server = Server(offer(challenge(id="zone"), challenge(id="direct")))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     failed: list[Any] = []
     transport.on(PAYMENT_FAILED, failed.append)
     with pytest.raises(ValueError, match="negative fee"):
@@ -764,7 +819,9 @@ async def test_transport_reports_a_negative_fee_quoted_while_offers_are_selected
 async def test_transport_reports_a_fee_quote_that_fails() -> None:
     method, paid, quoted = fee_client({"zone": RuntimeError("fee unavailable")})
     server = Server(offer(challenge(id="zone"), challenge(id="direct")))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(RuntimeError, match="fee unavailable"):
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     paid.assert_not_awaited()
@@ -783,6 +840,7 @@ async def test_transport_quotes_no_fee_for_a_request_it_refuses_to_pay(
 ) -> None:
     method, paid, quoted = fee_client({"zone": 1})
     server = Server(offer(challenge(id="zone")))
+    options.setdefault("allowed_origins", ANY_ORIGIN)
     transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT, **options)
     with pytest.raises(PaymentError):
         await transport.handle_async_request(httpx.Request("GET", url))
@@ -793,7 +851,9 @@ async def test_transport_quotes_no_fee_for_a_request_it_refuses_to_pay(
 async def test_transport_refuses_when_no_offer_is_allowed() -> None:
     method, paid = tempo_client()
     server = Server(offer(challenge(amount="5000")))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentLimitExceededError):
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     paid.assert_not_awaited()
@@ -803,7 +863,9 @@ async def test_transport_raises_for_an_expired_challenge() -> None:
     method, paid = tempo_client()
     authorize = AsyncMock()
     server = Server(offer(challenge(expires="2020-01-01T00:00:00Z")))
-    transport = PaymentTransport(methods=[method], inner=server, authorize=authorize)
+    transport = PaymentTransport(
+        methods=[method], inner=server, authorize=authorize, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentExpiredError):
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     authorize.assert_not_awaited()
@@ -815,7 +877,11 @@ async def test_transport_returns_a_final_402_after_a_paid_retry() -> None:
     authorize = AsyncMock()
     server = Server(offer(challenge(id="first")), offer(challenge(id="second", amount="5000")))
     transport = PaymentTransport(
-        methods=[method], inner=server, max_payment=LIMIT, authorize=authorize
+        methods=[method],
+        inner=server,
+        max_payment=LIMIT,
+        authorize=authorize,
+        allowed_origins=ANY_ORIGIN,
     )
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert response.status_code == 402
@@ -839,7 +905,9 @@ async def test_authorize_runs_after_the_402_is_released() -> None:
         ),
         httpx.Response(200),
     )
-    transport = PaymentTransport(methods=[method], inner=server, authorize=authorize)
+    transport = PaymentTransport(
+        methods=[method], inner=server, authorize=authorize, allowed_origins=ANY_ORIGIN
+    )
     await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert closed == [True]
 
@@ -856,7 +924,9 @@ async def test_transport_pays_an_only_offer_with_an_empty_split_list() -> None:
     method, paid = tempo_client()
     unsplit = challenge(id="unsplit", methodDetails={"splits": []})
     server = Server(offer(unsplit), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert response.status_code == 200
     assert [call.args[0].id for call in paid.await_args_list] == ["unsplit"]
@@ -899,7 +969,9 @@ async def test_transport_refuses_an_offer_with_an_unparseable_padded_amount() ->
     padded = challenge(id="padded", amount="0" * 5000 + "1")
     within = challenge(id="within")
     server = Server(offer(padded, within), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentLimitExceededError) as refused:
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert refused.value.reason == "asset"
@@ -911,7 +983,9 @@ async def test_transport_skips_an_offer_with_an_oversized_amount() -> None:
     within = challenge(id="within")
     oversized = challenge(id="oversized", amount="1" * 4301)
     server = Server(offer(within, oversized), httpx.Response(200))
-    transport = PaymentTransport(methods=[method], inner=server, max_payment=LIMIT)
+    transport = PaymentTransport(
+        methods=[method], inner=server, max_payment=LIMIT, allowed_origins=ANY_ORIGIN
+    )
     response = await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     assert response.status_code == 200
     assert [call.args[0].id for call in paid.await_args_list] == ["within"]
@@ -924,7 +998,9 @@ async def test_transport_raises_what_authorize_raises() -> None:
         raise PaymentExpiredError("refused by the hook")
 
     server = Server(offer(challenge()))
-    transport = PaymentTransport(methods=[method], inner=server, authorize=authorize)
+    transport = PaymentTransport(
+        methods=[method], inner=server, authorize=authorize, allowed_origins=ANY_ORIGIN
+    )
     with pytest.raises(PaymentExpiredError, match="refused by the hook"):
         await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
     paid.assert_not_awaited()
