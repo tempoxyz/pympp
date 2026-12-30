@@ -284,7 +284,7 @@ async def test_streamed_body_keeps_an_outer_mark() -> None:
     producer_method.create_credential.assert_not_awaited()
 
 
-async def test_multipart_body_is_not_wrapped() -> None:
+async def test_multipart_body_stays_replayable() -> None:
     seen: list[httpx.Request] = []
 
     class Reader(httpx.AsyncBaseTransport):
@@ -300,3 +300,21 @@ async def test_multipart_body_is_not_wrapped() -> None:
         response = await client.post("https://example.com/upload", files={"file": b"data"})
     assert response.status_code == 200
     assert len(seen) == 1
+
+
+async def test_body_the_inner_transport_buffered_is_kept() -> None:
+    class Reader(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert await request.aread() == b"chunk"
+            return httpx.Response(200)
+
+    async def body() -> AsyncIterator[bytes]:
+        yield b"chunk"
+
+    outer = PaymentTransport(
+        methods=[MockMethod().client], inner=Reader(), allowed_origins=ANY_ORIGIN
+    )
+    async with httpx.AsyncClient(transport=outer) as client:
+        response = await client.post("https://example.com/upload", content=body())
+    assert response.status_code == 200
+    assert isinstance(response.request.stream, httpx.ByteStream)

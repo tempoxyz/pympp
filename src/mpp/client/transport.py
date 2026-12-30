@@ -96,7 +96,7 @@ from mpp.runtime import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 
     from mpp.identity import HeaderPairs, Prover
     from mpp.x402._types import PaymentPayload
@@ -821,6 +821,22 @@ class _UnmarkedStream(httpx.AsyncByteStream):
         await self._stream.aclose()
 
 
+class _UnmarkedSyncStream(_UnmarkedStream, httpx.SyncByteStream):
+    """An _UnmarkedStream over a body httpx can also read synchronously (bytes, multipart), which
+    keeps that side so the request still counts as replayable."""
+
+    def __init__(self, stream: httpx.SyncByteStream, outer: _Enclosing | None) -> None:
+        assert isinstance(stream, httpx.AsyncByteStream)
+        super().__init__(stream, outer)
+        self._sync = stream
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._sync
+
+    def close(self) -> None:
+        self._sync.close()
+
+
 class PaymentTransport(httpx.AsyncBaseTransport):
     """httpx transport that handles 402 Payment Required responses.
 
@@ -1018,12 +1034,14 @@ class PaymentTransport(httpx.AsyncBaseTransport):
     async def _send_inner(self, request: httpx.Request) -> httpx.Response:
         """Send a request through the inner transport, marked as enclosed by this one."""
         stream = request.stream
-        # Only an async-only body runs caller code while it is sent; a body httpx can also read
-        # synchronously (bytes, multipart) is left as is, so it still counts as replayable.
-        if isinstance(stream, httpx.AsyncByteStream) and not isinstance(
-            stream, httpx.SyncByteStream
-        ):
-            request.stream = _UnmarkedStream(stream, _ENCLOSING_TRANSPORT.get())
+        wrapper: _UnmarkedStream | None = None
+        if isinstance(stream, httpx.SyncByteStream) and isinstance(stream, httpx.AsyncByteStream):
+            if not isinstance(stream, httpx.ByteStream):
+                wrapper = _UnmarkedSyncStream(stream, _ENCLOSING_TRANSPORT.get())
+        elif isinstance(stream, httpx.AsyncByteStream):
+            wrapper = _UnmarkedStream(stream, _ENCLOSING_TRANSPORT.get())
+        if wrapper is not None:
+            request.stream = wrapper
         enclosing = _Enclosing()
         token = _ENCLOSING_TRANSPORT.set(enclosing)
         try:
@@ -1031,7 +1049,10 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         finally:
             enclosing.active = False
             _ENCLOSING_TRANSPORT.reset(token)
-            request.stream = stream
+            # A stream the inner transport replaced, such as the buffered body request.aread()
+            # installs, is kept.
+            if wrapper is not None and request.stream is wrapper:
+                request.stream = stream
 
     async def _buffer_resendable(self, request: httpx.Request) -> bool:
         """Read a request's body into memory only if identity may resend it, and say whether it
