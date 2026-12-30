@@ -299,6 +299,17 @@ async def test_a_copy_with_another_scope_never_shortens_the_grace(
             credential_grace_ms=grace_ms,
         )
 
+    # Without the copy that derives the signed scope, a mismatch stays one.
+    if other is not None:
+        issued = challenge(
+            await Mpp(methods=scoped("a", 60_000), realm=REALM, secret_key=SECRET).charge(
+                **options(clock)
+            )(http_request())
+        )
+        mpp = Mpp(methods=[scoped(other, 0), scoped(None, 0)], realm=REALM, secret_key=SECRET)
+        with pytest.raises(InvalidChallengeError, match="scope does not match"):
+            await mpp.broadcast_credential(present(issued), request={"amount": "1"})
+
     copies = [scoped(other, 0), scoped("a", 60_000)]
     issuer = Mpp(methods=copies[1], realm=REALM, secret_key=SECRET)
     issued = challenge(await issuer.charge(**options(clock))(http_request()))
