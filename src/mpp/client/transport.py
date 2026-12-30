@@ -776,11 +776,24 @@ def _client_payment_failed_payload(
 
 _NESTED_TRANSPORT_MESSAGE = "A PaymentTransport cannot send through another PaymentTransport"
 
-# Set while a PaymentTransport's inner transport handles its request. Everything that runs there
-# with this context is part of that request, so no PaymentTransport there may pay: it would pay
-# with its own methods, limits and hooks before the enclosing one saw the 402. Hooks and methods
-# run outside the inner transport, so they never see it.
-_ENCLOSING_TRANSPORT: ContextVar[bool] = ContextVar("mpp_enclosing_transport", default=False)
+
+class _Enclosing:
+    """A PaymentTransport's request to its inner transport, active until that call returns."""
+
+    __slots__ = ("active",)
+
+    def __init__(self) -> None:
+        self.active = True
+
+
+# Set while a PaymentTransport's inner transport handles its request. What runs there with this
+# context while that request is in flight is part of it, so no PaymentTransport there may pay: it
+# would pay with its own methods, limits and hooks before the enclosing one saw the 402. Hooks and
+# methods run outside the inner transport, so they never see it. A task started there keeps the
+# context after the request returns, so the mark is cleared rather than only reset.
+_ENCLOSING_TRANSPORT: ContextVar[_Enclosing | None] = ContextVar(
+    "mpp_enclosing_transport", default=None
+)
 
 
 class PaymentTransport(httpx.AsyncBaseTransport):
@@ -848,12 +861,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 against the request body this transport receives, so a transport that
                 re-encodes request bodies (such as compressing them) belongs in front of
                 this one, not inside it. It must not be another ``PaymentTransport``, which
-                raises ``ValueError``. One behind another transport raises
-                :class:`~mpp.errors.PaymentError` before it sends anything, and so does any
-                ``PaymentTransport`` that ``inner`` reaches with the context it runs in, whatever
-                request it sends: code there that pays a separate request, such as a handler
-                called in process that pays an upstream API, sends it from a task started with a
-                new ``contextvars.Context()``.
+                raises ``ValueError``. A ``PaymentTransport`` behind another transport, or any
+                one that ``inner`` reaches with its context while the request is in flight, raises
+                :class:`~mpp.errors.PaymentError` before it sends a request it could pay. A request
+                that carries a Credential, or that it never pays, is sent as before. Code there
+                that pays a separate request, such as a handler called in process that pays an
+                upstream API, sends it from a task started with a new
+                ``contextvars.Context()``.
             allowed_origins: Exact HTTP(S) origins authorized for automatic payments.
                 Includes scheme and port. Without it (``None``, the default) or with an empty
                 sequence, no payment is made: the ``402`` raises a
@@ -978,10 +992,12 @@ class PaymentTransport(httpx.AsyncBaseTransport):
 
     async def _send_inner(self, request: httpx.Request) -> httpx.Response:
         """Send a request through the inner transport, marked as enclosed by this one."""
-        token = _ENCLOSING_TRANSPORT.set(True)
+        enclosing = _Enclosing()
+        token = _ENCLOSING_TRANSPORT.set(enclosing)
         try:
             return await self._inner.handle_async_request(request)
         finally:
+            enclosing.active = False
             _ENCLOSING_TRANSPORT.reset(token)
 
     async def _buffer_resendable(self, request: httpx.Request) -> bool:
@@ -997,8 +1013,6 @@ class PaymentTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         """Handle request, automatically retrying on 402 with credentials."""
-        if _ENCLOSING_TRANSPORT.get():
-            raise PaymentError(_NESTED_TRANSPORT_MESSAGE)
         current_origin = _origin(request.url)
         original_origin = request.extensions.setdefault(_ORIGINAL_ORIGIN_EXTENSION, current_origin)
         if self._identity is not None and current_origin != original_origin:
@@ -1025,6 +1039,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             if supplied_payment and response.status_code == 402:
                 await self._report_attached(request, response)
             return response
+
+        # A request this transport could pay, below another PaymentTransport's inner transport.
+        # One that carries a credential or is marked as never paid (above) passes, as it pays
+        # nothing here.
+        enclosing = _ENCLOSING_TRANSPORT.get()
+        if enclosing is not None and enclosing.active:
+            raise PaymentError(_NESTED_TRANSPORT_MESSAGE)
 
         accept_payment = _accept_payment(self._runtime.methods)
         if accept_payment and "accept-payment" not in request.headers:

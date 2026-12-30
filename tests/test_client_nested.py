@@ -145,3 +145,66 @@ async def test_separate_request_in_new_context_is_paid() -> None:
         response = await client.get("https://example.com/paid")
     assert response.status_code == 200
     upstream_method.create_credential.assert_awaited()
+
+
+async def test_never_paid_request_passes_below_inner_transport() -> None:
+    server = _Server()
+    inner_method = MockMethod()
+    inner = PaymentTransport(
+        methods=[inner_method.client], inner=server, allowed_origins=ANY_ORIGIN
+    )
+
+    class Handler(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            keys = httpx.Request(
+                "GET",
+                "https://example.com/keys",
+                extensions={"mpp.payment_attempted": True},
+            )
+            assert (await inner.handle_async_request(keys)).status_code == 402
+            return httpx.Response(200)
+
+    outer = PaymentTransport(
+        methods=[MockMethod().client], inner=Handler(), allowed_origins=ANY_ORIGIN
+    )
+    async with httpx.AsyncClient(transport=outer) as client:
+        response = await client.get("https://example.com/paid")
+    assert response.status_code == 200
+    inner_method.create_credential.assert_not_awaited()
+    assert [str(request.url) for request in server.requests] == ["https://example.com/keys"]
+
+
+async def test_task_started_below_inner_transport_pays_after_request() -> None:
+    server = _Server()
+    worker_method = MockMethod()
+    worker = httpx.AsyncClient(
+        transport=PaymentTransport(
+            methods=[worker_method.client], inner=server, allowed_origins=ANY_ORIGIN
+        )
+    )
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    responses: list[httpx.Response] = []
+
+    async def work() -> None:
+        await started.wait()
+        responses.append(await worker.get("https://example.com/data"))
+
+    tasks: list[asyncio.Task[None]] = []
+
+    class Handler(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            tasks.append(asyncio.create_task(work()))
+            finished.set()
+            return httpx.Response(200)
+
+    outer = PaymentTransport(
+        methods=[MockMethod().client], inner=Handler(), allowed_origins=ANY_ORIGIN
+    )
+    async with worker, httpx.AsyncClient(transport=outer) as client:
+        assert (await client.get("https://example.com/paid")).status_code == 200
+        await finished.wait()
+        started.set()
+        await asyncio.gather(*tasks)
+    assert responses[0].status_code == 200
+    worker_method.create_credential.assert_awaited_once()
