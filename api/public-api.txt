@@ -1673,8 +1673,12 @@ module mpp.server
     VerificationFailedError -> mpp.errors.VerificationFailedError
     VerifyContext -> mpp.server.method.VerifyContext
     WILDCARD_EVENT = <PaymentEventName.WILDCARD: '*'>
+    accept_payment: module
     compose -> mpp.server.compose.compose
     pay -> mpp.server.decorator.pay
+
+module mpp.server.accept_payment
+    def negotiate(challenges: Sequence[_ChallengeT], input: Request | HeadersInput) -> list[_ChallengeT]
 
 module mpp.server.asgi
     DEFAULT_MAX_BODY_SIZE = 10485760
