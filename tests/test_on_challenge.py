@@ -6,6 +6,7 @@ import asyncio
 import pickle
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -94,17 +95,26 @@ class Server(httpx.AsyncBaseTransport):
 
 
 class Stream(httpx.AsyncByteStream):
-    """A 100 KB body in two chunks that records when it is closed."""
+    """A body that records when it is closed."""
 
-    def __init__(self) -> None:
+    def __init__(self, *chunks: bytes) -> None:
+        self.chunks = chunks
         self.closed = False
 
     async def __aiter__(self):
-        yield b"a" * 70_000
-        yield b"b" * 30_000
+        for chunk in self.chunks:
+            yield chunk
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+class Stalled(Stream):
+    """A body whose end never arrives."""
+
+    async def __aiter__(self):
+        yield b"early"
+        await asyncio.sleep(60)
 
 
 def transport(
@@ -196,7 +206,7 @@ async def test_a_decision_that_is_not_a_bool_pays_nothing(decision: Any) -> None
 
 async def test_http_decline_cuts_and_flags_a_large_body() -> None:
     method, _ = payer()
-    stream = Stream()
+    stream = Stream(b"a" * 70_000, b"b" * 30_000)
 
     def on_challenge(challenge: Challenge) -> bool:
         # The connection is free while the hook decides.
@@ -209,6 +219,33 @@ async def test_http_decline_cuts_and_flags_a_large_body() -> None:
     assert response.status_code == 402
     assert response.content == b"a" * 65_536
     assert response.extensions["mpp.body_truncated"] is True
+
+
+async def test_http_decline_cuts_and_flags_a_slow_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mpp.client.transport._ERROR_BODY_TIMEOUT", 0.01)
+    method, created = payer()
+    payments = transport(method, Server(offer(challenge(), stream=Stalled())), lambda c: False)
+    async with httpx.AsyncClient(transport=payments) as client:
+        response = await asyncio.wait_for(client.get(URL), 5)
+    assert (response.status_code, response.content) == (402, b"early")
+    assert response.extensions["mpp.body_truncated"] is True
+    created.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("size", "cut"), [(65_536, False), (65_537, True)])
+async def test_http_decline_after_a_fee_quote_keeps_the_same_bound(size: int, cut: bool) -> None:
+    # max_payment quotes the method's fee before the hook runs, which reads the body too.
+    method, created = payer()
+    method = replace(method, spending_fee=AsyncMock(return_value=0))
+    server = Server(offer(challenge(), stream=Stream(b"a" * size)))
+    limit = AssetLimit(network="tempo", asset="USD", amount=1000)
+    async with httpx.AsyncClient(
+        transport=transport(method, server, lambda c: False, max_payment=[limit])
+    ) as client:
+        response = await client.get(URL)
+    assert (response.status_code, response.content) == (402, b"a" * 65_536)
+    assert response.extensions.get("mpp.body_truncated", False) is cut
+    created.assert_not_awaited()
 
 
 @pytest.mark.parametrize("size", [100, 100_000])
