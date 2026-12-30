@@ -497,6 +497,45 @@ async def test_mcp_decline_after_a_refused_payment_reports_the_credential_sent()
     assert ids(created) == ["first"]
 
 
+async def test_mcp_decline_after_a_charge_and_a_proof_reports_the_charge() -> None:
+    method, created = payer()
+    refusal = required(challenge("proof", amount="0"))
+    client, _ = mcp(
+        method,
+        [required(challenge("first")), refusal, required(challenge("second"))],
+        lambda challenge: challenge.id != "second",
+    )
+    with pytest.raises(PaymentOutcomeUnknownError) as raised:
+        await client.call_tool("report", {})
+    assert raised.value.challenge.id == "first"
+    assert raised.value.cause is refusal
+    assert find(raised.value, PaymentDeclinedError) is not None
+    assert ids(created) == ["first", "proof"]
+
+
+@pytest.mark.parametrize("sent", [False, True])
+async def test_mcp_hook_payment_error_never_replaces_the_credential_sent(sent: bool) -> None:
+    # The hook pays for something else, whose outcome is unknown.
+    method, _ = payer()
+    nested = PaymentOutcomeUnknownError(challenge("nested"), TimeoutError())
+
+    def on_challenge(challenge: Challenge) -> bool:
+        if challenge.id == "first" and sent:
+            return True
+        raise nested
+
+    client, _ = mcp(
+        method, [required(challenge("first")), required(challenge("second"))], on_challenge
+    )
+    with pytest.raises(PaymentOutcomeUnknownError) as raised:
+        await client.call_tool("report", {})
+    if sent:
+        assert raised.value.challenge.id == "first"
+        assert raised.value.__cause__ is nested
+    else:
+        assert raised.value is nested
+
+
 async def test_mcp_does_not_ask_when_the_credential_is_sent_again() -> None:
     method, created = payer(settled=False)
     asked = AsyncMock(return_value=True)

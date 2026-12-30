@@ -332,6 +332,8 @@ class McpClient:
         )
         # The Credential last sent and the server's refusal of it, once a round has ended.
         refused: tuple[MCPChallenge, BaseException] | None = None
+        # The same for the last one that may still settle, so not a zero-amount Tempo proof.
+        unsettled: tuple[MCPChallenge, BaseException] | None = None
         while True:
             attempt = PaymentAttempt()
             # Set while the on_challenge hook decides: a decline or what it raises.
@@ -383,15 +385,18 @@ class McpClient:
                 # cancelled after signing (as over HTTP).
                 with CancelScope(shield=True):
                     await _settle_attempt(attempt, AttemptOutcome(status="rejected"))
+                if deciding and isinstance(failure, Exception):
+                    # The hook's answer stands unless a Credential sent earlier may still settle.
+                    # A payment the hook made itself is only the cause then.
+                    if unsettled is None:
+                        raise
+                    raise PaymentOutcomeUnknownError(*unsettled) from failure
                 if (
                     refused is None
                     or not isinstance(failure, Exception)
                     # The method's own report of funds it moved (a broadcast push payment's
                     # hash, a pending Zone withdrawal's Challenge): keep it, as over HTTP.
                     or isinstance(failure, _FUNDS_MOVED_ERRORS)
-                    # The refused Credential was a zero-amount Tempo proof, which settles
-                    # nothing to reconcile: the hook's answer to the real charge stands.
-                    or (deciding and _is_zero_tempo_charge(refused[0].to_core()))
                 ):
                     raise
                 # A later round failed before sending (such as an expired replacement): the
@@ -540,6 +545,8 @@ class McpClient:
                             transaction_hash=reported_hash,
                         ) from exc
                     refused = (challenge, exc)
+                    if not _is_zero_tempo_charge(core_challenge):
+                        unsettled = refused
                     challenge, method = selected
                     break
 
