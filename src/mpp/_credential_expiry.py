@@ -123,6 +123,13 @@ def _expiry_grace_ms(challenge: Any) -> int | None:
     return None if match is None else int(match.group(1))
 
 
+def _shared_grace_ms(target: Any, credential: Credential) -> int | None:
+    """The shorter of the ``credential_grace_ms`` of ``target``, if it has one, and the length bound
+    to the credential's challenge."""
+    bound = _bound_grace_ms(target)
+    return None if bound is None else min(bound, _expiry_grace_ms(credential.challenge) or 0)
+
+
 def grace_of(target: Any, credential: Credential) -> float:
     """The grace ``target`` (a server method or intent) gives ``credential``, in seconds.
 
@@ -130,9 +137,9 @@ def grace_of(target: Any, credential: Credential) -> float:
     challenge. Others give what their ``_credential_grace`` function says, if any, to a challenge
     whose marker has no length. A challenge issued without a marker gets none.
     """
-    bound = _bound_grace_ms(target)
+    bound = _shared_grace_ms(target, credential)
     if bound is not None:
-        return min(bound, _expiry_grace_ms(credential.challenge) or 0) / 1000
+        return bound / 1000
     if not has_expiry_grace(credential.challenge):
         return 0.0
     grace = getattr(target, "_credential_grace", None)
@@ -161,7 +168,13 @@ def prefer_grace(
     same = [one for one in candidates if _marker(issued_grace(target(one))) == marker]
     if same or not candidates:
         return same
-    graces = [grace_of(target(one), credential) for one in candidates]
+
+    def grace_ms(one: _T) -> float:
+        # Whole milliseconds where bound: seconds would round the longest ones to the same float.
+        bound = _shared_grace_ms(target(one), credential)
+        return grace_of(target(one), credential) * 1000 if bound is None else bound
+
+    graces = [grace_ms(one) for one in candidates]
     longest = max(graces)
     return [one for one, grace in zip(candidates, graces, strict=True) if grace == longest]
 

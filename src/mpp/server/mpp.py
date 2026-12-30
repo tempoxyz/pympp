@@ -705,8 +705,8 @@ class Mpp:
                     "credential matches several configured methods; "
                     "they cannot be told apart by request",
                 )
-            # Only copies that settle alike are left. The one whose derived scope the client
-            # signed comes before one that gives a longer grace.
+            # Only copies that settle alike are left. The one that derives the scope the client
+            # signed comes before one that derives none, and both before one with a longer grace.
             matching = _select(matching, request)
             in_scope = [
                 candidate
@@ -715,7 +715,8 @@ class Mpp:
                     scopes.get(id(candidate)), echoed_request.get("_mppx_scope"), wire=False
                 )
             ]
-            method = _select_by_grace(in_scope or matching, credential)[0]
+            derived = [one for one in in_scope if scopes.get(id(one)) is not None]
+            method = _select_by_grace(derived or in_scope or matching, credential)[0]
             if normalized:
                 # Route issuance binds the normalized input's scope, including one the
                 # method's resolve_request derives.

@@ -257,11 +257,14 @@ async def test_standalone_broadcast_picks_the_copy_that_issued_the_grace(
     assert deposit.broadcasts == ["tx-1"]
 
 
-async def test_standalone_broadcast_picks_the_scope_before_the_grace(clock: Clock) -> None:
+@pytest.mark.parametrize("other", ["b", None])
+async def test_standalone_broadcast_picks_the_scope_before_the_grace(
+    clock: Clock, other: str | None
+) -> None:
     # Copies that share their hooks but derive another scope; the issuer's grace was lowered.
     deposit = Deposit(60_000)
 
-    def scoped(scope: str, grace_ms: int) -> ServerMethod:
+    def scoped(scope: str | None, grace_ms: int) -> ServerMethod:
         return replace(
             deposit.method,
             method=Method(
@@ -270,15 +273,23 @@ async def test_standalone_broadcast_picks_the_scope_before_the_grace(clock: Cloc
                 request_model=_ScopedRequest,
                 payload_model=_Payload,
             ),
-            resolve_request=lambda context: {**context.request, "_mppx_scope": scope},
+            resolve_request=lambda context: (
+                {**context.request, "_mppx_scope": scope} if scope else context.request
+            ),
             credential_grace_ms=grace_ms,
         )
 
     before = Mpp(methods=scoped("a", 60_000), realm=REALM, secret_key=SECRET)
     issued = challenge(await before.charge(**options(clock))(http_request()))
-    after = Mpp(methods=[scoped("b", 50_000), scoped("a", 10_000)], realm=REALM, secret_key=SECRET)
+    after = Mpp(
+        methods=[scoped(other, 50_000), scoped("a", 10_000)], realm=REALM, secret_key=SECRET
+    )
     await after.broadcast_credential(present(issued), request={"amount": "1"})
     assert deposit.broadcasts == ["tx-1"]
+    # Only the issuer's lowered grace counts, though the other copy gives a longer one.
+    clock.after_expiry(20_000)
+    with pytest.raises(PaymentExpiredError):
+        await after.validate_credential(present(issued), request={"amount": "1"})
 
 
 @pytest.mark.parametrize(("first_ms", "second_ms"), [(0, 30_000), (30_000, 0), (10_000, 50_000)])
@@ -463,6 +474,13 @@ def test_an_invalid_grace_is_refused(grace_ms: Any) -> None:
     method = Deposit().method
     with pytest.raises(ValueError, match="deposit/charge: credential_grace_ms must be"):
         replace(method, credential_grace_ms=grace_ms)
+
+
+async def test_the_longest_graces_are_told_apart(clock: Clock) -> None:
+    # In seconds, as floats, these two are equal.
+    shorter, longer = Deposit(2**53 - 4), Deposit(2**53 - 3)
+    await pay_composed(clock, [Deposit(2**53 - 1)], 0, 1, [shorter, longer], False)
+    assert (shorter.broadcasts, longer.broadcasts) == ([], ["tx-1"])
 
 
 async def test_the_longest_grace_does_not_overflow(clock: Clock) -> None:
