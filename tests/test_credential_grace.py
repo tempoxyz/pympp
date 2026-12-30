@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
 
 from mpp import Challenge, Credential, Receipt, _b64_decode
 from mpp import _credential_expiry as expiry
@@ -35,10 +35,6 @@ PROBLEMS = "https://paymentauth.org/problems/"
 class _Request(BaseModel):
     amount: str
     currency: str = "usd"
-
-
-class _ScopedRequest(_Request):
-    model_config = ConfigDict(extra="allow")
 
 
 class _Payload(BaseModel):
@@ -241,55 +237,27 @@ async def test_standalone_validation_and_broadcast_give_the_grace(clock: Clock) 
         await mpp.validate_credential(authorization)
 
 
-@pytest.mark.parametrize("order", [(10_000, 90_000), (90_000, 10_000)])
-@pytest.mark.parametrize("with_request", [False, True])
-async def test_standalone_broadcast_picks_the_copy_that_issued_the_grace(
-    clock: Clock, order: tuple[int, int], with_request: bool
+@pytest.mark.parametrize("graces", [(10_000, 90_000), (90_000, 10_000)])
+@pytest.mark.parametrize("request_input", [None, {"amount": "1", "currency": "usd"}])
+async def test_a_late_standalone_credential_must_suit_every_copy(
+    clock: Clock, graces: tuple[int, int], request_input: dict[str, Any] | None
 ) -> None:
-    # Copies of one configuration share their hooks, so any of them settles alike.
+    # Copies that share their hooks settle alike, but nothing tells which one issued a Challenge.
     deposit = Deposit(90_000)
     authorization = present(await issue(deposit, clock))
-    copies = [replace(deposit.method, credential_grace_ms=grace) for grace in order]
+    copies = [replace(deposit.method, credential_grace_ms=grace) for grace in graces]
     mpp = Mpp(methods=copies, realm=REALM, secret_key=SECRET)
-    clock.after_expiry(60_000)
-    request = {"amount": "1", "currency": "usd"} if with_request else None
-    await mpp.broadcast_credential(authorization, request=request)
-    assert deposit.broadcasts == ["tx-1"]
-
-
-@pytest.mark.parametrize("other", ["b", None])
-async def test_standalone_broadcast_picks_the_scope_before_the_grace(
-    clock: Clock, other: str | None
-) -> None:
-    # Copies that share their hooks but derive another scope; the issuer's grace was lowered.
-    deposit = Deposit(60_000)
-
-    def scoped(scope: str | None, grace_ms: int) -> ServerMethod:
-        return replace(
-            deposit.method,
-            method=Method(
-                name="deposit",
-                intent="charge",
-                request_model=_ScopedRequest,
-                payload_model=_Payload,
-            ),
-            resolve_request=lambda context: (
-                {**context.request, "_mppx_scope": scope} if scope else context.request
-            ),
-            credential_grace_ms=grace_ms,
-        )
-
-    before = Mpp(methods=scoped("a", 60_000), realm=REALM, secret_key=SECRET)
-    issued = challenge(await before.charge(**options(clock))(http_request()))
-    after = Mpp(
-        methods=[scoped(other, 50_000), scoped("a", 10_000)], realm=REALM, secret_key=SECRET
-    )
-    await after.broadcast_credential(present(issued), request={"amount": "1"})
-    assert deposit.broadcasts == ["tx-1"]
-    # Only the issuer's lowered grace counts, though the other copy gives a longer one.
-    clock.after_expiry(20_000)
+    for late_ms in (-1, 9_999):
+        clock.after_expiry(late_ms)
+        await mpp.validate_credential(authorization, request=request_input)
+    for late_ms in (10_000, 89_999):
+        clock.after_expiry(late_ms)
+        with pytest.raises(InvalidChallengeError, match="different credential_grace_ms"):
+            await mpp.broadcast_credential(authorization, request=request_input)
+    clock.after_expiry(90_000)
     with pytest.raises(PaymentExpiredError):
-        await after.validate_credential(present(issued), request={"amount": "1"})
+        await mpp.broadcast_credential(authorization, request=request_input)
+    assert deposit.broadcasts == []
 
 
 @pytest.mark.parametrize(("first_ms", "second_ms"), [(0, 30_000), (30_000, 0), (10_000, 50_000)])
@@ -306,38 +274,17 @@ async def test_standalone_broadcast_never_guesses_between_separate_methods(
     assert first.broadcasts == second.broadcasts == []
 
 
-async def test_standalone_broadcast_picks_the_named_currency_before_the_grace(
-    clock: Clock,
-) -> None:
-    deposit = Deposit(60_000)
-    authorization = present(await issue(deposit, clock))
-    copies = [
-        replace(deposit.method, defaults={"currency": currency}, credential_grace_ms=grace_ms)
-        for currency, grace_ms in (("eur", 60_000), ("usd", 10_000))
-    ]
-    mpp = Mpp(methods=copies, realm=REALM, secret_key=SECRET)
-    clock.after_expiry(20_000)
-    for request in (None, {"amount": "1", "currency": "usd"}):
-        with pytest.raises(PaymentExpiredError):
-            await mpp.broadcast_credential(authorization, request=request)
-
-
-async def test_standalone_broadcast_finds_the_grace_of_a_route_that_set_its_currency(
-    clock: Clock,
-) -> None:
-    # The route's currency is no copy's default, so only the grace tells the copies apart.
+async def test_standalone_broadcast_gives_the_named_currency_its_own_grace(clock: Clock) -> None:
     deposit = Deposit(60_000)
     copies = [
         replace(deposit.method, defaults={"currency": currency}, credential_grace_ms=grace_ms)
         for currency, grace_ms in (("eur", 0), ("usd", 60_000))
     ]
-    issuer = Mpp(methods=copies[1], realm=REALM, secret_key=SECRET)
-    route = {**options(clock), "currency": "gbp"}
-    issued = challenge(await issuer.charge(**route)(http_request()))
+    authorization = present(await issue(deposit, clock))
     mpp = Mpp(methods=copies, realm=REALM, secret_key=SECRET)
     clock.after_expiry(20_000)
-    for request in (None, {"amount": "1", "currency": "gbp"}):
-        await mpp.validate_credential(present(issued), request=request)
+    for request in (None, {"amount": "1", "currency": "usd"}):
+        await mpp.validate_credential(authorization, request=request)
     assert deposit.validated == ["tx-1", "tx-1"]
 
 

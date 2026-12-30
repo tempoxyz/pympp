@@ -667,9 +667,9 @@ class Mpp:
             # unless they all settle the same way (copies from one configuration).
             if len(candidates) > 1 and not _settle_alike(candidates):
                 raise InvalidChallengeError(echo.id, _SEVERAL_METHODS)
-            # A currency the route set itself agrees with no copy's: any of them may have issued it.
             named = _agreeing(candidates, {"currency": echoed_request.get("currency")})
-            method = _select_by_grace(named or candidates, credential)[0]
+            alike = named or candidates
+            method = alike[0]
         else:
             # Read `request` as route input first. Only when no method accepts it as
             # route input is it compared as the echoed wire request (the 0.15 form), so an
@@ -709,18 +709,8 @@ class Mpp:
                     "credential matches several configured methods; "
                     "they cannot be told apart by request",
                 )
-            # Only copies that settle alike are left. The one that derives the scope the client
-            # signed comes before one that derives none, and both before one with a longer grace.
-            matching = _agreeing(matching, request) or matching
-            in_scope = [
-                candidate
-                for candidate in matching
-                if _custom_scope_matches(
-                    scopes.get(id(candidate)), echoed_request.get("_mppx_scope"), wire=False
-                )
-            ]
-            derived = [one for one in in_scope if scopes.get(id(one)) is not None]
-            method = _select_by_grace(derived or in_scope or matching, credential)[0]
+            alike = _agreeing(matching, request) or matching
+            method = alike[0]
             if normalized:
                 # Route issuance binds the normalized input's scope, including one the
                 # method's resolve_request derives.
@@ -730,11 +720,18 @@ class Mpp:
             ):
                 raise InvalidChallengeError(echo.id, "credential scope does not match")
         # Checked against the method that matched: only it knows how long after expiry it
-        # accepts the credential, and it checks a late one again itself (mppx).
-        if _credential_expiry.is_expired(
-            expires, datetime.now(UTC), _credential_expiry.grace_of(method, credential)
-        ):
+        # accepts the credential, and it checks a late one again itself (mppx). Copies with
+        # other graces can't be told apart here, so a late credential must suit them all.
+        now = datetime.now(UTC)
+        graces = [_credential_expiry.grace_of(copy, credential) for copy in alike]
+        if _credential_expiry.is_expired(expires, now, max(graces)):
             raise PaymentExpiredError(echo.expires)
+        if _credential_expiry.is_expired(expires, now, min(graces)):
+            raise InvalidChallengeError(
+                echo.id,
+                "credential expired and matches several configured methods with different "
+                "credential_grace_ms; they cannot be told apart",
+            )
         unsupported = sorted(set(method_options or {}) - set(method.credential_options))
         if unsupported:
             raise TypeError(f"unsupported method option: {unsupported[0]}")
@@ -1038,12 +1035,6 @@ def _custom_scope_matches(expected: Any, echoed: Any, *, wire: bool) -> bool:
         return is_mapping(expected) and expected.get("custom") == custom
     # A method whose model passes the whole wire through names the whole signed scope.
     return expected == custom or expected == echoed
-
-
-def _select_by_grace(methods: Sequence[ServerMethod], credential: Credential) -> list[ServerMethod]:
-    """Keep, among copies that settle alike, those that issued the credential's grace, or that
-    give it the longest one, as compose does for offers with the same terms."""
-    return _credential_expiry.prefer_grace(methods, credential, lambda method: method)
 
 
 def _settle_alike(methods: Sequence[ServerMethod]) -> bool:
