@@ -278,9 +278,9 @@ async def test_standalone_broadcast_never_guesses_between_separate_methods(
     assert first.broadcasts == second.broadcasts == []
 
 
-@pytest.mark.parametrize("other", ["b", None])
+@pytest.mark.parametrize(("signed", "other"), [("a", "b"), ("a", None), (None, "b")])
 async def test_a_copy_with_another_scope_never_shortens_the_grace(
-    clock: Clock, other: str | None
+    clock: Clock, signed: str | None, other: str | None
 ) -> None:
     deposit = Deposit(60_000)
 
@@ -300,7 +300,7 @@ async def test_a_copy_with_another_scope_never_shortens_the_grace(
         )
 
     # Without the copy that derives the signed scope, a mismatch stays one.
-    if other is not None:
+    if signed and other:
         issued = challenge(
             await Mpp(methods=scoped("a", 60_000), realm=REALM, secret_key=SECRET).charge(
                 **options(clock)
@@ -310,8 +310,11 @@ async def test_a_copy_with_another_scope_never_shortens_the_grace(
         with pytest.raises(InvalidChallengeError, match="scope does not match"):
             await mpp.broadcast_credential(present(issued), request={"amount": "1"})
 
-    copies = [scoped(other, 0), scoped("a", 60_000)]
+    # Without a signed scope the first copy is used, as it always was.
+    copies = [scoped(other, 0), scoped(signed, 60_000)]
     issuer = Mpp(methods=copies[1], realm=REALM, secret_key=SECRET)
+    if signed is None:
+        copies.reverse()
     issued = challenge(await issuer.charge(**options(clock))(http_request()))
     mpp = Mpp(methods=copies, realm=REALM, secret_key=SECRET)
     clock.after_expiry(20_000)

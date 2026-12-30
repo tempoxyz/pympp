@@ -728,6 +728,13 @@ class Mpp:
                 expected_scope, echoed_request.get("_mppx_scope"), wire=wire_scope
             ):
                 raise InvalidChallengeError(echo.id, "credential scope does not match")
+            # A copy that derives another scope didn't issue this credential, so its grace
+            # doesn't count below.
+            alike = [
+                candidate
+                for candidate in alike
+                if _custom_scope_matches(scopes.get(id(candidate)), signed_scope, wire=False)
+            ]
         # Checked against the method that matched: only it knows how long after expiry it
         # accepts the credential, and it checks a late one again itself (mppx). Copies with
         # other graces can't be told apart here, so a late credential must suit them all.
