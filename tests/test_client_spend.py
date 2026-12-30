@@ -646,6 +646,7 @@ async def test_transport_pays_again_when_a_payment_it_joined_is_refused_under_a_
         await signing[0]
 
     paid.side_effect = create
+    asked = AsyncMock(return_value=True)
     first = PaymentTransport(
         methods=[method],
         inner=Server(offer(challenge(id="zone"))),
@@ -656,6 +657,7 @@ async def test_transport_pays_again_when_a_payment_it_joined_is_refused_under_a_
         methods=[method],
         inner=Server(offer(challenge(id="zone"), challenge(id="direct")), httpx.Response(200)),
         max_payment=[AssetLimit(network="tempo", asset="USD", amount=1001)],
+        on_challenge=asked,
         allowed_origins=ANY_ORIGIN,
     )
     refused, response = await asyncio.wait_for(
@@ -670,6 +672,8 @@ async def test_transport_pays_again_when_a_payment_it_joined_is_refused_under_a_
     assert isinstance(response, httpx.Response)
     assert response.status_code == 200
     assert [call.args[0].id for call in paid.await_args_list] == ["zone", "zone", "zone"]
+    # The hook is asked before each new credential, the one paid again included.
+    assert [call.args[0].id for call in asked.await_args_list] == ["zone", "zone"]
 
 
 async def test_transport_raises_a_fee_refusal_the_authorize_hook_raises() -> None:

@@ -23,6 +23,7 @@ import zlib
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, cast
 
 import anyio
@@ -87,6 +88,7 @@ from mpp.runtime import (
     AttemptOutcome,
     ChallengeCandidate,
     ClientMethod,
+    OnChallenge,
     OrderChallenges,
     PaymentAttempt,
     PaymentRuntime,
@@ -264,10 +266,11 @@ async def _buffer_error_body(response: httpx.Response) -> None:
     The body is diagnostic only. One larger than 64 KiB, or still arriving after
     2 seconds, is cut to what arrived (or dropped if compressed, since a partial
     encoding cannot be decoded reliably) and flagged with
-    ``response.extensions["mpp.body_truncated"] = True``.
+    ``response.extensions["mpp.body_truncated"] = True``. One already in memory holds no
+    connection and is kept whole.
     """
     stream = response.stream
-    if not isinstance(stream, httpx.AsyncByteStream):
+    if isinstance(stream, httpx.ByteStream) or not isinstance(stream, httpx.AsyncByteStream):
         return
     body = bytearray()
     truncated = True
@@ -823,6 +826,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         require_https: bool | None = None,
         max_payment: Sequence[AssetLimit] | None = None,
         authorize: Authorize | None = None,
+        on_challenge: OnChallenge | None = None,
         trust_env: bool = False,
     ) -> None:
         """Initialize the transport.
@@ -878,6 +882,15 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 Challenge with the larger total, which replaces the first: the payment spends
                 only that one.
                 Neither option reads a challenge's description.
+            on_challenge: Decides whether to pay the selected challenge, before its credential
+                is created (mppx ``onChallenge``): a sync or async function given the
+                :class:`~mpp.Challenge`. Return ``False`` to decline: nothing is paid, no other
+                offer is tried and the ``402`` is returned with its body, which is cut past
+                64 KiB or 2 seconds and then flagged with
+                ``response.extensions["mpp.body_truncated"]``. ``True`` or ``None`` pays. What it
+                raises propagates, and nothing is paid. It runs after ``max_payment`` picks the
+                offer and before ``authorize``, each time a new credential would be created, so
+                not when the last credential is sent again.
             trust_env: Whether the default ``inner`` transport reads proxy settings from the
                 environment, like httpx's ``trust_env``. Off by default, so an enclosing
                 client's ``trust_env=False`` keeps requests direct. Ignored when ``inner``
@@ -915,6 +928,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         self._require_https = _https.required() if require_https is None else require_https
         self._max_payment = tuple(max_payment) if max_payment is not None else None
         self._authorize = authorize
+        self._on_challenge = on_challenge
 
     def _direct(self) -> PaymentTransport:
         """This transport, or a copy sharing its settings and runtime that sends requests
@@ -1350,8 +1364,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     )
 
                 # Release the pool connection before callbacks can make auxiliary requests.
-                with suppress(Exception):
-                    await response.aclose()
+                await self._release(response, lifecycle, sent, matched_method, challenge)
 
                 if self._identity is not None:
                     # Provers prepare proofs for the selected Challenge before it is paid, from
@@ -1409,6 +1422,17 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     if same and not settled:
                         # The method still holds this credential's state: resend it.
                         reused, sent = previous.credential, previous
+
+                if await self._stays_unpaid(
+                    lifecycle,
+                    challenge,
+                    challenges,
+                    matched_method,
+                    request,
+                    response,
+                    reused=reused,
+                ):
+                    return response
 
                 # Set while the authorize hook runs: what it raises propagates as raised, never
                 # as the 402 an expired or invalid challenge returns.
@@ -1785,6 +1809,78 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 )
             )
         return candidates, legacy
+
+    async def _release(
+        self,
+        response: httpx.Response,
+        lifecycle: _lifecycle.Lifecycle,
+        sent: _SentCredential | None,
+        method: ClientMethod,
+        challenge: Challenge,
+    ) -> None:
+        """Free a 402's connection. Its body stays readable when ``on_challenge`` may decline
+        ``challenge``, which returns it: not when the credential ``sent`` last is certain to go
+        again."""
+        resends = lifecycle.state.resend_only or (
+            sent is not None
+            and sent.attempt.settle is None
+            and sent.method is method
+            and same_challenge(challenge, sent.challenge)
+        )
+        with suppress(Exception):
+            if self._on_challenge is None or resends:
+                await response.aclose()
+            else:
+                await _buffer_error_body(response)
+
+    async def _stays_unpaid(
+        self,
+        lifecycle: _lifecycle.Lifecycle,
+        challenge: Challenge,
+        challenges: list[Challenge],
+        method: ClientMethod,
+        request: httpx.Request,
+        response: httpx.Response,
+        *,
+        reused: Credential | None,
+    ) -> bool:
+        """Whether a 402 is returned unpaid: ``on_challenge`` declined ``challenge``, or it is a
+        later round's expired one.
+
+        Asked before the runtime emits ``challenge.received``, whose handlers may supply a
+        credential, and only for a new credential, not when ``reused`` is sent again. An expired
+        challenge can't be paid, so the hook isn't asked about it (mppx); the first round's
+        raises. That, and what the hook raises, is reported as ``payment.failed``.
+        """
+        on_challenge = self._on_challenge
+        if on_challenge is None or reused is not None:
+            return False
+        asked = False
+        try:
+            if challenge.expires is not None:
+                _lifecycle.assert_unexpired(challenge.expires, challenge.id, datetime.now(UTC))
+            asked = True
+            if await _lifecycle.allows_payment(on_challenge, challenge):
+                return False
+        except Exception as error:
+            lifecycle.dispatch(_lifecycle.Failed())
+            await self._events.emit(
+                PAYMENT_FAILED,
+                _client_payment_failed_payload(
+                    challenge=challenge,
+                    challenges=challenges,
+                    credential=None,
+                    error=error,
+                    method=method,
+                    request=request,
+                    response=response,
+                ),
+            )
+            if not asked and lifecycle.state.rounds > 0:
+                return True
+            raise
+        lifecycle.dispatch(_lifecycle.Decline())
+        return True
 
     def _sent_credential(
         self,
@@ -2299,6 +2395,7 @@ class PaymentClient:
         require_https: bool | None = None,
         max_payment: Sequence[AssetLimit] | None = None,
         authorize: Authorize | None = None,
+        on_challenge: OnChallenge | None = None,
         trust_env: bool = True,
     ) -> None:
         self.payment_transport = PaymentTransport(
@@ -2313,6 +2410,7 @@ class PaymentClient:
             require_https=require_https,
             max_payment=max_payment,
             authorize=authorize,
+            on_challenge=on_challenge,
             trust_env=trust_env,
         )
         self._client: httpx.AsyncClient | None = None

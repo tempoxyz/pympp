@@ -155,6 +155,15 @@ It receives the candidates in the default order and returns them in preference o
 client pays the first one. Returning an empty sequence rejects every offered challenge.
 """
 
+OnChallenge = Callable[[Challenge], Awaitable[bool | None] | bool | None]
+"""Decides whether to pay the selected challenge, before its credential is created (mppx
+``onChallenge``). It may be async.
+
+Return ``False`` to decline: nothing is paid and no other offer is tried. Return ``True`` or
+``None`` to pay. What it raises propagates, and nothing is paid either. Unlike mppx's, it only
+decides: it can't supply the credential, so any other value raises ``TypeError``.
+"""
+
 
 class PaymentRuntime:
     """Match challenges and create credentials on the caller's event loop."""

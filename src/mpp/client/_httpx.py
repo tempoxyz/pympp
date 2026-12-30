@@ -9,7 +9,7 @@ import httpx
 
 from mpp.client.spend import AssetLimit, Authorize
 from mpp.client.transport import PaymentTransport
-from mpp.runtime import ClientMethod
+from mpp.runtime import ClientMethod, OnChallenge
 
 
 class Client(httpx.AsyncClient):
@@ -31,6 +31,7 @@ class Client(httpx.AsyncClient):
         allowed_origins: Sequence[str] | Literal["*"] | None = None,
         max_payment: Sequence[AssetLimit] | None = None,
         authorize: Authorize | None = None,
+        on_challenge: OnChallenge | None = None,
         base_url: str | httpx.URL = "",
         headers: dict[str, str] | None = None,
         timeout: float | httpx.Timeout | None = 5.0,
@@ -43,6 +44,7 @@ class Client(httpx.AsyncClient):
             allowed_origins=allowed_origins,
             max_payment=max_payment,
             authorize=authorize,
+            on_challenge=on_challenge,
             trust_env=trust_env,
         )
         super().__init__(

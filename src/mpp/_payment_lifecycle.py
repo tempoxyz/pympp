@@ -47,12 +47,17 @@ signed or sent (a fee the spending options refuse) answers the same 402 again.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, ClassVar, Literal, NoReturn, TypeVar, assert_never
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, TypeVar, assert_never
 
 from mpp.errors import InvalidChallengeError, PaymentExpiredError, PaymentOutcomeUnknownError
+
+if TYPE_CHECKING:
+    from mpp import Challenge
+    from mpp.runtime import OnChallenge
 
 INVALID_CHALLENGE = InvalidChallengeError.type
 PAYMENT_EXPIRED = PaymentExpiredError.type
@@ -197,6 +202,22 @@ def assert_unexpired(expires: str, challenge_id: str | None, now: datetime) -> N
         raise InvalidChallengeError(challenge_id, "invalid expires")
     if deadline <= now:
         raise PaymentExpiredError(expires)
+
+
+async def allows_payment(on_challenge: OnChallenge, challenge: Challenge) -> bool:
+    """Ask the ``on_challenge`` hook whether to pay the selected ``challenge``.
+
+    Raises:
+        TypeError: For any decision but ``True``, ``False`` or ``None``, so nothing is paid.
+    """
+    decision: object = on_challenge(challenge)
+    if inspect.isawaitable(decision):
+        decision = await decision
+    if decision is None or decision is True:
+        return True
+    if decision is False:
+        return False
+    raise TypeError(f"on_challenge must return a bool or None, not {type(decision).__name__}")
 
 
 def transition(state: State, event: Event) -> State:
