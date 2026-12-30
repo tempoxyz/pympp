@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from mpp import Challenge, Credential, Receipt, _b64_decode
 from mpp import _credential_expiry as expiry
@@ -35,6 +35,10 @@ PROBLEMS = "https://paymentauth.org/problems/"
 class _Request(BaseModel):
     amount: str
     currency: str = "usd"
+
+
+class _ScopedRequest(_Request):
+    model_config = ConfigDict(extra="allow")
 
 
 class _Payload(BaseModel):
@@ -272,6 +276,36 @@ async def test_standalone_broadcast_never_guesses_between_separate_methods(
         with pytest.raises(InvalidChallengeError, match="several configured methods"):
             await server(first, second).broadcast_credential(authorization, request=request)
     assert first.broadcasts == second.broadcasts == []
+
+
+@pytest.mark.parametrize("other", ["b", None])
+async def test_a_copy_with_another_scope_never_shortens_the_grace(
+    clock: Clock, other: str | None
+) -> None:
+    deposit = Deposit(60_000)
+
+    def scoped(scope: str | None, grace_ms: int) -> ServerMethod:
+        return replace(
+            deposit.method,
+            method=Method(
+                name="deposit",
+                intent="charge",
+                request_model=_ScopedRequest,
+                payload_model=_Payload,
+            ),
+            resolve_request=lambda context: (
+                {**context.request, "_mppx_scope": scope} if scope else context.request
+            ),
+            credential_grace_ms=grace_ms,
+        )
+
+    copies = [scoped(other, 0), scoped("a", 60_000)]
+    issuer = Mpp(methods=copies[1], realm=REALM, secret_key=SECRET)
+    issued = challenge(await issuer.charge(**options(clock))(http_request()))
+    mpp = Mpp(methods=copies, realm=REALM, secret_key=SECRET)
+    clock.after_expiry(20_000)
+    await mpp.broadcast_credential(present(issued), request={"amount": "1"})
+    assert deposit.broadcasts == ["tx-1"]
 
 
 async def test_standalone_broadcast_gives_the_named_currency_its_own_grace(clock: Clock) -> None:

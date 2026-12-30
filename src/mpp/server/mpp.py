@@ -710,6 +710,16 @@ class Mpp:
                     "they cannot be told apart by request",
                 )
             alike = _agreeing(matching, request) or matching
+            # The copies that derive the scope the client signed, else those that derive none.
+            in_scope = [
+                candidate
+                for candidate in alike
+                if _custom_scope_matches(
+                    scopes.get(id(candidate)), echoed_request.get("_mppx_scope"), wire=False
+                )
+            ]
+            derived = [candidate for candidate in in_scope if scopes.get(id(candidate)) is not None]
+            alike = derived or in_scope or alike
             method = alike[0]
             if normalized:
                 # Route issuance binds the normalized input's scope, including one the
