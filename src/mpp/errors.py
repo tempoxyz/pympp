@@ -848,16 +848,21 @@ class OfferUnavailableError(MppError, ValueError):
 
 
 class PaymentLimitExceededError(MppError):
-    """The client's spending options refused a payment, so no credential was created.
+    """The client's spending options refused a payment, so no credential was created, or an MCP
+    tool call reached its limit of payments or resends.
 
     ``reason`` is ``amount`` (over ``max_payment``), ``asset`` (no limit names the payment's
     network and asset, or the challenge names no amount and currency) or ``intent`` (spending
     options accept only charges). An ``authorize`` hook raises its own error instead. Matches
     mppx's ``PaymentLimitExceededError``.
+
+    ``reason`` is ``count`` when an MCP tool call reached its ``max_payments`` or ``max_resends``,
+    which ``limit`` names. Its ``__cause__`` is then the server's answer, or a
+    :class:`PaymentOutcomeUnknownError` when the payment already sent may still settle.
     """
 
     reason: str
-    """Why the payment was refused: ``amount``, ``asset`` or ``intent``."""
+    """Why the payment was refused: ``amount``, ``asset``, ``intent`` or ``count``."""
 
     @property
     def code(self) -> str:
@@ -865,14 +870,24 @@ class PaymentLimitExceededError(MppError):
         return "payment_limit_exceeded"
 
     limit: str
-    """The option that refused it: ``max_payment`` or ``authorize``."""
+    """The option that refused it: ``max_payment``, ``authorize``, ``max_payments`` or
+    ``max_resends``."""
 
-    def __init__(self, reason: str, *, limit: str = "max_payment") -> None:
+    credential: Any
+    """The Credential the tool call sent last, to reconcile its payment, when ``reason`` is
+    ``count`` and it sent one."""
+
+    def __init__(self, reason: str, *, limit: str = "max_payment", credential: Any = None) -> None:
         messages = {
             "amount": f"Payment exceeds {limit}, so no credential was created.",
             "intent": (
                 f"Payment intent cannot be checked against {limit}: spending options accept "
                 "only charges, so no credential was created."
+            ),
+            "count": (
+                "Tool call reached max_resends, so the credential was not sent again."
+                if limit == "max_resends"
+                else "Tool call reached max_payments, so no new credential was created."
             ),
         }
         super().__init__(
@@ -884,6 +899,7 @@ class PaymentLimitExceededError(MppError):
         )
         self.reason = reason
         self.limit = limit
+        self.credential = credential
 
     def __reduce__(self) -> tuple[Any, ...]:
         # Rebuild with ``limit`` too, so the message keeps naming the option that refused.
