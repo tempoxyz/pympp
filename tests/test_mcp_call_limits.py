@@ -131,19 +131,33 @@ async def test_without_limits_a_new_challenge_is_paid_and_the_same_one_resent() 
 async def test_the_same_challenge_gets_the_same_credential(
     limits: dict[str, int], again: dict[str, Any]
 ) -> None:
-    # A method that would sign again isn't asked: the credential counts as a resend.
-    settle = AsyncMock(return_value=True)
-    setup = Setup(required(A), required(A, **again), settle=settle, **limits)
-    await setup.pay()
-    assert len(setup.created) == 1
-    assert setup.sent[0] == setup.sent[1]
-    # The method learns only the final outcome.
+    settle = AsyncMock(side_effect=lambda outcome: outcome.status != "pending")
+    for hook in (None, settle):
+        setup = Setup(required(A), required(A, **again), settle=hook, **limits)
+        await setup.pay()
+        assert len(setup.created) == 1
+        assert setup.sent[0] == setup.sent[1]
+    # The method sees the Challenge the server asked for again, then the final outcome.
     outcomes: list[AttemptOutcome] = [call.args[0] for call in settle.await_args_list]
-    assert [outcome.status for outcome in outcomes] == ["accepted"]
+    assert [outcome.status for outcome in outcomes] == ["pending", "accepted"]
+    assert [challenge.id for challenge in outcomes[0].challenges] == ["a"]
+
+
+async def test_the_same_challenge_after_its_method_settled_is_a_new_payment() -> None:
+    # Such as a session open the server acknowledged: the next credential is another one.
+    settle = AsyncMock(return_value=True)
+    paid = Setup(required(A), required(A), max_payments=2, max_resends=0, settle=settle)
+    await paid.pay()
+    assert paid.signatures == ["0x1", "0x2"]
+
+    blocked = Setup(required(A), required(A), max_payments=1, settle=settle)
+    error = await blocked.limited("max_payments")
+    assert error.credential.payload["signature"] == "0x1"
+    assert blocked.signatures == ["0x1"]
 
 
 async def test_max_resends_ends_the_call_without_sending_again() -> None:
-    settle = AsyncMock(return_value=True)
+    settle = AsyncMock(side_effect=lambda outcome: outcome.status != "pending")
     answer = required(A)
     setup = Setup(required(A), required(A), answer, max_resends=1, settle=settle)
     error = await setup.limited("max_resends")
@@ -152,7 +166,8 @@ async def test_max_resends_ends_the_call_without_sending_again() -> None:
     assert "max_resends" in str(error)
     assert setup.signatures == ["0x1", "0x1"]
     # The method releases what it kept for the credential.
-    assert [call.args[0].status for call in settle.await_args_list] == ["rejected"]
+    statuses = [call.args[0].status for call in settle.await_args_list]
+    assert statuses == ["pending", "pending", "rejected"]
 
 
 async def test_max_payments_ends_the_call_at_a_new_challenge() -> None:
@@ -231,6 +246,36 @@ async def test_an_earlier_credential_goes_again_when_its_challenge_comes_back() 
     )
     await refused_b.pay()
     assert refused_b.signatures == ["0x1", "0x2", "0x1"]
+
+
+async def test_a_credential_its_method_released_is_a_new_payment() -> None:
+    # Told that A was replaced, the method keeps nothing that a later acceptance could settle.
+    settle = AsyncMock(return_value=True)
+    setup = Setup(required(A), required(B), required(A), max_payments=3, settle=settle)
+    await setup.pay()
+    assert setup.signatures == ["0x1", "0x2", "0x3"]
+    outcomes: list[AttemptOutcome] = [call.args[0] for call in settle.await_args_list]
+    assert [(outcome.status, outcome.replaced) for outcome in outcomes] == [
+        ("rejected", True),
+        ("rejected", True),
+        ("accepted", False),
+    ]
+
+    blocked = Setup(required(A), required(B), required(A), max_payments=2, settle=settle)
+    await blocked.limited("max_payments")
+    assert blocked.signatures == ["0x1", "0x2"]
+
+
+@pytest.mark.parametrize("again", [{}, problem("payment-expired")])
+async def test_max_resends_reports_a_payment_already_on_chain(again: dict[str, Any]) -> None:
+    answer = required(A, **again)
+    setup = Setup(required(A), answer, max_resends=0)
+    setup.payload_type = "hash"
+    error = await setup.limited("max_resends")
+    cause = error.__cause__
+    assert isinstance(cause, PaymentOutcomeUnknownError)
+    assert (cause.challenge.id, cause.transaction_hash, cause.cause) == ("a", "0x1", answer)
+    assert setup.signatures == ["0x1"]
 
 
 async def test_a_refused_credential_never_goes_again_in_a_later_round() -> None:

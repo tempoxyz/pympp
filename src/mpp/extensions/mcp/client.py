@@ -269,8 +269,9 @@ class McpClient:
             three Credentials, resends included.
         max_resends: Most times one tool call may send a Credential again (mppx ``maxResends``).
             With either limit set, a Challenge asked for again with the same terms gets the
-            Credential already sent, unless the server says that Credential failed: then it is a
-            new payment. Over a limit, the call raises
+            Credential already sent. It is a new payment instead if the server says that
+            Credential failed, or if its method no longer holds it (such as a Tempo session open
+            the server acknowledged). Over a limit, the call raises
             :class:`~mpp.errors.PaymentLimitExceededError` before anything is created or sent.
         trusted_tempo_realms: Explicitly trusted realms for zero-amount Tempo
             charges and Tempo sessions; MCP has no authenticated HTTP host to compare.
@@ -381,18 +382,19 @@ class McpClient:
         same Challenge (by id) resends the same credential unless its method reports the
         attempt settled. A call sends at most ``_MAX_PAYMENT_ATTEMPTS`` credentials.
 
-        With ``limits`` set, a Challenge asked for again resends the Credential sent for it,
-        without asking its method, unless the server says it failed (mppx ``McpClient``).
+        With ``limits`` set, an earlier Challenge asked for again resends its own Credential too,
+        and one the server says failed is replaced, never sent again (mppx ``McpClient``).
         """
         from anyio import CancelScope, get_cancelled_exc_class
 
         challenge, method = await self._select_challenge(error)
-        # Checked before any hook runs or a Credential is created.
+        # Checked before a Credential is created.
         exceeded = limits.count(resend=False)
         if exceeded is not None:
             raise PaymentLimitExceededError("count", limit=exceeded) from error
-        # The Credentials sent and not refused, for the call's limits.
-        unrefused: list[_Sent] = []
+        # The Credentials that may go again under the call's limits: sent, not refused, and not
+        # released by a method that keeps state for them.
+        resendable: list[_Sent] = []
         # Decides which Challenge may be paid and when a Credential may be created or sent again
         # (mppx's PaymentLifecycle): at most ``_MAX_PAYMENT_ATTEMPTS`` sends per call, and once
         # payment-expired or payment-outcome-unknown answers a sent Credential, only it may be
@@ -459,7 +461,7 @@ class McpClient:
             sent = _Sent(
                 key, challenge, core_challenge, method, core_credential, attempt, retry_kwargs
             )
-            unrefused.append(sent)
+            resendable.append(sent)
             while True:
                 # The method may keep state for this credential until it learns the outcome,
                 # as over HTTP. The server verifies a credential before it runs the tool and
@@ -489,10 +491,7 @@ class McpClient:
                     # while the call has sends left. Its attempt stays unsettled, so the
                     # resend's outcome still reaches the method (mppx McpClient).
                     if state.status == "challenged" and problem == PaymentOutcomeUnknownError.type:
-                        exceeded = limits.count(resend=True)
-                        if exceeded is not None:
-                            await _settle_attempt(attempt, AttemptOutcome(status="rejected"))
-                            raise _limit_reached(exceeded, sent) from _unknown_outcome(sent, exc)
+                        await _count_or_stop(limits, sent, exc, resend=True, reported=True)
                         selection = lifecycle.dispatch(_lifecycle.Select(key=key))
                         lifecycle.dispatch(_lifecycle.Send(resent=True))
                         continue
@@ -567,31 +566,37 @@ class McpClient:
                             credential=reported_credential,
                             transaction_hash=reported_hash,
                         ) from exc
-                    same = next_key == key
-                    again = sent if selection.resend_only else None
-                    if limits.active and not selection.resend_only:
-                        if isinstance(exc, Exception) and _refuses_credential(exc):
-                            unrefused = [other for other in unrefused if other is not sent]
-                        again = next((one for one in unrefused if one.key == next_key), None)
-                        # A refused Credential is replaced, even for the same Challenge.
-                        same = again is sent
-                    # A payment already on chain ends the call below unless it is sent again.
-                    if again is sent or not pushed:
-                        exceeded = limits.count(resend=again is not None)
-                        if exceeded is not None:
-                            await _settle_attempt(
-                                attempt, AttemptOutcome(status="rejected", challenges=replacements)
-                            )
-                            raise _limit_reached(exceeded, sent) from (
-                                _unknown_outcome(sent, exc) if lifecycle.state.unknown else exc
-                            )
-                    if again is sent:
-                        # After payment-expired, or for an unchanged Challenge when the call has
-                        # limits, the same Credential goes again as it is. Its attempt stays
-                        # unsettled, so the resend's outcome still reaches the method (mppx
-                        # McpClient).
+                    count = functools.partial(
+                        _count_or_stop,
+                        limits,
+                        sent,
+                        exc,
+                        replacements=replacements,
+                        reported=reported,
+                    )
+                    if selection.resend_only:
+                        # After payment-expired, the same Credential goes again as it is. Its
+                        # attempt stays unsettled, so the resend's outcome still reaches the
+                        # method (mppx McpClient).
+                        await count(resend=True)
                         lifecycle.dispatch(_lifecycle.Send(resent=True))
                         continue
+                    same = next_key == key
+                    again: _Sent | None = None
+                    if limits.active:
+                        if isinstance(exc, Exception) and _refuses_credential(exc):
+                            resendable = [one for one in resendable if one is not sent]
+                        again = next((one for one in resendable if one.key == next_key), None)
+                        # A refused Credential is replaced, even for the same Challenge.
+                        same = again is sent
+                    if not same:
+                        # A payment already on chain ends the call below.
+                        if not pushed:
+                            await count(resend=again is not None)
+                        if attempt.settle is not None:
+                            # Its method releases what it keeps for a replaced Credential, so that
+                            # one doesn't go again: its Challenge would be a new payment.
+                            resendable = [one for one in resendable if one is not sent]
                     settled = await _settle_reporting(
                         attempt,
                         AttemptOutcome(
@@ -608,6 +613,7 @@ class McpClient:
                     if same and not settled:
                         # The method still holds this credential (a session voucher or open):
                         # resend it rather than sign another (mppx ``canReusePrevious``).
+                        await count(resend=True)
                         lifecycle.dispatch(_lifecycle.Send(resent=True))
                         continue
                     if pushed:
@@ -618,7 +624,11 @@ class McpClient:
                             credential=reported_credential,
                             transaction_hash=reported_hash,
                         ) from exc
-                    if again is not None:
+                    if same:
+                        # The method is done with this Credential: signing again is a new payment.
+                        await count(resend=False)
+                        resendable = [one for one in resendable if one is not sent]
+                    elif again is not None:
                         # An earlier Challenge came back: its own Credential goes again.
                         sent = again
                         key, challenge, core_challenge = (
@@ -751,11 +761,28 @@ class McpClient:
             return None
 
 
-def _limit_reached(
-    limit: Literal["max_payments", "max_resends"], sent: _Sent
-) -> PaymentLimitExceededError:
-    """The error that ends a call over ``limit``, with the Credential it sent last."""
-    return PaymentLimitExceededError("count", limit=limit, credential=sent.credential)
+async def _count_or_stop(
+    limits: _CallLimits,
+    sent: _Sent,
+    answer: BaseException,
+    *,
+    resend: bool,
+    reported: bool,
+    replacements: Sequence[CoreChallenge] = (),
+) -> None:
+    """Count a new Credential, or ``resend`` of one, after ``answer`` to the ``sent`` one.
+
+    Over a limit, it releases what the method keeps for ``sent`` and raises
+    :class:`PaymentLimitExceededError` with that Credential, caused by the answer, or by the
+    error to reconcile it when ``reported``: its payment is on chain or its outcome is unknown.
+    """
+    exceeded = limits.count(resend=resend)
+    if exceeded is None:
+        return
+    await _settle_attempt(sent.attempt, AttemptOutcome(status="rejected", challenges=replacements))
+    raise PaymentLimitExceededError("count", limit=exceeded, credential=sent.credential) from (
+        _unknown_outcome(sent, answer) if reported else answer
+    )
 
 
 def _unknown_outcome(sent: _Sent, cause: BaseException) -> PaymentOutcomeUnknownError:

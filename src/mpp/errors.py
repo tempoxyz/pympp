@@ -858,7 +858,8 @@ class PaymentLimitExceededError(MppError):
 
     ``reason`` is ``count`` when an MCP tool call reached its ``max_payments`` or ``max_resends``,
     which ``limit`` names. Its ``__cause__`` is then the server's answer, or a
-    :class:`PaymentOutcomeUnknownError` when the payment already sent may still settle.
+    :class:`PaymentOutcomeUnknownError` when the server said it doesn't know the outcome of the
+    payment sent, or that payment is already on chain. Reconcile ``credential`` before paying again.
     """
 
     reason: str
