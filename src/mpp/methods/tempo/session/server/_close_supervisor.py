@@ -17,7 +17,7 @@ from mpp.errors import VerificationFailedError
 from mpp.methods.tempo._fee_token import settlement_fee_tokens
 from mpp.methods.tempo.session import _abi as abi
 from mpp.methods.tempo.session import _chain as chain
-from mpp.methods.tempo.session._protocol import ZERO_ADDRESS
+from mpp.methods.tempo.session._protocol import ZERO_ADDRESS, SignedVoucher
 from mpp.methods.tempo.session.server._schedule import ResolvedSettlementSchedule
 from mpp.methods.tempo.session.server._settlement import (
     OnSessionSettlement,
@@ -81,10 +81,11 @@ CloseSupervisionOutcome = Literal[
 
 ``open``: no close request (or not open yet at the pinned block). ``settled``: open and settled
 on ``settlement_schedule``. ``closing``: close requested with nothing above the settled amount to
-capture. ``cancelled``: a recorded close request was cancelled on-chain. ``closed``: a payee close
-captured the spend, or the deposit left with it paid. ``unrecovered``: the deposit left paying
-less than the spend. ``finalized``: already finalized. ``missing``: no precompile channel record.
-``failed``: a later supervision retries it.
+capture, which the payer's withdrawal finalizes unless ``close_settled`` is set, or a close whose
+earlier transaction may still land. ``cancelled``: a recorded close request was cancelled on-chain.
+``closed``: a payee close captured the spend, or the deposit left with it paid. ``unrecovered``:
+the deposit left paying less than the spend. ``finalized``: already finalized. ``missing``: no
+precompile channel record. ``failed``: a later supervision retries it.
 """
 
 
@@ -132,6 +133,7 @@ class _Options:
     on_session_settlement_failure: OnSessionSettlementFailure | None
     settlement_schedule: ResolvedSettlementSchedule | None
     close_search_margin_blocks: int
+    close_settled: bool
     log_block_range: int
     previous_block: int | None
     pinned_block: int
@@ -156,6 +158,7 @@ async def supervise_closes(
     chain_id: int | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     close_search_margin_blocks: int = DEFAULT_CLOSE_SEARCH_MARGIN_BLOCKS,
+    close_settled: bool = False,
     log_block_range: int = DEFAULT_LOG_BLOCK_RANGE,
     previous_block: int | None = None,
     settlement_schedule: ResolvedSettlementSchedule | None = None,
@@ -170,14 +173,23 @@ async def supervise_closes(
 
     Reads every channel's escrow state at one pinned block, in batches. A close request is
     answered with a payee close capturing ``max(spent, settled)`` (bounded by the highest
-    voucher and the deposit), which pays the accepted charges and refunds the rest. A deposit
-    that already left the escrow is finalized from its ``ChannelClosed`` event, searched in
-    pages of ``log_block_range`` blocks. A close request cancelled on-chain reopens the channel.
-    With ``settlement_schedule`` (raw units), open channels whose spend crossed it are settled.
+    voucher and the deposit), which pays the accepted charges and refunds the rest. A request
+    with nothing above the settled amount to capture gets no close unless ``close_settled`` is
+    set. A deposit that already left the escrow is finalized from its ``ChannelClosed`` event,
+    searched in pages of ``log_block_range`` blocks. A close request cancelled on-chain reopens
+    the channel. With ``settlement_schedule`` (raw units), open channels whose spend crossed it
+    are settled.
 
     ``channel_ids``: the channels to supervise. A channel store cannot list its channels, so the
     caller keeps their IDs. ``account`` is the payee or operator that sends closes and
     settlements; ``chain_id``, when given, must match each channel's.
+
+    ``close_settled`` also answers a close request on a channel with nothing above the settled
+    amount to collect, with a close at that amount, which needs no voucher and refunds the rest of
+    the deposit right away (mppx ``closeSettled``). Otherwise the payer waits out the close grace
+    period and withdraws. The payee pays the fee of each such close and collects nothing, even on
+    a channel that never paid it. A ``fee_payer`` sponsors them all: the session's
+    ``sponsorship_limit`` doesn't count these closes.
     """
     channel_store = resolve_channel_store(store)
     # A read pinned to this block fails on a node that has not reached it, instead of
@@ -203,6 +215,7 @@ async def supervise_closes(
         on_session_settlement_failure=on_session_settlement_failure,
         settlement_schedule=settlement_schedule,
         close_search_margin_blocks=close_search_margin_blocks,
+        close_settled=close_settled,
         log_block_range=log_block_range,
         previous_block=previous_block,
         pinned_block=pinned_block,
@@ -319,20 +332,9 @@ async def _supervise_channel(
             raise VerificationFailedError(
                 "channel left the escrow without a ChannelClosed event in its search range"
             )
-
-        def finalize(current: ChannelState | None) -> ChannelState | None:
-            if current is None or current.finalized:
-                return current
-            return replace(
-                current,
-                close_requested_at=0,
-                pending_close_valid_before=None,
-                deposit=0,
-                finalized=True,
-                settled_on_chain=keep_greater(current.settled_on_chain, paid),
-            )
-
-        finalized = await store.update_channel(channel_id, finalize)
+        finalized = await store.update_channel(
+            channel_id, lambda current: _finalize_at(current, paid)
+        )
         spent = finalized.spent if finalized is not None else channel.spent
         return ("closed" if paid >= spent else "unrecovered"), None
     if channel.close_supervised_from_block is None:
@@ -382,6 +384,20 @@ async def _supervise_channel(
     return await _close_at_spend(options, closing, state)
 
 
+def _finalize_at(current: ChannelState | None, paid: int) -> ChannelState | None:
+    """Finalizes a channel whose deposit left the escrow with ``paid`` paid to the payee."""
+    if current is None or current.finalized:
+        return current
+    return replace(
+        current,
+        close_requested_at=0,
+        pending_close_valid_before=None,
+        deposit=0,
+        finalized=True,
+        settled_on_chain=keep_greater(current.settled_on_chain, paid),
+    )
+
+
 async def _settle_due(
     options: _Options, channel: ChannelState
 ) -> tuple[CloseSupervisionOutcome, str | None]:
@@ -413,7 +429,13 @@ async def _close_at_spend(
     reserved = False
     acquired = False
     try:
-        voucher = channel.highest_voucher
+        # The escrow checks a voucher only for a capture above the settled amount.
+        at_settled = options.close_settled and channel.spent <= state.settled
+        voucher = (
+            SignedVoucher(channel_id=channel_id, cumulative_amount=state.settled, signature="0x")
+            if at_settled
+            else channel.highest_voucher
+        )
         if voucher is None or channel.descriptor is None:
             raise VerificationFailedError("no voucher to close with")
         capture = resolve_close_capture_amount(
@@ -422,7 +444,7 @@ async def _close_at_spend(
             on_chain_settled=state.settled,
             spent=channel.spent,
         )
-        if capture <= state.settled:
+        if capture <= state.settled and not at_settled:
             return "closing", None
         account = options.account
         assert_settlement_sender(
@@ -484,12 +506,17 @@ async def _close_at_spend(
             raise VerificationFailedError("ChannelClosed amounts do not match state")
         finalized = await options.store.update_channel(
             channel_id,
-            lambda current: finalize_closed_channel_state(
-                capture_amount=settled_to_payee,
-                channel_id=channel_id,
-                cumulative_amount=voucher.cumulative_amount,
-                current=current,
-                signature=voucher.signature,
+            lambda current: (
+                # Keeps the highest voucher: this close used none.
+                _finalize_at(current, settled_to_payee)
+                if at_settled
+                else finalize_closed_channel_state(
+                    capture_amount=settled_to_payee,
+                    channel_id=channel_id,
+                    cumulative_amount=voucher.cumulative_amount,
+                    current=current,
+                    signature=voucher.signature,
+                )
             ),
         )
         await emit_session_settlement(

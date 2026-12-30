@@ -19,7 +19,7 @@ import os
 import socket
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -47,7 +47,11 @@ from mpp.methods.tempo.session._protocol import (
     deserialize_session_receipt,
 )
 from mpp.methods.tempo.session.client import SessionManager
-from mpp.methods.tempo.session.server import SettlementSchedule, supervise_closes
+from mpp.methods.tempo.session.server import (
+    CloseSupervision,
+    SettlementSchedule,
+    supervise_closes,
+)
 from mpp.methods.tempo.session.server._settlement import (
     SessionSettlementContext,
     SessionSettlementFailureContext,
@@ -829,3 +833,66 @@ async def test_close_supervisor_closes_a_requested_channel(
             channel_ids=[channel_id], store=server.store, rpc_url=rpc_url, account=payee
         )
         assert [c.outcome for c in again.channels] == ["finalized"]
+
+
+@pytest.mark.parametrize("settle", [False, True], ids=["never-paid", "settled"])
+async def test_close_supervisor_refunds_a_settled_channel_without_a_voucher(
+    rpc_url: str, chain_id: int, currency: str, settle: bool
+) -> None:
+    """With close_settled, a request with nothing left to capture closes at the settled amount."""
+    payee = _new_account(rpc_url, currency)
+    payer = _new_account(rpc_url, currency)
+    async with _serve(rpc_url, chain_id, currency, payee, suggested_deposit="0.001") as server:
+        async with _manager(payer, rpc_url, server.url) as manager:
+            await _calls(manager, server.url, 4)
+            channel_id = manager.channel_id
+            entry = manager.channel
+            assert channel_id is not None and entry is not None
+        record = await server.channel(channel_id)
+        voucher = record.highest_voucher
+        assert voucher is not None and record.descriptor is not None
+        settled = voucher.cumulative_amount if settle else 0
+        if settle:
+            tx_hash = await chain.settle_on_chain(
+                rpc_url, payee, record.descriptor, voucher.cumulative_amount, voucher.signature
+            )
+            await chain.wait_for_successful_receipt(rpc_url, tx_hash)
+        await from_store(server.store).update_channel(
+            channel_id,
+            lambda current: (
+                replace(
+                    current,
+                    spent=settled,
+                    highest_voucher=voucher if settle else None,
+                    highest_voucher_amount=settled,
+                )
+                if current is not None
+                else current
+            ),
+        )
+        tx_hash = await chain.request_close_on_chain(rpc_url, payer, entry.descriptor)
+        await chain.wait_for_successful_receipt(rpc_url, tx_hash)
+
+        async def run(close_settled: bool = False) -> CloseSupervision:
+            return await supervise_closes(
+                channel_ids=[channel_id],
+                store=server.store,
+                rpc_url=rpc_url,
+                account=payee,
+                close_settled=close_settled,
+            )
+
+        # Without the option the payer has to withdraw, and a channel without a voucher fails.
+        default = [c.outcome for c in (await run()).channels]
+        assert default == (["closing"] if settle else ["failed"])
+        [supervised] = (await run(close_settled=True)).channels
+        assert supervised.outcome == "closed", supervised.error
+        assert supervised.tx_hash
+        receipt = await chain.wait_for_successful_receipt(rpc_url, supervised.tx_hash)
+        closed = chain.get_channel_event(receipt, "ChannelClosed", channel_id)
+        assert (int(closed["settledToPayee"]), int(closed["refundedToPayer"])) == (
+            settled,
+            1000 - settled,
+        )
+        assert (await chain.get_channel_state(rpc_url, channel_id)).deposit == 0
+        assert (await server.channel(channel_id)).finalized
