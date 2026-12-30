@@ -699,14 +699,25 @@ class Mpp:
             if len(matching) > 1 and exact:
                 # Like compose, prefer the methods whose whole request the client signed.
                 matching = exact
-            matching = _select_by_grace(matching, credential)
-            if len(matching) > 1 and not _settle_alike(matching):
+            # A method whose derived scope the client signed comes before one with a longer grace.
+            echoed_scope = echoed_request.get("_mppx_scope")
+            in_scope = [
+                candidate
+                for candidate in matching
+                if _custom_scope_matches(scopes.get(id(candidate)), echoed_scope, wire=False)
+            ]
+            graced = _select_by_grace(in_scope or matching, credential)
+            if (
+                len(matching) > 1
+                and not _settle_alike(matching)
+                and len(_select_by_grace(matching, credential)) > 1
+            ):
                 raise InvalidChallengeError(
                     echo.id,
                     "credential matches several configured methods; "
                     "they cannot be told apart by request",
                 )
-            method = _select(matching, request)[0]
+            method = _select(graced, request)[0]
             if normalized:
                 # Route issuance binds the normalized input's scope, including one the
                 # method's resolve_request derives.

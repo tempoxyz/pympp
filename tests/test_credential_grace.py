@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from mpp import Challenge, Credential, Receipt, _b64_decode
 from mpp import _credential_expiry as expiry
@@ -35,6 +35,10 @@ PROBLEMS = "https://paymentauth.org/problems/"
 class _Request(BaseModel):
     amount: str
     currency: str = "usd"
+
+
+class _ScopedRequest(_Request):
+    model_config = ConfigDict(extra="allow")
 
 
 class _Payload(BaseModel):
@@ -251,6 +255,55 @@ async def test_standalone_broadcast_picks_the_copy_that_issued_the_grace(
     request = {"amount": "1", "currency": "usd"} if with_request else None
     await mpp.broadcast_credential(authorization, request=request)
     assert deposit.broadcasts == ["tx-1"]
+
+
+async def test_standalone_broadcast_picks_the_scope_before_the_grace(clock: Clock) -> None:
+    # Copies that share their hooks but derive another scope; the issuer's grace was lowered.
+    deposit = Deposit(60_000)
+
+    def scoped(scope: str, grace_ms: int) -> ServerMethod:
+        return replace(
+            deposit.method,
+            method=Method(
+                name="deposit",
+                intent="charge",
+                request_model=_ScopedRequest,
+                payload_model=_Payload,
+            ),
+            resolve_request=lambda context: {**context.request, "_mppx_scope": scope},
+            credential_grace_ms=grace_ms,
+        )
+
+    before = Mpp(methods=scoped("a", 60_000), realm=REALM, secret_key=SECRET)
+    issued = challenge(await before.charge(**options(clock))(http_request()))
+    after = Mpp(methods=[scoped("b", 50_000), scoped("a", 10_000)], realm=REALM, secret_key=SECRET)
+    await after.broadcast_credential(present(issued), request={"amount": "1"})
+    assert deposit.broadcasts == ["tx-1"]
+
+
+async def test_a_grace_keeps_route_bound_x402_payments_working() -> None:
+    pytest.importorskip("eth_account")
+    from tests.test_x402_server import (
+        PAYER,
+        URL,
+        decode_payment_required,
+        evm_method,
+        payment_required,
+        sign_x402_payment,
+        x402_request,
+    )
+
+    mpp = Mpp(
+        methods=replace(evm_method(), credential_grace_ms=30_000), realm=REALM, secret_key=SECRET
+    )
+    handler = mpp.charge(amount="0.01", meta={"order": "1"})
+    header = payment_required(await handler(x402_request()))
+    assert header is not None
+    required = decode_payment_required(header)
+    extensions = dict(required.get("extensions", {}))
+    assert _b64_decode(extensions["mppx"]["info"]["opaque"]) == {"order": "1"}
+    signature = sign_x402_payment(PAYER, dict(required["accepts"][0]), URL, extensions=extensions)
+    assert isinstance(await handler(x402_request(signature)), PaymentVerified)
 
 
 async def test_a_kept_record_refuses_the_payment_with_another_challenge(clock: Clock) -> None:
