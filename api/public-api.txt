@@ -343,7 +343,8 @@ module mpp.errors
     class PaymentLimitExceededError(mpp.errors.MppError)
         reason: str
         limit: str
-        def __init__(self, reason: str, *, limit: str = 'max_payment') -> None
+        credential: Any
+        def __init__(self, reason: str, *, limit: str = 'max_payment', credential: Any = None) -> None
         property code: str
     class SpendingLimitExceededError(mpp.errors.MppError)
         account: str
@@ -527,8 +528,8 @@ module mpp.extensions.mcp.client
         field result: Any
         field receipt: MCPReceipt | None = None
     class McpClient
-        def __init__(self, session: Any, methods: Sequence[ClientMethod | Any], *, trusted_tempo_realms: Sequence[str] = (), order_challenges: OrderChallenges | None = None) -> None
-        async def call_tool(self, name: str, arguments: dict[str, Any] | None = None, *, timeout: float | None = None, meta: dict[str, Any] | None = None) -> McpToolResult
+        def __init__(self, session: Any, methods: Sequence[ClientMethod | Any], *, max_payments: int | None = None, max_resends: int | None = None, trusted_tempo_realms: Sequence[str] = (), order_challenges: OrderChallenges | None = None) -> None
+        async def call_tool(self, name: str, arguments: dict[str, Any] | None = None, *, timeout: float | None = None, meta: dict[str, Any] | None = None, max_payments: int | None = None, max_resends: int | None = None) -> McpToolResult
 
 module mpp.extensions.mcp.constants
     META_CREDENTIAL = 'org.paymentauth/credential'
