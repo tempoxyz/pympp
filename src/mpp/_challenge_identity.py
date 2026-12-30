@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from typing import Any
 
 from mpp import Challenge
+from mpp._typing import is_dict, is_list
 
 
 def payment_key(method: object, challenge: Challenge) -> tuple[int, tuple[object, ...]]:
@@ -33,9 +35,20 @@ def _terms(challenge: Challenge) -> tuple[object, ...]:
         challenge.method,
         challenge.intent,
         challenge.realm,
-        challenge.request,
+        _json_terms(challenge.request),
         challenge.digest,
         challenge.expires,
         challenge.opaque,
         challenge.header,
     )
+
+
+def _json_terms(value: Any) -> Any:
+    """A copy of ``value`` that compares as its JSON does: ``True`` equals ``1`` in Python only."""
+    if isinstance(value, bool):
+        return ("bool", value)
+    if is_dict(value):
+        return {key: _json_terms(item) for key, item in value.items()}
+    if is_list(value):
+        return [_json_terms(item) for item in value]
+    return value

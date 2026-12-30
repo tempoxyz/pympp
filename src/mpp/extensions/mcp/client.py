@@ -590,11 +590,6 @@ class McpClient:
                         again = next((one for one in resendable if one.key == next_key), None)
                         # A refused Credential is replaced, even for the same Challenge.
                         same = again is sent
-                        if not same and _stays_spendable(core_challenge):
-                            await _settle_attempt(
-                                attempt, AttemptOutcome(status="rejected", challenges=replacements)
-                            )
-                            raise PaymentOutcomeUnknownError(challenge, exc) from exc
                     # A method that keeps state for this Credential releases it below unless it goes
                     # again now, so it can't go again later: its Challenge is then a new payment.
                     stateful = attempt.settle is not None
@@ -617,8 +612,9 @@ class McpClient:
                         await count(resend=True)
                         lifecycle.dispatch(_lifecycle.Send(resent=True))
                         continue
-                    if pushed:
-                        # A payment already on chain: paying again could pay twice.
+                    if pushed or _stays_spendable(core_challenge):
+                        # A payment already on chain, or an authorization that could still be
+                        # redeemed: paying again could pay twice.
                         raise PaymentOutcomeUnknownError(
                             challenge,
                             exc,

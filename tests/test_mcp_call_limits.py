@@ -203,17 +203,20 @@ async def test_a_zero_amount_proof_counts_as_a_payment() -> None:
     "changed",
     [
         {"request": {"amount": "2"}},
+        {"request": {"amount": "1", "methodDetails": {"feePayer": [1]}}},
         {"expires": "2098-01-01T00:00:00Z"},
         {"digest": "sha-256=:RBNvo1WzZ4oRRq0W9+hknpT7T8If536DEMBg9hyq/4o=:"},
         {"opaque": {"order": "2"}},
     ],
 )
 async def test_the_same_id_with_other_terms_is_a_new_payment(changed: dict[str, Any]) -> None:
-    blocked = Setup(required(A), required({**A, **changed}), max_payments=1)
+    # JSON true and 1 are other terms, though Python compares them equal.
+    offered = offer("a", request={"amount": "1", "methodDetails": {"feePayer": [True]}})
+    blocked = Setup(required(offered), required({**offered, **changed}), max_payments=1)
     await blocked.limited("max_payments")
     assert blocked.signatures == ["0x1"]
 
-    paid = Setup(required(A), required({**A, **changed}), max_payments=2, max_resends=0)
+    paid = Setup(required(offered), required({**offered, **changed}), max_payments=2, max_resends=0)
     await paid.pay()
     assert paid.signatures == ["0x1", "0x2"]
 
@@ -348,6 +351,25 @@ async def test_a_spendable_authorization_goes_again_but_is_never_replaced() -> N
             await final.pay()
         assert raised.value.challenge.id == "a" and raised.value.cause is answer
         assert final.signatures == ["0x1"]
+
+    # A method that says it is done with the authorization doesn't sign another.
+    done = Setup(
+        required(evm),
+        required(evm),
+        max_payments=2,
+        method="evm",
+        settle=AsyncMock(return_value=True),
+    )
+    with pytest.raises(PaymentOutcomeUnknownError):
+        await done.pay()
+    assert done.signatures == ["0x1"]
+
+    # One already on chain is reported with its hash.
+    pushed = Setup(required(evm), required(other), max_payments=2, method="evm")
+    pushed.payload_type = "hash"
+    with pytest.raises(PaymentOutcomeUnknownError) as raised:
+        await pushed.pay()
+    assert raised.value.transaction_hash == "0x1" and raised.value.credential is not None
 
     # Without limits any answer to it is final, as before.
     default = Setup(required(evm), required(evm), method="evm")
