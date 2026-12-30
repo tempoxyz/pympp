@@ -27,6 +27,7 @@ from mpp import (
     Credential,
     Receipt,
     _body_digest,
+    _credential_expiry,
     _https,
     _x402,
 )
@@ -318,6 +319,7 @@ class _MethodIntent:
         self._method = method
         self._credential_grace = method._credential_grace
         self._issue_expiry_grace = method._issue_expiry_grace
+        self._credential_grace_ms = method.credential_grace_ms
         self._input = input
         self._http_request = http_request
         # The route's identity payment check, run after authentication and before settlement.
@@ -1814,6 +1816,10 @@ class ComposedHandler:
             # unambiguous.
             bound = [offer for offer in authenticated_matches if offer.body is not None]
             authenticated_matches = bound or authenticated_matches
+
+        def grace_target(offer: _PreparedOffer) -> ServerMethod:
+            return offer.offer.method
+
         if len(authenticated_matches) > 1:
             # Like mppx, offers matched by stable binding (reusable challenges) may differ only
             # in unbound fields such as the quoted amount: the first configured one pays.
@@ -1827,7 +1833,15 @@ class ComposedHandler:
                     for offer in authenticated_matches
                     if _requests_match(echoed_request, offer.request, None)
                 ]
-                return (exact or authenticated_matches)[0]
+                return _credential_expiry.prefer_grace(
+                    exact or authenticated_matches, credential, grace_target
+                )[0]
+            # Offers that differ only in their credential grace are told apart by it.
+            preferred = _credential_expiry.prefer_grace(
+                authenticated_matches, credential, grace_target
+            )
+            if len(preferred) == 1:
+                return preferred[0]
             raise _AmbiguousOffersError(authenticated_matches)
         if authenticated_matches:
             return authenticated_matches[0]

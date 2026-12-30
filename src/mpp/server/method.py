@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
+from mpp._credential_expiry import MAX_GRACE_MS
 from mpp._parsing import receipt_with_valid_method, validate_payment_method_id
 from mpp._validation import Validation
 from mpp.errors import VerificationFailedError
@@ -139,6 +140,24 @@ class ServerMethod:
             ``preflight``). A returned :class:`~mpp.server.Response` fully handles the request:
             the route handler returns it as :class:`~mpp.server.PaymentRequired`, so the route
             doesn't run. ``None`` continues with the normal payment flow.
+        credential_grace_ms: How long, in milliseconds, after its challenge expires the method
+            still accepts a credential (mppx ``credentialGraceMs``): for a payment made in time
+            whose credential arrives late, such as a transaction the payer sent itself that was
+            slow to confirm. ``0``, the default, rejects a credential once its challenge expires.
+
+            The SDK doesn't check the payment. ``validate`` or ``broadcast`` must prove that it
+            completed before ``credential.challenge.expires``, and must refuse one already used.
+            Keep the record of a used payment for as long as any challenge could accept it, not
+            only the one it was used with: for good, unless each payment is tied to a single
+            challenge. Share it between every server and composed method that accepts the same
+            payment. They can also refuse a credential before the grace ends, by raising
+            :class:`~mpp.errors.PaymentExpiredError`.
+
+            Only a challenge a route issues with this option set gets a grace, and never a longer
+            one than it was issued with: the length is bound in its HMAC-covered ``opaque``
+            metadata. Lowering the option also shortens the grace of challenges already issued. A
+            copy made with ``dataclasses.replace`` keeps it. Not supported on routes with
+            ``settle="after-handler"``.
     """
 
     method: Method[Any, Any]
@@ -187,6 +206,7 @@ class ServerMethod:
     respond: RespondFn | None = None
     stable_binding: StableBindingFn | None = None
     preflight: PreflightFn | None = None
+    credential_grace_ms: int = 0
 
     def __post_init__(self) -> None:
         if not callable(self.broadcast):
@@ -199,6 +219,16 @@ class ServerMethod:
             raise ValueError("stable_binding must be callable")
         if self.preflight is not None and not callable(self.preflight):
             raise ValueError("preflight must be callable")
+        grace: object = self.credential_grace_ms
+        if type(grace) is not int or not 0 <= grace <= MAX_GRACE_MS:
+            raise ValueError(
+                f"{self.method.key}: credential_grace_ms must be a non-negative integer "
+                "of at most 2**53 - 1."
+            )
+
+    @property
+    def _credential_grace_ms(self) -> int:
+        return self.credential_grace_ms
 
     @property
     def name(self) -> str:

@@ -212,6 +212,9 @@ def _settle_option(options: dict[str, Any], methods: Sequence[ServerMethod]) -> 
             f"{method.key} can't settle after the handler: settle='after-handler' supports "
             "evm charges settled by an x402 facilitator only."
         )
+    if _credential_expiry.issued_grace(method) is not False:
+        # A Credential stays claimed only until its Challenge expires.
+        raise TypeError("settle='after-handler' doesn't support credential_grace_ms.")
     timeout = method._max_timeout_seconds
     if timeout is not None and timeout < _AFTER_HANDLER_MIN_TIMEOUT_SECONDS:
         raise TypeError(
@@ -660,7 +663,9 @@ class Mpp:
             # unless they all settle the same way (copies from one configuration).
             if len(candidates) > 1 and not _settle_alike(candidates):
                 raise InvalidChallengeError(echo.id, _SEVERAL_METHODS)
-            method = _select(candidates, {"currency": echoed_request.get("currency")})[0]
+            method = _select_by_grace(
+                _select(candidates, {"currency": echoed_request.get("currency")}), credential
+            )[0]
         else:
             # Read `request` as route input first. Only when no method accepts it as
             # route input is it compared as the echoed wire request (the 0.15 form), so an
@@ -694,6 +699,7 @@ class Mpp:
             if len(matching) > 1 and exact:
                 # Like compose, prefer the methods whose whole request the client signed.
                 matching = exact
+            matching = _select_by_grace(matching, credential)
             if len(matching) > 1 and not _settle_alike(matching):
                 raise InvalidChallengeError(
                     echo.id,
@@ -1018,6 +1024,12 @@ def _custom_scope_matches(expected: Any, echoed: Any, *, wire: bool) -> bool:
         return is_mapping(expected) and expected.get("custom") == custom
     # A method whose model passes the whole wire through names the whole signed scope.
     return expected == custom or expected == echoed
+
+
+def _select_by_grace(methods: Sequence[ServerMethod], credential: Credential) -> list[ServerMethod]:
+    """Keep the methods that issued the credential's grace, or give it the longest one, as
+    compose does for offers that differ only in their credential grace."""
+    return _credential_expiry.prefer_grace(methods, credential, lambda method: method)
 
 
 def _settle_alike(methods: Sequence[ServerMethod]) -> bool:
