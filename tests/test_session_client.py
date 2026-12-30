@@ -2021,6 +2021,30 @@ class TestMcpSameChallenge:
         entry = stored(method)
         assert entry is not None and entry.cumulative_amount == 200
 
+    async def test_earlier_voucher_goes_again_under_call_limits(self) -> None:
+        method = SessionMethod(account=ACCOUNT)
+        method.store.set(entry_for(cumulative=100))
+        first, other = make_challenge(), replace(make_challenge(), id="other")
+        offers = [first, other, first]
+
+        class Offering(_McpSession):
+            async def call_tool(self, name: str, arguments: Any = None, **kwargs: Any) -> Any:
+                if offers:
+                    self.challenge = offers.pop(0)
+                return await super().call_tool(name, arguments, **kwargs)
+
+        session = Offering(first, "refuse", "refuse", _ToolResult())
+        client = _mcp_client(session, method)
+        await client.call_tool("premium", {}, max_payments=2, max_resends=1)
+
+        # A voucher keeps no state in its method, so it goes again as it is.
+        assert [c["payload"]["cumulativeAmount"] for c in session.credentials] == [
+            "200",
+            "300",
+            "200",
+        ]
+        assert session.credentials[0] == session.credentials[2]
+
     async def test_deferred_open_is_resent_not_opened_again(self, fake_chain: Calls) -> None:
         method = SessionMethod(account=ACCOUNT)
         session = _McpSession(make_challenge(suggested_deposit="1000"))
