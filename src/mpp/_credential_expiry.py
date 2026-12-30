@@ -8,14 +8,19 @@ leave it room to.
 Only a challenge issued while the method allows a grace gets one: issuance marks it in its
 HMAC-bound opaque metadata (:data:``EXPIRY_GRACE_KEY``), so a challenge issued without the
 mark, by an earlier release or with no grace configured, is rejected at its expiry.
+
+A custom method sets ``ServerMethod(credential_grace_ms=...)``, whose length the mark binds
+(``ms=60000``): a credential gets the shorter of that and the method's current one. The Tempo
+charge keeps its own mark, without a length, and decides per credential.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from mpp import Credential
 from mpp._parsing import ParseError, _b64_decode
@@ -33,23 +38,52 @@ GraceFn = Callable[[Credential], float]
 """Seconds after its challenge expires that a method still accepts a credential."""
 
 
-def with_expiry_grace(meta: dict[str, str] | None, grace: bool) -> dict[str, str] | None:
-    """``meta`` with the expiry grace marker when ``grace`` is true, else without any copy of it."""
+MAX_GRACE_MS = 2**53 - 1
+"""Longest grace a marker binds: the largest integer every SDK reads exactly."""
+
+_BOUND_GRACE = re.compile(r"ms=([0-9]{1,16})")
+
+_T = TypeVar("_T")
+
+
+def _marker(grace: bool | int) -> str | None:
+    """The marker for a grace: its length in milliseconds when the challenge binds one, else
+    this release's version. Earlier releases ignore a marker with a length, so they give none."""
+    if grace is True:
+        return EXPIRY_GRACE_VERSION
+    return f"ms={grace}" if grace else None
+
+
+def with_expiry_grace(meta: dict[str, str] | None, grace: bool | int) -> dict[str, str] | None:
+    """``meta`` with the expiry grace marker, with a length when ``grace`` is one in milliseconds,
+    or without any copy of it when ``grace`` is false."""
     rest = {key: value for key, value in (meta or {}).items() if key != EXPIRY_GRACE_KEY}
-    if grace:
-        return {**rest, EXPIRY_GRACE_KEY: EXPIRY_GRACE_VERSION}
+    marker = _marker(grace)
+    if marker is not None:
+        return {**rest, EXPIRY_GRACE_KEY: marker}
     if meta is None or EXPIRY_GRACE_KEY not in meta:
         return meta
     return rest or None
 
 
+def _bound_grace_ms(target: Any) -> int | None:
+    """The ``credential_grace_ms`` of a server method, or of the intent that runs it."""
+    grace = getattr(target, "_credential_grace_ms", None)
+    return grace if type(grace) is int and grace > 0 else None
+
+
+def issued_grace(target: Any) -> bool | int:
+    """The grace challenges ``target`` (a server method or intent) issues are marked for: a bound
+    length in milliseconds, one without a length (true), or none (false)."""
+    return _bound_grace_ms(target) or getattr(target, "_issue_expiry_grace", False) is True
+
+
 def issuance_meta(target: Any, meta: dict[str, str] | None) -> dict[str, str] | None:
     """Opaque metadata for a challenge ``target`` (a server method or intent) issues.
 
-    Carries the expiry grace marker when ``target`` allows a grace (its
-    ``_issue_expiry_grace`` is true), and never otherwise.
+    Carries the expiry grace marker when ``target`` allows a grace, and never otherwise.
     """
-    return with_expiry_grace(meta, getattr(target, "_issue_expiry_grace", False) is True)
+    return with_expiry_grace(meta, issued_grace(target))
 
 
 def _expiry_grace(challenge: Any) -> object:
@@ -82,12 +116,30 @@ def has_hash_expiry_grace(challenge: Any) -> bool:
     return _expiry_grace(challenge) == EXPIRY_GRACE_VERSION
 
 
+def _expiry_grace_ms(challenge: Any) -> int | None:
+    """The grace in milliseconds a challenge was issued with, when its marker binds a length."""
+    marker = _expiry_grace(challenge)
+    match = _BOUND_GRACE.fullmatch(marker) if isinstance(marker, str) else None
+    return None if match is None else int(match.group(1))
+
+
+def _shared_grace_ms(target: Any, credential: Credential) -> int | None:
+    """The shorter of the ``credential_grace_ms`` of ``target``, if it has one, and the length bound
+    to the credential's challenge."""
+    bound = _bound_grace_ms(target)
+    return None if bound is None else min(bound, _expiry_grace_ms(credential.challenge) or 0)
+
+
 def grace_of(target: Any, credential: Credential) -> float:
     """The grace ``target`` (a server method or intent) gives ``credential``, in seconds.
 
-    Targets without a ``_credential_grace`` function give none, and neither does a challenge
-    issued without the expiry grace marker.
+    One with a ``credential_grace_ms`` gives the shorter of it and the length bound to the
+    challenge. Others give what their ``_credential_grace`` function says, if any, to a challenge
+    whose marker has no length. A challenge issued without a marker gets none.
     """
+    bound = _shared_grace_ms(target, credential)
+    if bound is not None:
+        return bound / 1000
     if not has_expiry_grace(credential.challenge):
         return 0.0
     grace = getattr(target, "_credential_grace", None)
@@ -102,6 +154,32 @@ def grace_of(target: Any, credential: Credential) -> float:
     return float(seconds)
 
 
+def prefer_grace(
+    candidates: Sequence[_T], credential: Credential, target: Callable[[_T], Any]
+) -> list[_T]:
+    """Narrow ``candidates`` that accept ``credential`` alike by the grace of their ``target``.
+
+    Keeps those that mark their challenges as the credential's is marked. When none does, as after
+    a ``credential_grace_ms`` changed, keeps those that give it the longest grace. The time plays no
+    part, so a credential always reaches the same method and its records of used payments (mppx
+    ``preferGrace``).
+    """
+    marker = _expiry_grace(credential.challenge)
+    same = [one for one in candidates if _marker(issued_grace(target(one))) == marker]
+    if same or not candidates:
+        return same
+
+    def grace_ms(one: _T) -> float:
+        # Whole milliseconds where bound: seconds would round the longest ones to the same float.
+        bound = _shared_grace_ms(target(one), credential)
+        return grace_of(target(one), credential) * 1000 if bound is None else bound
+
+    graces = [grace_ms(one) for one in candidates]
+    longest = max(graces)
+    return [one for one, grace in zip(candidates, graces, strict=True) if grace == longest]
+
+
 def is_expired(expires: datetime, now: datetime, grace: float = 0.0) -> bool:
     """Whether a challenge expiring at ``expires`` is past its grace of ``grace`` seconds."""
-    return now >= expires + timedelta(seconds=grace) if grace > 0 else expires <= now
+    # Compared as a duration: a long grace can end after the last date Python represents.
+    return now - expires >= timedelta(seconds=grace) if grace > 0 else expires <= now

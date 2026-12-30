@@ -212,6 +212,9 @@ def _settle_option(options: dict[str, Any], methods: Sequence[ServerMethod]) -> 
             f"{method.key} can't settle after the handler: settle='after-handler' supports "
             "evm charges settled by an x402 facilitator only."
         )
+    if _credential_expiry.issued_grace(method) is not False:
+        # A Credential stays claimed only until its Challenge expires.
+        raise TypeError("settle='after-handler' doesn't support credential_grace_ms.")
     timeout = method._max_timeout_seconds
     if timeout is not None and timeout < _AFTER_HANDLER_MIN_TIMEOUT_SECONDS:
         raise TypeError(
@@ -321,7 +324,12 @@ def _select(methods: Sequence[ServerMethod], options: Mapping[str, Any]) -> list
     Several configured offers of one method, such as one per accepted currency, collapse
     to the one a route names; when none matches, the first one takes the route's value.
     """
-    selected = [
+    return _agreeing(methods, options) or [methods[0]]
+
+
+def _agreeing(methods: Sequence[ServerMethod], options: Mapping[str, Any]) -> list[ServerMethod]:
+    """The methods whose defaults agree with explicit route options, if any."""
+    return [
         method
         for method in methods
         if not any(
@@ -329,7 +337,6 @@ def _select(methods: Sequence[ServerMethod], options: Mapping[str, Any]) -> list
             for key, value in (method.defaults or {}).items()
         )
     ]
-    return selected or [methods[0]]
 
 
 def _same(key: str, value: Any, other: Any) -> bool:
@@ -660,7 +667,9 @@ class Mpp:
             # unless they all settle the same way (copies from one configuration).
             if len(candidates) > 1 and not _settle_alike(candidates):
                 raise InvalidChallengeError(echo.id, _SEVERAL_METHODS)
-            method = _select(candidates, {"currency": echoed_request.get("currency")})[0]
+            named = _agreeing(candidates, {"currency": echoed_request.get("currency")})
+            alike = named or candidates
+            method = alike[0]
         else:
             # Read `request` as route input first. Only when no method accepts it as
             # route input is it compared as the echoed wire request (the 0.15 form), so an
@@ -700,7 +709,17 @@ class Mpp:
                     "credential matches several configured methods; "
                     "they cannot be told apart by request",
                 )
-            method = _select(matching, request)[0]
+            alike = _agreeing(matching, request) or matching
+            # The copies that derive the scope the client signed come first; without any, the
+            # first copy's scope is checked below.
+            signed_scope = echoed_request.get("_mppx_scope")
+            alike = [
+                candidate
+                for candidate in alike
+                if (scope := scopes.get(id(candidate))) is not None
+                and _custom_scope_matches(scope, signed_scope, wire=False)
+            ] or alike
+            method = alike[0]
             if normalized:
                 # Route issuance binds the normalized input's scope, including one the
                 # method's resolve_request derives.
@@ -709,12 +728,26 @@ class Mpp:
                 expected_scope, echoed_request.get("_mppx_scope"), wire=wire_scope
             ):
                 raise InvalidChallengeError(echo.id, "credential scope does not match")
+            # A copy that derives another scope didn't issue this credential, so its grace
+            # doesn't count below.
+            alike = [
+                candidate
+                for candidate in alike
+                if _custom_scope_matches(scopes.get(id(candidate)), signed_scope, wire=False)
+            ]
         # Checked against the method that matched: only it knows how long after expiry it
-        # accepts the credential, and it checks a late one again itself (mppx).
-        if _credential_expiry.is_expired(
-            expires, datetime.now(UTC), _credential_expiry.grace_of(method, credential)
-        ):
+        # accepts the credential, and it checks a late one again itself (mppx). Copies with
+        # other graces can't be told apart here, so a late credential must suit them all.
+        now = datetime.now(UTC)
+        graces = [_credential_expiry.grace_of(copy, credential) for copy in alike]
+        if _credential_expiry.is_expired(expires, now, max(graces)):
             raise PaymentExpiredError(echo.expires)
+        if _credential_expiry.is_expired(expires, now, min(graces)):
+            raise InvalidChallengeError(
+                echo.id,
+                "credential expired and matches several configured methods with different "
+                "credential_grace_ms; they cannot be told apart",
+            )
         unsupported = sorted(set(method_options or {}) - set(method.credential_options))
         if unsupported:
             raise TypeError(f"unsupported method option: {unsupported[0]}")

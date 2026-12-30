@@ -30,6 +30,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from mpp import ChallengeEcho, Credential, _body_digest, canonical_b64url
+from mpp._credential_expiry import EXPIRY_GRACE_KEY
 from mpp._parsing import ParseError, _b64_decode
 from mpp._typing import is_mapping
 from mpp._x402 import X402Input as X402Input
@@ -82,9 +83,11 @@ ROUTE_BINDING_SCHEMA: dict[str, Any] = {
 
 
 def _application_meta(meta: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The route's own metadata, without the nonce and expiry grace marker each issuance adds."""
     if not is_mapping(meta):
         return None
-    return {key: value for key, value in meta.items() if key != "_mpp_nonce"} or None
+    reserved = ("_mpp_nonce", EXPIRY_GRACE_KEY)
+    return {key: value for key, value in meta.items() if key not in reserved} or None
 
 
 def route_requires_binding(

@@ -27,6 +27,7 @@ from mpp import (
     Credential,
     Receipt,
     _body_digest,
+    _credential_expiry,
     _https,
     _x402,
 )
@@ -318,6 +319,7 @@ class _MethodIntent:
         self._method = method
         self._credential_grace = method._credential_grace
         self._issue_expiry_grace = method._issue_expiry_grace
+        self._credential_grace_ms = method.credential_grace_ms
         self._input = input
         self._http_request = http_request
         # The route's identity payment check, run after authentication and before settlement.
@@ -1814,7 +1816,19 @@ class ComposedHandler:
             # unambiguous.
             bound = [offer for offer in authenticated_matches if offer.body is not None]
             authenticated_matches = bound or authenticated_matches
+
+        def prefer_grace(alike: list[_PreparedOffer]) -> list[_PreparedOffer]:
+            # Only between offers with the same terms, which nothing else tells apart.
+            return _credential_expiry.prefer_grace(
+                alike, credential, lambda offer: offer.offer.method
+            )
+
         if len(authenticated_matches) > 1:
+            exact = [
+                offer
+                for offer in authenticated_matches
+                if _requests_match(echoed_request, offer.request, None)
+            ]
             # Like mppx, offers matched by stable binding (reusable challenges) may differ only
             # in unbound fields such as the quoted amount: the first configured one pays.
             if all(
@@ -1822,12 +1836,17 @@ class ComposedHandler:
             ):
                 # The offer whose request the client signed pays at that price; a reusable
                 # challenge quoting a since-changed price falls back to the first.
-                exact = [
+                first = authenticated_matches[0]
+                same_terms = exact or [
                     offer
                     for offer in authenticated_matches
-                    if _requests_match(echoed_request, offer.request, None)
+                    if _requests_match(first.request, offer.request, None)
                 ]
-                return (exact or authenticated_matches)[0]
+                return prefer_grace(same_terms)[0]
+            if len(exact) == len(authenticated_matches):
+                preferred = prefer_grace(exact)
+                if len(preferred) == 1:
+                    return preferred[0]
             raise _AmbiguousOffersError(authenticated_matches)
         if authenticated_matches:
             return authenticated_matches[0]
