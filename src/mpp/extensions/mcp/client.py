@@ -222,8 +222,8 @@ class McpClient:
             created (mppx ``onChallenge``): a sync or async function given the
             :class:`~mpp.Challenge`. Return ``False`` to decline: nothing is paid, no other offer
             is tried and the call raises :class:`~mpp.errors.PaymentDeclinedError`. ``True`` or
-            ``None`` pays. What it raises propagates, and nothing is paid. It runs for each
-            challenge a new credential would pay, so not when the last credential is sent again.
+            ``None`` pays. What it raises propagates, and nothing is paid. It runs each time a new
+            credential would be created, so not when the last credential is sent again.
             Once the server refused a credential that may still settle, a decline or an error is
             the cause of the :class:`~mpp.errors.PaymentOutcomeUnknownError` the call raises.
 

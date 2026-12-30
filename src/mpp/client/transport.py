@@ -884,10 +884,12 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             on_challenge: Decides whether to pay the selected challenge, before its credential
                 is created (mppx ``onChallenge``): a sync or async function given the
                 :class:`~mpp.Challenge`. Return ``False`` to decline: nothing is paid, no other
-                offer is tried and the ``402`` is returned with its body. ``True`` or ``None``
-                pays. What it raises propagates, and nothing is paid. It runs after
-                ``max_payment`` picks the offer and before ``authorize``, for each challenge a new
-                credential would pay, so not when the last credential is sent again.
+                offer is tried and the ``402`` is returned with its body, which is cut past
+                64 KiB or 2 seconds and then flagged with
+                ``response.extensions["mpp.body_truncated"]``. ``True`` or ``None`` pays. What it
+                raises propagates, and nothing is paid. It runs after ``max_payment`` picks the
+                offer and before ``authorize``, each time a new credential would be created, so
+                not when the last credential is sent again.
             trust_env: Whether the default ``inner`` transport reads proxy settings from the
                 environment, like httpx's ``trust_env``. Off by default, so an enclosing
                 client's ``trust_env=False`` keeps requests direct. Ignored when ``inner``
@@ -1365,9 +1367,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     with suppress(Exception):
                         await response.aclose()
                 else:
-                    # The hook may decline, which returns this 402: keep its body readable. One
-                    # over 64 KiB keeps its connection until the hook decides.
-                    await _peek_problem_body(response)
+                    # The hook may decline, which returns this 402: keep its body readable.
+                    with suppress(Exception):
+                        await _buffer_error_body(response)
 
                 if self._identity is not None:
                     # Provers prepare proofs for the selected Challenge before it is paid, from
@@ -1426,21 +1428,16 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                         # The method still holds this credential's state: resend it.
                         reused, sent = previous.credential, previous
 
-                if self._on_challenge is not None:
-                    if await self._stays_unpaid(
-                        self._on_challenge,
-                        lifecycle,
-                        challenge,
-                        challenges,
-                        matched_method,
-                        request,
-                        response,
-                        reused=reused,
-                        rejoined=rejoined,
-                    ):
-                        return _discarded_body(response) if response.is_closed else response
-                    with suppress(Exception):
-                        await response.aclose()
+                if await self._stays_unpaid(
+                    lifecycle,
+                    challenge,
+                    challenges,
+                    matched_method,
+                    request,
+                    response,
+                    reused=reused,
+                ):
+                    return response
 
                 # Set while the authorize hook runs: what it raises propagates as raised, never
                 # as the 402 an expired or invalid challenge returns.
@@ -1820,7 +1817,6 @@ class PaymentTransport(httpx.AsyncBaseTransport):
 
     async def _stays_unpaid(
         self,
-        on_challenge: OnChallenge,
         lifecycle: _lifecycle.Lifecycle,
         challenge: Challenge,
         challenges: list[Challenge],
@@ -1829,18 +1825,17 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         response: httpx.Response,
         *,
         reused: Credential | None,
-        rejoined: set[tuple[int, str]],
     ) -> bool:
         """Whether a 402 is returned unpaid: ``on_challenge`` declined ``challenge``, or it is a
         later round's expired one.
 
         Asked before the runtime emits ``challenge.received``, whose handlers may supply a
-        credential, and only for a new credential: not when ``reused`` is sent again, or when an
-        offer it allowed is paid again (``rejoined``). An expired challenge can't be paid, so the
-        hook isn't asked about it (mppx); the first round's raises. That, and what the hook
-        raises, is reported as ``payment.failed``.
+        credential, and only for a new credential, not when ``reused`` is sent again. An expired
+        challenge can't be paid, so the hook isn't asked about it (mppx); the first round's
+        raises. That, and what the hook raises, is reported as ``payment.failed``.
         """
-        if reused is not None or (id(method), challenge.id) in rejoined:
+        on_challenge = self._on_challenge
+        if on_challenge is None or reused is not None:
             return False
         asked = False
         try:

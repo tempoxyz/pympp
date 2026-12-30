@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import pickle
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -25,6 +26,7 @@ from mpp.errors import (
 )
 from mpp.events import CHALLENGE_RECEIVED, PAYMENT_FAILED
 from mpp.extensions.mcp import META_CREDENTIAL, McpClient
+from mpp.identity import PrepareContext, ProveContext, Prover
 from mpp.methods import Method
 from mpp.runtime import ClientMethod, CredentialParams, OnChallenge
 from tests import make_credential
@@ -99,7 +101,6 @@ class Stream(httpx.AsyncByteStream):
 
     async def __aiter__(self):
         yield b"a" * 70_000
-        assert not self.closed
         yield b"b" * 30_000
 
     async def aclose(self) -> None:
@@ -193,68 +194,72 @@ async def test_a_decision_that_is_not_a_bool_pays_nothing(decision: Any) -> None
     created.assert_not_awaited()
 
 
-async def test_http_decline_keeps_a_large_body_whole() -> None:
+async def test_http_decline_cuts_and_flags_a_large_body() -> None:
     method, _ = payer()
     stream = Stream()
-    payments = transport(method, Server(offer(challenge(), stream=stream)), lambda challenge: False)
+
+    def on_challenge(challenge: Challenge) -> bool:
+        # The connection is free while the hook decides.
+        assert stream.closed
+        return False
+
+    payments = transport(method, Server(offer(challenge(), stream=stream)), on_challenge)
     async with httpx.AsyncClient(transport=payments) as client:
         response = await client.get(URL)
-    assert response.content == b"a" * 70_000 + b"b" * 30_000
-    assert stream.closed
+    assert response.status_code == 402
+    assert response.content == b"a" * 65_536
+    assert response.extensions["mpp.body_truncated"] is True
 
 
-async def test_http_allow_releases_a_large_body() -> None:
-    method, _ = payer()
-    stream = Stream()
-    server = Server(offer(challenge(), stream=stream), httpx.Response(200))
-    async with httpx.AsyncClient(transport=transport(method, server, lambda c: True)) as client:
-        assert (await client.get(URL)).status_code == 200
-    assert stream.closed
-
-
-async def test_http_hook_can_send_requests_through_the_same_connection_pool() -> None:
+@pytest.mark.parametrize("size", [100, 100_000])
+@pytest.mark.parametrize("allow", [False, True])
+async def test_http_callbacks_can_send_requests_through_a_single_connection_pool(
+    size: int, allow: bool
+) -> None:
     header = challenge().to_www_authenticate("example.com")
     paths: list[str] = []
 
     async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        while head := await reader.readuntil(b"\r\n\r\n"):
-            paths.append(head.split()[1].decode())
-            status = "200 OK"
-            extra = ""
-            if paths[-1] == "/report":
-                status, extra = "402 Payment Required", f"WWW-Authenticate: {header}\r\n"
-            writer.write(
-                f"HTTP/1.1 {status}\r\n{extra}Content-Length: {len(BODY)}\r\n\r\n".encode() + BODY
-            )
-            await writer.drain()
+        with suppress(asyncio.IncompleteReadError, ConnectionError):
+            while head := await reader.readuntil(b"\r\n\r\n"):
+                paths.append(head.split()[1].decode())
+                status, extra, body = "200 OK", "", b"ok"
+                if paths[-1] == "/report" and b"authorization: payment" not in head.lower():
+                    status, body = "402 Payment Required", b"x" * size
+                    extra = f"WWW-Authenticate: {header}\r\n"
+                writer.write(
+                    f"HTTP/1.1 {status}\r\n{extra}Content-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                await writer.drain()
+        writer.close()
 
-    async def serve_until_closed(
-        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        try:
-            await serve(reader, writer)
-        except (asyncio.IncompleteReadError, ConnectionError):
-            pass
-        finally:
-            writer.close()
-
-    server = await asyncio.start_server(serve_until_closed, "127.0.0.1", 0)
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
     origin = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+    async def prove(request: httpx.Request, context: ProveContext) -> httpx.Request:
+        return request
+
+    async def prepare(response: httpx.Response, context: PrepareContext) -> None:
+        await client.get(f"{origin}/nonce")
+
+    async def on_challenge(challenge: Challenge) -> bool:
+        await client.get(f"{origin}/purchases")
+        return allow
+
     method, created = payer()
-    inner = httpx.AsyncHTTPTransport(limits=httpx.Limits(max_connections=1))
-
-    async def owned(challenge: Challenge) -> bool:
-        history = await client.get(f"{origin}/purchases")
-        return history.status_code != 200
-
-    async with server:
-        async with httpx.AsyncClient(
-            transport=transport(method, inner, owned), timeout=5
-        ) as client:
-            response = await client.get(f"{origin}/report")
-    assert (response.status_code, response.content) == (402, BODY)
-    assert paths == ["/report", "/purchases"]
-    created.assert_not_awaited()
+    payments = transport(
+        method,
+        httpx.AsyncHTTPTransport(limits=httpx.Limits(max_connections=1)),
+        on_challenge,
+        identity=[Prover(scope="*", prove=prove, prepare=prepare)],
+    )
+    async with server, httpx.AsyncClient(transport=payments, timeout=5) as client:
+        response = await client.get(f"{origin}/report")
+    assert response.status_code == (200 if allow else 402)
+    assert response.content == (b"ok" if allow else b"x" * min(size, 65_536))
+    assert paths == ["/report", "/nonce", "/purchases", *(["/report"] if allow else [])]
+    assert created.await_count == allow
 
 
 async def test_http_does_not_ask_about_an_expired_challenge() -> None:
@@ -329,7 +334,8 @@ async def test_http_returns_a_later_expired_challenge_without_asking() -> None:
     )
     asked = AsyncMock(return_value=True)
     async with httpx.AsyncClient(transport=transport(method, server, asked)) as client:
-        assert (await client.get(URL)).status_code == 402
+        response = await client.get(URL)
+    assert (response.status_code, response.content) == (402, BODY)
     assert ids(asked) == ids(created) == ["proof"]
 
 
