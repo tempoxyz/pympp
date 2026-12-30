@@ -266,10 +266,11 @@ async def _buffer_error_body(response: httpx.Response) -> None:
     The body is diagnostic only. One larger than 64 KiB, or still arriving after
     2 seconds, is cut to what arrived (or dropped if compressed, since a partial
     encoding cannot be decoded reliably) and flagged with
-    ``response.extensions["mpp.body_truncated"] = True``.
+    ``response.extensions["mpp.body_truncated"] = True``. One already in memory holds no
+    connection and is kept whole.
     """
     stream = response.stream
-    if not isinstance(stream, httpx.AsyncByteStream):
+    if isinstance(stream, httpx.ByteStream) or not isinstance(stream, httpx.AsyncByteStream):
         return
     body = bytearray()
     truncated = True
@@ -1363,13 +1364,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     )
 
                 # Release the pool connection before callbacks can make auxiliary requests.
-                if self._on_challenge is None:
-                    with suppress(Exception):
-                        await response.aclose()
-                else:
-                    # The hook may decline, which returns this 402: keep its body readable.
-                    with suppress(Exception):
-                        await _buffer_error_body(response)
+                await self._release(response, lifecycle, sent, matched_method, challenge)
 
                 if self._identity is not None:
                     # Provers prepare proofs for the selected Challenge before it is paid, from
@@ -1814,6 +1809,29 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 )
             )
         return candidates, legacy
+
+    async def _release(
+        self,
+        response: httpx.Response,
+        lifecycle: _lifecycle.Lifecycle,
+        sent: _SentCredential | None,
+        method: ClientMethod,
+        challenge: Challenge,
+    ) -> None:
+        """Free a 402's connection. Its body stays readable when ``on_challenge`` may decline
+        ``challenge``, which returns it: not when the credential ``sent`` last is certain to go
+        again."""
+        resends = lifecycle.state.resend_only or (
+            sent is not None
+            and sent.attempt.settle is None
+            and sent.method is method
+            and same_challenge(challenge, sent.challenge)
+        )
+        with suppress(Exception):
+            if self._on_challenge is None or resends:
+                await response.aclose()
+            else:
+                await _buffer_error_body(response)
 
     async def _stays_unpaid(
         self,

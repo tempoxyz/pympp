@@ -109,6 +109,14 @@ class Stream(httpx.AsyncByteStream):
         self.closed = True
 
 
+class Unread(Stream):
+    """A body no one may read."""
+
+    async def __aiter__(self):
+        raise AssertionError("the body was read")
+        yield b""
+
+
 class Stalled(Stream):
     """A body whose end never arrives."""
 
@@ -219,6 +227,35 @@ async def test_http_decline_cuts_and_flags_a_large_body() -> None:
     assert response.status_code == 402
     assert response.content == b"a" * 65_536
     assert response.extensions["mpp.body_truncated"] is True
+
+
+async def test_http_decline_keeps_a_body_already_in_memory_whole() -> None:
+    method, _ = payer()
+    body = b"a" * 100_000
+    response = httpx.Response(402, headers=offer(challenge()).headers, content=body)
+    payments = transport(method, Server(response), lambda challenge: False)
+    async with httpx.AsyncClient(transport=payments) as client:
+        declined = await client.get(URL)
+    assert (declined.status_code, declined.content) == (402, body)
+    assert "mpp.body_truncated" not in declined.extensions
+
+
+@pytest.mark.parametrize("problem", [None, "payment-expired"])
+async def test_http_closes_a_402_unread_when_its_credential_goes_again(problem: str | None) -> None:
+    method, created = payer()
+    stream = Unread()
+    again = offer(challenge(), stream=stream)
+    if problem is not None:
+        body = b'{"type":"https://paymentauth.org/problems/' + problem.encode() + b'"}'
+        stream = Stream(body)
+        again = offer(challenge(), stream=stream)
+        again.headers["content-type"] = "application/problem+json"
+    server = Server(offer(challenge()), again, httpx.Response(200))
+    asked = AsyncMock(return_value=True)
+    async with httpx.AsyncClient(transport=transport(method, server, asked)) as client:
+        assert (await client.get(URL)).status_code == 200
+    assert asked.await_count == created.await_count == 1
+    assert stream.closed
 
 
 async def test_http_decline_cuts_and_flags_a_slow_body(monkeypatch: pytest.MonkeyPatch) -> None:
