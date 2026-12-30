@@ -7,6 +7,7 @@ closes answered by a fake JSON-RPC node.
 
 from __future__ import annotations
 
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -71,6 +72,21 @@ async def life() -> Supervised:
     await life.open(900)
     await life.update(spent=600, units=6)
     return life
+
+
+def record_closes(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int, str]]:
+    """The (cumulative, capture, signature) of each close sent from now on."""
+    closes: list[tuple[int, int, str]] = []
+    send = chain.close_on_chain
+
+    async def close(
+        rpc_url: str, account: Any, descriptor: Any, *amounts: Any, **kwargs: Any
+    ) -> str:
+        closes.append(amounts)
+        return await send(rpc_url, account, descriptor, *amounts, **kwargs)
+
+    monkeypatch.setattr(chain, "close_on_chain", close)
+    return closes
 
 
 def outcomes(supervision: CloseSupervision) -> list[str]:
@@ -153,6 +169,77 @@ class TestCloseRequests:
         channel = await life.channel()
         # The pending close stops charges: the record carries the on-chain request.
         assert channel.close_requested_at == CLOSE_REQUESTED and channel.settled_on_chain == 600
+
+    @pytest.mark.parametrize(
+        ("settled", "spent", "voucher_amount"),
+        [
+            pytest.param(600, 600, 900, id="spent-settled"),
+            pytest.param(900, 900, 900, id="voucher-at-settled"),
+            pytest.param(900, 600, 900, id="less-spent-than-settled"),
+            pytest.param(0, 0, None, id="no-voucher-nothing-spent"),
+        ],
+    )
+    async def test_close_settled_closes_with_nothing_left_to_capture(
+        self,
+        life: Supervised,
+        monkeypatch: pytest.MonkeyPatch,
+        settled: int,
+        spent: int,
+        voucher_amount: int | None,
+    ) -> None:
+        await life.update(spent=spent)
+        if voucher_amount is None:
+            await life.update(highest_voucher=None, highest_voucher_amount=0)
+        before = await life.channel()
+        life.rpc.states[life.channel_id] = (settled, DEPOSIT, CLOSE_REQUESTED)
+        life.rpc.logs = [closed_log(life.descriptor, life.channel_id, settled, DEPOSIT - settled)]
+        closes = record_closes(monkeypatch)
+        settlements: list[SessionSettlementContext] = []
+        supervision = await life.supervise(
+            close_settled=True, on_session_settlement=settlements.append
+        )
+        assert outcomes(supervision) == ["closed"]
+        assert supervision.closed == 1 and supervision.complete
+        assert supervision.channels[0].tx_hash
+        assert closes == [(settled, settled, "0x")]
+        assert [(s.trigger, s.amount, s.delta) for s in settlements] == [("close", settled, 0)]
+        channel = await life.channel()
+        assert channel.finalized and (channel.deposit, channel.close_requested_at) == (0, 0)
+        assert channel.pending_close_valid_before is None
+        assert (channel.settled_on_chain, channel.spent) == (settled, spent)
+        # The close used no voucher, so the record keeps its highest one.
+        assert channel.highest_voucher == before.highest_voucher
+        assert (
+            channel.highest_voucher_amount == before.highest_voucher_amount == (voucher_amount or 0)
+        )
+
+    async def test_close_settled_still_captures_spend_with_the_voucher(
+        self, life: Supervised, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        voucher = (await life.channel()).highest_voucher
+        assert voucher is not None
+        life.rpc.states[life.channel_id] = (100, DEPOSIT, CLOSE_REQUESTED)
+        life.rpc.logs = [closed_log(life.descriptor, life.channel_id, 600, DEPOSIT - 600)]
+        closes = record_closes(monkeypatch)
+        assert outcomes(await life.supervise(close_settled=True)) == ["closed"]
+        assert closes == [(900, 600, voucher.signature)]
+
+    async def test_close_settled_leaves_a_channel_without_a_request_open(
+        self, life: Supervised, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        life.rpc.states[life.channel_id] = (600, DEPOSIT, 0)
+        closes = record_closes(monkeypatch)
+        assert outcomes(await life.supervise(close_settled=True)) == ["open"]
+        assert closes == []
+
+    async def test_close_settled_waits_for_an_earlier_close_that_may_land(
+        self, life: Supervised, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await life.update(pending_close_valid_before=int(time.time()) + 20)
+        life.rpc.states[life.channel_id] = (600, DEPOSIT, CLOSE_REQUESTED)
+        closes = record_closes(monkeypatch)
+        assert outcomes(await life.supervise(close_settled=True)) == ["closing"]
+        assert closes == [] and not (await life.channel()).finalized
 
     @pytest.mark.parametrize(
         ("fields", "logged", "match"),
