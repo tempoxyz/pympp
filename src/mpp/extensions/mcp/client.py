@@ -30,7 +30,7 @@ import functools
 import logging
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from mpp import Challenge as CoreChallenge
 from mpp import Credential as CoreCredential
@@ -45,6 +45,8 @@ from mpp.errors import (
     InvalidChallengeError,
     NoMethodFoundError,
     PaymentExpiredError,
+    PaymentLimitExceededError,
+    PaymentRequiredError,
     ZoneSettlementPendingError,
     ZoneWithdrawalBouncedError,
     _printable,  # pyright: ignore[reportPrivateUsage]
@@ -199,6 +201,57 @@ class McpToolResult:
         return getattr(self.result, name)
 
 
+def _checked_limit(name: str, value: int | None) -> int | None:
+    """``value`` of the limit ``name``, which must be a non-negative integer when set."""
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise TypeError(f"{name} must be a non-negative integer.")
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative integer.")
+    return value
+
+
+@dataclass(slots=True)
+class _CallLimits:
+    """One tool call's limits, and what it has counted against them."""
+
+    max_payments: int | None
+    max_resends: int | None
+    payments: int = 0
+    resends: int = 0
+
+    @property
+    def active(self) -> bool:
+        return self.max_payments is not None or self.max_resends is not None
+
+    def count(self, *, resend: bool) -> Literal["max_payments", "max_resends"] | None:
+        """Count a new Credential, or one sent again, unless that goes over its limit, which is
+        returned."""
+        if resend:
+            if self.max_resends is not None and self.resends >= self.max_resends:
+                return "max_resends"
+            self.resends += 1
+            return None
+        if self.max_payments is not None and self.payments >= self.max_payments:
+            return "max_payments"
+        self.payments += 1
+        return None
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _Sent:
+    """A Credential the call sent, with what sending it again takes."""
+
+    key: object
+    challenge: MCPChallenge
+    core_challenge: CoreChallenge
+    method: ClientMethod
+    credential: CoreCredential
+    attempt: PaymentAttempt
+    retry_kwargs: dict[str, Any]
+
+
 class McpClient:
     """Payment-aware MCP client wrapper.
 
@@ -211,6 +264,15 @@ class McpClient:
         session: An initialized ``mcp.ClientSession``.
         methods: Client payment methods available for credential creation, in
             preference order (nested sequences are flattened).
+        max_payments: Most new Credentials one tool call may create, zero-amount proofs included
+            (mppx ``maxPayments``). ``0`` pays nothing. Without it, a call still sends at most
+            three Credentials, resends included.
+        max_resends: Most times one tool call may send a Credential again (mppx ``maxResends``).
+            With either limit set, a Challenge asked for again with the same terms gets the
+            Credential already sent. It is a new payment instead if the server says that
+            Credential failed, or if its method no longer holds it (such as a Tempo session open
+            the server acknowledged). Over a limit, the call raises
+            :class:`~mpp.errors.PaymentLimitExceededError` before anything is created or sent.
         trusted_tempo_realms: Explicitly trusted realms for zero-amount Tempo
             charges and Tempo sessions; MCP has no authenticated HTTP host to compare.
         order_challenges: Filters and sorts the payable challenges before credential
@@ -227,10 +289,14 @@ class McpClient:
         session: Any,
         methods: Sequence[ClientMethod | Any],
         *,
+        max_payments: int | None = None,
+        max_resends: int | None = None,
         trusted_tempo_realms: Sequence[str] = (),
         order_challenges: OrderChallenges | None = None,
     ) -> None:
         self._session = session
+        self._max_payments = _checked_limit("max_payments", max_payments)
+        self._max_resends = _checked_limit("max_resends", max_resends)
         self._runtime = PaymentRuntime(methods)
         self._trusted_tempo_realms = set(trusted_tempo_realms)
         self._order_challenges = order_challenges
@@ -245,6 +311,8 @@ class McpClient:
         *,
         timeout: float | None = None,
         meta: dict[str, Any] | None = None,
+        max_payments: int | None = None,
+        max_resends: int | None = None,
     ) -> McpToolResult:
         """Call an MCP tool with automatic payment handling.
 
@@ -257,6 +325,8 @@ class McpClient:
             arguments: Tool arguments.
             timeout: Per-call timeout override (passed as ``read_timeout_seconds``).
             meta: Additional ``_meta`` fields to include in the request.
+            max_payments: Most new Credentials this call may create, instead of the client's.
+            max_resends: Most times this call may send a Credential again, instead of the client's.
 
         Returns:
             An ``McpToolResult`` with the tool result and an optional receipt.
@@ -264,6 +334,7 @@ class McpClient:
         Raises:
             McpError: If the error is not payment-related or no method matches.
             PaymentOutcomeUnknownError: If the paid retry fails after sending a credential.
+            PaymentLimitExceededError: If the call reached ``max_payments`` or ``max_resends``.
             ZoneSettlementPendingError: If a Zone withdrawal paying a challenge has not
                 settled yet: retry with its ``challenge`` to resume waiting.
             NoMethodFoundError: If no installed method matches the server's challenge.
@@ -271,6 +342,12 @@ class McpClient:
         """
         from mcp.shared.exceptions import McpError
 
+        max_payments = _checked_limit("max_payments", max_payments)
+        max_resends = _checked_limit("max_resends", max_resends)
+        limits = _CallLimits(
+            max_payments=self._max_payments if max_payments is None else max_payments,
+            max_resends=self._max_resends if max_resends is None else max_resends,
+        )
         call_kwargs: dict[str, Any] = {}
         if timeout is not None:
             call_kwargs["read_timeout_seconds"] = timeout
@@ -285,7 +362,7 @@ class McpClient:
         except McpError as e:
             if not _is_payment_required_error(e) or (meta and META_CREDENTIAL in meta):
                 raise
-            return await self._pay(name, arguments, e, meta=meta, timeout=timeout)
+            return await self._pay(name, arguments, e, meta=meta, timeout=timeout, limits=limits)
 
     async def _pay(
         self,
@@ -295,6 +372,7 @@ class McpClient:
         *,
         meta: dict[str, Any] | None,
         timeout: float | None,
+        limits: _CallLimits,
     ) -> McpToolResult:
         """Pay the challenges of a ``-32042`` error and call the tool again with the credential.
 
@@ -303,10 +381,20 @@ class McpClient:
         the real charge after a zero-amount proof) rejects the credential and pays it; the
         same Challenge (by id) resends the same credential unless its method reports the
         attempt settled. A call sends at most ``_MAX_PAYMENT_ATTEMPTS`` credentials.
+
+        With ``limits`` set, an earlier Challenge asked for again resends its own Credential too,
+        and one the server says failed is replaced, never sent again (mppx ``McpClient``).
         """
         from anyio import CancelScope, get_cancelled_exc_class
 
         challenge, method = await self._select_challenge(error)
+        # Checked before a Credential is created.
+        exceeded = limits.count(resend=False)
+        if exceeded is not None:
+            raise PaymentLimitExceededError("count", limit=exceeded) from error
+        # The Credentials that may go again under the call's limits: sent, not refused, and not
+        # released by a method that keeps state for them.
+        resendable: list[_Sent] = []
         # Decides which Challenge may be paid and when a Credential may be created or sent again
         # (mppx's PaymentLifecycle): at most ``_MAX_PAYMENT_ATTEMPTS`` sends per call, and once
         # payment-expired or payment-outcome-unknown answers a sent Credential, only it may be
@@ -370,6 +458,10 @@ class McpClient:
                 retry_kwargs["read_timeout_seconds"] = timeout
 
             lifecycle.dispatch(_lifecycle.Send(key=key))
+            sent = _Sent(
+                key, challenge, core_challenge, method, core_credential, attempt, retry_kwargs
+            )
+            resendable.append(sent)
             while True:
                 # The method may keep state for this credential until it learns the outcome,
                 # as over HTTP. The server verifies a credential before it runs the tool and
@@ -399,6 +491,7 @@ class McpClient:
                     # while the call has sends left. Its attempt stays unsettled, so the
                     # resend's outcome still reaches the method (mppx McpClient).
                     if state.status == "challenged" and problem == PaymentOutcomeUnknownError.type:
+                        await _count_or_stop(limits, sent, exc, resend=True, reported=True)
                         selection = lifecycle.dispatch(_lifecycle.Select(key=key))
                         lifecycle.dispatch(_lifecycle.Send(resent=True))
                         continue
@@ -416,8 +509,9 @@ class McpClient:
                         # McpClient).
                         and state.status == "challenged"
                         # An x402 or evm/charge authorization stays spendable after a
-                        # refusal: paying a new challenge could pay twice (as over HTTP).
-                        and not _stays_spendable(core_challenge)
+                        # refusal: paying a new challenge could pay twice (as over HTTP). Under
+                        # the call's limits, the same one may still go again, below.
+                        and (limits.active or not _stays_spendable(core_challenge))
                     ):
                         try:
                             chosen = await self._select_challenge(exc)
@@ -473,13 +567,32 @@ class McpClient:
                             credential=reported_credential,
                             transaction_hash=reported_hash,
                         ) from exc
-                    same = next_key == key
+                    count = functools.partial(
+                        _count_or_stop,
+                        limits,
+                        sent,
+                        exc,
+                        replacements=replacements,
+                        reported=reported,
+                    )
                     if selection.resend_only:
                         # After payment-expired, the same Credential goes again as it is. Its
                         # attempt stays unsettled, so the resend's outcome still reaches the
                         # method (mppx McpClient).
+                        await count(resend=True)
                         lifecycle.dispatch(_lifecycle.Send(resent=True))
                         continue
+                    same = next_key == key
+                    again: _Sent | None = None
+                    if limits.active:
+                        if isinstance(exc, Exception) and _refuses_credential(exc):
+                            resendable = [one for one in resendable if one is not sent]
+                        again = next((one for one in resendable if one.key == next_key), None)
+                        # A refused Credential is replaced, even for the same Challenge.
+                        same = again is sent
+                    # A method that keeps state for this Credential releases it below unless it goes
+                    # again now, so it can't go again later: its Challenge is then a new payment.
+                    stateful = attempt.settle is not None
                     settled = await _settle_reporting(
                         attempt,
                         AttemptOutcome(
@@ -496,16 +609,34 @@ class McpClient:
                     if same and not settled:
                         # The method still holds this credential (a session voucher or open):
                         # resend it rather than sign another (mppx ``canReusePrevious``).
+                        await count(resend=True)
                         lifecycle.dispatch(_lifecycle.Send(resent=True))
                         continue
-                    if pushed:
-                        # A payment already on chain: paying again could pay twice.
+                    if pushed or _stays_spendable(core_challenge):
+                        # A payment already on chain, or an authorization that could still be
+                        # redeemed: paying again could pay twice.
                         raise PaymentOutcomeUnknownError(
                             challenge,
                             exc,
                             credential=reported_credential,
                             transaction_hash=reported_hash,
                         ) from exc
+                    # Counted once the method reported a payment that may still settle, if any.
+                    await count(resend=again is not None and not same)
+                    if stateful:
+                        resendable = [one for one in resendable if one is not sent]
+                    if again is not None and not same:
+                        # An earlier Challenge came back: its own Credential goes again.
+                        sent = again
+                        key, challenge, core_challenge = (
+                            sent.key,
+                            sent.challenge,
+                            sent.core_challenge,
+                        )
+                        method, core_credential = sent.method, sent.credential
+                        attempt, retry_kwargs = sent.attempt, sent.retry_kwargs
+                        lifecycle.dispatch(_lifecycle.Send(key=key))
+                        continue
                     refused = (challenge, exc)
                     challenge, method = selected
                     break
@@ -625,6 +756,54 @@ class McpClient:
         except (KeyError, TypeError):
             logger.warning("Failed to parse receipt from _meta")
             return None
+
+
+async def _count_or_stop(
+    limits: _CallLimits,
+    sent: _Sent,
+    answer: BaseException,
+    *,
+    resend: bool,
+    reported: bool,
+    replacements: Sequence[CoreChallenge] = (),
+) -> None:
+    """Count a new Credential, or ``resend`` of one, after ``answer`` to the ``sent`` one.
+
+    Over a limit, it releases what the method keeps for ``sent`` and raises
+    :class:`PaymentLimitExceededError` with that Credential, caused by the answer, or by the
+    error to reconcile it when ``reported``: its payment is on chain or its outcome is unknown.
+    """
+    exceeded = limits.count(resend=resend)
+    if exceeded is None:
+        return
+    await _settle_attempt(sent.attempt, AttemptOutcome(status="rejected", challenges=replacements))
+    raise PaymentLimitExceededError("count", limit=exceeded, credential=sent.credential) from (
+        _unknown_outcome(sent, answer) if reported else answer
+    )
+
+
+def _unknown_outcome(sent: _Sent, cause: BaseException) -> PaymentOutcomeUnknownError:
+    """The error for a Credential whose payment may still settle after ``cause`` answered it."""
+    return PaymentOutcomeUnknownError(
+        sent.challenge,
+        cause,
+        credential=sent.credential,
+        transaction_hash=_pushed_hash(sent.method, sent.credential),
+    )
+
+
+def _refuses_credential(error: Exception) -> bool:
+    """Whether a payment-required answer says that the Credential sent failed, such as
+    verification-failed, rather than only asking for payment (mppx ``refusesCredential``)."""
+    data = _error_data(error)
+    problem, failure = (data.get("problem"), data.get("failure")) if is_dict(data) else (None, None)
+    problem_type = problem.get("type") if is_dict(problem) else None
+    if isinstance(problem_type, str):
+        return problem_type != PaymentRequiredError.type
+    reason = failure.get("reason") if is_dict(failure) else None
+    if isinstance(reason, str):
+        return reason != PaymentRequiredError.type.rsplit("/", 1)[-1]
+    return _error_code(error) == CODE_PAYMENT_VERIFICATION_FAILED
 
 
 def _stays_spendable(challenge: CoreChallenge) -> bool:

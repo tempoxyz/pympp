@@ -575,16 +575,14 @@ class SessionMethod:
                 # Without a deferring transport, the accepted open is stored once it is returned,
                 # unless the channel is already stored as opened.
                 self._notify(pending[0])
-            if attempt is not None:
-                if defer and pending:
-                    # Only open plans defer, and they always hold the scope lock.
-                    assert lock is not None
-                    attempt.settle = self._settle_open(
-                        challenge, resolved.key, pending[0], lock, credential
-                    )
-                    held = False
-                else:
-                    attempt.settle = _settle_stateless
+            if attempt is not None and defer and pending:
+                # Only open plans defer, and they always hold the scope lock. Other credentials
+                # keep no state, so they set no hook.
+                assert lock is not None
+                attempt.settle = self._settle_open(
+                    challenge, resolved.key, pending[0], lock, credential
+                )
+                held = False
             return credential
         finally:
             if held and lock is not None:
@@ -938,11 +936,6 @@ def _check_entry_origin(entry: ChannelEntry | None, origin: str | None) -> None:
 
 def _ignore(_: ChannelEntry) -> None:
     """Drop update notifications for an open that is not stored yet."""
-
-
-async def _settle_stateless(outcome: AttemptOutcome) -> bool:
-    """Settle a credential that keeps no state (mppx ``settleAttempt`` without ``settle``)."""
-    return outcome.status != "pending"
 
 
 class _PendingOpenStore:
