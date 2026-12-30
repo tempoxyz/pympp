@@ -589,14 +589,9 @@ class McpClient:
                         again = next((one for one in resendable if one.key == next_key), None)
                         # A refused Credential is replaced, even for the same Challenge.
                         same = again is sent
-                    if not same:
-                        # A payment already on chain ends the call below.
-                        if not pushed:
-                            await count(resend=again is not None)
-                        if attempt.settle is not None:
-                            # Its method releases what it keeps for a replaced Credential, so that
-                            # one doesn't go again: its Challenge would be a new payment.
-                            resendable = [one for one in resendable if one is not sent]
+                    # A method that keeps state for this Credential releases it below unless it goes
+                    # again now, so it can't go again later: its Challenge is then a new payment.
+                    stateful = attempt.settle is not None
                     settled = await _settle_reporting(
                         attempt,
                         AttemptOutcome(
@@ -624,11 +619,11 @@ class McpClient:
                             credential=reported_credential,
                             transaction_hash=reported_hash,
                         ) from exc
-                    if same:
-                        # The method is done with this Credential: signing again is a new payment.
-                        await count(resend=False)
+                    # Counted once the method reported a payment that may still settle, if any.
+                    await count(resend=again is not None and not same)
+                    if stateful:
                         resendable = [one for one in resendable if one is not sent]
-                    elif again is not None:
+                    if again is not None and not same:
                         # An earlier Challenge came back: its own Credential goes again.
                         sent = again
                         key, challenge, core_challenge = (

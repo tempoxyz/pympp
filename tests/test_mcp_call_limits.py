@@ -342,14 +342,16 @@ async def test_the_round_cap_still_applies() -> None:
     assert setup.signatures == ["0x1"] * 3
 
 
-async def test_a_replacement_the_method_refuses_ends_the_call() -> None:
-    # The method says the credential it sent may still settle, so nothing else is paid or resent.
+@pytest.mark.parametrize("max_payments", [1, 2])
+async def test_a_replacement_the_method_refuses_ends_the_call(max_payments: int) -> None:
+    # The method says the credential it sent may still settle, such as a session open: that is
+    # reported before a limit, and nothing else is paid or resent.
     unsettled = PaymentOutcomeUnknownError(
         ChallengeEcho(id="a", realm="r", method="tempo", intent="charge", request="e30"),
         TimeoutError(),
     )
     settle = AsyncMock(side_effect=unsettled)
-    setup = Setup(required(A), required(B), max_payments=2, settle=settle)
+    setup = Setup(required(A), required(B), max_payments=max_payments, settle=settle)
     with pytest.raises(PaymentOutcomeUnknownError) as raised:
         await setup.pay()
     assert raised.value is unsettled
