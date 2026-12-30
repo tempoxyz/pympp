@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import pytest
 
 from mpp import Challenge
 from mpp.server import Request, accept_payment
+
+
+@dataclass(frozen=True)
+class FrameworkRequest:
+    headers: dict[str, str]
 
 
 def offer(method: str, intent: str = "charge") -> Challenge:
@@ -68,12 +75,17 @@ def test_negotiate_reads_a_request_or_its_headers_joining_repeated_lines() -> No
         assert accept_payment.negotiate([ALPHA, BETA], input) == [BETA, ALPHA]
 
 
-def test_negotiate_reads_starlette_headers() -> None:
-    datastructures = pytest.importorskip("starlette.datastructures")
-    headers = datastructures.Headers(
-        raw=[(b"accept-payment", b"alpha/charge;q=0.1"), (b"accept-payment", b"beta/charge")]
-    )
-    assert accept_payment.negotiate([ALPHA, BETA], headers) == [BETA, ALPHA]
+def test_negotiate_reads_a_starlette_request_or_its_headers() -> None:
+    requests = pytest.importorskip("starlette.requests")
+    raw = [(b"accept-payment", b"alpha/charge;q=0.1"), (b"accept-payment", b"beta/charge")]
+    request = requests.Request({"type": "http", "method": "GET", "path": "/", "headers": raw})
+    assert accept_payment.negotiate([ALPHA, BETA], request) == [BETA, ALPHA]
+    assert accept_payment.negotiate([ALPHA, BETA], request.headers) == [BETA, ALPHA]
+
+
+def test_negotiate_reads_any_request_with_headers() -> None:
+    request = FrameworkRequest({"accept-payment": "beta/charge"})
+    assert accept_payment.negotiate([ALPHA, BETA], request) == [BETA]
 
 
 def test_negotiate_keeps_challenges_that_share_an_id() -> None:

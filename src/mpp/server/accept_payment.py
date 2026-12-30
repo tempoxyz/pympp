@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TypeVar
+from typing import Any, Protocol, TypeVar
 
 from mpp import Challenge
 from mpp.server._accept_payment import negotiate as _negotiate
-from mpp.server.http import HeadersInput, Request, make_headers
+from mpp.server.http import HeadersInput, make_headers
 
 __all__ = ["negotiate"]
 
 _ChallengeT = TypeVar("_ChallengeT", bound=Challenge)
 
 
+class _HasHeaders(Protocol):
+    """A request with ``headers``: ``mpp.server.Request``, or a framework's own."""
+
+    @property
+    def headers(self) -> Any: ...
+
+
 def negotiate(
-    challenges: Sequence[_ChallengeT], input: Request | HeadersInput
+    challenges: Sequence[_ChallengeT], input: _HasHeaders | HeadersInput
 ) -> list[_ChallengeT]:
     """Order the Challenges a server built itself by a request's ``Accept-Payment`` header, by the
     rules composed routes use for their own offers (mppx ``AcceptPayment.negotiate``).
@@ -26,7 +33,8 @@ def negotiate(
 
     Args:
         challenges: The Challenges the server offers, in its own order of preference.
-        input: The request, or its headers, such as a Starlette ``request.headers``.
+        input: The request, or its headers. Any request with ``headers`` works, such as a
+            Starlette, Django or Flask one.
 
     Returns:
         A new list with the Challenges to send, in order.
@@ -40,9 +48,9 @@ def negotiate(
             [("WWW-Authenticate", c.to_www_authenticate(realm)) for c in challenges],
         )
     """
-    headers = input.headers if isinstance(input, Request) else make_headers(input)
+    headers: Any = getattr(input, "headers", input)
     return _negotiate(
-        headers.get("Accept-Payment"),
+        make_headers(headers).get("Accept-Payment"),
         challenges,
         lambda challenge: (challenge.method, challenge.intent),
     )

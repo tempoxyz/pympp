@@ -1678,7 +1678,7 @@ module mpp.server
     pay -> mpp.server.decorator.pay
 
 module mpp.server.accept_payment
-    def negotiate(challenges: Sequence[_ChallengeT], input: Request | HeadersInput) -> list[_ChallengeT]
+    def negotiate(challenges: Sequence[_ChallengeT], input: _HasHeaders | HeadersInput) -> list[_ChallengeT]
 
 module mpp.server.asgi
     DEFAULT_MAX_BODY_SIZE = 10485760
