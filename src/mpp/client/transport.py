@@ -21,6 +21,7 @@ import re
 import warnings
 import zlib
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
 from datetime import UTC, datetime
@@ -95,7 +96,7 @@ from mpp.runtime import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 
     from mpp.identity import HeaderPairs, Prover
     from mpp.x402._types import PaymentPayload
@@ -773,6 +774,69 @@ def _client_payment_failed_payload(
     }
 
 
+_NESTED_TRANSPORT_MESSAGE = "A PaymentTransport cannot send through another PaymentTransport"
+
+
+class _Enclosing:
+    """A PaymentTransport's request to its inner transport, active until that call returns."""
+
+    __slots__ = ("active",)
+
+    def __init__(self) -> None:
+        self.active = True
+
+
+# Set while a PaymentTransport's inner transport handles its request. What runs there with this
+# context while that request is in flight is part of it, so no PaymentTransport there may pay: it
+# would pay with its own methods, limits and hooks before the enclosing one saw the 402. Hooks and
+# methods run outside the inner transport, so they never see it. A task started there keeps the
+# context after the request returns, so the mark is cleared rather than only reset.
+_ENCLOSING_TRANSPORT: ContextVar[_Enclosing | None] = ContextVar(
+    "mpp_enclosing_transport", default=None
+)
+
+
+class _UnmarkedStream(httpx.AsyncByteStream):
+    """A request body whose producer runs without the mark of the transport sending it: the
+    caller's code that streams the body is not part of the request it sends. It keeps the mark
+    that was in place when that transport was called, so it pays no more than its caller could."""
+
+    def __init__(self, stream: httpx.AsyncByteStream, outer: _Enclosing | None) -> None:
+        self._stream = stream
+        self._outer = outer
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        chunks = self._stream.__aiter__()
+        while True:
+            token = _ENCLOSING_TRANSPORT.set(self._outer)
+            try:
+                chunk = await chunks.__anext__()
+            except StopAsyncIteration:
+                return
+            finally:
+                _ENCLOSING_TRANSPORT.reset(token)
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+class _UnmarkedSyncStream(_UnmarkedStream, httpx.SyncByteStream):
+    """An _UnmarkedStream over a body httpx can also read synchronously (bytes, multipart), which
+    keeps that side so the request still counts as replayable."""
+
+    def __init__(self, stream: httpx.SyncByteStream, outer: _Enclosing | None) -> None:
+        assert isinstance(stream, httpx.AsyncByteStream)
+        super().__init__(stream, outer)
+        self._sync = stream
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._sync
+
+    def close(self) -> None:
+        self._sync.close()
+
+
 class PaymentTransport(httpx.AsyncBaseTransport):
     """httpx transport that handles 402 Payment Required responses.
 
@@ -837,7 +901,14 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 settings when ``trust_env`` is true. A Challenge's ``digest`` is checked
                 against the request body this transport receives, so a transport that
                 re-encodes request bodies (such as compressing them) belongs in front of
-                this one, not inside it.
+                this one, not inside it. It must not be another ``PaymentTransport``, which
+                raises ``ValueError``. A ``PaymentTransport`` behind another transport, or any
+                one that ``inner`` reaches with its context while the request is in flight, raises
+                :class:`~mpp.errors.PaymentError` before it sends a request it could pay. A request
+                that carries a Credential, or that it never pays, is sent as before. Code there
+                that pays a separate request, such as a handler called in process that pays an
+                upstream API, sends it from a task started with a new
+                ``contextvars.Context()``.
             allowed_origins: Exact HTTP(S) origins authorized for automatic payments.
                 Includes scheme and port. Without it (``None``, the default) or with an empty
                 sequence, no payment is made: the ``402`` raises a
@@ -908,6 +979,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         for origin, realm in (trusted_tempo_realms or {}).items():
             _payment_origins([origin], parameter="trusted_tempo_realms")
             self._trusted_tempo_realms[_origin(httpx.URL(origin))] = realm
+        if isinstance(inner, PaymentTransport):
+            raise ValueError(_NESTED_TRANSPORT_MESSAGE)
         if inner is None:
             inner = async_transport() if trust_env else httpx.AsyncHTTPTransport()
         self._inner = inner
@@ -949,14 +1022,37 @@ class PaymentTransport(httpx.AsyncBaseTransport):
     ) -> tuple[httpx.Response, HeaderPairs]:
         """Send one attempt through the inner transport, proved by the identity provers."""
         if self._identity is None:
-            return await self._inner.handle_async_request(request), carried
+            return await self._send_inner(request), carried
         return await self._identity.send(
-            self._inner.handle_async_request,
+            self._send_inner,
             request,
             challenge=challenge,
             carried=carried,
             replayable=replayable,
         )
+
+    async def _send_inner(self, request: httpx.Request) -> httpx.Response:
+        """Send a request through the inner transport, marked as enclosed by this one."""
+        stream = request.stream
+        wrapper: _UnmarkedStream | None = None
+        if isinstance(stream, httpx.SyncByteStream) and isinstance(stream, httpx.AsyncByteStream):
+            if not isinstance(stream, httpx.ByteStream):
+                wrapper = _UnmarkedSyncStream(stream, _ENCLOSING_TRANSPORT.get())
+        elif isinstance(stream, httpx.AsyncByteStream):
+            wrapper = _UnmarkedStream(stream, _ENCLOSING_TRANSPORT.get())
+        if wrapper is not None:
+            request.stream = wrapper
+        enclosing = _Enclosing()
+        token = _ENCLOSING_TRANSPORT.set(enclosing)
+        try:
+            return await self._inner.handle_async_request(request)
+        finally:
+            enclosing.active = False
+            _ENCLOSING_TRANSPORT.reset(token)
+            # A stream the inner transport replaced, such as the buffered body request.aread()
+            # installs, is kept.
+            if wrapper is not None and request.stream is wrapper:
+                request.stream = stream
 
     async def _buffer_resendable(self, request: httpx.Request) -> bool:
         """Read a request's body into memory only if identity may resend it, and say whether it
@@ -997,6 +1093,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
             if supplied_payment and response.status_code == 402:
                 await self._report_attached(request, response)
             return response
+
+        # A request this transport could pay, below another PaymentTransport's inner transport.
+        # One that carries a credential or is marked as never paid (above) passes, as it pays
+        # nothing here.
+        enclosing = _ENCLOSING_TRANSPORT.get()
+        if enclosing is not None and enclosing.active:
+            raise PaymentError(_NESTED_TRANSPORT_MESSAGE)
 
         accept_payment = _accept_payment(self._runtime.methods)
         if accept_payment and "accept-payment" not in request.headers:
