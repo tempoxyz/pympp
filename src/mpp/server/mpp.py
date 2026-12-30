@@ -699,25 +699,23 @@ class Mpp:
             if len(matching) > 1 and exact:
                 # Like compose, prefer the methods whose whole request the client signed.
                 matching = exact
-            # A method whose derived scope the client signed comes before one with a longer grace.
-            echoed_scope = echoed_request.get("_mppx_scope")
-            in_scope = [
-                candidate
-                for candidate in matching
-                if _custom_scope_matches(scopes.get(id(candidate)), echoed_scope, wire=False)
-            ]
-            graced = _select_by_grace(in_scope or matching, credential)
-            if (
-                len(matching) > 1
-                and not _settle_alike(matching)
-                and len(_select_by_grace(matching, credential)) > 1
-            ):
+            if len(matching) > 1 and not _settle_alike(matching):
                 raise InvalidChallengeError(
                     echo.id,
                     "credential matches several configured methods; "
                     "they cannot be told apart by request",
                 )
-            method = _select(graced, request)[0]
+            # Only copies that settle alike are left. The one whose derived scope the client
+            # signed comes before one that gives a longer grace.
+            matching = _select(matching, request)
+            in_scope = [
+                candidate
+                for candidate in matching
+                if _custom_scope_matches(
+                    scopes.get(id(candidate)), echoed_request.get("_mppx_scope"), wire=False
+                )
+            ]
+            method = _select_by_grace(in_scope or matching, credential)[0]
             if normalized:
                 # Route issuance binds the normalized input's scope, including one the
                 # method's resolve_request derives.
@@ -1038,8 +1036,8 @@ def _custom_scope_matches(expected: Any, echoed: Any, *, wire: bool) -> bool:
 
 
 def _select_by_grace(methods: Sequence[ServerMethod], credential: Credential) -> list[ServerMethod]:
-    """Keep the methods that issued the credential's grace, or give it the longest one, as
-    compose does for offers that differ only in their credential grace."""
+    """Keep, among copies that settle alike, those that issued the credential's grace, or that
+    give it the longest one, as compose does for offers with the same terms."""
     return _credential_expiry.prefer_grace(methods, credential, lambda method: method)
 
 

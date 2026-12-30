@@ -1817,10 +1817,18 @@ class ComposedHandler:
             bound = [offer for offer in authenticated_matches if offer.body is not None]
             authenticated_matches = bound or authenticated_matches
 
-        def grace_target(offer: _PreparedOffer) -> ServerMethod:
-            return offer.offer.method
+        def prefer_grace(alike: list[_PreparedOffer]) -> list[_PreparedOffer]:
+            # Only between offers with the same terms, which nothing else tells apart.
+            return _credential_expiry.prefer_grace(
+                alike, credential, lambda offer: offer.offer.method
+            )
 
         if len(authenticated_matches) > 1:
+            exact = [
+                offer
+                for offer in authenticated_matches
+                if _requests_match(echoed_request, offer.request, None)
+            ]
             # Like mppx, offers matched by stable binding (reusable challenges) may differ only
             # in unbound fields such as the quoted amount: the first configured one pays.
             if all(
@@ -1828,20 +1836,17 @@ class ComposedHandler:
             ):
                 # The offer whose request the client signed pays at that price; a reusable
                 # challenge quoting a since-changed price falls back to the first.
-                exact = [
+                first = authenticated_matches[0]
+                same_terms = exact or [
                     offer
                     for offer in authenticated_matches
-                    if _requests_match(echoed_request, offer.request, None)
+                    if _requests_match(first.request, offer.request, None)
                 ]
-                return _credential_expiry.prefer_grace(
-                    exact or authenticated_matches, credential, grace_target
-                )[0]
-            # Offers that differ only in their credential grace are told apart by it.
-            preferred = _credential_expiry.prefer_grace(
-                authenticated_matches, credential, grace_target
-            )
-            if len(preferred) == 1:
-                return preferred[0]
+                return prefer_grace(same_terms)[0]
+            if len(exact) == len(authenticated_matches):
+                preferred = prefer_grace(exact)
+                if len(preferred) == 1:
+                    return preferred[0]
             raise _AmbiguousOffersError(authenticated_matches)
         if authenticated_matches:
             return authenticated_matches[0]

@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict
 from mpp import Challenge, Credential, Receipt, _b64_decode
 from mpp import _credential_expiry as expiry
 from mpp._canonical import canonical_b64url
-from mpp.errors import CredentialReplayedError, PaymentExpiredError
+from mpp.errors import CredentialReplayedError, InvalidChallengeError, PaymentExpiredError
 from mpp.methods import Method
 from mpp.server import (
     Mpp,
@@ -279,6 +279,85 @@ async def test_standalone_broadcast_picks_the_scope_before_the_grace(clock: Cloc
     after = Mpp(methods=[scoped("b", 50_000), scoped("a", 10_000)], realm=REALM, secret_key=SECRET)
     await after.broadcast_credential(present(issued), request={"amount": "1"})
     assert deposit.broadcasts == ["tx-1"]
+
+
+@pytest.mark.parametrize(("first_ms", "second_ms"), [(0, 30_000), (30_000, 0), (10_000, 50_000)])
+async def test_standalone_broadcast_never_guesses_between_separate_methods(
+    clock: Clock, first_ms: int, second_ms: int
+) -> None:
+    # Separately configured methods may keep separate records of used payments, so their graces
+    # don't tell them apart.
+    first, second = Deposit(first_ms), Deposit(second_ms)
+    authorization = present(await issue(second, clock))
+    for request in (None, {"amount": "1"}):
+        with pytest.raises(InvalidChallengeError, match="several configured methods"):
+            await server(first, second).broadcast_credential(authorization, request=request)
+    assert first.broadcasts == second.broadcasts == []
+
+
+async def test_standalone_broadcast_picks_the_named_currency_before_the_grace(
+    clock: Clock,
+) -> None:
+    deposit = Deposit(60_000)
+    authorization = present(await issue(deposit, clock))
+    copies = [
+        replace(deposit.method, defaults={"currency": currency}, credential_grace_ms=grace_ms)
+        for currency, grace_ms in (("eur", 60_000), ("usd", 10_000))
+    ]
+    mpp = Mpp(methods=copies, realm=REALM, secret_key=SECRET)
+    clock.after_expiry(20_000)
+    for request in (None, {"amount": "1", "currency": "usd"}):
+        with pytest.raises(PaymentExpiredError):
+            await mpp.broadcast_credential(authorization, request=request)
+
+
+def reusable(deposit: Deposit) -> ServerMethod:
+    """The method with Challenges that pay any amount, such as a session's."""
+    return replace(deposit.method, stable_binding=lambda request: {"currency": request["currency"]})
+
+
+@pytest.mark.parametrize("strict_issuer", [False, True])
+async def test_a_grace_never_picks_a_composed_offer_with_other_terms(
+    clock: Clock, strict_issuer: bool
+) -> None:
+    # The issuer's grace was lowered, and a dearer reusable offer now has the Credential's mark.
+    before, issuer, dearer = Deposit(60_000), Deposit(10_000), Deposit(60_000)
+    build = (lambda deposit: deposit.method) if strict_issuer else reusable
+    issued = challenge(
+        await Mpp(methods=build(before), realm=REALM, secret_key=SECRET).charge(**options(clock))(
+            http_request()
+        )
+    )
+    methods = [build(issuer), reusable(dearer)]
+    handler = Mpp(methods=methods, realm=REALM, secret_key=SECRET).compose(
+        (methods[0], options(clock)), (methods[1], {**options(clock), "amount": "2"})
+    )
+    result = await handler(http_request(present(issued)))
+    assert dearer.broadcasts == []
+    if strict_issuer:
+        # A strict and a reusable offer that both match stay ambiguous, as without a grace.
+        assert isinstance(result, PaymentRequired)
+    else:
+        assert isinstance(result, PaymentVerified) and issuer.broadcasts == ["tx-1"]
+
+
+async def test_a_changed_reusable_quote_falls_back_to_the_first_offer(clock: Clock) -> None:
+    before, first, twin, dearer = Deposit(60_000), Deposit(10_000), Deposit(50_000), Deposit(60_000)
+    issued = challenge(
+        await Mpp(methods=reusable(before), realm=REALM, secret_key=SECRET).charge(
+            **options(clock)
+        )(http_request())
+    )
+    methods = [reusable(deposit) for deposit in (first, twin, dearer)]
+    handler = Mpp(methods=methods, realm=REALM, secret_key=SECRET).compose(
+        *(
+            (method, {**options(clock), "amount": amount})
+            for method, amount in zip(methods, ("3", "3", "4"), strict=True)
+        )
+    )
+    # No offer quotes the signed amount: the grace only decides between the first and its twin.
+    assert isinstance(await handler(http_request(present(issued))), PaymentVerified)
+    assert (first.broadcasts, twin.broadcasts, dearer.broadcasts) == ([], ["tx-1"], [])
 
 
 async def test_a_grace_keeps_route_bound_x402_payments_working() -> None:
