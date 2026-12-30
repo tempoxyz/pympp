@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.35.0 (2026-12-30)
+
+### Minor Changes
+
+- Changed the default behavior of `allowed_origins=None` from paying any origin to paying no origin (raising a `PaymentError`), making origin authorization opt-in. Added an `ANY_ORIGIN` constant (`"*"`) to explicitly opt into paying any trusted origin, and added `allowed_origins` support to `SessionManager` and `session_manager`. (by @brendanjryan, [#646](https://github.com/tempoxyz/pympp/pull/646))
+- Added `mpp.replay.ReplayLedger`, which `tempo.charge()` now uses for transaction, Zone and proof claims. A `tempo.charge()` or `stripe.charge()` without a store, or `Mpp(store=...)`, now raises instead of falling back to memory: pass `MemoryStore()` to opt in. (by @brendanjryan, [#652](https://github.com/tempoxyz/pympp/pull/652))
+- Renamed the client class `Mpp` to `PaymentClient` in `mpp.client` and `mpp.client.transport`, keeping `Mpp` as a deprecated alias that emits a `DeprecationWarning`. Extended `mpp.server.pay` to handle FastAPI endpoints directly (without needing `mpp.server.fastapi.pay`), and deprecated `mpp.server.fastapi.pay` in favour of the unified decorator. (by @brendanjryan, [#647](https://github.com/tempoxyz/pympp/pull/647))
+- Added `mpp.amount.Amount` and `mpp.address.Address`, which the Tempo and Stripe charge request schemas now parse wire amounts and addresses into; `max_amount` on the Tempo charge and session clients accepts an `Amount`, and `max_amount_decimals` is deprecated. (by @brendanjryan, [#650](https://github.com/tempoxyz/pympp/pull/650))
+
+### Patch Changes
+
+- Consolidated the Payment header auth-param parsing into one RFC 9110 tokenizer. Parsing results are unchanged. (by @brendanjryan, [#651](https://github.com/tempoxyz/pympp/pull/651))
+- Added `on_challenge` hook support to `Client`, `PaymentTransport`, `PaymentClient`, and `McpClient`, allowing callers to programmatically decline payments before a Credential is created. Added the `OnChallenge` type alias and `PaymentDeclinedError` error class to support this feature. (by @brendanjryan, [#662](https://github.com/tempoxyz/pympp/pull/662))
+- Added a `credential_grace_ms` option to `ServerMethod`, so a custom method can accept a Credential for a payment made in time but presented after its Challenge expires. (by @brendanjryan, [#664](https://github.com/tempoxyz/pympp/pull/664))
+- Stopped loading `mpp.x402` when importing `mpp`, the client, the server or the Tempo and Stripe methods; it now loads when an x402 offer or payment is handled. (by @brendanjryan, [#649](https://github.com/tempoxyz/pympp/pull/649))
+- Exported `accept_payment.negotiate` as a new public API on `mpp.server`, allowing servers to apply `Accept-Payment` header negotiation to Challenges they build themselves (outside of composed routes). (by @brendanjryan, [#657](https://github.com/tempoxyz/pympp/pull/657))
+- The HTTP transport and MCP client decide whether to pay, send the same Credential again or stop through one payment lifecycle state machine, ported from mppx. Behavior is unchanged. (by @brendanjryan, [#645](https://github.com/tempoxyz/pympp/pull/645))
+- Added per-call payment limits to `McpClient`: new `max_payments` and `max_resends` parameters on both `__init__` and `call_tool` control how many Credentials a single tool call may create or send again, raising `PaymentLimitExceededError` when exceeded. Extended `PaymentLimitExceededError` with a new `credential` field and `count` reason to surface the last-sent Credential when a call hits its limit. (by @brendanjryan, [#661](https://github.com/tempoxyz/pympp/pull/661))
+- Bound credentials to their route in one core check that runs before any method hook, and removed the duplicated checks in the session bootstrap, Tempo memo checks and the Tempo relay. (by @brendanjryan, [#648](https://github.com/tempoxyz/pympp/pull/648))
+- Added a `close_settled` option to `supervise_closes`, which answers a payer's close request on a channel with nothing left to collect, so the payer gets its deposit back without waiting to withdraw. (by @brendanjryan, [#659](https://github.com/tempoxyz/pympp/pull/659))
+
 ## 0.34.1 (2026-12-28)
 
 ### Patch Changes
