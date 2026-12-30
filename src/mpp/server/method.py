@@ -156,8 +156,8 @@ class ServerMethod:
             Only a challenge a route issues with this option set gets a grace, and never a longer
             one than it was issued with: the length is bound in its HMAC-covered ``opaque``
             metadata. Lowering the option also shortens the grace of challenges already issued. A
-            copy made with ``dataclasses.replace`` keeps it. Not supported on routes with
-            ``settle="after-handler"``.
+            copy made with ``dataclasses.replace`` keeps it. Not supported on a Tempo charge, which
+            has its own option, or on routes with ``settle="after-handler"``.
     """
 
     method: Method[Any, Any]
@@ -224,6 +224,12 @@ class ServerMethod:
             raise ValueError(
                 f"{self.method.key}: credential_grace_ms must be a non-negative integer "
                 "of at most 2**53 - 1."
+            )
+        if grace > 0 and self._credential_grace is not None:
+            # Such a method checks a late credential itself, and would refuse one with this grace.
+            raise ValueError(
+                f"{self.method.key} decides its own credential grace: set the option it is "
+                "configured with, such as tempo.charge(credential_grace_ms=...), instead."
             )
 
     @property

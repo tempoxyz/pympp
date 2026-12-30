@@ -516,6 +516,12 @@ def test_the_tempo_charge_keeps_its_own_mark() -> None:
         recipient=recipient, chain_id=42431, store=MemoryStore(), credential_grace_ms=60_000
     )
     assert method.credential_grace_ms == 0
+    # It checks late Credentials itself, so it can't take the generic option too.
+    with pytest.raises(ValueError, match="tempo/charge decides its own credential grace"):
+        replace(method, credential_grace_ms=30_000)
+    [plain, *_] = tempo.charge(recipient=recipient, chain_id=42431, store=MemoryStore())
+    with pytest.raises(ValueError, match="tempo/charge decides its own credential grace"):
+        replace(plain, credential_grace_ms=30_000)
     assert expiry.issuance_meta(method, None) == {MARK: "2"}
     # A Challenge that binds a length isn't one of its own.
     echo = Challenge.create(
