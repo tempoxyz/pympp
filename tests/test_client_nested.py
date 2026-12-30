@@ -2,7 +2,7 @@
 
 import asyncio
 import contextvars
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 import pytest
@@ -208,3 +208,31 @@ async def test_task_started_below_inner_transport_pays_after_request() -> None:
         await asyncio.gather(*tasks)
     assert responses[0].status_code == 200
     worker_method.create_credential.assert_awaited_once()
+
+
+async def test_streamed_body_producer_pays_its_own_request() -> None:
+    server = _Server()
+    producer_method = MockMethod()
+    producer = httpx.AsyncClient(
+        transport=PaymentTransport(
+            methods=[producer_method.client], inner=server, allowed_origins=ANY_ORIGIN
+        )
+    )
+
+    async def body() -> AsyncIterator[bytes]:
+        response = await producer.get("https://example.com/data")
+        assert response.status_code == 200
+        yield b"chunk"
+
+    class Reader(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert await request.aread() == b"chunk"
+            return httpx.Response(200)
+
+    outer = PaymentTransport(
+        methods=[MockMethod().client], inner=Reader(), allowed_origins=ANY_ORIGIN
+    )
+    async with producer, httpx.AsyncClient(transport=outer) as client:
+        response = await client.post("https://example.com/upload", content=body())
+    assert response.status_code == 200
+    producer_method.create_credential.assert_awaited_once()

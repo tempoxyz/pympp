@@ -796,6 +796,29 @@ _ENCLOSING_TRANSPORT: ContextVar[_Enclosing | None] = ContextVar(
 )
 
 
+class _UnmarkedStream(httpx.AsyncByteStream):
+    """A request body whose producer runs without an enclosing transport's mark: the caller's
+    code that streams the body is not part of the request it sends."""
+
+    def __init__(self, stream: httpx.AsyncByteStream) -> None:
+        self._stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        chunks = self._stream.__aiter__()
+        while True:
+            token = _ENCLOSING_TRANSPORT.set(None)
+            try:
+                chunk = await chunks.__anext__()
+            except StopAsyncIteration:
+                return
+            finally:
+                _ENCLOSING_TRANSPORT.reset(token)
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
 class PaymentTransport(httpx.AsyncBaseTransport):
     """httpx transport that handles 402 Payment Required responses.
 
@@ -992,6 +1015,9 @@ class PaymentTransport(httpx.AsyncBaseTransport):
 
     async def _send_inner(self, request: httpx.Request) -> httpx.Response:
         """Send a request through the inner transport, marked as enclosed by this one."""
+        stream = request.stream
+        if isinstance(stream, httpx.AsyncByteStream) and not isinstance(stream, httpx.ByteStream):
+            request.stream = _UnmarkedStream(stream)
         enclosing = _Enclosing()
         token = _ENCLOSING_TRANSPORT.set(enclosing)
         try:
@@ -999,6 +1025,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         finally:
             enclosing.active = False
             _ENCLOSING_TRANSPORT.reset(token)
+            request.stream = stream
 
     async def _buffer_resendable(self, request: httpx.Request) -> bool:
         """Read a request's body into memory only if identity may resend it, and say whether it
