@@ -45,6 +45,7 @@ from mpp.events import (
     PaymentEventName,
 )
 from mpp.methods import Method
+from mpp.server import accept_payment
 from mpp.server.compose import (
     ComposedHandler,
     OfferSelectionContext,
@@ -114,6 +115,7 @@ __all__ = [
     "VerificationFailedError",
     "VerifyContext",
     "WILDCARD_EVENT",
+    "accept_payment",
     "compose",
     "pay",
 ]
