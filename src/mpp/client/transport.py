@@ -23,6 +23,7 @@ import zlib
 from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, cast
 
 import anyio
@@ -87,6 +88,7 @@ from mpp.runtime import (
     AttemptOutcome,
     ChallengeCandidate,
     ClientMethod,
+    OnChallenge,
     OrderChallenges,
     PaymentAttempt,
     PaymentRuntime,
@@ -823,6 +825,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         require_https: bool | None = None,
         max_payment: Sequence[AssetLimit] | None = None,
         authorize: Authorize | None = None,
+        on_challenge: OnChallenge | None = None,
         trust_env: bool = False,
     ) -> None:
         """Initialize the transport.
@@ -878,6 +881,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 Challenge with the larger total, which replaces the first: the payment spends
                 only that one.
                 Neither option reads a challenge's description.
+            on_challenge: Decides whether to pay the selected challenge, before its credential
+                is created (mppx ``onChallenge``): a sync or async function given the
+                :class:`~mpp.Challenge`. Return ``False`` to decline: nothing is paid, no other
+                offer is tried and the ``402`` is returned with its body. ``True`` or ``None``
+                pays. What it raises propagates, and nothing is paid. It runs after
+                ``max_payment`` picks the offer and before ``authorize``, for each challenge a new
+                credential would pay, so not when the last credential is sent again.
             trust_env: Whether the default ``inner`` transport reads proxy settings from the
                 environment, like httpx's ``trust_env``. Off by default, so an enclosing
                 client's ``trust_env=False`` keeps requests direct. Ignored when ``inner``
@@ -915,6 +925,7 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         self._require_https = _https.required() if require_https is None else require_https
         self._max_payment = tuple(max_payment) if max_payment is not None else None
         self._authorize = authorize
+        self._on_challenge = on_challenge
 
     def _direct(self) -> PaymentTransport:
         """This transport, or a copy sharing its settings and runtime that sends requests
@@ -1350,8 +1361,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     )
 
                 # Release the pool connection before callbacks can make auxiliary requests.
-                with suppress(Exception):
-                    await response.aclose()
+                if self._on_challenge is None:
+                    with suppress(Exception):
+                        await response.aclose()
+                else:
+                    # The hook may decline, which returns this 402: keep its body readable. One
+                    # over 64 KiB keeps its connection until the hook decides.
+                    await _peek_problem_body(response)
 
                 if self._identity is not None:
                     # Provers prepare proofs for the selected Challenge before it is paid, from
@@ -1409,6 +1425,22 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                     if same and not settled:
                         # The method still holds this credential's state: resend it.
                         reused, sent = previous.credential, previous
+
+                if self._on_challenge is not None:
+                    if await self._stays_unpaid(
+                        self._on_challenge,
+                        lifecycle,
+                        challenge,
+                        challenges,
+                        matched_method,
+                        request,
+                        response,
+                        reused=reused,
+                        rejoined=rejoined,
+                    ):
+                        return _discarded_body(response) if response.is_closed else response
+                    with suppress(Exception):
+                        await response.aclose()
 
                 # Set while the authorize hook runs: what it raises propagates as raised, never
                 # as the 402 an expired or invalid challenge returns.
@@ -1785,6 +1817,57 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 )
             )
         return candidates, legacy
+
+    async def _stays_unpaid(
+        self,
+        on_challenge: OnChallenge,
+        lifecycle: _lifecycle.Lifecycle,
+        challenge: Challenge,
+        challenges: list[Challenge],
+        method: ClientMethod,
+        request: httpx.Request,
+        response: httpx.Response,
+        *,
+        reused: Credential | None,
+        rejoined: set[tuple[int, str]],
+    ) -> bool:
+        """Whether a 402 is returned unpaid: ``on_challenge`` declined ``challenge``, or it is a
+        later round's expired one.
+
+        Asked before the runtime emits ``challenge.received``, whose handlers may supply a
+        credential, and only for a new credential: not when ``reused`` is sent again, or when an
+        offer it allowed is paid again (``rejoined``). An expired challenge can't be paid, so the
+        hook isn't asked about it (mppx); the first round's raises. That, and what the hook
+        raises, is reported as ``payment.failed``.
+        """
+        if reused is not None or (id(method), challenge.id) in rejoined:
+            return False
+        asked = False
+        try:
+            if challenge.expires is not None:
+                _lifecycle.assert_unexpired(challenge.expires, challenge.id, datetime.now(UTC))
+            asked = True
+            if await _lifecycle.allows_payment(on_challenge, challenge):
+                return False
+        except Exception as error:
+            lifecycle.dispatch(_lifecycle.Failed())
+            await self._events.emit(
+                PAYMENT_FAILED,
+                _client_payment_failed_payload(
+                    challenge=challenge,
+                    challenges=challenges,
+                    credential=None,
+                    error=error,
+                    method=method,
+                    request=request,
+                    response=response,
+                ),
+            )
+            if not asked and lifecycle.state.rounds > 0:
+                return True
+            raise
+        lifecycle.dispatch(_lifecycle.Decline())
+        return True
 
     def _sent_credential(
         self,
@@ -2299,6 +2382,7 @@ class PaymentClient:
         require_https: bool | None = None,
         max_payment: Sequence[AssetLimit] | None = None,
         authorize: Authorize | None = None,
+        on_challenge: OnChallenge | None = None,
         trust_env: bool = True,
     ) -> None:
         self.payment_transport = PaymentTransport(
@@ -2313,6 +2397,7 @@ class PaymentClient:
             require_https=require_https,
             max_payment=max_payment,
             authorize=authorize,
+            on_challenge=on_challenge,
             trust_env=trust_env,
         )
         self._client: httpx.AsyncClient | None = None
