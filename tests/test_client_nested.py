@@ -236,3 +236,67 @@ async def test_streamed_body_producer_pays_its_own_request() -> None:
         response = await client.post("https://example.com/upload", content=body())
     assert response.status_code == 200
     producer_method.create_credential.assert_awaited_once()
+
+
+async def test_streamed_body_keeps_an_outer_mark() -> None:
+    server = _Server()
+    producer_method = MockMethod()
+    producer = httpx.AsyncClient(
+        transport=PaymentTransport(
+            methods=[producer_method.client], inner=server, allowed_origins=ANY_ORIGIN
+        )
+    )
+    errors: list[Exception] = []
+
+    async def body() -> AsyncIterator[bytes]:
+        try:
+            await producer.get("https://example.com/data")
+        except PaymentError as error:
+            errors.append(error)
+        yield b"chunk"
+
+    class Reader(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert await request.aread() == b"chunk"
+            return httpx.Response(200)
+
+    middle = PaymentTransport(
+        methods=[MockMethod().client], inner=Reader(), allowed_origins=ANY_ORIGIN
+    )
+
+    class Handler(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            upload = httpx.Request(
+                "POST",
+                "https://example.com/upload",
+                content=body(),
+                extensions={"mpp.payment_attempted": True},
+            )
+            return await middle.handle_async_request(upload)
+
+    outer = PaymentTransport(
+        methods=[MockMethod().client], inner=Handler(), allowed_origins=ANY_ORIGIN
+    )
+    async with producer, httpx.AsyncClient(transport=outer) as client:
+        response = await client.get("https://example.com/paid")
+    assert response.status_code == 200
+    assert len(errors) == 1
+    producer_method.create_credential.assert_not_awaited()
+
+
+async def test_multipart_body_is_not_wrapped() -> None:
+    seen: list[httpx.Request] = []
+
+    class Reader(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            assert isinstance(request.stream, httpx.SyncByteStream)
+            return httpx.Response(200)
+
+    outer = PaymentTransport(
+        methods=[MockMethod().client], inner=Reader(), allowed_origins=ANY_ORIGIN
+    )
+    async with httpx.AsyncClient(transport=outer) as client:
+        response = await client.post("https://example.com/upload", files={"file": b"data"})
+    assert response.status_code == 200
+    assert len(seen) == 1
