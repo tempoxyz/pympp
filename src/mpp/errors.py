@@ -890,6 +890,26 @@ class PaymentLimitExceededError(MppError):
         return (_payment_limit_exceeded, (type(self), self.reason, self.limit), self.__dict__)
 
 
+class PaymentDeclinedError(MppError):
+    """The client's ``on_challenge`` hook declined a payment, so no credential was created for it.
+
+    :class:`~mpp.extensions.mcp.client.McpClient` raises it from the server's payment required
+    error. The HTTP transport returns the unpaid ``402`` instead, as mppx does.
+    """
+
+    challenge: Any
+    """The declined Challenge (``mpp.Challenge``)."""
+
+    @property
+    def code(self) -> str:
+        """``payment_declined``."""
+        return "payment_declined"
+
+    def __init__(self, challenge: Any) -> None:
+        super().__init__("Payment declined.")
+        self.challenge = challenge
+
+
 def _payment_limit_exceeded(
     cls: type[PaymentLimitExceededError], reason: str, limit: str
 ) -> PaymentLimitExceededError:
