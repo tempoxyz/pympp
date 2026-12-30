@@ -509,8 +509,9 @@ class McpClient:
                         # McpClient).
                         and state.status == "challenged"
                         # An x402 or evm/charge authorization stays spendable after a
-                        # refusal: paying a new challenge could pay twice (as over HTTP).
-                        and not _stays_spendable(core_challenge)
+                        # refusal: paying a new challenge could pay twice (as over HTTP). Under
+                        # the call's limits, the same one may still go again, below.
+                        and (limits.active or not _stays_spendable(core_challenge))
                     ):
                         try:
                             chosen = await self._select_challenge(exc)
@@ -589,6 +590,11 @@ class McpClient:
                         again = next((one for one in resendable if one.key == next_key), None)
                         # A refused Credential is replaced, even for the same Challenge.
                         same = again is sent
+                        if not same and _stays_spendable(core_challenge):
+                            await _settle_attempt(
+                                attempt, AttemptOutcome(status="rejected", challenges=replacements)
+                            )
+                            raise PaymentOutcomeUnknownError(challenge, exc) from exc
                     # A method that keeps state for this Credential releases it below unless it goes
                     # again now, so it can't go again later: its Challenge is then a new payment.
                     stateful = attempt.settle is not None

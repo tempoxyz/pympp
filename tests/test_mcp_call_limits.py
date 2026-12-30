@@ -55,7 +55,13 @@ def problem(name: str) -> dict[str, Any]:
 class Setup:
     """A client whose server gives each call the next answer, and content once they run out."""
 
-    def __init__(self, *answers: Exception, settle: AsyncMock | None = None, **config: Any) -> None:
+    def __init__(
+        self,
+        *answers: Exception,
+        settle: AsyncMock | None = None,
+        method: str = "tempo",
+        **config: Any,
+    ) -> None:
         self.answers = list(answers)
         self.sent: list[dict[str, Any]] = []
         self.created: list[Challenge] = []
@@ -76,14 +82,12 @@ class Setup:
                 challenge=params.challenge.to_echo(), payload=payload
             ).to_authorization()
 
-        method = ClientMethod(
-            method=Method(
-                name="tempo", intent="charge", request_model=_Model, payload_model=_Model
-            ),
+        client_method = ClientMethod(
+            method=Method(name=method, intent="charge", request_model=_Model, payload_model=_Model),
             create_credential=create,
         )
         self.client = McpClient(
-            session, [method], trusted_tempo_realms=["api.example.com"], **config
+            session, [client_method], trusted_tempo_realms=["api.example.com"], **config
         )
 
     async def _call(self, name: str, arguments: Any, **kwargs: Any) -> Any:
@@ -129,7 +133,7 @@ async def test_without_limits_a_new_challenge_is_paid_and_the_same_one_resent() 
 @pytest.mark.parametrize("limits", [{"max_payments": 1}, {"max_resends": 1}])
 @pytest.mark.parametrize("again", [{}, problem("payment-required")])
 async def test_the_same_challenge_gets_the_same_credential(
-    limits: dict[str, int], again: dict[str, Any]
+    limits: dict[str, Any], again: dict[str, Any]
 ) -> None:
     settle = AsyncMock(side_effect=lambda outcome: outcome.status != "pending")
     for hook in (None, settle):
@@ -325,6 +329,31 @@ async def test_an_unknown_outcome_answered_by_its_challenge_stays_the_cause() ->
     error = await setup.limited("max_resends")
     assert isinstance(error.__cause__, PaymentOutcomeUnknownError)
     assert setup.signatures == ["0x1", "0x1"]
+
+
+async def test_a_spendable_authorization_goes_again_but_is_never_replaced() -> None:
+    # An evm/charge authorization could still be redeemed after another payment.
+    evm, other = offer("a", method="evm"), offer("b", method="evm")
+    for again in ({}, problem("payment-expired")):
+        resent = Setup(required(evm), required(evm, **again), max_payments=2, method="evm")
+        await resent.pay()
+        assert resent.signatures == ["0x1", "0x1"]
+
+    capped = Setup(required(evm), required(evm), max_resends=0, method="evm")
+    await capped.limited("max_resends")
+
+    for answer in (required(other), required(evm, **problem("verification-failed"))):
+        final = Setup(required(evm), answer, max_payments=2, method="evm")
+        with pytest.raises(PaymentOutcomeUnknownError) as raised:
+            await final.pay()
+        assert raised.value.challenge.id == "a" and raised.value.cause is answer
+        assert final.signatures == ["0x1"]
+
+    # Without limits any answer to it is final, as before.
+    default = Setup(required(evm), required(evm), method="evm")
+    with pytest.raises(PaymentOutcomeUnknownError):
+        await default.pay()
+    assert default.signatures == ["0x1"]
 
 
 async def test_a_payment_already_on_chain_is_reported_before_a_limit() -> None:
