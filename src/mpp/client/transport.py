@@ -21,6 +21,7 @@ import re
 import warnings
 import zlib
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import replace as _replace_dataclass
 from datetime import UTC, datetime
@@ -773,6 +774,15 @@ def _client_payment_failed_payload(
     }
 
 
+_NESTED_TRANSPORT_MESSAGE = "A PaymentTransport cannot send through another PaymentTransport"
+
+# Set while a PaymentTransport's inner transport handles its request. Everything that runs there
+# with this context is part of that request, so no PaymentTransport there may pay: it would pay
+# with its own methods, limits and hooks before the enclosing one saw the 402. Hooks and methods
+# run outside the inner transport, so they never see it.
+_ENCLOSING_TRANSPORT: ContextVar[bool] = ContextVar("mpp_enclosing_transport", default=False)
+
+
 class PaymentTransport(httpx.AsyncBaseTransport):
     """httpx transport that handles 402 Payment Required responses.
 
@@ -837,7 +847,13 @@ class PaymentTransport(httpx.AsyncBaseTransport):
                 settings when ``trust_env`` is true. A Challenge's ``digest`` is checked
                 against the request body this transport receives, so a transport that
                 re-encodes request bodies (such as compressing them) belongs in front of
-                this one, not inside it.
+                this one, not inside it. It must not be another ``PaymentTransport``, which
+                raises ``ValueError``. One behind another transport raises
+                :class:`~mpp.errors.PaymentError` before it sends anything, and so does any
+                ``PaymentTransport`` that ``inner`` reaches with the context it runs in, whatever
+                request it sends: code there that pays a separate request, such as a handler
+                called in process that pays an upstream API, sends it from a task started with a
+                new ``contextvars.Context()``.
             allowed_origins: Exact HTTP(S) origins authorized for automatic payments.
                 Includes scheme and port. Without it (``None``, the default) or with an empty
                 sequence, no payment is made: the ``402`` raises a
@@ -908,6 +924,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
         for origin, realm in (trusted_tempo_realms or {}).items():
             _payment_origins([origin], parameter="trusted_tempo_realms")
             self._trusted_tempo_realms[_origin(httpx.URL(origin))] = realm
+        if isinstance(inner, PaymentTransport):
+            raise ValueError(_NESTED_TRANSPORT_MESSAGE)
         if inner is None:
             inner = async_transport() if trust_env else httpx.AsyncHTTPTransport()
         self._inner = inner
@@ -949,14 +967,22 @@ class PaymentTransport(httpx.AsyncBaseTransport):
     ) -> tuple[httpx.Response, HeaderPairs]:
         """Send one attempt through the inner transport, proved by the identity provers."""
         if self._identity is None:
-            return await self._inner.handle_async_request(request), carried
+            return await self._send_inner(request), carried
         return await self._identity.send(
-            self._inner.handle_async_request,
+            self._send_inner,
             request,
             challenge=challenge,
             carried=carried,
             replayable=replayable,
         )
+
+    async def _send_inner(self, request: httpx.Request) -> httpx.Response:
+        """Send a request through the inner transport, marked as enclosed by this one."""
+        token = _ENCLOSING_TRANSPORT.set(True)
+        try:
+            return await self._inner.handle_async_request(request)
+        finally:
+            _ENCLOSING_TRANSPORT.reset(token)
 
     async def _buffer_resendable(self, request: httpx.Request) -> bool:
         """Read a request's body into memory only if identity may resend it, and say whether it
@@ -971,6 +997,8 @@ class PaymentTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         """Handle request, automatically retrying on 402 with credentials."""
+        if _ENCLOSING_TRANSPORT.get():
+            raise PaymentError(_NESTED_TRANSPORT_MESSAGE)
         current_origin = _origin(request.url)
         original_origin = request.extensions.setdefault(_ORIGINAL_ORIGIN_EXTENSION, current_origin)
         if self._identity is not None and current_origin != original_origin:
