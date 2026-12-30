@@ -324,7 +324,12 @@ def _select(methods: Sequence[ServerMethod], options: Mapping[str, Any]) -> list
     Several configured offers of one method, such as one per accepted currency, collapse
     to the one a route names; when none matches, the first one takes the route's value.
     """
-    selected = [
+    return _agreeing(methods, options) or [methods[0]]
+
+
+def _agreeing(methods: Sequence[ServerMethod], options: Mapping[str, Any]) -> list[ServerMethod]:
+    """The methods whose defaults agree with explicit route options, if any."""
+    return [
         method
         for method in methods
         if not any(
@@ -332,7 +337,6 @@ def _select(methods: Sequence[ServerMethod], options: Mapping[str, Any]) -> list
             for key, value in (method.defaults or {}).items()
         )
     ]
-    return selected or [methods[0]]
 
 
 def _same(key: str, value: Any, other: Any) -> bool:
@@ -663,9 +667,9 @@ class Mpp:
             # unless they all settle the same way (copies from one configuration).
             if len(candidates) > 1 and not _settle_alike(candidates):
                 raise InvalidChallengeError(echo.id, _SEVERAL_METHODS)
-            method = _select_by_grace(
-                _select(candidates, {"currency": echoed_request.get("currency")}), credential
-            )[0]
+            # A currency the route set itself agrees with no copy's: any of them may have issued it.
+            named = _agreeing(candidates, {"currency": echoed_request.get("currency")})
+            method = _select_by_grace(named or candidates, credential)[0]
         else:
             # Read `request` as route input first. Only when no method accepts it as
             # route input is it compared as the echoed wire request (the 0.15 form), so an
@@ -707,7 +711,7 @@ class Mpp:
                 )
             # Only copies that settle alike are left. The one that derives the scope the client
             # signed comes before one that derives none, and both before one with a longer grace.
-            matching = _select(matching, request)
+            matching = _agreeing(matching, request) or matching
             in_scope = [
                 candidate
                 for candidate in matching

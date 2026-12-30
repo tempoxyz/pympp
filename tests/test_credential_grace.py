@@ -322,6 +322,25 @@ async def test_standalone_broadcast_picks_the_named_currency_before_the_grace(
             await mpp.broadcast_credential(authorization, request=request)
 
 
+async def test_standalone_broadcast_finds_the_grace_of_a_route_that_set_its_currency(
+    clock: Clock,
+) -> None:
+    # The route's currency is no copy's default, so only the grace tells the copies apart.
+    deposit = Deposit(60_000)
+    copies = [
+        replace(deposit.method, defaults={"currency": currency}, credential_grace_ms=grace_ms)
+        for currency, grace_ms in (("eur", 0), ("usd", 60_000))
+    ]
+    issuer = Mpp(methods=copies[1], realm=REALM, secret_key=SECRET)
+    route = {**options(clock), "currency": "gbp"}
+    issued = challenge(await issuer.charge(**route)(http_request()))
+    mpp = Mpp(methods=copies, realm=REALM, secret_key=SECRET)
+    clock.after_expiry(20_000)
+    for request in (None, {"amount": "1", "currency": "gbp"}):
+        await mpp.validate_credential(present(issued), request=request)
+    assert deposit.validated == ["tx-1", "tx-1"]
+
+
 def reusable(deposit: Deposit) -> ServerMethod:
     """The method with Challenges that pay any amount, such as a session's."""
     return replace(deposit.method, stable_binding=lambda request: {"currency": request["currency"]})
