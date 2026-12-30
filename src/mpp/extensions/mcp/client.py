@@ -30,6 +30,7 @@ import functools
 import logging
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from mpp import Challenge as CoreChallenge
@@ -44,6 +45,7 @@ from mpp.client.transport import _is_zero_amount, _is_zero_tempo_charge
 from mpp.errors import (
     InvalidChallengeError,
     NoMethodFoundError,
+    PaymentDeclinedError,
     PaymentExpiredError,
     PaymentLimitExceededError,
     PaymentRequiredError,
@@ -64,6 +66,7 @@ from mpp.runtime import (
     AttemptOutcome,
     ChallengeCandidate,
     ClientMethod,
+    OnChallenge,
     OrderChallenges,
     PaymentAttempt,
     PaymentRuntime,
@@ -277,6 +280,14 @@ class McpClient:
             charges and Tempo sessions; MCP has no authenticated HTTP host to compare.
         order_challenges: Filters and sorts the payable challenges before credential
             creation (mppx ``orderChallenges``); the first returned candidate is paid.
+        on_challenge: Decides whether to pay the selected challenge, before its credential is
+            created (mppx ``onChallenge``): a sync or async function given the
+            :class:`~mpp.Challenge`. Return ``False`` to decline: nothing is paid, no other offer
+            is tried and the call raises :class:`~mpp.errors.PaymentDeclinedError`. ``True`` or
+            ``None`` pays. What it raises propagates, and nothing is paid. It runs each time a new
+            credential would be created, so not when the last credential is sent again.
+            Once the server refused a credential that may still settle, a decline or an error is
+            the cause of the :class:`~mpp.errors.PaymentOutcomeUnknownError` the call raises.
 
     Example:
         client = McpClient(session, methods=[tempo.charge(account=account)])
@@ -293,6 +304,7 @@ class McpClient:
         max_resends: int | None = None,
         trusted_tempo_realms: Sequence[str] = (),
         order_challenges: OrderChallenges | None = None,
+        on_challenge: OnChallenge | None = None,
     ) -> None:
         self._session = session
         self._max_payments = _checked_limit("max_payments", max_payments)
@@ -300,6 +312,7 @@ class McpClient:
         self._runtime = PaymentRuntime(methods)
         self._trusted_tempo_realms = set(trusted_tempo_realms)
         self._order_challenges = order_challenges
+        self._on_challenge = on_challenge
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._session, name)
@@ -338,6 +351,7 @@ class McpClient:
             ZoneSettlementPendingError: If a Zone withdrawal paying a challenge has not
                 settled yet: retry with its ``challenge`` to resume waiting.
             NoMethodFoundError: If no installed method matches the server's challenge.
+            PaymentDeclinedError: If ``on_challenge`` declined to pay the selected challenge.
             ValueError: If the server's challenges are malformed.
         """
         from mcp.shared.exceptions import McpError
@@ -406,11 +420,29 @@ class McpClient:
         )
         # The Credential last sent and the server's refusal of it, once a round has ended.
         refused: tuple[MCPChallenge, BaseException] | None = None
+        # The same for the last one that may still settle, so not a zero-amount Tempo proof.
+        unsettled: tuple[MCPChallenge, BaseException] | None = None
         while True:
             attempt = PaymentAttempt()
+            # Set while the on_challenge hook decides: a decline or what it raises.
+            deciding = False
             try:
                 core_challenge = challenge.to_core()
                 key = payment_key(method, core_challenge)
+                if self._on_challenge is not None:
+                    # Asked before the runtime emits challenge.received. An expired challenge
+                    # can't be paid, so nothing is asked for one (mppx).
+                    if core_challenge.expires is not None:
+                        _lifecycle.assert_unexpired(
+                            core_challenge.expires, core_challenge.id, datetime.now(UTC)
+                        )
+                    deciding = True
+                    if not await _lifecycle.allows_payment(self._on_challenge, core_challenge):
+                        lifecycle.dispatch(_lifecycle.Decline())
+                        raise PaymentDeclinedError(core_challenge) from (
+                            error if refused is None else refused[1]
+                        )
+                    deciding = False
 
                 def create(
                     check_expiry: bool,
@@ -441,6 +473,12 @@ class McpClient:
                 # cancelled after signing (as over HTTP).
                 with CancelScope(shield=True):
                     await _settle_attempt(attempt, AttemptOutcome(status="rejected"))
+                if deciding and isinstance(failure, Exception):
+                    # The hook's answer stands unless a Credential sent earlier may still settle.
+                    # A payment the hook made itself is only the cause then.
+                    if unsettled is None:
+                        raise
+                    raise PaymentOutcomeUnknownError(*unsettled) from failure
                 if (
                     refused is None
                     or not isinstance(failure, Exception)
@@ -638,6 +676,8 @@ class McpClient:
                         lifecycle.dispatch(_lifecycle.Send(key=key))
                         continue
                     refused = (challenge, exc)
+                    if not _is_zero_tempo_charge(core_challenge):
+                        unsettled = refused
                     challenge, method = selected
                     break
 

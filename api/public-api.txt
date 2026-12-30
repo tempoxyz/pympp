@@ -38,7 +38,7 @@ module mpp
         field header: str | None = None
         field description: str | None = None
     class Client(httpx.AsyncClient)
-        def __init__(self, methods: ClientMethod | Sequence[ClientMethod | Sequence[ClientMethod]], *, allowed_origins: Sequence[str] | Literal['*'] | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None, base_url: str | httpx.URL = '', headers: dict[str, str] | None = None, timeout: float | httpx.Timeout | None = 5.0, transport: httpx.AsyncBaseTransport | None = None, trust_env: bool = True) -> None
+        def __init__(self, methods: ClientMethod | Sequence[ClientMethod | Sequence[ClientMethod]], *, allowed_origins: Sequence[str] | Literal['*'] | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None, on_challenge: OnChallenge | None = None, base_url: str | httpx.URL = '', headers: dict[str, str] | None = None, timeout: float | httpx.Timeout | None = 5.0, transport: httpx.AsyncBaseTransport | None = None, trust_env: bool = True) -> None
     ClientMethod -> mpp.runtime.ClientMethod
     class Credential
         @dataclass(frozen=True, slots=True)
@@ -177,12 +177,12 @@ module mpp.client.spend
 module mpp.client.transport
     ANY_ORIGIN = '*'
     class PaymentTransport(httpx.AsyncBaseTransport)
-        def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, inner: httpx.AsyncBaseTransport | None = None, events: EventDispatcher | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | Literal['*'] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None, require_https: bool | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None, trust_env: bool = False) -> None
+        def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, inner: httpx.AsyncBaseTransport | None = None, events: EventDispatcher | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | Literal['*'] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None, require_https: bool | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None, on_challenge: OnChallenge | None = None, trust_env: bool = False) -> None
         async def aclose(self) -> None
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response
         def on(self, name: str, handler: EventHandler) -> Unsubscribe
     class PaymentClient
-        def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | Literal['*'] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None, require_https: bool | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None, trust_env: bool = True) -> None
+        def __init__(self, methods: Sequence[ClientMethod | Any] | None = None, *, runtime: PaymentRuntime | None = None, allowed_origins: Sequence[str] | Literal['*'] | None = None, trusted_tempo_realms: Mapping[str, str] | None = None, max_payment_retries: int = 3, paid_retry_timeout: float | None = <inherited, read >= 35s>, order_challenges: OrderChallenges | None = None, identity: Sequence[Prover] | None = None, require_https: bool | None = None, max_payment: Sequence[AssetLimit] | None = None, authorize: Authorize | None = None, on_challenge: OnChallenge | None = None, trust_env: bool = True) -> None
         async def aclose(self) -> None
         def client(self, **kwargs: Any) -> httpx.AsyncClient
         async def fetch(self, url: str | httpx.URL, *, method: str = 'GET', **kwargs: Any) -> httpx.Response
@@ -345,6 +345,10 @@ module mpp.errors
         limit: str
         credential: Any
         def __init__(self, reason: str, *, limit: str = 'max_payment', credential: Any = None) -> None
+        property code: str
+    class PaymentDeclinedError(mpp.errors.MppError)
+        challenge: Any
+        def __init__(self, challenge: Any) -> None
         property code: str
     class SpendingLimitExceededError(mpp.errors.MppError)
         account: str
@@ -528,7 +532,7 @@ module mpp.extensions.mcp.client
         field result: Any
         field receipt: MCPReceipt | None = None
     class McpClient
-        def __init__(self, session: Any, methods: Sequence[ClientMethod | Any], *, max_payments: int | None = None, max_resends: int | None = None, trusted_tempo_realms: Sequence[str] = (), order_challenges: OrderChallenges | None = None) -> None
+        def __init__(self, session: Any, methods: Sequence[ClientMethod | Any], *, max_payments: int | None = None, max_resends: int | None = None, trusted_tempo_realms: Sequence[str] = (), order_challenges: OrderChallenges | None = None, on_challenge: OnChallenge | None = None) -> None
         async def call_tool(self, name: str, arguments: dict[str, Any] | None = None, *, timeout: float | None = None, meta: dict[str, Any] | None = None, max_payments: int | None = None, max_resends: int | None = None) -> McpToolResult
 
 module mpp.extensions.mcp.constants
@@ -1614,6 +1618,7 @@ module mpp.runtime
         field kw_only method: ClientMethod
         field kw_only index: int
     OrderChallenges = collections.abc.Callable[[collections.abc.Sequence[mpp.runtime.ChallengeCandidate]], collections.abc.Sequence[mpp.runtime.ChallengeCandidate] | collections.abc.Awaitable[collections.abc.Sequence[mpp.runtime.ChallengeCandidate]]]
+    OnChallenge = collections.abc.Callable[[mpp.Challenge], collections.abc.Awaitable[bool | None] | bool | None]
     class PaymentRuntime
         def __init__(self, methods: Sequence[ClientMethod | Sequence[ClientMethod]] = (), *, events: EventDispatcher | None = None) -> None
         def challenge_candidates(self, challenges: Sequence[Challenge], *, request: Any = None) -> list[ChallengeCandidate]
