@@ -285,6 +285,13 @@ def _account_of(record: dict[str, Any]) -> str | None:
     return account if isinstance(account, str) and account else None
 
 
+def _malformed_account(record: dict[str, Any]) -> bool:
+    """Whether a record holds an account that isn't a string, so can't name the one its charge
+    was sent to."""
+    account = record.get("stripeAccount")
+    return account is not None and not isinstance(account, str)
+
+
 def _record(**fields: Any) -> str:
     return json.dumps(
         {key: value for key, value in fields.items() if value is not None}, separators=(",", ":")
@@ -544,6 +551,11 @@ class ChargeIntent:
         # an unknown outcome gets Stripe's stored result for the first request, not a new charge.
         key = _charge_key(challenge.id, spt)
         reserved = await self._reserve(key, _record_expiry(challenge.expires), stripe_account)
+        # The platform isn't the account a malformed record names: the charge stays pending, its
+        # record untouched, without asking Stripe.
+        if reserved.get("malformed_account"):
+            unknown = StripeChargeError("stripe.outcome_unknown")
+            raise outcome_unknown(unknown) from unknown
         record_expires: float = reserved["expires"]
         pending_intent: str | None = reserved.get("payment_intent")
         recorded_account: str | None = reserved.get("stripe_account")
@@ -754,6 +766,9 @@ class ChargeIntent:
         def change(raw: Any | None) -> tuple[Any, dict[str, Any] | str]:
             current = _live(raw)
             if current is None:
+                # As with a marker claim, a deadline that passed before the write grants nothing.
+                if expires <= _now_ms():
+                    return _NOOP, _RESERVED
                 value = _record(
                     expires=expires,
                     lease=lease,
@@ -769,7 +784,10 @@ class ChargeIntent:
                     "sdk": sdk,
                     "stripe_account": stripe_account,
                 }
-            if current["type"] == _RESERVED and current["lease"] <= _now_ms():
+            lapsed = current["type"] == _RESERVED and current["lease"] <= _now_ms()
+            if (lapsed or current["type"] == _PENDING) and _malformed_account(current):
+                return _NOOP, {"expires": current["expires"], "malformed_account": True}
+            if lapsed:
                 value = _record(
                     expires=current["expires"],
                     sdk=_sdk_of(current),

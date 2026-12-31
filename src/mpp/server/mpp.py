@@ -443,9 +443,9 @@ class Mpp:
                 ``[current, *previous]`` to rotate it: challenges are issued with the first
                 key and verified with any, so those issued before the rotation still verify.
             store: Replay store shared by every method configured without its own, such
-                as a Tempo, Stripe or EVM charge built without ``store=``. A Tempo or Stripe
-                charge with neither raises: pass ``MemoryStore()`` to accept instance-local
-                replay protection. An EVM charge or Tempo session without either falls back
+                as a Tempo, Stripe or EVM charge built without ``store=``. A Tempo charge or
+                session, or a Stripe charge, with neither raises: pass ``MemoryStore()`` to
+                accept instance-local state. An EVM charge without either falls back
                 to an in-memory store, logging a warning; in production or on a
                 multi-instance platform this raises instead.
             requires_auth: Read Payment credentials from ``Payment-Authorization`` so

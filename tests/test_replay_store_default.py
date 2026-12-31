@@ -1,4 +1,4 @@
-"""A missing replay store is an error for charges; sessions and x402 keep their fallback."""
+"""A missing store is an error for Tempo and Stripe; EVM charges and x402 keep their fallback."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from mpp.methods.evm import intents as evm_intents
 from mpp.methods.stripe import server as stripe
 from mpp.methods.tempo import intents as tempo_intents
 from mpp.methods.tempo import server as tempo
-from mpp.methods.tempo.session.server import _session as session
 from mpp.server import Mpp
 from mpp.store import MemoryStore
 
@@ -58,10 +57,14 @@ def _tempo_session(**options: object) -> Any:
     return tempo.session(recipient=RECIPIENT, chain_id=4217, **options)  # type: ignore[arg-type]
 
 
-# Charges that settle through the replay ledger have no fallback: a missing store is an error.
-REQUIRED = {"tempo.charge": _tempo_charge, "stripe.charge": _stripe_charge}
+# Tempo and Stripe have no fallback: a missing store is an error.
+REQUIRED = {
+    "tempo.charge": _tempo_charge,
+    "tempo.session": _tempo_session,
+    "stripe.charge": _stripe_charge,
+}
 # Still on the per-process fallback outside production.
-FALLBACK = {"evm.charge": _evm_charge, "tempo.session": _tempo_session}
+FALLBACK = {"evm.charge": _evm_charge}
 METHODS = {**REQUIRED, **FALLBACK}
 
 
@@ -86,20 +89,16 @@ def test_development_keeps_the_fallback_with_a_warning(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
     monkeypatch.setattr(evm_intents, "_warned_fallback_store", False)
-    monkeypatch.setattr(session, "_warned_fallback_store", False)
     Mpp(methods=FALLBACK[method](), secret_key=SECRET)
     with caplog.at_level(logging.WARNING):
-        store = {
-            "evm.charge": evm_intents._fallback_store,  # pyright: ignore[reportPrivateUsage]
-            "tempo.session": session._fallback_store,  # pyright: ignore[reportPrivateUsage]
-        }[method]()
+        store = evm_intents._fallback_store()  # pyright: ignore[reportPrivateUsage]
     assert isinstance(store, MemoryStore)
     assert [r.getMessage().startswith(f"{method} has no store") for r in caplog.records] == [True]
 
 
 @pytest.mark.parametrize("production", [False, True])
 @pytest.mark.parametrize("method", REQUIRED)
-def test_a_charge_without_a_store_raises_at_construction(
+def test_a_method_without_a_store_raises_at_construction(
     monkeypatch: pytest.MonkeyPatch, method: str, production: bool
 ) -> None:
     if production:
@@ -123,20 +122,10 @@ def test_production_raises_at_construction_without_a_store(
     assert "mpp.stores.MemoryStore() explicitly" in str(error.value)
 
 
-@pytest.mark.parametrize(
-    "fallback",
-    [
-        evm_intents._fallback_store,  # pyright: ignore[reportPrivateUsage]
-        session._fallback_store,  # pyright: ignore[reportPrivateUsage]
-    ],
-    ids=["x402", "tempo.session"],
-)
-def test_production_refuses_the_fallback_without_mpp(
-    monkeypatch: pytest.MonkeyPatch, fallback: object
-) -> None:
+def test_production_refuses_the_fallback_without_mpp(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MPP_ENV", "production")
     with pytest.raises(RuntimeError, match=r"MPP_ENV=production"):
-        fallback()  # type: ignore[operator]
+        evm_intents._fallback_store()  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize("method", METHODS)
