@@ -4,7 +4,7 @@ A method that must accept a Credential once needs an explicit store, since an in
 remembers the Credentials this process accepted: another instance (or this one after a restart)
 would accept the same Credential again. :func:`require_explicit_store` refuses a missing store;
 a caller that accepts instance-local protection passes :class:`mpp.stores.MemoryStore` on
-purpose. Sessions and x402 still fall back to an in-memory store outside production, which
+purpose. EVM charges and x402 still fall back to an in-memory store outside production, which
 :func:`check_fallback_allowed` refuses in production or on a multi-instance platform, as in mppx.
 """
 

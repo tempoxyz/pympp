@@ -710,3 +710,34 @@ async def test_a_reservation_left_by_a_cancelled_request_is_dropped_once_it_expi
     await asyncio.sleep(0.2)
     assert await store.get(key) is None
     assert charge._timers == {}
+
+
+@pytest.mark.parametrize("kind", ["pending", "reserved"])
+async def test_a_record_whose_account_is_not_a_string_stays_pending(kind: str) -> None:
+    store = MemoryStore()
+    lapsed = {"lease": 1, "owner": "crashed"} if kind == "reserved" else {}
+    await seed(store, kind, paymentIntent="pi_1", stripeAccount=["acct_a"], **lapsed)
+    before = await stored_record(store)
+    charge = intent(replay("succeeded"), store=store, statuses=("succeeded",))
+    with pytest.raises(PaymentOutcomeUnknownError) as caught:
+        await charge.verify(credential(), REQUEST)
+    assert caught.value.retry_after is None
+    assert calls(charge).created == [] and calls(charge).retrieved == []
+    assert await stored_record(store) == before
+
+
+async def test_an_unknown_outcome_keeps_an_account_that_is_not_a_string() -> None:
+    store = MemoryStore()
+    await seed(store, "pending", paymentIntent="pi_1", stripeAccount=["acct_a"])
+    before = await stored_record(store)
+    charge = intent(store=store)
+    error = StripeChargeError("stripe.outcome_unknown", stripe={"payment_intent": "pi_2"})
+    assert await charge._unsettled(error, KEY, in_an_hour(), None, None) == before["expires"]
+    assert await stored_record(store) == before
+
+
+async def test_a_deadline_that_passed_before_the_write_reserves_nothing() -> None:
+    charge = intent(fresh())
+    with pytest.raises(CredentialReplayedError, match="already being processed"):
+        await charge._reserve(KEY, datetime.now(UTC).timestamp() * 1000 - 1, None)
+    assert await stored_record(charge._store) == {}

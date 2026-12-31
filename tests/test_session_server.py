@@ -12,7 +12,6 @@ import base64
 import gc
 import importlib
 import json
-import logging
 import weakref
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -1755,18 +1754,6 @@ class TestSessionMethod:
             )
         method = tempo_server.session(account=PAYEE, fee_payer=True, store=MemoryStore())
         assert method.key == "tempo/session"
-
-    def test_warns_once_without_a_store(
-        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(session, "_warned_fallback_store", False)
-        with caplog.at_level(logging.WARNING, logger=session.__name__):
-            # The fallback is created on first use, after Mpp(store=...) could supply one.
-            tempo_server.session(account=PAYEE)
-            assert not caplog.records
-            session._fallback_store()  # pyright: ignore[reportPrivateUsage]
-            session._fallback_store()  # pyright: ignore[reportPrivateUsage]
-        assert [r.message.count("in-memory store") for r in caplog.records] == [1]
 
     def test_receipt_without_session_fields(self) -> None:
         receipt = session.SessionPaymentReceipt(

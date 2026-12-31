@@ -15,13 +15,13 @@ Not ported: SSE/WebSocket metering.
 from __future__ import annotations
 
 import contextlib
-import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mpp import Receipt
+from mpp._replay_store import require_explicit_store
 from mpp._units import normalize_amount, parse_units
 from mpp._validation import Validation
 from mpp.errors import VerificationFailedError
@@ -101,35 +101,6 @@ __all__ = ["SessionPaymentReceipt", "charge", "credit", "session"]
 from mpp.methods.tempo.session.server.sponsorship_limit import (
     SessionSponsorshipLimit,
 )
-
-logger = logging.getLogger(__name__)
-
-_warned_fallback_store = False
-
-
-def _fallback_store() -> Store:
-    """The in-memory channel store used without a configured one, warning once per process.
-
-    Raises:
-        RuntimeError: If the runtime looks like production (see
-            :func:`mpp._replay_store.production_runtime`).
-    """
-    from mpp._replay_store import check_fallback_allowed
-    from mpp.store import MemoryStore
-
-    check_fallback_allowed("tempo.session", "tempo.session(store=...) or Mpp(store=...)")
-
-    global _warned_fallback_store
-    if not _warned_fallback_store:
-        _warned_fallback_store = True
-        logger.warning(
-            "tempo.session has no store configured and is using an in-memory store. Channel "
-            "state (accepted vouchers and spend) is scoped to this process, so another worker "
-            "or replica, or this one after a restart, cannot charge or close its channels. "
-            "Pass a shared atomic store (e.g. mpp.stores.RedisStore) via "
-            "tempo.session(store=...) or Mpp(store=...) when running more than one instance."
-        )
-    return MemoryStore()
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,9 +236,8 @@ def session(
         escrow_contract: Escrow advertised to clients (default: the TIP-1034 precompile).
         store: Channel store: an :class:`~mpp.store.AtomicStore` (MemoryStore,
             RedisStore, SQLiteStore, SQLStore) shared by every instance, so channel updates are
-            linearizable; defaults to the ``Mpp(store=...)`` store, or else a per-process
-            in-memory store, which raises in production or on a multi-instance platform.
-            Pass ``MemoryStore()`` to accept instance-local channel state there. A store without
+            linearizable; defaults to the ``Mpp(store=...)`` store. A session with neither raises:
+            pass ``MemoryStore()`` to accept channel state scoped to this process. A store without
             ``update`` raises ``TypeError``.
         fee_payer: Account that sponsors open/top-up and server settle/close fees; ``True``
             makes ``account`` the fee payer.
@@ -380,10 +350,9 @@ def session(
     channel_stores: list[StoreChannelStore] = [checked_store(store)] if store is not None else []
 
     def channel_store() -> StoreChannelStore:
-        # Without its own store, the method adopts `Mpp(store=...)` (`use_store`) or, failing
-        # that, the per-process fallback on first use.
+        # Without its own store, the method adopts `Mpp(store=...)` (`use_store`).
         if not channel_stores:
-            channel_stores.append(checked_store(_fallback_store()))
+            require_explicit_store("tempo.session", "tempo.session(store=...) or Mpp(store=...)")
         return channel_stores[0]
 
     def use_store(engine_store: Store) -> None:
@@ -695,6 +664,7 @@ def session(
         respond=respond,
         use_store=use_store,
         _has_store=lambda: bool(channel_stores),
+        _requires_store=True,
         _events=events,
         stable_binding=_reusable_binding if reusable_challenges else _snapshot_free_binding,
         preflight=preflight if bootstrap else None,

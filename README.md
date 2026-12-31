@@ -419,10 +419,10 @@ These names still work and emit a `DeprecationWarning`. Move to the new names.
 
 ### Replay store required
 
-A `tempo.charge()` or `stripe.charge()` built without a store, directly or through
-`Mpp(store=...)`, now raises instead of keeping replay protection in memory. Pass a shared
-`RedisStore`, `SQLStore` or `SQLiteStore`, or `MemoryStore()` to accept protection scoped to one
-process. Claims are written under the same keys as before.
+A `tempo.charge()`, `tempo.session()` or `stripe.charge()` built without a store, directly or
+through `Mpp(store=...)`, now raises instead of keeping replay protection or channel state in
+memory. Pass a shared `RedisStore`, `SQLStore` or `SQLiteStore`, or `MemoryStore()` to accept
+state scoped to one process. Claims are written under the same keys as before.
 
 ### Removed deprecated APIs
 
@@ -649,8 +649,8 @@ method = tempo.session(
 
 Passing `top_up_sponsorship_limit` applies that `SessionSponsorshipLimit` policy
 to both buckets (top-ups, and opens/zero-capture closes). Use the same shared
-compare-and-set store and policy on every instance using a sponsor; the default
-in-memory store protects only one process. The policy is operator-owned: route
+compare-and-set store and policy on every instance using a sponsor; a
+`MemoryStore` protects only one process. The policy is operator-owned: route
 inputs cannot increase its limits. Reaching a limit rejects the sponsored
 transaction before broadcast. Raising the count does not raise the separate fee
 allowance; configure `max_total_fee` explicitly when needed. The aggregate cap is a
