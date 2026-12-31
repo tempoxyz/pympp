@@ -885,6 +885,8 @@ class ChargeIntent:
             # has, and the SDK identifier its create was sent with, which a retry must send
             # unchanged. A record that holds none keeps none.
             account = _account_of(current) if current is not None else stripe_account
+            if current is not None and _malformed_account(current):
+                account = current["stripeAccount"]  # Kept as stored: it names no known account.
             sdk = _sdk_of(current) if current is not None else sent_sdk
             recorded_intent = (
                 current.get("paymentIntent")

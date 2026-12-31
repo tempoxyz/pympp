@@ -726,6 +726,16 @@ async def test_a_record_whose_account_is_not_a_string_stays_pending(kind: str) -
     assert await stored_record(store) == before
 
 
+async def test_an_unknown_outcome_keeps_an_account_that_is_not_a_string() -> None:
+    store = MemoryStore()
+    await seed(store, "pending", paymentIntent="pi_1", stripeAccount=["acct_a"])
+    before = await stored_record(store)
+    charge = intent(store=store)
+    error = StripeChargeError("stripe.outcome_unknown", stripe={"payment_intent": "pi_2"})
+    assert await charge._unsettled(error, KEY, in_an_hour(), None, None) == before["expires"]
+    assert await stored_record(store) == before
+
+
 async def test_a_deadline_that_passed_before_the_write_reserves_nothing() -> None:
     charge = intent(fresh())
     with pytest.raises(CredentialReplayedError, match="already being processed"):
